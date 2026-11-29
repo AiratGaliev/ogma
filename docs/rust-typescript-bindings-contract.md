@@ -1,6 +1,6 @@
 # Rust exports to TypeScript declarations and host modules
 
-**Status:** OGM-56 production embedding contract  
+**Status:** OGM-56 production embedding contract
 **Implementation:** `ogma-bindgen` export descriptors and `ogma-embedding::Context`
 
 ## Source of truth

@@ -324,7 +324,7 @@ fn valid_value_type(value: ExportValueTypeDescriptor, allow_unit: bool, allow_st
     }
 }
 
-pub(crate) pub(crate) fn validate_export_function_descriptor(
+pub(crate) fn validate_export_function_descriptor(
     descriptor: &ExportFunctionDescriptor,
 ) -> Result<(), ExportRegistrationError> {
     validate_versions(
@@ -383,7 +383,7 @@ pub(crate) pub(crate) fn validate_export_function_descriptor(
     Ok(())
 }
 
-pub(crate) pub(crate) fn validate_export_type_descriptor(
+pub(crate) fn validate_export_type_descriptor(
     descriptor: &ExportTypeDescriptor,
 ) -> Result<(), ExportRegistrationError> {
     validate_versions(
