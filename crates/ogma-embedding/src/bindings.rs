@@ -84,10 +84,7 @@ fn validate_module_descriptor(
     if module.runtime_abi_major != ABI_VERSION || module.runtime_abi_minor > ABI_MINOR {
         return Err(ExportRegistrationError::RuntimeAbiMismatch);
     }
-    if !valid_module_text(module.specifier)
-        || !valid_module_text(module.version)
-
-    {
+    if !valid_module_text(module.specifier) || !valid_module_text(module.version) {
         return Err(ExportRegistrationError::InvalidModuleDescriptor);
     }
 
