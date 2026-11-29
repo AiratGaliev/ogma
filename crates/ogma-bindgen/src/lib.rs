@@ -949,8 +949,9 @@ fn adapter_output_supported(ty: &Type) -> bool {
     if adapter_leaf_supported(ty, true) {
         return true;
     }
-    canonical_container_arguments(ty, "Option")
-        .is_some_and(|arguments| arguments.len() == 1 && adapter_leaf_supported(arguments[0], false))
+    canonical_container_arguments(ty, "Option").is_some_and(|arguments| {
+        arguments.len() == 1 && adapter_leaf_supported(arguments[0], false)
+    })
 }
 
 fn generated_binding_factory(
