@@ -564,12 +564,14 @@ fn render_type_declaration(
             .copied()
             .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
         let conflicts_with_field = match descriptor.kind {
-            ExportedTypeKind::Struct => descriptor.fields.iter().any(|field| {
-                field.name == method_name
-            }),
-            ExportedTypeKind::Enum => descriptor.variants.iter().any(|variant| {
-                variant.fields.iter().any(|field| field.name == method_name)
-            }),
+            ExportedTypeKind::Struct => descriptor
+                .fields
+                .iter()
+                .any(|field| field.name == method_name),
+            ExportedTypeKind::Enum => descriptor
+                .variants
+                .iter()
+                .any(|variant| variant.fields.iter().any(|field| field.name == method_name)),
         };
         let conflicts_with_enum_tag = descriptor.kind == ExportedTypeKind::Enum
             && method_name == "__ogma_variant";

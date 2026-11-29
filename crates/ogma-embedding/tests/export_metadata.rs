@@ -487,10 +487,9 @@ fn static_module_registration_rolls_back_after_host_registry_conflict() {
     assert!(context.exported_modules().is_empty());
     assert!(context.exported_functions().is_empty());
     let retried_slot = context
-        .register_export(
-            &__OGMA_EXPORT_maybe,
-            |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
-        )
+        .register_export(&__OGMA_EXPORT_maybe, |_call, _arguments| {
+            Ok(HostCallCompletion::Normal(Value::undefined()))
+        })
         .expect("the partially registered id was released by rollback");
     context
         .unregister_host_function(retried_slot)
