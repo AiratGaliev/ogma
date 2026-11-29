@@ -5,37 +5,55 @@ use ogma_embedding::{
     ogma_export, stable_export_id,
 };
 
+/// Public vector fixture used to verify struct export metadata.
 #[derive(OgmaExport)]
 #[ogma(name = "game.Vec2", id = 512)]
 pub struct Vec2 {
+    /// Horizontal coordinate.
     pub x: f64,
+    /// Vertical coordinate.
     pub y: f64,
 }
 
+/// Vector fixture that intentionally conflicts with `Vec2`'s export identifier.
 #[derive(OgmaExport)]
 #[ogma(name = "game.OtherVec", id = 512)]
 pub struct ConflictingVec {
+    /// Stored scalar used by the fixture.
     pub value: f64,
 }
 
+/// Enum fixture used to verify variant and field metadata.
 #[derive(OgmaExport)]
 pub enum Direction {
+    /// Points north.
     North,
+    /// Points south.
     South,
-    Diagonal { x: f32, y: f32 },
+    /// Represents a two-dimensional direction.
+    Diagonal {
+        /// Horizontal component.
+        x: f32,
+        /// Vertical component.
+        y: f32,
+    },
 }
 
+/// Adds two floating-point values; metadata carries a required host capability.
 #[ogma_export(name = "math.add", id = 42, required_capabilities = 0x2, effects = 4)]
 pub fn add(left: f64, right: f64) -> f64 {
     left + right
 }
 
+/// Inherent-method fixture for receiver metadata.
 #[ogma_export]
 impl Vec2 {
+    /// Returns the Euclidean length of the vector.
     pub fn length(&self) -> f64 {
         (self.x * self.x + self.y * self.y).sqrt()
     }
 
+    /// Replaces both vector coordinates.
     pub fn set(&mut self, x: f64, y: f64) {
         self.x = x;
         self.y = y;
