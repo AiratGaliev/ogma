@@ -24,7 +24,6 @@ mod exports;
 mod typed_bindings;
 use bindings::RegisteredExportFunction;
 pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
-pub use typed_bindings::{FromOgmaValue, IntoOgmaValue, OgmaType};
 pub use exports::{
     EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFieldDescriptor,
     ExportFunctionDescriptor, ExportParameterDescriptor, ExportReceiver, ExportRegistrationError,
@@ -32,6 +31,7 @@ pub use exports::{
     ExportedTypeKind, OgmaExport, stable_export_id,
 };
 pub use ogma_bindgen::{OgmaExport, ogma_export};
+pub use typed_bindings::{FromOgmaValue, IntoOgmaValue, OgmaType};
 
 mod jobs;
 pub use jobs::{JobPumpOutcome, JobPumpReport, JobQueueError, JobQueueState};

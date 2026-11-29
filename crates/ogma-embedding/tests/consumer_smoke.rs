@@ -42,13 +42,8 @@ fn compile_typescript_module(source_text: &str) -> Vec<Vec<u8>> {
         source_text,
     )
     .expect("valid TypeScript source");
-    let parsed = parse_typescript(
-        &allocator,
-        &source,
-        ParseRequestOptions::default(),
-        false,
-    )
-    .expect("TypeScript source parses and type-only syntax is erased");
+    let parsed = parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+        .expect("TypeScript source parses and type-only syntax is erased");
     compile_to_bytecode(&parsed)
         .expect("TypeScript consumer compiles to verified M1 OGMB")
         .functions

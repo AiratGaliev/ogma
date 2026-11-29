@@ -7,14 +7,14 @@
 use std::fmt::Write as _;
 
 use crate::exports::{validate_export_function_descriptor, validate_export_type_descriptor};
+use crate::typed_bindings::argument_count_error;
 use crate::{
     ABI_MINOR, ABI_VERSION, EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR,
-    ExportFunctionDescriptor, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
-    ExportValueTypeDescriptor, ExportedTypeKind, ExportReceiver, HostCallCompletion, HostCallContext,
-    HostError, HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, Value, OgmaType,
-    FromOgmaValue, IntoOgmaValue,
+    ExportFunctionDescriptor, ExportReceiver, ExportRegistrationError, ExportTypeDescriptor,
+    ExportValueKind, ExportValueTypeDescriptor, ExportedTypeKind, FromOgmaValue,
+    HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor, HostFunctionSlot,
+    HostRegistrationError, IntoOgmaValue, OgmaType, Value,
 };
-use crate::typed_bindings::argument_count_error;
 
 /// Static descriptor shared by module registration and declaration generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,10 +601,7 @@ fn typescript_return_type(
 
 fn add_throws_annotation(declaration: &mut String, error_type: Option<String>) {
     if let Some(error_type) = error_type {
-        *declaration = declaration.replace(
-            " */",
-            &format!(" * @throws {{{error_type}}}\n */"),
-        );
+        *declaration = declaration.replace(" */", &format!(" * @throws {{{error_type}}}\n */"));
     }
 }
 

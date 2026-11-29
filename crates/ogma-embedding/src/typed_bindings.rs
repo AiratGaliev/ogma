@@ -16,19 +16,13 @@ pub trait OgmaType {
 /// Converts a JavaScript value into an owned Rust argument.
 pub trait FromOgmaValue: OgmaType + Sized {
     /// Performs a checked conversion; no JavaScript coercion is applied.
-    fn from_ogma_value(
-        context: &mut HostCallContext<'_>,
-        value: Value,
-    ) -> Result<Self, HostError>;
+    fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError>;
 }
 
 /// Converts an owned Rust result into a JavaScript value.
 pub trait IntoOgmaValue: OgmaType {
     /// Creates the corresponding JavaScript value in the active Runtime.
-    fn into_ogma_value(
-        self,
-        context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError>;
+    fn into_ogma_value(self, context: &mut HostCallContext<'_>) -> Result<Value, HostError>;
 }
 
 fn conversion_error(context: &mut HostCallContext<'_>, message: &str) -> HostError {
@@ -38,10 +32,7 @@ fn conversion_error(context: &mut HostCallContext<'_>, message: &str) -> HostErr
     }
 }
 
-fn number_value(
-    context: &mut HostCallContext<'_>,
-    value: Value,
-) -> Result<f64, HostError> {
+fn number_value(context: &mut HostCallContext<'_>, value: Value) -> Result<f64, HostError> {
     value
         .as_number()
         .ok_or_else(|| conversion_error(context, "expected a JavaScript Number"))
@@ -65,10 +56,7 @@ impl OgmaType for bool {
 }
 
 impl FromOgmaValue for bool {
-    fn from_ogma_value(
-        context: &mut HostCallContext<'_>,
-        value: Value,
-    ) -> Result<Self, HostError> {
+    fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError> {
         value
             .as_boolean()
             .ok_or_else(|| conversion_error(context, "expected a JavaScript Boolean"))
@@ -76,10 +64,7 @@ impl FromOgmaValue for bool {
 }
 
 impl IntoOgmaValue for bool {
-    fn into_ogma_value(
-        self,
-        _context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    fn into_ogma_value(self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::boolean(self))
     }
 }
@@ -173,10 +158,7 @@ impl OgmaType for f32 {
 }
 
 impl FromOgmaValue for f32 {
-    fn from_ogma_value(
-        context: &mut HostCallContext<'_>,
-        value: Value,
-    ) -> Result<Self, HostError> {
+    fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError> {
         let number = number_value(context, value)?;
         let converted = number as f32;
         if number.is_finite() && !converted.is_finite() {
@@ -187,10 +169,7 @@ impl FromOgmaValue for f32 {
 }
 
 impl IntoOgmaValue for f32 {
-    fn into_ogma_value(
-        self,
-        _context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    fn into_ogma_value(self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::number(f64::from(self)))
     }
 }
@@ -202,19 +181,13 @@ impl OgmaType for f64 {
 }
 
 impl FromOgmaValue for f64 {
-    fn from_ogma_value(
-        context: &mut HostCallContext<'_>,
-        value: Value,
-    ) -> Result<Self, HostError> {
+    fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError> {
         number_value(context, value)
     }
 }
 
 impl IntoOgmaValue for f64 {
-    fn into_ogma_value(
-        self,
-        _context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    fn into_ogma_value(self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::number(self))
     }
 }
@@ -226,18 +199,11 @@ impl OgmaType for String {
 }
 
 impl FromOgmaValue for String {
-    fn from_ogma_value(
-        context: &mut HostCallContext<'_>,
-        value: Value,
-    ) -> Result<Self, HostError> {
+    fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError> {
         if value.value_type() != ValueType::String {
             return Err(conversion_error(context, "expected a JavaScript String"));
         }
-        let decoded = String::from_utf16(
-            context
-                .string_utf16(value)
-                .map_err(HostError::Runtime)?,
-        );
+        let decoded = String::from_utf16(context.string_utf16(value).map_err(HostError::Runtime)?);
         decoded.map_err(|_| {
             conversion_error(
                 context,
@@ -248,10 +214,7 @@ impl FromOgmaValue for String {
 }
 
 impl IntoOgmaValue for String {
-    fn into_ogma_value(
-        self,
-        context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    fn into_ogma_value(self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         context.create_string(&self).map_err(HostError::Runtime)
     }
 }
@@ -263,10 +226,7 @@ impl OgmaType for () {
 }
 
 impl IntoOgmaValue for () {
-    fn into_ogma_value(
-        self,
-        _context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    fn into_ogma_value(self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::undefined())
     }
 }
@@ -278,10 +238,7 @@ impl<T: OgmaType> OgmaType for Option<T> {
 }
 
 impl<T: FromOgmaValue> FromOgmaValue for Option<T> {
-    fn from_ogma_value(
-        context: &mut HostCallContext<'_>,
-        value: Value,
-    ) -> Result<Self, HostError> {
+    fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError> {
         if value.is_undefined() {
             Ok(None)
         } else {
@@ -291,10 +248,7 @@ impl<T: FromOgmaValue> FromOgmaValue for Option<T> {
 }
 
 impl<T: IntoOgmaValue> IntoOgmaValue for Option<T> {
-    fn into_ogma_value(
-        self,
-        context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    fn into_ogma_value(self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         match self {
             Some(value) => value.into_ogma_value(context),
             None => Ok(Value::undefined()),

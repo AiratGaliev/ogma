@@ -868,7 +868,6 @@ fn export_descriptor(
     }
 }
 
-
 fn canonical_container_arguments<'a>(ty: &'a Type, container: &str) -> Option<Vec<&'a Type>> {
     let Type::Path(path) = ty else {
         return None;
@@ -927,17 +926,11 @@ fn adapter_leaf_supported(ty: &Type, allow_unit: bool) -> bool {
         .map(|segment| segment.ident.to_string())
         .collect::<Vec<_>>();
     match segments.last().map(String::as_str).unwrap_or_default() {
-        "bool" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "f32" | "f64" => {
-            segments.len() == 1
-        }
+        "bool" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "f32" | "f64" => segments.len() == 1,
         "String" => {
             (segments.len() == 1 && segments[0] == "String")
-                || (segments.len() == 3
-                    && segments[0] == "std"
-                    && segments[1] == "string")
-                || (segments.len() == 3
-                    && segments[0] == "alloc"
-                    && segments[1] == "string")
+                || (segments.len() == 3 && segments[0] == "std" && segments[1] == "string")
+                || (segments.len() == 3 && segments[0] == "alloc" && segments[1] == "string")
         }
         _ => false,
     }
@@ -947,8 +940,9 @@ fn adapter_input_supported(ty: &Type) -> bool {
     if adapter_leaf_supported(ty, false) {
         return true;
     }
-    canonical_container_arguments(ty, "Option")
-        .is_some_and(|arguments| arguments.len() == 1 && adapter_leaf_supported(arguments[0], false))
+    canonical_container_arguments(ty, "Option").is_some_and(|arguments| {
+        arguments.len() == 1 && adapter_leaf_supported(arguments[0], false)
+    })
 }
 
 fn adapter_output_supported(ty: &Type) -> bool {
