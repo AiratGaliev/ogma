@@ -37,13 +37,14 @@ pub struct ExportModuleDescriptor {
     pub types: &'static [&'static ExportTypeDescriptor],
 }
 
+type ExportHostCallback =
+    dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
+        + 'static;
+
 /// A generated function descriptor paired with its host callback.
 pub struct ExportFunctionBinding {
     descriptor: &'static ExportFunctionDescriptor,
-    callback: Box<
-        dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
-            + 'static,
-    >,
+    callback: Box<ExportHostCallback>,
 }
 
 impl ExportFunctionBinding {
@@ -646,7 +647,7 @@ fn render_module_declaration(
         );
     }
 
-    let mut types = module.types.iter().copied().collect::<Vec<_>>();
+    let mut types = module.types.to_vec();
     types.sort_by(|left, right| left.name.cmp(right.name));
     for descriptor in types {
         render_type_declaration(descriptor, output)?;
