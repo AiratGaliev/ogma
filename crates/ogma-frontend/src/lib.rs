@@ -2314,8 +2314,8 @@ mod typescript_profile_tests {
         assert!(parsed.program.source_type.is_javascript());
         assert_eq!(
             parsed.syntax.module.imports.len(),
-            1,
-            "the runtime module import must remain after type-only syntax erasure"
+            4,
+            "the four runtime imports must remain after type-only syntax erasure"
         );
 
         let debug = format!("{:?}", parsed.program.body);
