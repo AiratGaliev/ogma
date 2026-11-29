@@ -123,8 +123,7 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
 };
 
 static MISSING_RECEIVER_TYPES: &[&ExportTypeDescriptor] = &[];
-static MISSING_RECEIVER_FUNCTIONS: &[&ExportFunctionDescriptor] =
-    &[&Vec2::__OGMA_EXPORT_length];
+static MISSING_RECEIVER_FUNCTIONS: &[&ExportFunctionDescriptor] = &[&Vec2::__OGMA_EXPORT_length];
 static MISSING_RECEIVER_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
     metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
@@ -505,7 +504,10 @@ fn module_registration_preflights_receiver_and_declaration_errors_before_side_ef
         .expect_err("receiver method without its exported owner type must fail preflight");
 
     assert_eq!(error, ExportRegistrationError::InvalidTypeScriptName);
-    assert_eq!(context.host_function_registry().table_version(), table_version);
+    assert_eq!(
+        context.host_function_registry().table_version(),
+        table_version
+    );
     assert!(context.exported_modules().is_empty());
     assert!(context.exported_functions().is_empty());
 }

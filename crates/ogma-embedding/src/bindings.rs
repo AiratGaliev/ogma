@@ -558,10 +558,7 @@ fn render_method_signature(
     );
     let mut annotated = format!(
         "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
-        descriptor.function_id,
-        descriptor.signature,
-        descriptor.required_capabilities,
-        declaration
+        descriptor.function_id, descriptor.signature, descriptor.required_capabilities, declaration
     );
     if descriptor.effects != 0 {
         annotated = annotated.replace(
@@ -767,9 +764,9 @@ fn render_module_declaration(
             .types
             .iter()
             .any(|descriptor| descriptor.name == "OgmaResult")
-            || functions.iter().any(|descriptor| {
-                descriptor.name.split('.').next() == Some("OgmaResult")
-            });
+            || functions
+                .iter()
+                .any(|descriptor| descriptor.name.split('.').next() == Some("OgmaResult"));
         if result_type_collision {
             return Err(ExportRegistrationError::InvalidTypeScriptName);
         }

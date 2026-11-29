@@ -438,7 +438,11 @@ pub(crate) fn validate_export_type_descriptor(
         {
             return Err(ExportRegistrationError::InvalidTypeDescriptor);
         }
-        if variant.fields.iter().any(|field| field.name == "__ogma_variant") {
+        if variant
+            .fields
+            .iter()
+            .any(|field| field.name == "__ogma_variant")
+        {
             return Err(ExportRegistrationError::InvalidTypeScriptName);
         }
         for (field_index, field) in variant.fields.iter().enumerate() {
