@@ -8,7 +8,9 @@ declare module "ogma:game" {
    */
   export type OgmaResult<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E };
 
-  export type Direction = { readonly kind: "Diagonal"; readonly x: number; readonly y: number; } | { readonly kind: "North"; } | { readonly kind: "South"; };
+  export type Direction = { readonly __ogma_variant: "Diagonal"; readonly x: number; readonly y: number; } | { readonly __ogma_variant: "North"; } | { readonly __ogma_variant: "South"; };
+
+  export type Empty = never;
 
   export namespace game {
     export interface Stats {
@@ -21,24 +23,24 @@ declare module "ogma:game" {
     export interface Vec2 {
       readonly x: number;
       readonly y: number;
+      /** @ogma-function-id 15638195855308688233
+       * @ogma-signature fn(&Self) -> f64
+       * @ogma-required-capabilities 0x0000000000000000
+       */
+      length(): number;
+      /** @ogma-function-id 17917225533189721239
+       * @ogma-signature fn(&mut Self, f64, f64) -> ()
+       * @ogma-required-capabilities 0x0000000000000000
+       */
+      set(x: number, y: number): void;
     }
   }
 
-  export namespace Vec2 {
-    /** @ogma-function-id 15638195855308688233
-     * @ogma-signature fn(&Self) -> f64
-     * @ogma-required-capabilities 0x0000000000000000
-     */
-    export function length(this: game.Vec2): number;
-  }
-
-  export namespace Vec2 {
-    /** @ogma-function-id 17917225533189721239
-     * @ogma-signature fn(&mut Self, f64, f64) -> ()
-     * @ogma-required-capabilities 0x0000000000000000
-     */
-    export function set(this: game.Vec2, x: number, y: number): void;
-  }
+  /** @ogma-function-id 45
+   * @ogma-signature fn() -> Result<(), String>
+   * @ogma-required-capabilities 0x0000000000000000
+   */
+  export function complete(): OgmaResult<void, string>;
 
   export namespace math {
     /** @ogma-function-id 42

@@ -71,8 +71,17 @@ use ogma_embedding::{ogma_export, OgmaExport};
 #[derive(OgmaExport)]
 pub struct Vec2 { pub x: f64, pub y: f64 }
 
+#[derive(OgmaExport)]
+pub struct Metadata {
+    pub optional: Option<i32>,
+    pub completion: Result<(), String>,
+}
+
 #[ogma_export(required_capabilities = 2, effects = 4)]
 pub fn add(left: f64, right: f64) -> f64 { left + right }
+
+#[ogma_export]
+pub fn finish() -> Result<(), String> { Ok(()) }
 
 #[ogma_export]
 impl Vec2 {
@@ -183,9 +192,18 @@ pub fn echo<'a>(value: &'a str) -> String { value.to_owned() }
             """
 use ogma_embedding::ogma_export;
 #[ogma_export]
-pub fn find(value: Option<i32>) -> i32 { value.unwrap_or_default() }
+pub fn find(value: Vec<i32>) -> i32 { value.len() as i32 }
 """,
             "generic and container types are not supported",
+        ),
+        (
+            "option_unit",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: Option<()>) -> Option<()> { value }
+""",
+            "Option<()> cannot be represented",
         ),
         (
             "private_struct_field",

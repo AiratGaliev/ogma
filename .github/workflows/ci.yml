@@ -198,8 +198,8 @@ jobs:
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --all-features --locked
 
-      - name: Run OGM-55 export macro compile fixtures
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-55-')
+      - name: Run Rust export macro compile fixtures
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-55-') || startsWith(github.head_ref, 'feat/ogm-56-'))
         run: python tests/ogma-export/run_ui.py
 
       - name: Build OGM JavaScript parser adapter

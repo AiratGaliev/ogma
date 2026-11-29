@@ -24,9 +24,9 @@ The generator emits ambient declarations from validated descriptors. It does not
 | `String`, elided `&str` input | `string` |
 | unit result | `void` |
 | `Option<T>` | `T | undefined` |
-| `Result<T, E>` | `OgmaResult<T, E>`, a discriminated `ok/value` or `ok/error` union |
-| exported struct | `interface` with descriptor fields |
-| exported enum | discriminated union using the `kind` property |
+| `Result<T, E>` | `OgmaResult<T, E>`, a discriminated `ok/value` or `ok/error` union; `Result<(), E>` maps success payload to `void` |
+| exported struct | `interface` with descriptor fields and receiver methods |
+| exported enum | discriminated union using the reserved `__ogma_variant` property; an empty enum maps to `never` |
 
 Nested `Option` and `Result` descriptors retain their argument trees. Only canonical `Option`/`Result` paths and supported primitive/String leaf types are accepted. Aliases, collections, borrowed returns, unsupported references and unknown Rust types fail during macro expansion or descriptor validation. The declaration generator returns a typed error for names that cannot safely be represented in TypeScript.
 
@@ -66,7 +66,7 @@ let slots = context.register_export_module(
 let declarations = context.generate_typescript_declarations()?;
 ```
 
-A small consumer fixture is provided at `crates/ogma-embedding/tests/fixtures/ogma-game-consumer.ts`; the exact declaration output is snapshotted in `ogma-game.d.ts`. The Rust integration test creates the module using the actual generated descriptors, registers every callback, checks lookup/capabilities and compares the generated declaration byte-for-byte with the snapshot.
+A small consumer fixture is provided at `crates/ogma-embedding/tests/fixtures/ogma-game-consumer.ts`; the exact declaration output is snapshotted in `ogma-game.d.ts`. Receiver methods are emitted on their exported interface (or as an intersection on enum unions), not as unrelated namespace functions. Module registration pre-renders the complete declaration surface before publishing host functions, so a missing receiver type or other declaration diagnostic cannot leave a partially usable module. The Rust integration test creates the module using the actual generated descriptors, registers every callback, checks lookup/capabilities and compares the generated declaration byte-for-byte with the snapshot.
 
 The callback ABI intentionally remains `HostCallContext` plus `Value`. This issue does **not** generate typed conversion wrappers or scoped object handles. A host callback that returns Rust `Result<T, E>` must currently encode the declared `OgmaResult` representation itself. OGM-57 owns safe runtime conversion traits, null/undefined conversion, ownership and handle semantics. Keeping that boundary explicit avoids claiming that a declaration generator provides a conversion path not yet implemented in Runtime.
 
