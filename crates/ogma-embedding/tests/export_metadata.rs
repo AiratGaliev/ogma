@@ -79,6 +79,22 @@ pub fn add(left: f64, right: f64) -> f64 {
     left + right
 }
 
+/// Rust field and method names share Rust namespaces but collide in a TS interface.
+#[derive(OgmaExport)]
+#[ogma(name = "game.Collision", id = 516)]
+pub struct Collision {
+    /// Property intentionally collides with an exported method.
+    pub length: i32,
+}
+
+#[ogma_export]
+impl Collision {
+    /// Method intentionally collides with the exported property.
+    pub fn length(&self) -> i32 {
+        self.length
+    }
+}
+
 /// Inherent-method fixture for receiver metadata.
 #[ogma_export]
 impl Vec2 {
@@ -120,6 +136,20 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     required_capabilities: 0x1,
     functions: GAME_FUNCTIONS,
     types: GAME_TYPES,
+};
+
+static COLLISION_FUNCTIONS: &[&ExportFunctionDescriptor] = &[&Collision::__OGMA_EXPORT_length];
+static COLLISION_TYPES: &[&ExportTypeDescriptor] = &[&__OGMA_EXPORT_TYPE_Collision];
+static COLLISION_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
+    metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+    metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+    runtime_abi_major: ogma_embedding::ABI_VERSION,
+    runtime_abi_minor: ogma_embedding::ABI_MINOR,
+    specifier: "ogma:collision",
+    version: "1.0.0",
+    required_capabilities: 0,
+    functions: COLLISION_FUNCTIONS,
+    types: COLLISION_TYPES,
 };
 
 static MISSING_RECEIVER_TYPES: &[&ExportTypeDescriptor] = &[];
@@ -456,6 +486,15 @@ fn static_module_registration_rolls_back_after_host_registry_conflict() {
     );
     assert!(context.exported_modules().is_empty());
     assert!(context.exported_functions().is_empty());
+    let retried_slot = context
+        .register_export(
+            &__OGMA_EXPORT_maybe,
+            |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
+        )
+        .expect("the partially registered id was released by rollback");
+    context
+        .unregister_host_function(retried_slot)
+        .expect("the retried registration can be removed");
     context
         .unregister_host_function(existing_slot)
         .expect("the pre-existing host function remains untouched");
@@ -505,6 +544,32 @@ fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
     assert!(!declarations.contains("export function add("));
     assert!(declarations.contains("export function maybe("));
     assert!(declarations.contains("length(): number;"));
+}
+
+#[test]
+fn module_registration_rejects_field_and_method_name_collisions_before_side_effects() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    let table_version = context.host_function_registry().table_version();
+
+    let error = context
+        .register_export_module(
+            &COLLISION_MODULE,
+            vec![ExportFunctionBinding::new(
+                &Collision::__OGMA_EXPORT_length,
+                |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
+            )],
+        )
+        .expect_err("a TypeScript interface cannot expose a property and method with one name");
+
+    assert_eq!(error, ExportRegistrationError::InvalidTypeScriptName);
+    assert_eq!(
+        context.host_function_registry().table_version(),
+        table_version
+    );
+    assert!(context.exported_modules().is_empty());
+    assert!(context.exported_functions().is_empty());
 }
 
 #[test]

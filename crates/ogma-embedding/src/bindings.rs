@@ -558,6 +558,26 @@ fn render_type_declaration(
         .collect::<Vec<_>>();
     methods.sort_by(|left, right| left.name.cmp(right.name));
 
+    for method in &methods {
+        let method_name = qualified_name_parts(method.name)?
+            .last()
+            .copied()
+            .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
+        let conflicts_with_field = match descriptor.kind {
+            ExportedTypeKind::Struct => descriptor.fields.iter().any(|field| {
+                field.name == method_name
+            }),
+            ExportedTypeKind::Enum => descriptor.variants.iter().any(|variant| {
+                variant.fields.iter().any(|field| field.name == method_name)
+            }),
+        };
+        let conflicts_with_enum_tag = descriptor.kind == ExportedTypeKind::Enum
+            && method_name == "__ogma_variant";
+        if conflicts_with_field || conflicts_with_enum_tag {
+            return Err(ExportRegistrationError::InvalidTypeScriptName);
+        }
+    }
+
     let declaration = match descriptor.kind {
         ExportedTypeKind::Struct => {
             let mut body = format!("export interface {} {{\n", name[0]);
