@@ -415,6 +415,12 @@ fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
             ],
         )
         .expect("module registers");
