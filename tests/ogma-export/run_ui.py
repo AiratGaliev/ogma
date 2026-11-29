@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Compile-pass/compile-fail checks for the OGM-55 procedural macros."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EMBEDDING = ROOT / "crates" / "ogma-embedding"
+
+def run_fixture(name: str, source: str, expected_error: str | None) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"ogma-export-{name}-") as temporary:
+        package = Path(temporary)
+        (package / "src").mkdir()
+        (package / "Cargo.toml").write_text(
+            "[package]\n"
+            f'name = "ogma-export-ui-{name}"\n'
+            'version = "0.0.0"\n'
+            'edition = "2024"\n\n'
+            "[workspace]\n\n"
+            "[dependencies]\n"
+            f'ogma-embedding = {{ path = "{EMBEDDING.as_posix()}" }}\n',
+            encoding="utf-8",
+        )
+        (package / "src" / "lib.rs").write_text(source, encoding="utf-8")
+        env = os.environ.copy()
+        env["CARGO_TARGET_DIR"] = str(ROOT / "target" / "ogma-export-ui")
+        env["CARGO_TERM_COLOR"] = "never"
+        command = [
+            "cargo",
+            "check",
+            "--manifest-path",
+            str(package / "Cargo.toml"),
+            "--message-format",
+            "short",
+        ]
+        completed = subprocess.run(
+            command,
+            cwd=ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        if expected_error is None:
+            if completed.returncode != 0:
+                raise RuntimeError(f"compile-pass fixture {name} failed:\n{completed.stdout}")
+            print(f"PASS {name}")
+            return
+        if completed.returncode == 0:
+            raise RuntimeError(f"compile-fail fixture {name} unexpectedly compiled")
+        if expected_error not in completed.stdout:
+            raise RuntimeError(
+                f"compile-fail fixture {name} did not report {expected_error!r}:\n{completed.stdout}"
+            )
+        print(f"PASS {name} (rejected with the expected diagnostic)")
+
+
+def main() -> int:
+    fixtures = [
+        (
+            "supported_exports",
+            """
+use ogma_embedding::{ogma_export, OgmaExport};
+
+#[derive(OgmaExport)]
+pub struct Vec2 { pub x: f64, pub y: f64 }
+
+#[ogma_export(required_capabilities = 2, effects = 4)]
+pub fn add(left: f64, right: f64) -> f64 { left + right }
+
+#[ogma_export]
+impl Vec2 {
+    pub fn length(&self) -> f64 { (self.x * self.x + self.y * self.y).sqrt() }
+}
+""",
+            None,
+        ),
+        (
+            "case_distinct_function_names",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn foo(value: f64) -> f64 { value }
+#[ogma_export]
+pub fn FOO(value: f64) -> f64 { value }
+""",
+            None,
+        ),
+        (
+            "cfg_disabled_free_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+#[cfg(any())]
+pub fn disabled() {}
+const _: () = { let _ = __OGMA_EXPORT_disabled; };
+""",
+            "cannot find value",
+        ),
+        (
+            "cfg_disabled_impl_method",
+            """
+use ogma_embedding::ogma_export;
+pub struct Service;
+#[ogma_export]
+impl Service {
+    pub fn enabled(&self) {}
+    #[cfg(any())]
+    pub fn disabled(&self) {}
+}
+const _: () = { let _ = Service::__OGMA_EXPORT_disabled; };
+""",
+            "no associated function or constant named",
+        ),
+        (
+            "cfg_attr_disabled_free_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+#[cfg_attr(all(), cfg(any()))]
+pub fn disabled() {}
+const _: () = { let _ = __OGMA_EXPORT_disabled; };
+""",
+            "cannot find value",
+        ),
+        (
+            "type_rejects_function_only_options",
+            """
+use ogma_embedding::OgmaExport;
+#[derive(OgmaExport)]
+#[ogma(required_capabilities = 1)]
+pub struct Invalid { pub value: u32 }
+""",
+            "capabilities and effects are only valid for function exports",
+        ),
+        (
+            "non_primitive_type_with_primitive_name",
+            """
+use ogma_embedding::ogma_export;
+mod external {
+    pub type f64 = i32;
+}
+#[ogma_export]
+pub fn invalid(value: external::f64) -> external::f64 { value }
+""",
+            "unsupported Ogma export type",
+        ),
+        (
+            "private_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+fn hidden(value: f64) -> f64 { value }
+""",
+            "exported free functions must be declared pub",
+        ),
+        (
+            "generic_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn identity<T>(value: T) -> T { value }
+""",
+            "generic export functions and explicit lifetime parameters are not supported",
+        ),
+        (
+            "explicit_lifetime",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn echo<'a>(value: &'a str) -> String { value.to_owned() }
+""",
+            "generic export functions and explicit lifetime parameters are not supported",
+        ),
+        (
+            "unsupported_container",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn find(value: Option<i32>) -> i32 { value.unwrap_or_default() }
+""",
+            "generic and container types are not supported",
+        ),
+        (
+            "private_struct_field",
+            """
+use ogma_embedding::OgmaExport;
+#[derive(OgmaExport)]
+pub struct Secret { pub visible: u32, hidden: u32 }
+""",
+            "all fields of an exported struct must be pub",
+        ),
+        (
+            "generic_type",
+            """
+use ogma_embedding::OgmaExport;
+#[derive(OgmaExport)]
+pub struct Boxed<T> { pub value: T }
+""",
+            "generic exported types are not supported",
+        ),
+        (
+            "unsafe_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub unsafe fn raw(value: u64) -> u64 { value }
+""",
+            "unsafe Rust functions cannot be exported",
+        ),
+    ]
+
+    for name, source, expected_error in fixtures:
+        run_fixture(name, source, expected_error)
+
+    print(f"OGM-55 compile fixture suite passed ({len(fixtures)} fixtures).")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, RuntimeError) as error:
+        print(f"OGM-55 fixture failure: {error}", file=sys.stderr)
+        raise SystemExit(1)

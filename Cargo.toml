@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/ogma-bindgen",
     "crates/ogma-bytecode",
     "crates/ogma-cli",
     "crates/ogma-compiler",
@@ -23,6 +24,10 @@ repository = "https://github.com/AiratGaliev/ogma"
 [workspace.dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+ogma-bindgen = { path = "crates/ogma-bindgen" }
+proc-macro2 = "=1.0.107"
+quote = "=1.0.47"
+syn = { version = "=2.0.119", features = ["full"] }
 ogma-bytecode = { path = "crates/ogma-bytecode" }
 ogma-compiler = { path = "crates/ogma-compiler" }
 ogma-core-ir = { path = "crates/ogma-core-ir" }

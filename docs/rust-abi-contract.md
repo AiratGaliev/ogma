@@ -192,6 +192,20 @@ the loaded module metadata, create and drop real Runtime/Context values,
 execute the production interpreter, invoke Rust/C host callbacks, preserve
 Return/Throw completion kind, force GC and verify handle invalidation.
 
+## Export metadata (OGM-55)
+
+The OGM-55 `OgmaExport` derive and `ogma_export` attribute macros emit immutable Rust export descriptors. This metadata schema is separately versioned as export-metadata ABI **1.0**; it does not extend or alter the fixed 24-byte Runtime `OgmaAbiVersion` record or the canonical C host-function descriptor.
+
+A function descriptor carries a deterministic non-zero function ID, Rust symbol path, export name, signature hash and canonical signature, ordered parameter/result type categories, receiver model, minimum Runtime ABI version, required capability mask and declared effects. Default function IDs and type IDs use stable FNV-1a over the fully qualified Rust symbol path; the separate signature ID hashes the canonical signature. Consumers can supply explicit non-zero symbol IDs when identity must survive a Rust symbol rename. Duplicate IDs/names are rejected by the existing host registry.
+
+A generated function descriptor is registered explicitly with `Context::register_export`. Registration validates metadata major/minor, Runtime ABI major/minor, signature fingerprint, function ID, name, argument/type metadata and supported effect mask before projecting only function ID, name, required capabilities and effects into the existing `HostFunctionRegistry`. The callback is still supplied by the consumer. Capability checks remain in the same production dispatch path and are enforced on each invocation. The macro never creates an implicit callback, changes ownership, or bypasses capability registration.
+
+Public structs and enums can derive `OgmaExport`. Their descriptors list source-level field/variant names and supported scalar type categories only. `Context::register_exported_type` retains the immutable descriptor in a Context-scoped metadata catalogue; it does not allocate a Runtime value or reveal Rust layout. Re-registering the same static descriptor is idempotent; conflicting names/IDs fail.
+
+The initial compile-time profile accepts `bool`, signed/unsigned fixed-width integers through 64 bits, `f32`, `f64`, owned `String`, and elided shared `&str` inputs. Unit is accepted only as a return type. Exported structs require public fields. Generic items, explicit lifetimes, borrowed return values, raw pointers, arbitrary references, containers, `Option`, `Result`, async/unsafe/extern/variadic functions, by-value receivers and suspending effects are rejected with compiler diagnostics. The complete Rust-to-JavaScript conversion matrix and scoped host handles belong to OGM-57; TypeScript declarations and generated registration wrappers belong to OGM-56.
+
+The export descriptors contain no `JsValue`, Heap cell, GC reference, VM frame, Runtime pointer or Rust object layout. They are descriptive metadata, not a binary-safe FFI struct and not a promise that every accepted Rust type already has a runtime conversion wrapper.
+
 ## OGM-47 explicit exclusions
 
 OGM-47 does not add native AOT entry points, the HostExecutionScope-vs-mutex

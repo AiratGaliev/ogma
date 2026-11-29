@@ -7,6 +7,8 @@
 
 #![deny(missing_docs)]
 
+extern crate self as ogma_embedding;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -16,6 +18,15 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
+
+mod exports;
+pub use exports::{
+    EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFieldDescriptor,
+    ExportFunctionDescriptor, ExportParameterDescriptor, ExportReceiver, ExportRegistrationError,
+    ExportTypeDescriptor, ExportValueKind, ExportValueTypeDescriptor, ExportVariantDescriptor,
+    ExportedTypeKind, OgmaExport, stable_export_id,
+};
+pub use ogma_bindgen::{OgmaExport, ogma_export};
 
 mod jobs;
 pub use jobs::{JobPumpOutcome, JobPumpReport, JobQueueError, JobQueueState};
@@ -467,6 +478,7 @@ impl Runtime {
             loaded_modules: Vec::new(),
             module_graph: None,
             host_functions,
+            exported_types: Vec::new(),
         })
     }
 
@@ -1306,6 +1318,7 @@ pub struct Context<'runtime> {
     loaded_modules: Vec<LoadedModuleEntry>,
     module_graph: Option<ModuleGraphRuntime>,
     host_functions: HostFunctionRegistry,
+    exported_types: Vec<&'static ExportTypeDescriptor>,
 }
 
 impl Context<'_> {
