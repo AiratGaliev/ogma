@@ -80,9 +80,11 @@ macro_rules! export_function_binding_factory {
                 $($argument_type: FromOgmaValue + 'static,)*
                 R: IntoOgmaValue + 'static,
             {
+                let argument_types: Vec<String> =
+                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*];
                 let signature = format!(
                     "fn({}) -> {}",
-                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*].join(", "),
+                    argument_types.join(", "),
                     <R as OgmaType>::rust_type_name(),
                 );
                 Self::from_callback(descriptor, signature, move |call, arguments| {
@@ -110,9 +112,11 @@ macro_rules! export_function_binding_factory {
                 T: IntoOgmaValue + 'static,
                 E: IntoOgmaValue + 'static,
             {
+                let argument_types: Vec<String> =
+                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*];
                 let signature = format!(
                     "fn({}) -> {}",
-                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*].join(", "),
+                    argument_types.join(", "),
                     <Result<T, E> as OgmaType>::rust_type_name(),
                 );
                 Self::from_callback(descriptor, signature, move |call, arguments| {
