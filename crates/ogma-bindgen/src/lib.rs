@@ -508,9 +508,18 @@ fn parse_value_type(
                         },
                     ));
                 }
+                let allow_unit_arguments = path_last == "Result";
+                if path_last == "Option"
+                    && matches!(type_arguments[0], Type::Tuple(tuple) if tuple.elems.is_empty())
+                {
+                    return Err(syn::Error::new(
+                        type_arguments[0].span(),
+                        "Option<()> cannot be represented without collapsing Some(()) and None",
+                    ));
+                }
                 let nested = type_arguments
                     .iter()
-                    .map(|argument| parse_value_type(argument, false, false))
+                    .map(|argument| parse_value_type(argument, false, allow_unit_arguments))
                     .collect::<syn::Result<Vec<_>>>()?;
                 let nested_names = nested
                     .iter()

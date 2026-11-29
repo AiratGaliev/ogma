@@ -125,6 +125,10 @@ impl crate::Context<'_> {
         bindings: impl IntoIterator<Item = ExportFunctionBinding>,
     ) -> Result<Vec<HostFunctionSlot>, ExportRegistrationError> {
         validate_module_descriptor(module)?;
+        // Preflight the complete declaration surface before publishing any host
+        // function. A successful registration must always be renderable as .d.ts.
+        let mut declaration_preflight = String::new();
+        render_module_declaration(module, module.functions, &mut declaration_preflight)?;
         if self
             .exported_modules
             .iter()

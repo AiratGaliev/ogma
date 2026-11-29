@@ -321,8 +321,8 @@ fn valid_value_type(value: ExportValueTypeDescriptor, allow_unit: bool, allow_st
         }
         ExportValueKind::Result => {
             value.arguments.len() == 2
-                && valid_value_type(value.arguments[0], false, false)
-                && valid_value_type(value.arguments[1], false, false)
+                && valid_value_type(value.arguments[0], true, false)
+                && valid_value_type(value.arguments[1], true, false)
                 && value.rust_type
                     == format!(
                         "Result<{}, {}>",
@@ -437,6 +437,9 @@ pub(crate) fn validate_export_type_descriptor(
                 .any(|prior| prior.name == variant.name)
         {
             return Err(ExportRegistrationError::InvalidTypeDescriptor);
+        }
+        if variant.fields.iter().any(|field| field.name == "__ogma_variant") {
+            return Err(ExportRegistrationError::InvalidTypeScriptName);
         }
         for (field_index, field) in variant.fields.iter().enumerate() {
             if field.name.is_empty()
