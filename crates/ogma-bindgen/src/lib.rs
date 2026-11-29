@@ -1,9 +1,9 @@
 //! Procedural macros for declaring checked Rust exports to Ogma.
 //!
-//! The generated output contains metadata only. It never creates an ABI
-//! function pointer, moves an owned value, exposes a Runtime layout or
-//! registers a capability implicitly. Consumers explicitly register the
-//! generated function descriptor through the public embedding Context.
+//! The generated output contains static descriptors and typed adapter factories.
+//! Adapters use the checked OGM-56 primitive/String mapping profile; object
+//! receivers and opaque object handles are deliberately rejected until the
+//! scoped-handle mapping work is implemented.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -30,14 +30,13 @@ pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Marks a public free function or an inherent impl block as export metadata.
+/// Marks a public free function or an inherent impl block as a Rust host export.
 ///
-/// For a function, the macro emits a public hidden descriptor constant named
-/// __OGMA_EXPORT_<FUNCTION>. For an inherent impl block, it emits one
-/// associated descriptor constant per public method. Supported signatures
-/// are synchronous, safe, non-generic functions using the supported scalar,
-/// String/&str and recursive Option/Result metadata profile. Registration remains
-/// an explicit Context operation.
+/// Free functions and associated functions without a receiver also receive a
+/// hidden typed binding factory. Instance methods retain metadata but cannot
+/// be registered automatically until Rust object/receiver mappings exist.
+/// Automatic adapters currently support bool, i8-i32, u8-u32, f32/f64,
+/// owned String, Option<T> and Result<T, E> over supported values.
 #[proc_macro_attribute]
 pub fn ogma_export(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attributes as ExportOptions);
@@ -869,6 +868,163 @@ fn export_descriptor(
     }
 }
 
+
+fn canonical_container_arguments<'a>(ty: &'a Type, container: &str) -> Option<Vec<&'a Type>> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() {
+        return None;
+    }
+    let segments = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect::<Vec<_>>();
+    let allowed_path = (segments.len() == 1 && segments[0] == container)
+        || (segments.len() == 3
+            && matches!(segments[0].as_str(), "std" | "core")
+            && ((container == "Option" && segments[1] == "option")
+                || (container == "Result" && segments[1] == "result")));
+    if !allowed_path || segments.last().map(String::as_str) != Some(container) {
+        return None;
+    }
+    let arguments = match &path.path.segments.last()?.arguments {
+        syn::PathArguments::AngleBracketed(arguments) => arguments,
+        _ => return None,
+    };
+    arguments
+        .args
+        .iter()
+        .map(|argument| match argument {
+            syn::GenericArgument::Type(ty) => Some(ty),
+            _ => None,
+        })
+        .collect()
+}
+
+fn adapter_leaf_supported(ty: &Type, allow_unit: bool) -> bool {
+    if allow_unit && matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty()) {
+        return true;
+    }
+    let Type::Path(path) = ty else {
+        return false;
+    };
+    if path.qself.is_some()
+        || path
+            .path
+            .segments
+            .iter()
+            .any(|segment| !matches!(&segment.arguments, syn::PathArguments::None))
+    {
+        return false;
+    }
+    let segments = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect::<Vec<_>>();
+    match segments.last().map(String::as_str).unwrap_or_default() {
+        "bool" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "f32" | "f64" => {
+            segments.len() == 1
+        }
+        "String" => {
+            (segments.len() == 1 && segments[0] == "String")
+                || (segments.len() == 3
+                    && segments[0] == "std"
+                    && segments[1] == "string")
+                || (segments.len() == 3
+                    && segments[0] == "alloc"
+                    && segments[1] == "string")
+        }
+        _ => false,
+    }
+}
+
+fn adapter_input_supported(ty: &Type) -> bool {
+    if adapter_leaf_supported(ty, false) {
+        return true;
+    }
+    canonical_container_arguments(ty, "Option")
+        .is_some_and(|arguments| arguments.len() == 1 && adapter_leaf_supported(arguments[0], false))
+}
+
+fn adapter_output_supported(ty: &Type) -> bool {
+    if adapter_leaf_supported(ty, true) {
+        return true;
+    }
+    canonical_container_arguments(ty, "Option")
+        .is_some_and(|arguments| arguments.len() == 1 && adapter_leaf_supported(arguments[0], false))
+}
+
+fn generated_binding_factory(
+    signature: &syn::Signature,
+    descriptor: TokenStream2,
+    function: TokenStream2,
+) -> syn::Result<Option<TokenStream2>> {
+    if signature
+        .inputs
+        .iter()
+        .any(|argument| matches!(argument, FnArg::Receiver(_)))
+    {
+        return Ok(None);
+    }
+    let arity = signature.inputs.len();
+    if arity > 16 {
+        return Err(syn::Error::new(
+            signature.inputs.span(),
+            "automatic Ogma host adapters support at most 16 arguments",
+        ));
+    }
+    for argument in &signature.inputs {
+        let FnArg::Typed(argument) = argument else {
+            continue;
+        };
+        if !adapter_input_supported(&argument.ty) {
+            return Err(syn::Error::new(
+                argument.ty.span(),
+                "automatic Ogma adapters support bool, i8-i32, u8-u32, f32/f64, String and Option<T>; references, i64/u64 and object types require additional mapping support",
+            ));
+        }
+    }
+
+    let fallible = match &signature.output {
+        ReturnType::Default => false,
+        ReturnType::Type(_, ty) => {
+            if let Some(arguments) = canonical_container_arguments(ty, "Result") {
+                if arguments.len() != 2
+                    || !adapter_output_supported(arguments[0])
+                    || !adapter_leaf_supported(arguments[1], false)
+                {
+                    return Err(syn::Error::new(
+                        ty.span(),
+                        "automatic Result adapters require a supported Ok value and a supported scalar/String Err value",
+                    ));
+                }
+                true
+            } else if adapter_output_supported(ty) {
+                false
+            } else {
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "automatic Ogma adapters support unit, bool, i8-i32, u8-u32, f32/f64, String, Option<T> and Result<T, E> results",
+                ));
+            }
+        }
+    };
+
+    let factory = format_ident!(
+        "from_fn{}_{}",
+        arity,
+        if fallible { "result" } else { "" }
+    );
+    Ok(Some(quote! {
+        ::ogma_embedding::ExportFunctionBinding::#factory(#descriptor, #function)
+    }))
+}
+
 fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<TokenStream2> {
     validate_options(&options)?;
     if !matches!(&function.vis, Visibility::Public(_)) {
@@ -882,6 +1038,13 @@ fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<Toke
     let function_name = &function.sig.ident;
     let descriptor = export_descriptor(function_name, None, &options, info);
     let descriptor_name = format_ident!("__OGMA_EXPORT_{}", function_name);
+    let binding_name = format_ident!("__OGMA_BINDING_{}", function_name);
+    let binding_factory = generated_binding_factory(
+        &function.sig,
+        quote!(&#descriptor_name),
+        quote!(#function_name),
+    )?
+    .expect("free function adapters have no receiver");
 
     Ok(quote! {
         #function
@@ -890,6 +1053,12 @@ fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<Toke
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         pub const #descriptor_name: ::ogma_embedding::ExportFunctionDescriptor = #descriptor;
+
+        #(#conditional)*
+        #[doc(hidden)]
+        pub fn #binding_name() -> ::ogma_embedding::ExportFunctionBinding {
+            #binding_factory
+        }
     })
 }
 
@@ -927,6 +1096,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
     let impl_conditional = conditional_attributes(&implementation.attrs)?;
 
     let mut descriptors = Vec::new();
+    let mut binding_factories = Vec::new();
     let mut exported_count = 0usize;
     for item in &implementation.items {
         let ImplItem::Fn(method) = item else {
@@ -962,6 +1132,20 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
             #[allow(non_upper_case_globals)]
             pub const #descriptor_name: ::ogma_embedding::ExportFunctionDescriptor = #descriptor;
         });
+        if let Some(binding_factory) = generated_binding_factory(
+            &method.sig,
+            quote!(&Self::#descriptor_name),
+            quote!(Self::#method_name),
+        )? {
+            let binding_name = format_ident!("__OGMA_BINDING_{}", method_name);
+            binding_factories.push(quote! {
+                #(#method_conditional)*
+                #[doc(hidden)]
+                pub fn #binding_name() -> ::ogma_embedding::ExportFunctionBinding {
+                    #binding_factory
+                }
+            });
+        }
         exported_count += 1;
     }
 
@@ -978,6 +1162,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
         #(#impl_conditional)*
         impl #method_type {
             #(#descriptors)*
+            #(#binding_factories)*
         }
     })
 }
