@@ -312,6 +312,27 @@ pub(crate) fn validate_export_function_descriptor(
     {
         return Err(ExportRegistrationError::InvalidFunctionDescriptor);
     }
+
+    let mut signature_types = Vec::with_capacity(descriptor.parameters.len() + 1);
+    match descriptor.receiver {
+        ExportReceiver::None => {}
+        ExportReceiver::Shared => signature_types.push("&Self"),
+        ExportReceiver::Mutable => signature_types.push("&mut Self"),
+    }
+    signature_types.extend(
+        descriptor
+            .parameters
+            .iter()
+            .map(|parameter| parameter.value_type.rust_type),
+    );
+    let canonical_signature = format!(
+        "fn({}) -> {}",
+        signature_types.join(", "),
+        descriptor.result.rust_type
+    );
+    if descriptor.signature != canonical_signature {
+        return Err(ExportRegistrationError::InvalidFunctionDescriptor);
+    }
     for (index, parameter) in descriptor.parameters.iter().enumerate() {
         if parameter.name.is_empty()
             || parameter.name.as_bytes().contains(&0)

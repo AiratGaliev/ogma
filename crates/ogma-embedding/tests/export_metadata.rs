@@ -149,6 +149,26 @@ fn type_catalog_rejects_conflicting_stable_ids() {
 }
 
 #[test]
+fn registration_rejects_signature_that_disagrees_with_parameter_metadata() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let context = runtime.create_context().expect("Context");
+
+    let mut inconsistent = __OGMA_EXPORT_add;
+    inconsistent.signature = "fn(bool, f64) -> f64";
+    inconsistent.signature_id = stable_export_id(inconsistent.signature);
+    let error = context
+        .register_export(&inconsistent, |_call, _arguments| {
+            Ok(HostCallCompletion::Throw(Value::number(0.0)))
+        })
+        .expect_err("a valid fingerprint must not hide a signature/type metadata mismatch");
+    assert_eq!(
+        error,
+        ogma_embedding::ExportRegistrationError::InvalidFunctionDescriptor
+    );
+}
+
+#[test]
 fn registration_rejects_incompatible_runtime_and_metadata_versions() {
     let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
     let mut runtime = engine.create_runtime().expect("Runtime");
