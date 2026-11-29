@@ -457,7 +457,10 @@ fn parse_value_type(
             })
         }
         Type::Path(path) if path.qself.is_none() => {
-            let path_segments = path.path.segments.iter()
+            let path_segments = path
+                .path
+                .segments
+                .iter()
                 .map(|segment| segment.ident.to_string())
                 .collect::<Vec<_>>();
             let path_last = path_segments.last().map(String::as_str).unwrap_or_default();
@@ -473,25 +476,46 @@ fn parse_value_type(
                         "Option and Result must use canonical Rust paths; aliases and custom types are not exportable",
                     ));
                 }
-                let angle_arguments = match &path.path.segments.last().expect("non-empty path").arguments {
-                    syn::PathArguments::AngleBracketed(arguments) => arguments,
-                    _ => return Err(syn::Error::new(path.span(), "Option and Result require explicit type arguments")),
-                };
-                let type_arguments = angle_arguments.args.iter().map(|argument| match argument {
-                    syn::GenericArgument::Type(ty) => Ok(ty),
-                    _ => Err(syn::Error::new(argument.span(), "only concrete type arguments are supported in Option and Result")),
-                }).collect::<syn::Result<Vec<_>>>()?;
+                let angle_arguments =
+                    match &path.path.segments.last().expect("non-empty path").arguments {
+                        syn::PathArguments::AngleBracketed(arguments) => arguments,
+                        _ => {
+                            return Err(syn::Error::new(
+                                path.span(),
+                                "Option and Result require explicit type arguments",
+                            ));
+                        }
+                    };
+                let type_arguments = angle_arguments
+                    .args
+                    .iter()
+                    .map(|argument| match argument {
+                        syn::GenericArgument::Type(ty) => Ok(ty),
+                        _ => Err(syn::Error::new(
+                            argument.span(),
+                            "only concrete type arguments are supported in Option and Result",
+                        )),
+                    })
+                    .collect::<syn::Result<Vec<_>>>()?;
                 let expected = if path_last == "Option" { 1 } else { 2 };
                 if type_arguments.len() != expected {
                     return Err(syn::Error::new(
                         angle_arguments.span(),
-                        if path_last == "Option" { "Option requires exactly one supported type argument" } else { "Result requires exactly two supported type arguments" },
+                        if path_last == "Option" {
+                            "Option requires exactly one supported type argument"
+                        } else {
+                            "Result requires exactly two supported type arguments"
+                        },
                     ));
                 }
-                let nested = type_arguments.iter()
+                let nested = type_arguments
+                    .iter()
                     .map(|argument| parse_value_type(argument, false, false))
                     .collect::<syn::Result<Vec<_>>>()?;
-                let nested_names = nested.iter().map(|value| value.name.as_str()).collect::<Vec<_>>();
+                let nested_names = nested
+                    .iter()
+                    .map(|value| value.name.as_str())
+                    .collect::<Vec<_>>();
                 let canonical = if path_last == "Option" {
                     format!("Option<{}>", nested_names[0])
                 } else {
@@ -507,7 +531,10 @@ fn parse_value_type(
                     arguments: nested,
                 });
             }
-            if path.path.segments.iter()
+            if path
+                .path
+                .segments
+                .iter()
                 .any(|segment| !matches!(&segment.arguments, syn::PathArguments::None))
             {
                 return Err(syn::Error::new(

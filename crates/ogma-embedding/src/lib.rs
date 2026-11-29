@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
-mod exports;
 mod bindings;
+mod exports;
 use bindings::RegisteredExportFunction;
 pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
 pub use exports::{

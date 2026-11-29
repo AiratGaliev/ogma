@@ -256,11 +256,19 @@ impl fmt::Display for ExportRegistrationError {
             Self::AllocationFailed => {
                 formatter.write_str("failed to allocate exported metadata entry")
             }
-            Self::InvalidModuleDescriptor => formatter.write_str("invalid Ogma export module descriptor"),
-            Self::DuplicateModuleSpecifier => formatter.write_str("duplicate exported module specifier"),
-            Self::InvalidTypeScriptName => formatter.write_str("export name cannot be represented safely in a TypeScript declaration"),
-            Self::FunctionBindingMismatch => formatter.write_str("module function descriptors and host callback bindings do not match"),
-            Self::RegistrationRollbackFailed => formatter.write_str("failed to roll back a partial host module registration"),
+            Self::InvalidModuleDescriptor => {
+                formatter.write_str("invalid Ogma export module descriptor")
+            }
+            Self::DuplicateModuleSpecifier => {
+                formatter.write_str("duplicate exported module specifier")
+            }
+            Self::InvalidTypeScriptName => formatter
+                .write_str("export name cannot be represented safely in a TypeScript declaration"),
+            Self::FunctionBindingMismatch => formatter
+                .write_str("module function descriptors and host callback bindings do not match"),
+            Self::RegistrationRollbackFailed => {
+                formatter.write_str("failed to roll back a partial host module registration")
+            }
             Self::HostRegistration(error) => {
                 write!(formatter, "host function registration failed: {error:?}")
             }
@@ -315,11 +323,11 @@ fn valid_value_type(value: ExportValueTypeDescriptor, allow_unit: bool, allow_st
             value.arguments.len() == 2
                 && valid_value_type(value.arguments[0], false, false)
                 && valid_value_type(value.arguments[1], false, false)
-                && value.rust_type == format!(
-                    "Result<{}, {}>",
-                    value.arguments[0].rust_type,
-                    value.arguments[1].rust_type
-                )
+                && value.rust_type
+                    == format!(
+                        "Result<{}, {}>",
+                        value.arguments[0].rust_type, value.arguments[1].rust_type
+                    )
         }
     }
 }

@@ -334,10 +334,9 @@ fn static_module_registration_rolls_back_after_host_registry_conflict() {
     let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
     let mut context = runtime.create_context().expect("Context");
     let existing_slot = context
-        .register_export(
-            &__OGMA_EXPORT_add,
-            |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
-        )
+        .register_export(&__OGMA_EXPORT_add, |_call, _arguments| {
+            Ok(HostCallCompletion::Normal(Value::undefined()))
+        })
         .expect("pre-existing function occupies the same stable id");
 
     let error = context
