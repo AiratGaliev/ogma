@@ -18,9 +18,10 @@ const SUPPORTED_EFFECTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
 
 /// Derives a static, versioned metadata descriptor for a public Rust struct or enum.
 ///
-/// Supported fields are bool, fixed-width integers through 64 bits, f32, f64
-/// and String. Generic types, private struct fields, references and container
-/// types are rejected. The derive does not generate value conversions.
+/// Supported fields include bool, fixed-width integers through 64 bits, f32,
+/// f64, String and recursive Option/Result forms over those leaf types. Generic
+/// aliases, collections, private fields and references are rejected. The derive
+/// emits metadata only; it does not generate value conversions.
 #[proc_macro_derive(OgmaExport, attributes(ogma))]
 pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -34,8 +35,9 @@ pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
 /// For a function, the macro emits a public hidden descriptor constant named
 /// __OGMA_EXPORT_<FUNCTION>. For an inherent impl block, it emits one
 /// associated descriptor constant per public method. Supported signatures
-/// are synchronous, safe, non-generic functions using the initial scalar and
-/// String/&str profile. Registration remains an explicit Context operation.
+/// are synchronous, safe, non-generic functions using the supported scalar,
+/// String/&str and recursive Option/Result metadata profile. Registration remains
+/// an explicit Context operation.
 #[proc_macro_attribute]
 pub fn ogma_export(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attributes as ExportOptions);
@@ -273,6 +275,7 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 
     let type_name = &input.ident;
+    let type_descriptor_name = format_ident!("__OGMA_EXPORT_TYPE_{}", type_name);
     let exported_name = options
         .name
         .as_ref()
@@ -323,22 +326,25 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub static #type_descriptor_name: ::ogma_embedding::ExportTypeDescriptor =
+            ::ogma_embedding::ExportTypeDescriptor {
+                metadata_abi_major: ::ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+                metadata_abi_minor: ::ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+                runtime_abi_major: ::ogma_embedding::ABI_VERSION,
+                runtime_abi_minor: ::ogma_embedding::ABI_MINOR,
+                type_id: #type_id,
+                name: #exported_name,
+                rust_path: #rust_path,
+                kind: #kind,
+                fields: &[#(#fields),*],
+                variants: &[#(#variants),*],
+            };
+
         impl ::ogma_embedding::OgmaExport for #type_name {
             fn export_descriptor() -> &'static ::ogma_embedding::ExportTypeDescriptor {
-                static DESCRIPTOR: ::ogma_embedding::ExportTypeDescriptor =
-                    ::ogma_embedding::ExportTypeDescriptor {
-                        metadata_abi_major: ::ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
-                        metadata_abi_minor: ::ogma_embedding::EXPORT_METADATA_ABI_MINOR,
-                        runtime_abi_major: ::ogma_embedding::ABI_VERSION,
-                        runtime_abi_minor: ::ogma_embedding::ABI_MINOR,
-                        type_id: #type_id,
-                        name: #exported_name,
-                        rust_path: #rust_path,
-                        kind: #kind,
-                        fields: &[#(#fields),*],
-                        variants: &[#(#variants),*],
-                    };
-                &DESCRIPTOR
+                &#type_descriptor_name
             }
         }
     })
@@ -392,6 +398,7 @@ fn describe_fields(fields: &Fields, require_public: bool) -> syn::Result<Vec<Tok
 struct ValueTypeInfo {
     kind: TokenStream2,
     name: String,
+    arguments: Vec<ValueTypeInfo>,
 }
 
 fn describe_value_type(
@@ -400,14 +407,20 @@ fn describe_value_type(
     allow_unit: bool,
 ) -> syn::Result<TokenStream2> {
     let info = parse_value_type(ty, allow_str_reference, allow_unit)?;
-    let kind = info.kind;
-    let name = LitStr::new(&info.name, ty.span());
-    Ok(quote! {
+    Ok(value_type_descriptor_tokens(&info))
+}
+
+fn value_type_descriptor_tokens(info: &ValueTypeInfo) -> TokenStream2 {
+    let kind = &info.kind;
+    let name = LitStr::new(&info.name, Span::call_site());
+    let arguments = info.arguments.iter().map(value_type_descriptor_tokens);
+    quote! {
         ::ogma_embedding::ExportValueTypeDescriptor {
             kind: #kind,
             rust_type: #name,
+            arguments: &[#(#arguments),*],
         }
-    })
+    }
 }
 
 fn parse_value_type(
@@ -419,6 +432,7 @@ fn parse_value_type(
         Type::Tuple(tuple) if tuple.elems.is_empty() && allow_unit => Ok(ValueTypeInfo {
             kind: quote!(::ogma_embedding::ExportValueKind::Unit),
             name: "()".to_owned(),
+            arguments: Vec::new(),
         }),
         Type::Reference(reference) => {
             if reference.lifetime.is_some() {
@@ -439,13 +453,61 @@ fn parse_value_type(
             Ok(ValueTypeInfo {
                 kind: quote!(::ogma_embedding::ExportValueKind::Str),
                 name: "&str".to_owned(),
+                arguments: Vec::new(),
             })
         }
         Type::Path(path) if path.qself.is_none() => {
-            if path
-                .path
-                .segments
-                .iter()
+            let path_segments = path.path.segments.iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>();
+            let path_last = path_segments.last().map(String::as_str).unwrap_or_default();
+            if path_last == "Option" || path_last == "Result" {
+                let allowed_path = (path_segments.len() == 1 && path_segments[0] == path_last)
+                    || (path_segments.len() == 3
+                        && matches!(path_segments[0].as_str(), "std" | "core")
+                        && ((path_last == "Option" && path_segments[1] == "option")
+                            || (path_last == "Result" && path_segments[1] == "result")));
+                if !allowed_path {
+                    return Err(syn::Error::new(
+                        path.path.span(),
+                        "Option and Result must use canonical Rust paths; aliases and custom types are not exportable",
+                    ));
+                }
+                let angle_arguments = match &path.path.segments.last().expect("non-empty path").arguments {
+                    syn::PathArguments::AngleBracketed(arguments) => arguments,
+                    _ => return Err(syn::Error::new(path.span(), "Option and Result require explicit type arguments")),
+                };
+                let type_arguments = angle_arguments.args.iter().map(|argument| match argument {
+                    syn::GenericArgument::Type(ty) => Ok(ty),
+                    _ => Err(syn::Error::new(argument.span(), "only concrete type arguments are supported in Option and Result")),
+                }).collect::<syn::Result<Vec<_>>>()?;
+                let expected = if path_last == "Option" { 1 } else { 2 };
+                if type_arguments.len() != expected {
+                    return Err(syn::Error::new(
+                        angle_arguments.span(),
+                        if path_last == "Option" { "Option requires exactly one supported type argument" } else { "Result requires exactly two supported type arguments" },
+                    ));
+                }
+                let nested = type_arguments.iter()
+                    .map(|argument| parse_value_type(argument, false, false))
+                    .collect::<syn::Result<Vec<_>>>()?;
+                let nested_names = nested.iter().map(|value| value.name.as_str()).collect::<Vec<_>>();
+                let canonical = if path_last == "Option" {
+                    format!("Option<{}>", nested_names[0])
+                } else {
+                    format!("Result<{}, {}>", nested_names[0], nested_names[1])
+                };
+                return Ok(ValueTypeInfo {
+                    kind: if path_last == "Option" {
+                        quote!(::ogma_embedding::ExportValueKind::Option)
+                    } else {
+                        quote!(::ogma_embedding::ExportValueKind::Result)
+                    },
+                    name: canonical,
+                    arguments: nested,
+                });
+            }
+            if path.path.segments.iter()
                 .any(|segment| !matches!(&segment.arguments, syn::PathArguments::None))
             {
                 return Err(syn::Error::new(
@@ -514,7 +576,7 @@ fn parse_value_type(
                     return Err(syn::Error::new(
                         path.span(),
                         format!(
-                            "unsupported Ogma export type '{}'; supported types are bool, i8-i64, u8-u64, f32, f64, String and elided &str inputs",
+                            "unsupported Ogma export type '{}'; supported types are bool, i8-i64, u8-u64, f32, f64, String, Option<T>, Result<T, E> and elided &str inputs",
                             quote!(#ty)
                         ),
                     ));
@@ -523,12 +585,13 @@ fn parse_value_type(
             Ok(ValueTypeInfo {
                 kind,
                 name: name.to_owned(),
+                arguments: Vec::new(),
             })
         }
         _ => Err(syn::Error::new(
             ty.span(),
             format!(
-                "unsupported Ogma export type '{}'; supported types are bool, i8-i64, u8-u64, f32, f64, String and elided &str inputs",
+                "unsupported Ogma export type '{}'; supported types are bool, i8-i64, u8-u64, f32, f64, String, Option<T>, Result<T, E> and elided &str inputs",
                 quote!(#ty)
             ),
         )),
@@ -656,6 +719,7 @@ fn describe_signature(
         ReturnType::Default => ValueTypeInfo {
             kind: quote!(::ogma_embedding::ExportValueKind::Unit),
             name: "()".to_owned(),
+            arguments: Vec::new(),
         },
         ReturnType::Type(_, ty) => parse_value_type(ty, false, true)?,
     };
@@ -677,20 +741,15 @@ fn export_descriptor(
 ) -> TokenStream2 {
     let parameter_descriptors = info.parameters.iter().map(|(name, value)| {
         let name = LitStr::new(name, Span::call_site());
-        let kind = &value.kind;
-        let rust_type = LitStr::new(&value.name, Span::call_site());
+        let value_type = value_type_descriptor_tokens(value);
         quote! {
             ::ogma_embedding::ExportParameterDescriptor {
                 name: #name,
-                value_type: ::ogma_embedding::ExportValueTypeDescriptor {
-                    kind: #kind,
-                    rust_type: #rust_type,
-                },
+                value_type: #value_type,
             }
         }
     });
-    let result_kind = info.result.kind;
-    let result_type = LitStr::new(&info.result.name, Span::call_site());
+    let result_descriptor = value_type_descriptor_tokens(&info.result);
     let signature = LitStr::new(&info.signature, Span::call_site());
     let function_id = options.id.map(|id| quote!(#id)).unwrap_or_else(|| {
         if let Some(type_name) = type_name {
@@ -751,10 +810,7 @@ fn export_descriptor(
             signature_id: ::ogma_embedding::stable_export_id(#signature),
             signature: #signature,
             parameters: &[#(#parameter_descriptors),*],
-            result: ::ogma_embedding::ExportValueTypeDescriptor {
-                kind: #result_kind,
-                rust_type: #result_type,
-            },
+            result: #result_descriptor,
             receiver: #receiver,
             required_capabilities: #required_capabilities,
             effects: #effects,

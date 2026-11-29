@@ -1,0 +1,560 @@
+//! Static Rust export modules, transactional host registration and TypeScript declarations.
+//!
+//! Both generated declarations and runtime registration consume the same
+//! immutable descriptors. The callback remains explicit host code; typed
+//! conversions and scoped handles are owned by OGM-57.
+
+use std::fmt::Write as _;
+
+use crate::{
+    ExportFunctionDescriptor, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
+    ExportValueTypeDescriptor, ExportedTypeKind, HostCallCompletion, HostCallContext, HostError,
+    HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, Value, ABI_MINOR, ABI_VERSION,
+    EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR,
+};
+use crate::exports::{validate_export_function_descriptor, validate_export_type_descriptor};
+
+/// Static descriptor shared by module registration and declaration generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportModuleDescriptor {
+    /// Export metadata schema major version.
+    pub metadata_abi_major: u16,
+    /// Minimum export metadata schema minor version.
+    pub metadata_abi_minor: u16,
+    /// Minimum Runtime ABI major version.
+    pub runtime_abi_major: u16,
+    /// Minimum Runtime ABI minor version.
+    pub runtime_abi_minor: u16,
+    /// Stable module specifier used by TypeScript consumers.
+    pub specifier: &'static str,
+    /// Module version included in generated declarations.
+    pub version: &'static str,
+    /// Capabilities required by every function in the module.
+    pub required_capabilities: u64,
+    /// Complete function descriptor table for this module.
+    pub functions: &'static [&'static ExportFunctionDescriptor],
+    /// Types made visible by this module.
+    pub types: &'static [&'static ExportTypeDescriptor],
+}
+
+/// A generated function descriptor paired with its host callback.
+pub struct ExportFunctionBinding {
+    descriptor: &'static ExportFunctionDescriptor,
+    callback: Box<
+        dyn for<'a> Fn(
+                &mut HostCallContext<'a>,
+                &[Value],
+            ) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    >,
+}
+
+impl ExportFunctionBinding {
+    /// Associates a generated function descriptor with a host callback.
+    pub fn new<F>(descriptor: &'static ExportFunctionDescriptor, callback: F) -> Self
+    where
+        F: for<'a> Fn(
+                &mut HostCallContext<'a>,
+                &[Value],
+            ) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        Self { descriptor, callback: Box::new(callback) }
+    }
+}
+
+/// Successfully registered descriptor/slot pair retained for declaration parity.
+pub(crate) struct RegisteredExportFunction {
+    pub(crate) descriptor: &'static ExportFunctionDescriptor,
+    pub(crate) slot: HostFunctionSlot,
+}
+
+fn valid_module_text(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.chars().any(char::is_control)
+        && !value.contains("*/")
+}
+
+fn validate_module_descriptor(
+    module: &ExportModuleDescriptor,
+) -> Result<(), ExportRegistrationError> {
+    if module.metadata_abi_major != EXPORT_METADATA_ABI_MAJOR
+        || module.metadata_abi_minor > EXPORT_METADATA_ABI_MINOR
+    {
+        return Err(ExportRegistrationError::MetadataVersionMismatch);
+    }
+    if module.runtime_abi_major != ABI_VERSION || module.runtime_abi_minor > ABI_MINOR {
+        return Err(ExportRegistrationError::RuntimeAbiMismatch);
+    }
+    if !valid_module_text(module.specifier) || !valid_module_text(module.version)
+        || module.functions.len() > 4096 || module.types.len() > 4096
+    {
+        return Err(ExportRegistrationError::InvalidModuleDescriptor);
+    }
+
+    for (index, function) in module.functions.iter().enumerate() {
+        validate_export_function_descriptor(function)?;
+        qualified_name_parts(function.name)?;
+        if module.functions[..index].iter().any(|prior| {
+            prior.function_id == function.function_id || prior.name == function.name
+        }) {
+            return Err(ExportRegistrationError::InvalidModuleDescriptor);
+        }
+    }
+    for (index, exported_type) in module.types.iter().enumerate() {
+        validate_export_type_descriptor(exported_type)?;
+        qualified_name_parts(exported_type.name)?;
+        if module.types[..index].iter().any(|prior| {
+            prior.type_id == exported_type.type_id || prior.name == exported_type.name
+        }) {
+            return Err(ExportRegistrationError::InvalidModuleDescriptor);
+        }
+    }
+    Ok(())
+}
+
+impl crate::Context<'_> {
+    /// Registers the complete static module table as one transaction.
+    ///
+    /// Every function descriptor must have exactly one callback binding.
+    /// Module and function capability masks are combined and enforced by the
+    /// existing HostFunctionRegistry on each invocation. Failed registration
+    /// rolls back every slot created by this call.
+    pub fn register_export_module(
+        &mut self,
+        module: &'static ExportModuleDescriptor,
+        bindings: impl IntoIterator<Item = ExportFunctionBinding>,
+    ) -> Result<Vec<HostFunctionSlot>, ExportRegistrationError> {
+        validate_module_descriptor(module)?;
+        if self.exported_modules.iter().any(|registered| {
+            registered.specifier == module.specifier
+        }) {
+            return Err(ExportRegistrationError::DuplicateModuleSpecifier);
+        }
+
+        let mut supplied = Vec::new();
+        for binding in bindings {
+            supplied.try_reserve(1).map_err(|_| ExportRegistrationError::AllocationFailed)?;
+            supplied.push(binding);
+        }
+        if supplied.len() != module.functions.len() {
+            return Err(ExportRegistrationError::FunctionBindingMismatch);
+        }
+
+        let mut planned = Vec::new();
+        planned.try_reserve(module.functions.len())
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+        for descriptor in module.functions {
+            let mut matches = supplied.iter().enumerate().filter(|(_, binding)| {
+                binding.descriptor.function_id == descriptor.function_id
+            });
+            let Some((index, _)) = matches.next() else {
+                return Err(ExportRegistrationError::FunctionBindingMismatch);
+            };
+            if matches.next().is_some() || supplied[index].descriptor != *descriptor {
+                return Err(ExportRegistrationError::FunctionBindingMismatch);
+            }
+            let binding = supplied.swap_remove(index);
+            let host_name = format!("{}/{}", module.specifier, descriptor.name);
+            if host_name.len() > 128 {
+                return Err(ExportRegistrationError::InvalidModuleDescriptor);
+            }
+            if self.registered_export_functions.borrow().iter().any(|registered| {
+                registered.descriptor.function_id == descriptor.function_id
+            }) {
+                return Err(ExportRegistrationError::HostRegistration(
+                    HostRegistrationError::DuplicateFunctionId,
+                ));
+            }
+            planned.push((*descriptor, host_name, binding.callback));
+        }
+        if !supplied.is_empty() {
+            return Err(ExportRegistrationError::FunctionBindingMismatch);
+        }
+
+        let mut new_types: Vec<&'static ExportTypeDescriptor> = Vec::new();
+        new_types.try_reserve(module.types.len())
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+        for descriptor in module.types {
+            if let Some(existing) = self.exported_types.iter().copied()
+                .find(|existing| existing.type_id == descriptor.type_id)
+            {
+                if !std::ptr::eq(existing, *descriptor) {
+                    return Err(ExportRegistrationError::DuplicateTypeId);
+                }
+                continue;
+            }
+            if self.exported_types.iter().any(|existing| existing.name == descriptor.name)
+                || new_types.iter().any(|existing| existing.name == descriptor.name)
+            {
+                return Err(ExportRegistrationError::DuplicateTypeName);
+            }
+            new_types.push(*descriptor);
+        }
+
+        self.exported_modules.try_reserve(1)
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+        self.exported_types.try_reserve(new_types.len())
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+        self.registered_export_functions.borrow_mut().try_reserve(planned.len())
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+
+        let mut slots = Vec::new();
+        slots.try_reserve(planned.len())
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+        let mut registered = Vec::new();
+        registered.try_reserve(planned.len())
+            .map_err(|_| ExportRegistrationError::AllocationFailed)?;
+
+        for (descriptor, host_name, callback) in planned {
+            let registration = HostFunctionDescriptor::new(descriptor.function_id, host_name)
+                .requiring_capabilities(
+                    module.required_capabilities | descriptor.required_capabilities,
+                )
+                .with_effects(descriptor.effects);
+            match self.register_host_function(registration, callback) {
+                Ok(slot) => {
+                    slots.push(slot);
+                    registered.push(RegisteredExportFunction { descriptor, slot });
+                }
+                Err(error) => {
+                    let mut rollback_succeeded = true;
+                    for slot in slots.iter().rev() {
+                        if self.unregister_host_function(*slot).is_err() {
+                            rollback_succeeded = false;
+                        }
+                    }
+                    return Err(if rollback_succeeded {
+                        ExportRegistrationError::HostRegistration(error)
+                    } else {
+                        ExportRegistrationError::RegistrationRollbackFailed
+                    });
+                }
+            }
+        }
+
+        self.exported_types.extend(new_types);
+        self.registered_export_functions.borrow_mut().extend(registered);
+        self.exported_modules.push(module);
+        Ok(slots)
+    }
+
+    /// Returns descriptors for generated functions that remain registered.
+    #[must_use]
+    pub fn exported_functions(&self) -> Vec<&'static ExportFunctionDescriptor> {
+        self.registered_export_functions.borrow().iter()
+            .map(|registered| registered.descriptor).collect()
+    }
+
+    /// Returns registered static module descriptors.
+    #[must_use]
+    pub fn exported_modules(&self) -> &[&'static ExportModuleDescriptor] {
+        &self.exported_modules
+    }
+
+    /// Looks up an active generated function using its module specifier and public name.
+    #[must_use]
+    pub fn lookup_exported_function(
+        &self,
+        module_specifier: &str,
+        name: &str,
+    ) -> Option<&'static ExportFunctionDescriptor> {
+        let module = self.exported_modules.iter().copied()
+            .find(|module| module.specifier == module_specifier)?;
+        self.registered_export_functions.borrow().iter().find(|registered| {
+            registered.descriptor.name == name
+                && module.functions.iter().any(|function| {
+                    std::ptr::eq(*function, registered.descriptor)
+                })
+        }).map(|registered| registered.descriptor)
+    }
+
+    /// Generates deterministic ambient TypeScript declarations from active module registrations.
+    ///
+    /// The declaration source is the same descriptor catalogue used for host
+    /// registration. Unsupported names and value kinds return an explicit error;
+    /// the generator never widens an unsupported value to `any`.
+    pub fn generate_typescript_declarations(
+        &self,
+    ) -> Result<String, ExportRegistrationError> {
+        let registered = self.registered_export_functions.borrow();
+        let mut modules = self.exported_modules.clone();
+        modules.sort_by(|left, right| left.specifier.cmp(right.specifier));
+        let mut output = String::from(
+            "// Generated by Ogma from validated Rust export metadata. Do not edit.\n\n",
+        );
+        for module in modules {
+            let functions = registered.iter()
+                .filter(|entry| module.functions.iter().any(|descriptor| {
+                    std::ptr::eq(*descriptor, entry.descriptor)
+                }))
+                .map(|entry| entry.descriptor)
+                .collect::<Vec<_>>();
+            render_module_declaration(module, &functions, &mut output)?;
+        }
+        Ok(output)
+    }
+}
+
+fn is_typescript_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else { return false; };
+    let valid_start = first == '_' || first == '$' || first.is_ascii_alphabetic();
+    valid_start
+        && chars.all(|character| {
+            character == '_' || character == '$' || character.is_ascii_alphanumeric()
+        })
+        && !matches!(value,
+            "arguments" | "await" | "break" | "case" | "catch" | "class" | "const"
+            | "continue" | "debugger" | "default" | "delete" | "do" | "else"
+            | "enum" | "eval" | "export" | "extends" | "false" | "finally"
+            | "for" | "function" | "if" | "implements" | "import" | "in"
+            | "instanceof" | "interface" | "let" | "new" | "null" | "package"
+            | "private" | "protected" | "public" | "return" | "static" | "super"
+            | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var"
+            | "void" | "while" | "with" | "yield" | "type" | "namespace" | "module"
+        )
+}
+
+fn qualified_name_parts(value: &str) -> Result<Vec<&str>, ExportRegistrationError> {
+    let parts = value.split('.').collect::<Vec<_>>();
+    if parts.iter().all(|part| is_typescript_identifier(part)) {
+        Ok(parts)
+    } else {
+        Err(ExportRegistrationError::InvalidTypeScriptName)
+    }
+}
+
+fn quote_ts_string(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            character if character.is_control() => {
+                let _ = write!(quoted, "\\u{:04x}", character as u32);
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn quote_ts_property(value: &str) -> String {
+    if is_typescript_identifier(value) {
+        value.to_owned()
+    } else {
+        quote_ts_string(value)
+    }
+}
+
+fn typescript_type(
+    descriptor: ExportValueTypeDescriptor,
+) -> Result<String, ExportRegistrationError> {
+    Ok(match descriptor.kind {
+        ExportValueKind::Unit => "void".to_owned(),
+        ExportValueKind::Bool => "boolean".to_owned(),
+        ExportValueKind::I8 | ExportValueKind::I16 | ExportValueKind::I32
+        | ExportValueKind::U8 | ExportValueKind::U16 | ExportValueKind::U32
+        | ExportValueKind::F32 | ExportValueKind::F64 => "number".to_owned(),
+        ExportValueKind::I64 | ExportValueKind::U64 => "bigint".to_owned(),
+        ExportValueKind::String | ExportValueKind::Str => "string".to_owned(),
+        ExportValueKind::Option => {
+            if descriptor.arguments.len() != 1 {
+                return Err(ExportRegistrationError::InvalidFunctionDescriptor);
+            }
+            format!("{} | undefined", typescript_type(descriptor.arguments[0])?)
+        }
+        ExportValueKind::Result => {
+            if descriptor.arguments.len() != 2 {
+                return Err(ExportRegistrationError::InvalidFunctionDescriptor);
+            }
+            format!(
+                "OgmaResult<{}, {}>",
+                typescript_type(descriptor.arguments[0])?,
+                typescript_type(descriptor.arguments[1])?
+            )
+        }
+    })
+}
+
+fn contains_result(descriptor: ExportValueTypeDescriptor) -> bool {
+    descriptor.kind == ExportValueKind::Result
+        || descriptor.arguments.iter().copied().any(contains_result)
+}
+
+fn write_namespaced_declaration(output: &mut String, namespaces: &[&str], declaration: &str) {
+    for (depth, namespace) in namespaces.iter().enumerate() {
+        let indent = "  ".repeat(depth + 1);
+        let _ = writeln!(output, "{indent}export namespace {namespace} {{");
+    }
+    let indent = "  ".repeat(namespaces.len() + 1);
+    for line in declaration.lines() {
+        let _ = writeln!(output, "{indent}{line}");
+    }
+    for depth in (0..namespaces.len()).rev() {
+        let indent = "  ".repeat(depth + 1);
+        let _ = writeln!(output, "{indent}}}");
+    }
+}
+
+fn render_type_declaration(
+    descriptor: &ExportTypeDescriptor,
+    output: &mut String,
+) -> Result<(), ExportRegistrationError> {
+    let parts = qualified_name_parts(descriptor.name)?;
+    let (namespaces, name) = parts.split_at(parts.len() - 1);
+    let declaration = match descriptor.kind {
+        ExportedTypeKind::Struct => {
+            let mut body = format!("export interface {} {{\n", name[0]);
+            let mut fields = descriptor.fields.iter().collect::<Vec<_>>();
+            fields.sort_by(|left, right| left.name.cmp(right.name));
+            for field in fields {
+                let value_type = typescript_type(field.value_type)?;
+                let _ = writeln!(
+                    body,
+                    "  readonly {}: {};",
+                    quote_ts_property(field.name),
+                    value_type
+                );
+            }
+            body.push('}');
+            body
+        }
+        ExportedTypeKind::Enum => {
+            let mut variants = descriptor.variants.iter().collect::<Vec<_>>();
+            variants.sort_by(|left, right| left.name.cmp(right.name));
+            let mut members = Vec::new();
+            for variant in variants {
+                let mut member = format!("{{ readonly kind: {}; ", quote_ts_string(variant.name));
+                let mut fields = variant.fields.iter().collect::<Vec<_>>();
+                fields.sort_by(|left, right| left.name.cmp(right.name));
+                for field in fields {
+                    let value_type = typescript_type(field.value_type)?;
+                    let _ = write!(
+                        member,
+                        "readonly {}: {}; ",
+                        quote_ts_property(field.name),
+                        value_type
+                    );
+                }
+                member.push('}');
+                members.push(member);
+            }
+            format!("export type {} = {};", name[0], members.join(" | "))
+        }
+    };
+    write_namespaced_declaration(output, namespaces, &declaration);
+    Ok(())
+}
+
+fn render_function_declaration(
+    descriptor: &ExportFunctionDescriptor,
+    types: &[&ExportTypeDescriptor],
+    output: &mut String,
+) -> Result<(), ExportRegistrationError> {
+    let parts = qualified_name_parts(descriptor.name)?;
+    let (namespaces, name) = parts.split_at(parts.len() - 1);
+    let mut parameters = Vec::new();
+    if descriptor.receiver != crate::ExportReceiver::None {
+        let owner_path = descriptor.rust_path.rsplit_once("::")
+            .map(|(owner, _)| owner)
+            .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
+        let owner = types.iter().find(|ty| ty.rust_path == owner_path)
+            .or_else(|| {
+                let final_owner = owner_path.rsplit("::").next().unwrap_or_default();
+                types.iter().find(|ty| {
+                    ty.rust_path.rsplit("::").next() == Some(final_owner)
+                })
+            })
+            .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
+        parameters.push(format!("this: {}", owner.name));
+    }
+    for parameter in descriptor.parameters {
+        if !is_typescript_identifier(parameter.name) {
+            return Err(ExportRegistrationError::InvalidTypeScriptName);
+        }
+        parameters.push(format!(
+            "{}: {}",
+            parameter.name,
+            typescript_type(parameter.value_type)?
+        ));
+    }
+    let declaration = format!(
+        "export function {}({}): {};",
+        name[0],
+        parameters.join(", "),
+        typescript_type(descriptor.result)?
+    );
+    let mut annotated = format!(
+        "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
+        descriptor.function_id,
+        descriptor.signature,
+        descriptor.required_capabilities,
+        declaration
+    );
+    if descriptor.effects != 0 {
+        annotated = annotated.replace(
+            " */",
+            &format!(" * @ogma-effects 0x{:08x}\n */", descriptor.effects),
+        );
+    }
+    write_namespaced_declaration(output, namespaces, &annotated);
+    Ok(())
+}
+
+fn render_module_declaration(
+    module: &ExportModuleDescriptor,
+    functions: &[&ExportFunctionDescriptor],
+    output: &mut String,
+) -> Result<(), ExportRegistrationError> {
+    validate_module_descriptor(module)?;
+    let _ = writeln!(output, "declare module {} {{", quote_ts_string(module.specifier));
+    let _ = writeln!(
+        output,
+        "  /** @ogma-version {}\n   * @ogma-metadata-abi {}.{}\n   * @ogma-runtime-abi {}.{}\n   * @ogma-required-capabilities 0x{:016x}\n   */",
+        module.version,
+        module.metadata_abi_major,
+        module.metadata_abi_minor,
+        module.runtime_abi_major,
+        module.runtime_abi_minor,
+        module.required_capabilities
+    );
+
+    let needs_result = module.types.iter().any(|ty| {
+        ty.fields.iter().any(|field| contains_result(field.value_type))
+            || ty.variants.iter().any(|variant| {
+                variant.fields.iter().any(|field| contains_result(field.value_type))
+            })
+    }) || functions.iter().any(|function| {
+        contains_result(function.result)
+            || function.parameters.iter().any(|parameter| contains_result(parameter.value_type))
+    });
+    if needs_result {
+        let _ = writeln!(
+            output,
+            "  export type OgmaResult<T, E> = {{ readonly ok: true; readonly value: T }} | {{ readonly ok: false; readonly error: E }};\n"
+        );
+    }
+
+    let mut types = module.types.iter().copied().collect::<Vec<_>>();
+    types.sort_by(|left, right| left.name.cmp(right.name));
+    for descriptor in types {
+        render_type_declaration(descriptor, output)?;
+        output.push('\n');
+    }
+
+    let mut sorted_functions = functions.to_vec();
+    sorted_functions.sort_by(|left, right| left.name.cmp(right.name));
+    for descriptor in sorted_functions {
+        render_function_declaration(descriptor, module.types, output)?;
+        output.push('\n');
+    }
+    output.push_str("}\n\n");
+    Ok(())
+}

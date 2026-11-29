@@ -15,7 +15,7 @@ use crate::{
 /// Major version of the generated export-metadata schema.
 pub const EXPORT_METADATA_ABI_MAJOR: u16 = 1;
 /// Minor version of the generated export-metadata schema.
-pub const EXPORT_METADATA_ABI_MINOR: u16 = 0;
+pub const EXPORT_METADATA_ABI_MINOR: u16 = 1;
 
 /// Computes a deterministic, non-zero 64-bit FNV-1a identifier for an export symbol or signature.
 ///
@@ -37,9 +37,8 @@ pub const fn stable_export_id(value: &str) -> u64 {
 
 /// Initial exportable value kinds.
 ///
-/// Container, Option, Result, user-defined and handle conversions are owned
-/// by the subsequent Rust-to-TypeScript mapping work; unsupported values fail
-/// during macro expansion instead of being represented as an unchecked type.
+/// Primitive and declarative Option/Result shapes supported by the Rust-to-TypeScript
+/// declaration profile. This metadata does not itself perform runtime value conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExportValueKind {
@@ -71,15 +70,21 @@ pub enum ExportValueKind {
     String,
     /// Elided shared string-slice input (&str).
     Str,
+    /// Optional supported value, projected to `T | undefined` in TypeScript.
+    Option,
+    /// Fallible supported value, projected to the discriminated `OgmaResult<T, E>` union.
+    Result,
 }
 
 /// Describes one supported Rust value type without exposing its memory layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportValueTypeDescriptor {
-    /// Initial validated value category.
+    /// Validated value category.
     pub kind: ExportValueKind,
     /// Canonical source-level Rust spelling.
     pub rust_type: &'static str,
+    /// Nested arguments for `Option<T>` or `Result<T, E>`; empty for scalar kinds.
+    pub arguments: &'static [ExportValueTypeDescriptor],
 }
 
 /// Describes a named function argument.
@@ -217,6 +222,16 @@ pub enum ExportRegistrationError {
     DuplicateTypeName,
     /// The Context could not allocate its bounded metadata entry.
     AllocationFailed,
+    /// The static module descriptor is malformed or incompatible.
+    InvalidModuleDescriptor,
+    /// The module specifier is already registered in this Context.
+    DuplicateModuleSpecifier,
+    /// A TypeScript declaration name is not a supported identifier path.
+    InvalidTypeScriptName,
+    /// A generated module omitted a function callback or supplied an extra callback.
+    FunctionBindingMismatch,
+    /// Rolling back a partially registered module failed.
+    RegistrationRollbackFailed,
     /// The production host registry rejected the projected function registration.
     HostRegistration(HostRegistrationError),
 }
@@ -239,8 +254,13 @@ impl fmt::Display for ExportRegistrationError {
             Self::DuplicateTypeId => formatter.write_str("duplicate exported type id"),
             Self::DuplicateTypeName => formatter.write_str("duplicate exported type name"),
             Self::AllocationFailed => {
-                formatter.write_str("failed to allocate exported type metadata entry")
+                formatter.write_str("failed to allocate exported metadata entry")
             }
+            Self::InvalidModuleDescriptor => formatter.write_str("invalid Ogma export module descriptor"),
+            Self::DuplicateModuleSpecifier => formatter.write_str("duplicate exported module specifier"),
+            Self::InvalidTypeScriptName => formatter.write_str("export name cannot be represented safely in a TypeScript declaration"),
+            Self::FunctionBindingMismatch => formatter.write_str("module function descriptors and host callback bindings do not match"),
+            Self::RegistrationRollbackFailed => formatter.write_str("failed to roll back a partial host module registration"),
             Self::HostRegistration(error) => {
                 write!(formatter, "host function registration failed: {error:?}")
             }
@@ -270,25 +290,41 @@ fn valid_name(value: &str) -> bool {
 }
 
 fn valid_value_type(value: ExportValueTypeDescriptor, allow_unit: bool, allow_str: bool) -> bool {
+    let no_arguments = value.arguments.is_empty();
     match value.kind {
-        ExportValueKind::Unit => allow_unit && value.rust_type == "()",
-        ExportValueKind::Str => allow_str && value.rust_type == "&str",
-        ExportValueKind::Bool => value.rust_type == "bool",
-        ExportValueKind::I8 => value.rust_type == "i8",
-        ExportValueKind::I16 => value.rust_type == "i16",
-        ExportValueKind::I32 => value.rust_type == "i32",
-        ExportValueKind::I64 => value.rust_type == "i64",
-        ExportValueKind::U8 => value.rust_type == "u8",
-        ExportValueKind::U16 => value.rust_type == "u16",
-        ExportValueKind::U32 => value.rust_type == "u32",
-        ExportValueKind::U64 => value.rust_type == "u64",
-        ExportValueKind::F32 => value.rust_type == "f32",
-        ExportValueKind::F64 => value.rust_type == "f64",
-        ExportValueKind::String => value.rust_type == "String",
+        ExportValueKind::Unit => allow_unit && no_arguments && value.rust_type == "()",
+        ExportValueKind::Str => allow_str && no_arguments && value.rust_type == "&str",
+        ExportValueKind::Bool => no_arguments && value.rust_type == "bool",
+        ExportValueKind::I8 => no_arguments && value.rust_type == "i8",
+        ExportValueKind::I16 => no_arguments && value.rust_type == "i16",
+        ExportValueKind::I32 => no_arguments && value.rust_type == "i32",
+        ExportValueKind::I64 => no_arguments && value.rust_type == "i64",
+        ExportValueKind::U8 => no_arguments && value.rust_type == "u8",
+        ExportValueKind::U16 => no_arguments && value.rust_type == "u16",
+        ExportValueKind::U32 => no_arguments && value.rust_type == "u32",
+        ExportValueKind::U64 => no_arguments && value.rust_type == "u64",
+        ExportValueKind::F32 => no_arguments && value.rust_type == "f32",
+        ExportValueKind::F64 => no_arguments && value.rust_type == "f64",
+        ExportValueKind::String => no_arguments && value.rust_type == "String",
+        ExportValueKind::Option => {
+            value.arguments.len() == 1
+                && valid_value_type(value.arguments[0], false, false)
+                && value.rust_type == format!("Option<{}>", value.arguments[0].rust_type)
+        }
+        ExportValueKind::Result => {
+            value.arguments.len() == 2
+                && valid_value_type(value.arguments[0], false, false)
+                && valid_value_type(value.arguments[1], false, false)
+                && value.rust_type == format!(
+                    "Result<{}, {}>",
+                    value.arguments[0].rust_type,
+                    value.arguments[1].rust_type
+                )
+        }
     }
 }
 
-pub(crate) fn validate_export_function_descriptor(
+pub(crate) pub(crate) fn validate_export_function_descriptor(
     descriptor: &ExportFunctionDescriptor,
 ) -> Result<(), ExportRegistrationError> {
     validate_versions(
@@ -347,7 +383,7 @@ pub(crate) fn validate_export_function_descriptor(
     Ok(())
 }
 
-pub(crate) fn validate_export_type_descriptor(
+pub(crate) pub(crate) fn validate_export_type_descriptor(
     descriptor: &ExportTypeDescriptor,
 ) -> Result<(), ExportRegistrationError> {
     validate_versions(

@@ -20,6 +20,9 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 mod exports;
+mod bindings;
+use bindings::RegisteredExportFunction;
+pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
 pub use exports::{
     EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFieldDescriptor,
     ExportFunctionDescriptor, ExportParameterDescriptor, ExportReceiver, ExportRegistrationError,
@@ -479,6 +482,8 @@ impl Runtime {
             module_graph: None,
             host_functions,
             exported_types: Vec::new(),
+            exported_modules: Vec::new(),
+            registered_export_functions: RefCell::new(Vec::new()),
         })
     }
 
@@ -1319,6 +1324,8 @@ pub struct Context<'runtime> {
     module_graph: Option<ModuleGraphRuntime>,
     host_functions: HostFunctionRegistry,
     exported_types: Vec<&'static ExportTypeDescriptor>,
+    exported_modules: Vec<&'static ExportModuleDescriptor>,
+    registered_export_functions: RefCell<Vec<RegisteredExportFunction>>,
 }
 
 impl Context<'_> {
@@ -1486,7 +1493,12 @@ impl Context<'_> {
         &self,
         slot: HostFunctionSlot,
     ) -> Result<(), HostRegistrationError> {
-        self.host_functions.unregister(slot)
+        self.host_functions.unregister(slot)?;
+        let mut registered = self.registered_export_functions.borrow_mut();
+        if let Some(index) = registered.iter().position(|entry| entry.slot == slot) {
+            registered.remove(index);
+        }
+        Ok(())
     }
 
     /// Creates a persistent JavaScript Function value for a registered host callback.
