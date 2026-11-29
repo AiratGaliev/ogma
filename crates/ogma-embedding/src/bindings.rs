@@ -101,10 +101,11 @@ fn validate_module_descriptor(
     for (index, exported_type) in module.types.iter().enumerate() {
         validate_export_type_descriptor(exported_type)?;
         qualified_name_parts(exported_type.name)?;
-        if module.types[..index]
-            .iter()
-            .any(|prior| prior.type_id == exported_type.type_id || prior.name == exported_type.name)
-        {
+        if module.types[..index].iter().any(|prior| {
+            prior.type_id == exported_type.type_id
+                || prior.name == exported_type.name
+                || prior.rust_path == exported_type.rust_path
+        }) {
             return Err(ExportRegistrationError::InvalidModuleDescriptor);
         }
     }
@@ -348,7 +349,40 @@ fn is_typescript_identifier(value: &str) -> bool {
         })
         && !matches!(
             value,
-            "arguments"
+            "abstract"
+                | "accessor"
+                | "any"
+                | "as"
+                | "asserts"
+                | "async"
+                | "bigint"
+                | "boolean"
+                | "constructor"
+                | "declare"
+                | "from"
+                | "get"
+                | "global"
+                | "infer"
+                | "intrinsic"
+                | "is"
+                | "keyof"
+                | "never"
+                | "number"
+                | "object"
+                | "of"
+                | "out"
+                | "override"
+                | "readonly"
+                | "require"
+                | "satisfies"
+                | "set"
+                | "string"
+                | "symbol"
+                | "undefined"
+                | "unique"
+                | "unknown"
+                | "using"
+                | "arguments"
                 | "await"
                 | "break"
                 | "case"
@@ -493,12 +527,67 @@ fn write_namespaced_declaration(output: &mut String, namespaces: &[&str], declar
     }
 }
 
+fn render_method_signature(
+    descriptor: &ExportFunctionDescriptor,
+) -> Result<String, ExportRegistrationError> {
+    let parts = qualified_name_parts(descriptor.name)?;
+    let method_name = parts
+        .last()
+        .copied()
+        .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
+    let mut parameters = Vec::new();
+    for parameter in descriptor.parameters {
+        if !is_typescript_identifier(parameter.name) {
+            return Err(ExportRegistrationError::InvalidTypeScriptName);
+        }
+        parameters.push(format!(
+            "{}: {}",
+            parameter.name,
+            typescript_type(parameter.value_type)?
+        ));
+    }
+    let declaration = format!(
+        "{}({}): {};",
+        method_name,
+        parameters.join(", "),
+        typescript_type(descriptor.result)?
+    );
+    let mut annotated = format!(
+        "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
+        descriptor.function_id,
+        descriptor.signature,
+        descriptor.required_capabilities,
+        declaration
+    );
+    if descriptor.effects != 0 {
+        annotated = annotated.replace(
+            " */",
+            &format!(" * @ogma-effects 0x{:08x}\n */", descriptor.effects),
+        );
+    }
+    Ok(annotated)
+}
+
 fn render_type_declaration(
     descriptor: &ExportTypeDescriptor,
+    functions: &[&ExportFunctionDescriptor],
     output: &mut String,
 ) -> Result<(), ExportRegistrationError> {
     let parts = qualified_name_parts(descriptor.name)?;
     let (namespaces, name) = parts.split_at(parts.len() - 1);
+    let mut methods = functions
+        .iter()
+        .copied()
+        .filter(|function| {
+            function.receiver != crate::ExportReceiver::None
+                && function
+                    .rust_path
+                    .rsplit_once("::")
+                    .is_some_and(|(owner, _)| owner == descriptor.rust_path)
+        })
+        .collect::<Vec<_>>();
+    methods.sort_by(|left, right| left.name.cmp(right.name));
+
     let declaration = match descriptor.kind {
         ExportedTypeKind::Struct => {
             let mut body = format!("export interface {} {{\n", name[0]);
@@ -513,6 +602,11 @@ fn render_type_declaration(
                     value_type
                 );
             }
+            for method in methods {
+                for line in render_method_signature(method)?.lines() {
+                    let _ = writeln!(body, "  {line}");
+                }
+            }
             body.push('}');
             body
         }
@@ -521,7 +615,10 @@ fn render_type_declaration(
             variants.sort_by(|left, right| left.name.cmp(right.name));
             let mut members = Vec::new();
             for variant in variants {
-                let mut member = format!("{{ readonly kind: {}; ", quote_ts_string(variant.name));
+                let mut member = format!(
+                    "{{ readonly __ogma_variant: {}; ",
+                    quote_ts_string(variant.name)
+                );
                 let mut fields = variant.fields.iter().collect::<Vec<_>>();
                 fields.sort_by(|left, right| left.name.cmp(right.name));
                 for field in fields {
@@ -536,7 +633,23 @@ fn render_type_declaration(
                 member.push('}');
                 members.push(member);
             }
-            format!("export type {} = {};", name[0], members.join(" | "))
+            let enum_surface = if members.is_empty() {
+                "never".to_owned()
+            } else {
+                members.join(" | ")
+            };
+            if methods.is_empty() {
+                format!("export type {} = {};", name[0], enum_surface)
+            } else {
+                let mut body = format!("export type {} = ({}) & {{\n", name[0], enum_surface);
+                for method in methods {
+                    for line in render_method_signature(method)?.lines() {
+                        let _ = writeln!(body, "  {line}");
+                    }
+                }
+                body.push_str("};");
+                body
+            }
         }
     };
     write_namespaced_declaration(output, namespaces, &declaration);
@@ -599,6 +712,19 @@ fn render_module_declaration(
     output: &mut String,
 ) -> Result<(), ExportRegistrationError> {
     validate_module_descriptor(module)?;
+    for function in functions {
+        if function.receiver != crate::ExportReceiver::None {
+            let owner_path = function
+                .rust_path
+                .rsplit_once("::")
+                .map(|(owner, _)| owner)
+                .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
+            if !module.types.iter().any(|ty| ty.rust_path == owner_path) {
+                return Err(ExportRegistrationError::InvalidTypeScriptName);
+            }
+        }
+    }
+
     let _ = writeln!(
         output,
         "declare module {} {{",
@@ -633,6 +759,16 @@ fn render_module_declaration(
                 .any(|parameter| contains_result(parameter.value_type))
     });
     if needs_result {
+        let result_type_collision = module
+            .types
+            .iter()
+            .any(|descriptor| descriptor.name == "OgmaResult")
+            || functions.iter().any(|descriptor| {
+                descriptor.name.split('.').next() == Some("OgmaResult")
+            });
+        if result_type_collision {
+            return Err(ExportRegistrationError::InvalidTypeScriptName);
+        }
         let _ = writeln!(
             output,
             "  export type OgmaResult<T, E> = {{ readonly ok: true; readonly value: T }} | {{ readonly ok: false; readonly error: E }};\n"
@@ -642,11 +778,15 @@ fn render_module_declaration(
     let mut types = module.types.to_vec();
     types.sort_by(|left, right| left.name.cmp(right.name));
     for descriptor in types {
-        render_type_declaration(descriptor, output)?;
+        render_type_declaration(descriptor, functions, output)?;
         output.push('\n');
     }
 
-    let mut sorted_functions = functions.to_vec();
+    let mut sorted_functions = functions
+        .iter()
+        .copied()
+        .filter(|descriptor| descriptor.receiver == crate::ExportReceiver::None)
+        .collect::<Vec<_>>();
     sorted_functions.sort_by(|left, right| left.name.cmp(right.name));
     for descriptor in sorted_functions {
         render_function_declaration(descriptor, module.types, output)?;
