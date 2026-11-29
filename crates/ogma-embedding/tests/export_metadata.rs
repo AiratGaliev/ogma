@@ -1,9 +1,9 @@
 //! Consumer-facing tests for generated Ogma export metadata and registration.
 
 use ogma_embedding::{
-    Engine, EngineConfig, ExportFunctionDescriptor, ExportModuleDescriptor,
-    ExportReceiver, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
-    HostCallCompletion, OgmaExport, Value, ogma_export, stable_export_id,
+    Engine, EngineConfig, ExportFunctionDescriptor, ExportModuleDescriptor, ExportReceiver,
+    ExportRegistrationError, ExportTypeDescriptor, ExportValueKind, HostCallCompletion, OgmaExport,
+    Value, ogma_export, stable_export_id,
 };
 
 /// Public vector fixture used to verify struct export metadata.
