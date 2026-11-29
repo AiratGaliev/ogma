@@ -361,7 +361,7 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
             .expect("generation is deterministic")
     );
     assert!(declarations.contains("health: number | undefined;"));
-    assert!(declarations.contains("score: bigint;"));
+    assert!(declarations.contains("score: number;"));
     assert!(declarations.contains("export type Empty = never;"));
     assert!(declarations.contains("OgmaResult<number, string>"));
     assert!(declarations.contains("OgmaResult<void, string>"));
