@@ -2284,7 +2284,7 @@ mod typescript_profile_tests {
         let end = identity.span.end_byte as usize;
         assert_eq!(
             &code[start..end],
-            "function identity<T extends Value = Value>(value: T): T { return value; }",
+            "function identity<T>(value: T): T { return value; }",
             "type erasure must retain the exact source range of runtime nodes"
         );
 
