@@ -1,8 +1,9 @@
 //! Consumer-facing tests for generated Ogma export metadata and registration.
 
 use ogma_embedding::{
-    Engine, EngineConfig, ExportReceiver, ExportValueKind, HostCallCompletion, OgmaExport, Value,
-    ogma_export, stable_export_id,
+    Engine, EngineConfig, ExportFunctionBinding, ExportFunctionDescriptor, ExportModuleDescriptor,
+    ExportReceiver, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
+    HostCallCompletion, OgmaExport, Value, ogma_export, stable_export_id,
 };
 
 /// Public vector fixture used to verify struct export metadata.
@@ -39,6 +40,28 @@ pub enum Direction {
     },
 }
 
+/// Exported type containing an optional field and an exact 64-bit integer.
+#[derive(OgmaExport)]
+#[ogma(name = "game.Stats", id = 513)]
+pub struct Stats {
+    /// Optional health value.
+    pub health: Option<i32>,
+    /// Exact integer score.
+    pub score: i64,
+}
+
+/// Returns an optional numeric value.
+#[ogma_export(name = "maybe", id = 43)]
+pub fn maybe(value: Option<i32>) -> Option<i32> {
+    value
+}
+
+/// Returns a discriminated success/error value.
+#[ogma_export(name = "parse", id = 44)]
+pub fn parse(value: String) -> Result<i32, String> {
+    value.parse().map_err(|_| "invalid integer".to_owned())
+}
+
 /// Adds two floating-point values; metadata carries a required host capability.
 #[ogma_export(name = "math.add", id = 42, required_capabilities = 0x2, effects = 4)]
 pub fn add(left: f64, right: f64) -> f64 {
@@ -60,6 +83,30 @@ impl Vec2 {
     }
 }
 
+static GAME_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
+    &__OGMA_EXPORT_maybe,
+    &__OGMA_EXPORT_add,
+    &__OGMA_EXPORT_parse,
+];
+
+static GAME_TYPES: &[&ExportTypeDescriptor] = &[
+    &__OGMA_EXPORT_TYPE_Direction,
+    &__OGMA_EXPORT_TYPE_Stats,
+    &__OGMA_EXPORT_TYPE_Vec2,
+];
+
+static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
+    metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+    metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+    runtime_abi_major: ogma_embedding::ABI_VERSION,
+    runtime_abi_minor: ogma_embedding::ABI_MINOR,
+    specifier: "ogma:game",
+    version: "1.0.0",
+    required_capabilities: 0x1,
+    functions: GAME_FUNCTIONS,
+    types: GAME_TYPES,
+};
+
 #[test]
 fn derive_emits_deterministic_versioned_struct_and_enum_descriptors() {
     let vector = Vec2::export_descriptor();
@@ -67,7 +114,10 @@ fn derive_emits_deterministic_versioned_struct_and_enum_descriptors() {
     assert_eq!(vector.name, "game.Vec2");
     assert_eq!(vector.rust_path, concat!(module_path!(), "::Vec2"));
     assert_eq!(vector.metadata_abi_major, 1);
-    assert_eq!(vector.metadata_abi_minor, 0);
+    assert_eq!(
+        vector.metadata_abi_minor,
+        ogma_embedding::EXPORT_METADATA_ABI_MINOR
+    );
     assert_eq!(vector.runtime_abi_major, 1);
     assert_eq!(vector.runtime_abi_minor, 0);
     assert_eq!(vector.fields.len(), 2);
@@ -166,6 +216,193 @@ fn registration_rejects_signature_that_disagrees_with_parameter_metadata() {
         error,
         ogma_embedding::ExportRegistrationError::InvalidFunctionDescriptor
     );
+}
+
+#[test]
+fn option_and_result_metadata_preserve_nested_type_arguments() {
+    assert_eq!(
+        __OGMA_EXPORT_maybe.parameters[0].value_type.kind,
+        ExportValueKind::Option
+    );
+    assert_eq!(
+        __OGMA_EXPORT_maybe.parameters[0].value_type.arguments.len(),
+        1
+    );
+    assert_eq!(
+        __OGMA_EXPORT_maybe.parameters[0].value_type.arguments[0].kind,
+        ExportValueKind::I32
+    );
+    assert_eq!(__OGMA_EXPORT_parse.result.kind, ExportValueKind::Result);
+    assert_eq!(__OGMA_EXPORT_parse.result.arguments.len(), 2);
+    assert_eq!(
+        __OGMA_EXPORT_parse.result.arguments[1].kind,
+        ExportValueKind::String
+    );
+}
+
+#[test]
+fn static_module_registration_and_declarations_share_one_descriptor_table() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+
+    let slots = context
+        .register_export_module(
+            &GAME_MODULE,
+            vec![
+                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+            ],
+        )
+        .expect("the complete static table registers through the production host registry");
+
+    assert_eq!(slots.len(), GAME_FUNCTIONS.len());
+    assert_eq!(context.exported_modules().len(), 1);
+    assert_eq!(context.exported_functions().len(), 3);
+    assert_eq!(
+        context
+            .lookup_exported_function("ogma:game", "math.add")
+            .expect("registered function is discoverable")
+            .required_capabilities,
+        0x2
+    );
+    assert!(
+        context
+            .lookup_exported_function("ogma:game", "missing")
+            .is_none()
+    );
+
+    let declarations = context
+        .generate_typescript_declarations()
+        .expect("validated metadata generates TypeScript declarations");
+    assert_eq!(declarations, include_str!("fixtures/ogma-game.d.ts"));
+    assert_eq!(
+        declarations,
+        context
+            .generate_typescript_declarations()
+            .expect("generation is deterministic")
+    );
+    assert!(declarations.contains("health: number | undefined;"));
+    assert!(declarations.contains("score: bigint;"));
+    assert!(declarations.contains("OgmaResult<number, string>"));
+    assert!(!declarations.contains(": any"));
+}
+
+#[test]
+fn static_module_registration_rejects_missing_or_duplicate_bindings() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+
+    let missing = context
+        .register_export_module(&GAME_MODULE, Vec::new())
+        .expect_err("every descriptor must have exactly one callback");
+    assert_eq!(missing, ExportRegistrationError::FunctionBindingMismatch);
+    assert!(context.exported_modules().is_empty());
+
+    let duplicate = context
+        .register_export_module(
+            &GAME_MODULE,
+            vec![
+                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+            ],
+        )
+        .expect_err("duplicate and missing callbacks must fail before publishing the module");
+    assert_eq!(duplicate, ExportRegistrationError::FunctionBindingMismatch);
+    assert!(context.exported_modules().is_empty());
+    assert!(context.exported_functions().is_empty());
+}
+
+#[test]
+fn static_module_registration_rolls_back_after_host_registry_conflict() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    let existing_slot = context
+        .register_export(
+            &__OGMA_EXPORT_add,
+            |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
+        )
+        .expect("pre-existing function occupies the same stable id");
+
+    let error = context
+        .register_export_module(
+            &GAME_MODULE,
+            vec![
+                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+            ],
+        )
+        .expect_err("duplicate host function ids abort the module registration");
+    assert_eq!(
+        error,
+        ExportRegistrationError::HostRegistration(
+            ogma_embedding::HostRegistrationError::DuplicateFunctionId
+        )
+    );
+    assert!(context.exported_modules().is_empty());
+    assert!(context.exported_functions().is_empty());
+    context
+        .unregister_host_function(existing_slot)
+        .expect("the pre-existing host function remains untouched");
+}
+
+#[test]
+fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    let slots = context
+        .register_export_module(
+            &GAME_MODULE,
+            vec![
+                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+            ],
+        )
+        .expect("module registers");
+    context
+        .unregister_host_function(slots[1])
+        .expect("slot unregisters");
+    assert!(
+        context
+            .lookup_exported_function("ogma:game", "math.add")
+            .is_none()
+    );
+    let declarations = context
+        .generate_typescript_declarations()
+        .expect("declarations regenerate");
+    assert!(!declarations.contains("export function add("));
+    assert!(declarations.contains("export function maybe("));
 }
 
 #[test]
