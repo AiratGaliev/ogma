@@ -218,15 +218,17 @@ fn conditional_meta(meta: &Meta) -> syn::Result<Option<Meta>> {
         return Ok(None);
     }
     let Meta::List(list) = meta else {
-        return Err(syn::Error::new(meta.span(), "cfg_attr must have a condition and nested attributes"));
+        return Err(syn::Error::new(
+            meta.span(),
+            "cfg_attr must have a condition and nested attributes",
+        ));
     };
-    let nested = list.parse_args_with(
-        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-    )?;
+    let nested = list
+        .parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)?;
     let mut nested = nested.into_iter();
-    let condition = nested.next().ok_or_else(|| {
-        syn::Error::new(meta.span(), "cfg_attr requires a condition")
-    })?;
+    let condition = nested
+        .next()
+        .ok_or_else(|| syn::Error::new(meta.span(), "cfg_attr requires a condition"))?;
     let mut conditional = Vec::new();
     for attribute in nested {
         if let Some(attribute) = conditional_meta(&attribute)? {
@@ -236,7 +238,9 @@ fn conditional_meta(meta: &Meta) -> syn::Result<Option<Meta>> {
     if conditional.is_empty() {
         return Ok(None);
     }
-    Ok(Some(syn::parse2(quote!(cfg_attr(#condition, #(#conditional),*)) )?))
+    Ok(Some(syn::parse2(
+        quote!(cfg_attr(#condition, #(#conditional),*)),
+    )?))
 }
 
 fn conditional_attributes(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
