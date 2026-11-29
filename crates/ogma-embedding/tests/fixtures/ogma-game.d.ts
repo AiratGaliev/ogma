@@ -10,7 +10,9 @@ declare module "ogma:game" {
 
   export type Direction = { readonly __ogma_variant: "Diagonal"; readonly x: number; readonly y: number; } | { readonly __ogma_variant: "North"; } | { readonly __ogma_variant: "South"; };
 
-  export type Empty = never;
+  export namespace game {
+    export type Empty = never;
+  }
 
   export namespace game {
     export interface Stats {
