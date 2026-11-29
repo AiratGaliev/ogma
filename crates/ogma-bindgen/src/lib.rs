@@ -10,7 +10,7 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{
     Attribute, Data, DeriveInput, Fields, FnArg, GenericParam, ImplItem, ItemFn, ItemImpl, Lit,
-    LitStr, Pat, ReturnType, Type, Visibility, parse_macro_input, spanned::Spanned,
+    LitStr, Meta, Pat, ReturnType, Type, Visibility, parse_macro_input, spanned::Spanned,
 };
 
 const MAX_EXPORT_NAME_BYTES: usize = 128;
@@ -66,7 +66,9 @@ struct ExportOptions {
     name: Option<LitStr>,
     id: Option<u64>,
     required_capabilities: u64,
+    required_capabilities_set: bool,
     effects: u32,
+    effects_set: bool,
 }
 
 impl syn::parse::Parse for ExportOptions {
@@ -118,6 +120,7 @@ impl syn::parse::Parse for ExportOptions {
                         ));
                     }
                     seen_capabilities = true;
+                    options.required_capabilities_set = true;
                     let value_span = value.span();
                     let Lit::Int(value) = value else {
                         return Err(syn::Error::new(
@@ -132,6 +135,7 @@ impl syn::parse::Parse for ExportOptions {
                         return Err(syn::Error::new(key.span(), "duplicate effects option"));
                     }
                     seen_effects = true;
+                    options.effects_set = true;
                     let value_span = value.span();
                     let Lit::Int(value) = value else {
                         return Err(syn::Error::new(
@@ -206,6 +210,47 @@ fn validate_options(options: &ExportOptions) -> syn::Result<()> {
     Ok(())
 }
 
+fn conditional_meta(meta: &Meta) -> syn::Result<Option<Meta>> {
+    if meta.path().is_ident("cfg") {
+        return Ok(Some(meta.clone()));
+    }
+    if !meta.path().is_ident("cfg_attr") {
+        return Ok(None);
+    }
+    let Meta::List(list) = meta else {
+        return Err(syn::Error::new(meta.span(), "cfg_attr must have a condition and nested attributes"));
+    };
+    let nested = list.parse_args_with(
+        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+    )?;
+    let mut nested = nested.into_iter();
+    let condition = nested.next().ok_or_else(|| {
+        syn::Error::new(meta.span(), "cfg_attr requires a condition")
+    })?;
+    let mut conditional = Vec::new();
+    for attribute in nested {
+        if let Some(attribute) = conditional_meta(&attribute)? {
+            conditional.push(attribute);
+        }
+    }
+    if conditional.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(syn::parse2(quote!(cfg_attr(#condition, #(#conditional),*)) )?))
+}
+
+fn conditional_attributes(attributes: &[Attribute]) -> syn::Result<Vec<Attribute>> {
+    let mut conditional = Vec::new();
+    for attribute in attributes {
+        if let Some(meta) = conditional_meta(&attribute.meta)? {
+            let mut filtered = attribute.clone();
+            filtered.meta = meta;
+            conditional.push(filtered);
+        }
+    }
+    Ok(conditional)
+}
+
 fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     if !matches!(&input.vis, Visibility::Public(_)) {
         return Err(syn::Error::new(
@@ -216,6 +261,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     validate_generics(&input.generics, "generic exported types are not supported")?;
     let options = options_from_attributes(&input.attrs)?;
     validate_options(&options)?;
+    if options.required_capabilities_set || options.effects_set {
+        return Err(syn::Error::new(
+            input.attrs.span(),
+            "capabilities and effects are only valid for function exports",
+        ));
+    }
 
     let type_name = &input.ident;
     let exported_name = options
@@ -716,6 +767,7 @@ fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<Toke
         ));
     }
     let info = describe_signature(&function.sig, false)?;
+    let conditional = conditional_attributes(&function.attrs)?;
     let function_name = &function.sig.ident;
     let descriptor = export_descriptor(function_name, None, &options, info);
     let descriptor_name = format_ident!("__OGMA_EXPORT_{}", function_name);
@@ -723,6 +775,7 @@ fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<Toke
     Ok(quote! {
         #function
 
+        #(#conditional)*
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         pub const #descriptor_name: ::ogma_embedding::ExportFunctionDescriptor = #descriptor;
@@ -760,6 +813,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
         ));
     }
     let method_type = implementation.self_ty.as_ref().clone();
+    let impl_conditional = conditional_attributes(&implementation.attrs)?;
 
     let mut descriptors = Vec::new();
     let mut exported_count = 0usize;
@@ -771,6 +825,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
             continue;
         }
         let info = describe_signature(&method.sig, true)?;
+        let method_conditional = conditional_attributes(&method.attrs)?;
         let method_options = options.clone();
         if method_options.id.is_some() && implementation.items.iter().filter(|item| matches!(item, ImplItem::Fn(function) if matches!(&function.vis, Visibility::Public(_)))).count() != 1 {
             return Err(syn::Error::new(
@@ -791,6 +846,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
         let descriptor = export_descriptor(method_name, Some(&method_type), &method_options, info);
         let descriptor_name = format_ident!("__OGMA_EXPORT_{}", method_name.to_string());
         descriptors.push(quote! {
+            #(#method_conditional)*
             #[doc(hidden)]
             #[allow(non_upper_case_globals)]
             pub const #descriptor_name: ::ogma_embedding::ExportFunctionDescriptor = #descriptor;
@@ -808,6 +864,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
     Ok(quote! {
         #implementation
 
+        #(#impl_conditional)*
         impl #method_type {
             #(#descriptors)*
         }
