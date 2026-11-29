@@ -87,6 +87,8 @@ static GAME_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_maybe,
     &__OGMA_EXPORT_add,
     &__OGMA_EXPORT_parse,
+    &Vec2::__OGMA_EXPORT_length,
+    &Vec2::__OGMA_EXPORT_set,
 ];
 
 static GAME_TYPES: &[&ExportTypeDescriptor] = &[
@@ -253,6 +255,12 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
                 ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
@@ -265,13 +273,20 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
 
     assert_eq!(slots.len(), GAME_FUNCTIONS.len());
     assert_eq!(context.exported_modules().len(), 1);
-    assert_eq!(context.exported_functions().len(), 3);
+    assert_eq!(context.exported_functions().len(), 5);
     assert_eq!(
         context
             .lookup_exported_function("ogma:game", "math.add")
             .expect("registered function is discoverable")
             .required_capabilities,
         0x2
+    );
+    assert_eq!(
+        context
+            .lookup_exported_function("ogma:game", "Vec2.length")
+            .expect("inherent methods share the module descriptor table")
+            .receiver,
+        ExportReceiver::Shared
     );
     assert!(
         context
@@ -292,6 +307,8 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
     assert!(declarations.contains("health: number | undefined;"));
     assert!(declarations.contains("score: bigint;"));
     assert!(declarations.contains("OgmaResult<number, string>"));
+    assert!(declarations.contains("export function length(this: game.Vec2): number;"));
+    assert!(declarations.contains("export function set(this: game.Vec2, x: number, y: number): void;"));
     assert!(!declarations.contains(": any"));
 }
 
@@ -318,6 +335,12 @@ fn static_module_registration_rejects_missing_or_duplicate_bindings() {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
             ],
@@ -350,6 +373,12 @@ fn static_module_registration_rolls_back_after_host_registry_conflict() {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
             ],

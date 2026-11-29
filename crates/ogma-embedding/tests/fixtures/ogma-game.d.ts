@@ -24,12 +24,12 @@ declare module "ogma:game" {
     }
   }
 
-  /** @ogma-function-id 42
-   * @ogma-signature fn(f64, f64) -> f64
-   * @ogma-required-capabilities 0x0000000000000002
-   * @ogma-effects 0x00000004
-   */
   export namespace math {
+    /** @ogma-function-id 42
+     * @ogma-signature fn(f64, f64) -> f64
+     * @ogma-required-capabilities 0x0000000000000002
+     * @ogma-effects 0x00000004
+     */
     export function add(left: number, right: number): number;
   }
 
@@ -44,5 +44,22 @@ declare module "ogma:game" {
    * @ogma-required-capabilities 0x0000000000000000
    */
   export function parse(value: string): OgmaResult<number, string>;
+
+  export namespace Vec2 {
+    /** @ogma-function-id 15638195855308688233
+     * @ogma-signature fn(&Self) -> f64
+     * @ogma-required-capabilities 0x0000000000000000
+     */
+    export function length(this: game.Vec2): number;
+  }
+
+  export namespace Vec2 {
+    /** @ogma-function-id 17917225533189721239
+     * @ogma-signature fn(&mut Self, f64, f64) -> ()
+     * @ogma-required-capabilities 0x0000000000000000
+     */
+    export function set(this: game.Vec2, x: number, y: number): void;
+  }
+
 }
 
