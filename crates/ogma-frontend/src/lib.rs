@@ -2297,6 +2297,33 @@ mod typescript_profile_tests {
     }
 
     #[test]
+    fn generated_host_module_consumer_is_valid_ogma_typescript_input() {
+        let code = include_str!("../../ogma-embedding/tests/fixtures/ogma-game-consumer.ts");
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "ogma-game-consumer",
+            "memory:///consumer/ogma-game-consumer.ts",
+            None,
+            code,
+        )
+        .expect("valid TypeScript consumer source");
+
+        let parsed = parse_ts(&allocator, &source, false)
+            .expect("the consumer example uses supported Ogma TypeScript syntax");
+        assert!(parsed.diagnostics.is_empty());
+        assert!(parsed.program.source_type.is_javascript());
+        assert_eq!(
+            parsed.syntax.module.imports.len(),
+            4,
+            "the four runtime imports must remain after type-only syntax erasure"
+        );
+
+        let debug = format!("{:?}", parsed.program.body);
+        assert!(!debug.contains("TSTypeAnnotation"));
+        assert!(!debug.contains("TSTypeReference"));
+    }
+
+    #[test]
     fn malformed_typescript_reports_original_parse_errors_and_allows_a_fresh_parse() {
         let malformed = "const first: = 1;\nconst second: = 2;\n";
         let allocator = Allocator::default();

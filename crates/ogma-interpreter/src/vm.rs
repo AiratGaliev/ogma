@@ -288,6 +288,14 @@ impl HostCallContext<'_> {
         self.heap.allocate_string(text)
     }
 
+    /// Borrows the exact UTF-16 code units of a managed JavaScript String.
+    ///
+    /// The returned slice preserves unpaired surrogates and cannot outlive
+    /// this synchronous callback context.
+    pub fn string_utf16(&self, value: Value) -> Result<&[u16], HeapError> {
+        self.heap.string_utf16(value)
+    }
+
     /// Runs tracing collection while preserving all currently registered roots.
     pub fn collect(&mut self) -> Result<CollectionReport, HeapError> {
         self.heap.collect()

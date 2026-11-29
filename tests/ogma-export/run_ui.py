@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile-pass/compile-fail checks for the OGM-55 procedural macros."""
+"""Compile-pass/compile-fail checks for generated Rust export metadata and adapters."""
 
 from __future__ import annotations
 
@@ -71,8 +71,17 @@ use ogma_embedding::{ogma_export, OgmaExport};
 #[derive(OgmaExport)]
 pub struct Vec2 { pub x: f64, pub y: f64 }
 
+#[derive(OgmaExport)]
+pub struct Metadata {
+    pub optional: Option<i32>,
+    pub completion: Result<(), String>,
+}
+
 #[ogma_export(required_capabilities = 2, effects = 4)]
 pub fn add(left: f64, right: f64) -> f64 { left + right }
+
+#[ogma_export]
+pub fn finish() -> Result<(), String> { Ok(()) }
 
 #[ogma_export]
 impl Vec2 {
@@ -183,9 +192,45 @@ pub fn echo<'a>(value: &'a str) -> String { value.to_owned() }
             """
 use ogma_embedding::ogma_export;
 #[ogma_export]
-pub fn find(value: Option<i32>) -> i32 { value.unwrap_or_default() }
+pub fn find(value: Vec<i32>) -> i32 { value.len() as i32 }
 """,
             "generic and container types are not supported",
+        ),
+        (
+            "option_unit",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: Option<()>) -> Option<()> { value }
+""",
+            "Option<()> cannot be represented",
+        ),
+        (
+            "nested_option",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: Option<Option<i32>>) -> Option<Option<i32>> { value }
+""",
+            "nested Option cannot be represented",
+        ),
+        (
+            "unsupported_borrowed_string_adapter",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: &str) -> i32 { value.len() as i32 }
+""",
+            "automatic Ogma adapters support",
+        ),
+        (
+            "unsupported_wide_integer_adapter",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: u64) -> u64 { value }
+""",
+            "automatic Ogma adapters support",
         ),
         (
             "private_struct_field",
@@ -219,7 +264,7 @@ pub unsafe fn raw(value: u64) -> u64 { value }
     for name, source, expected_error in fixtures:
         run_fixture(name, source, expected_error)
 
-    print(f"OGM-55 compile fixture suite passed ({len(fixtures)} fixtures).")
+    print(f"Rust export metadata/adapter compile fixture suite passed ({len(fixtures)} fixtures).")
     return 0
 
 
@@ -227,5 +272,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (OSError, RuntimeError) as error:
-        print(f"OGM-55 fixture failure: {error}", file=sys.stderr)
+        print(f"Rust export macro fixture failure: {error}", file=sys.stderr)
         raise SystemExit(1)
