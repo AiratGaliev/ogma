@@ -589,9 +589,8 @@ fn typescript_type(
 
 fn typescript_return_type(
     descriptor: ExportValueTypeDescriptor,
-    has_parameters: bool,
 ) -> Result<(String, Option<String>), ExportRegistrationError> {
-    let mut thrown_types = Vec::new();
+    let mut thrown_types = vec!["string".to_owned()];
     let result_type = if descriptor.kind == ExportValueKind::Result {
         if descriptor.arguments.len() != 2 {
             return Err(ExportRegistrationError::InvalidFunctionDescriptor);
@@ -601,15 +600,11 @@ fn typescript_return_type(
     } else {
         typescript_type(descriptor)?
     };
-    if has_parameters {
-        // Checked argument conversions deliberately throw a JS String on mismatch.
-        thrown_types.push("string".to_owned());
-    }
     thrown_types.sort();
     thrown_types.dedup();
     Ok((
         result_type,
-        (!thrown_types.is_empty()).then(|| thrown_types.join(" | ")),
+        Some(thrown_types.join(" | ")),
     ))
 }
 
@@ -653,7 +648,7 @@ fn render_method_signature(
             typescript_type(parameter.value_type)?
         ));
     }
-    let (result_type, thrown_type) = typescript_return_type(descriptor.result, !descriptor.parameters.is_empty())?;
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
     let declaration = format!(
         "{}({}): {};",
         method_name,
@@ -814,7 +809,7 @@ fn render_function_declaration(
             typescript_type(parameter.value_type)?
         ));
     }
-    let (result_type, thrown_type) = typescript_return_type(descriptor.result, !descriptor.parameters.is_empty())?;
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
     let declaration = format!(
         "export function {}({}): {};",
         name[0],

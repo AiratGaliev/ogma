@@ -23,7 +23,7 @@ OGM-56 generates checked adapters for synchronous, safe, non-generic free functi
 - `Result<T, E>` as a function result, where `T` is unit, a supported scalar/String leaf or supported `Option<T>`, and `E` is a supported scalar/String leaf;
 - unit return.
 
-Automatic adapters accept at most 16 parameters. Numeric input is checked without JavaScript coercion: booleans and strings are not converted to numbers, integers must be finite and integral, and integer ranges are validated before conversion. `f32` rejects finite values that overflow to infinity. `String` borrows the managed UTF-16 code units and copies once into a Rust `String`; unpaired surrogates are rejected rather than silently replaced.
+Automatic adapters accept at most 16 parameters and validate exact arity (including rejecting extra arguments to zero-parameter functions). Numeric input is checked without JavaScript coercion: booleans and strings are not converted to numbers, integers must be finite and integral, and integer ranges are validated before conversion. `f32` rejects finite values that overflow to infinity. `String` borrows the managed UTF-16 code units and copies once into a Rust `String`; unpaired surrogates are rejected rather than silently replaced.
 
 | Rust type | TypeScript declaration | Runtime behavior |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ Automatic adapters accept at most 16 parameters. Numeric input is checked withou
 | `Result<T, E>` return | `T` with JSDoc `@throws {E}` | Ok returns T; Err completes as JavaScript throw |
 | unit return | `void` | JavaScript `undefined` |
 
-`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; checked argument-conversion failures also throw a JavaScript string. Declaration output records both paths in `@throws` (for example, `@throws {E | string}`).
+`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; checked argument-conversion failures and wrong argument counts also throw a JavaScript string. Declaration output records both paths in `@throws` (for example, `@throws {E | string}`).
 
 The macro rejects unsupported adapter signatures at compile time. The runtime registration path independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback can no longer claim a descriptor for a different Rust signature.
 
