@@ -1,8 +1,8 @@
 //! Static Rust export modules, transactional host registration and TypeScript declarations.
 //!
-//! Both generated declarations and runtime registration consume the same
-//! immutable descriptors. The callback remains explicit host code; typed
-//! conversions and scoped handles are owned by OGM-57.
+//! Generated declarations and static module registration consume the same
+//! immutable descriptors. OGM-56 supplies checked primitive/String adapters;
+//! object receivers, opaque handles and scoped ownership remain in OGM-57.
 
 use std::fmt::Write as _;
 
@@ -216,7 +216,7 @@ fn validate_module_descriptor(
 impl crate::Context<'_> {
     /// Registers the complete static module table as one transaction.
     ///
-    /// Every function descriptor must have exactly one callback binding.
+    /// Every function descriptor must have exactly one generated typed adapter.
     /// Module and function capability masks are combined and enforced by the
     /// existing HostFunctionRegistry on each invocation. Failed registration
     /// rolls back every slot created by this call.

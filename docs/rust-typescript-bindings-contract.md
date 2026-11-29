@@ -33,10 +33,10 @@ Automatic adapters accept at most 16 parameters and validate exact arity (includ
 | `f32`, `f64` | `number` | Number only; finite f64-to-f32 overflow rejected |
 | owned `String` | `string` | UTF-16 decoded; unpaired surrogates rejected |
 | `Option<T>` | `T \| undefined` | `undefined` is None; `null` is not treated as None |
-| `Result<T, E>` return | `T` with JSDoc `@throws {E}` | Ok returns T; Err completes as JavaScript throw |
+| `Result<T, E>` return | `T` with JSDoc `@throws {E | string}` | Ok returns T; Err and checked adapter failures complete as JavaScript throw |
 | unit return | `void` | JavaScript `undefined` |
 
-`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; checked argument-conversion failures and wrong argument counts also throw a JavaScript string. Declaration output records both paths in `@throws` (for example, `@throws {E | string}`).
+`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; checked argument-conversion failures and wrong argument counts also throw a JavaScript string. Declaration output records both paths in `@throws` (for example, `@throws {E | string}`). The lower-level `Context::register_export` callback API remains available for hand-written host integrations, but it does not populate the generated module catalogue or claim a typed conversion contract.
 
 The macro rejects unsupported adapter signatures at compile time. The runtime registration path independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback can no longer claim a descriptor for a different Rust signature.
 
