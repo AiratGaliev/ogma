@@ -86,8 +86,7 @@ fn validate_module_descriptor(
     }
     if !valid_module_text(module.specifier)
         || !valid_module_text(module.version)
-        || module.functions.len() > 4096
-        || module.types.len() > 4096
+
     {
         return Err(ExportRegistrationError::InvalidModuleDescriptor);
     }
@@ -138,6 +137,9 @@ impl crate::Context<'_> {
 
         let mut supplied = Vec::new();
         for binding in bindings {
+            if supplied.len() >= module.functions.len() {
+                return Err(ExportRegistrationError::FunctionBindingMismatch);
+            }
             supplied
                 .try_reserve(1)
                 .map_err(|_| ExportRegistrationError::AllocationFailed)?;
@@ -561,12 +563,6 @@ fn render_function_declaration(
         let owner = types
             .iter()
             .find(|ty| ty.rust_path == owner_path)
-            .or_else(|| {
-                let final_owner = owner_path.rsplit("::").next().unwrap_or_default();
-                types
-                    .iter()
-                    .find(|ty| ty.rust_path.rsplit("::").next() == Some(final_owner))
-            })
             .ok_or(ExportRegistrationError::InvalidTypeScriptName)?;
         parameters.push(format!("this: {}", owner.name));
     }
