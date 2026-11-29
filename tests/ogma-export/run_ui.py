@@ -93,6 +93,53 @@ pub fn FOO(value: f64) -> f64 { value }
             None,
         ),
         (
+            "cfg_disabled_free_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+#[cfg(any())]
+pub fn disabled() {}
+const _: () = { let _ = __OGMA_EXPORT_disabled; };
+""",
+            "cannot find value",
+        ),
+        (
+            "cfg_disabled_impl_method",
+            """
+use ogma_embedding::ogma_export;
+pub struct Service;
+#[ogma_export]
+impl Service {
+    pub fn enabled(&self) {}
+    #[cfg(any())]
+    pub fn disabled(&self) {}
+}
+const _: () = { let _ = Service::__OGMA_EXPORT_disabled; };
+""",
+            "no associated item named",
+        ),
+        (
+            "cfg_attr_disabled_free_function",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+#[cfg_attr(all(), cfg(any()))]
+pub fn disabled() {}
+const _: () = { let _ = __OGMA_EXPORT_disabled; };
+""",
+            "cannot find value",
+        ),
+        (
+            "type_rejects_function_only_options",
+            """
+use ogma_embedding::OgmaExport;
+#[derive(OgmaExport)]
+#[ogma(required_capabilities = 1)]
+pub struct Invalid { pub value: u32 }
+""",
+            "capabilities and effects are only valid for function exports",
+        ),
+        (
             "non_primitive_type_with_primitive_name",
             """
 use ogma_embedding::ogma_export;
