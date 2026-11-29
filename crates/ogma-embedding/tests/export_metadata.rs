@@ -308,7 +308,9 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
     assert!(declarations.contains("score: bigint;"));
     assert!(declarations.contains("OgmaResult<number, string>"));
     assert!(declarations.contains("export function length(this: game.Vec2): number;"));
-    assert!(declarations.contains("export function set(this: game.Vec2, x: number, y: number): void;"));
+    assert!(
+        declarations.contains("export function set(this: game.Vec2, x: number, y: number): void;")
+    );
     assert!(!declarations.contains(": any"));
 }
 
