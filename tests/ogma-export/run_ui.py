@@ -116,7 +116,7 @@ impl Service {
 }
 const _: () = { let _ = Service::__OGMA_EXPORT_disabled; };
 """,
-            "no associated item named",
+            "no associated function or constant named",
         ),
         (
             "cfg_attr_disabled_free_function",
