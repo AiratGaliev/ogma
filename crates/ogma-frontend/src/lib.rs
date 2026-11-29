@@ -2265,7 +2265,7 @@ mod typescript_profile_tests {
 
     #[test]
     fn erases_type_only_syntax_without_rewriting_runtime_source_spans() {
-        let code = "import type { MissingType } from './missing.js';\ntype Value = number;\ninterface Box<T> { value: T }\nfunction identity<T>(value: T): T { return value; }\nexport const result: Value = identity(40 as Value) + 2;\n";
+        let code = "// 😀\nimport type { MissingType } from './missing.js';\ntype Value = number;\ninterface Box<T> { value: T }\nfunction identity<T>(value: T): T { return value; }\nexport const result: Value = identity(40 as Value) + 2;\n";
         let allocator = Allocator::default();
         let source = SourceFile::new("typescript-test", "memory:///src/sample.ts", None, code)
             .expect("valid TypeScript source");
@@ -2287,6 +2287,8 @@ mod typescript_profile_tests {
             "function identity<T>(value: T): T { return value; }",
             "type erasure must retain the exact source range of runtime nodes"
         );
+        assert_eq!(identity.span.start.line, 5);
+        assert_eq!(identity.span.start.column_utf16, 0);
 
         let debug = format!("{:?}", parsed.program.body);
         assert!(!debug.contains("TSTypeAliasDeclaration"));

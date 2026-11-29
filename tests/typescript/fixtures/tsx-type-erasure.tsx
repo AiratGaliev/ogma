@@ -1,2 +1,3 @@
 type Value = number;
-export const marker: Value = 7;
+function identity<T extends Value = Value>(value: T): T { return value; }
+export const marker: Value = identity(7);
