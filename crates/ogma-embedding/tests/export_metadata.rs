@@ -51,8 +51,8 @@ pub enum Empty {}
 pub struct Stats {
     /// Optional health value.
     pub health: Option<i32>,
-    /// Exact integer score.
-    pub score: i64,
+    /// Exact integer score in the current JavaScript Number range.
+    pub score: i32,
 }
 
 /// Returns an optional numeric value.
@@ -123,6 +123,27 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
 };
 
 static MISSING_RECEIVER_TYPES: &[&ExportTypeDescriptor] = &[];
+
+/// 64-bit Rust integers remain metadata-only until the Runtime has BigInt support.
+#[derive(OgmaExport)]
+#[ogma(name = "game.Wide", id = 515)]
+pub struct Wide {
+    /// Full-range integer is intentionally not registered as a JavaScript type yet.
+    pub value: u64,
+}
+
+static UNSUPPORTED_WIDE_TYPES: &[&ExportTypeDescriptor] = &[&__OGMA_EXPORT_TYPE_Wide];
+static UNSUPPORTED_WIDE_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
+    metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+    metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+    runtime_abi_major: ogma_embedding::ABI_VERSION,
+    runtime_abi_minor: ogma_embedding::ABI_MINOR,
+    specifier: "ogma:wide",
+    version: "1.0.0",
+    required_capabilities: 0,
+    functions: &[],
+    types: UNSUPPORTED_WIDE_TYPES,
+};
 static MISSING_RECEIVER_FUNCTIONS: &[&ExportFunctionDescriptor] = &[&Vec2::__OGMA_EXPORT_length];
 static MISSING_RECEIVER_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
@@ -510,6 +531,26 @@ fn module_registration_preflights_receiver_and_declaration_errors_before_side_ef
     );
     assert!(context.exported_modules().is_empty());
     assert!(context.exported_functions().is_empty());
+}
+
+#[test]
+fn module_registration_rejects_bigint_mapping_until_runtime_support_exists() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    let table_version = context.host_function_registry().table_version();
+
+    let error = context
+        .register_export_module(&UNSUPPORTED_WIDE_MODULE, Vec::new())
+        .expect_err("i64/u64 cannot be exposed as BigInt before Runtime BigInt support exists");
+
+    assert_eq!(error, ExportRegistrationError::UnsupportedTypeMapping);
+    assert_eq!(
+        context.host_function_registry().table_version(),
+        table_version
+    );
+    assert!(context.exported_modules().is_empty());
+    assert!(context.exported_types().is_empty());
 }
 
 #[test]

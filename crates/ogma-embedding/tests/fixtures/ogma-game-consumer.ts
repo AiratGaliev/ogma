@@ -1,7 +1,7 @@
 import { complete, math, maybe, parse, type Direction, type game } from "ogma:game";
 
 const optionalHealth: number | undefined = maybe(10);
-const score: bigint = 9_007_199_254_740_993n;
+const score: number = 9001;
 const stats: game.Stats = { health: optionalHealth, score };
 const direction: Direction = { __ogma_variant: "Diagonal", x: 1, y: 0 };
 const vector: game.Vec2 = {

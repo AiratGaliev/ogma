@@ -490,7 +490,9 @@ fn typescript_type(
         | ExportValueKind::U32
         | ExportValueKind::F32
         | ExportValueKind::F64 => "number".to_owned(),
-        ExportValueKind::I64 | ExportValueKind::U64 => "bigint".to_owned(),
+        ExportValueKind::I64 | ExportValueKind::U64 => {
+            return Err(ExportRegistrationError::UnsupportedTypeMapping);
+        }
         ExportValueKind::String | ExportValueKind::Str => "string".to_owned(),
         ExportValueKind::Option => {
             if descriptor.arguments.len() != 1 {

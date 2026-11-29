@@ -15,7 +15,7 @@ declare module "ogma:game" {
   export namespace game {
     export interface Stats {
       readonly health: number | undefined;
-      readonly score: bigint;
+      readonly score: number;
     }
   }
 

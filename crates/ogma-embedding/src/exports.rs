@@ -228,6 +228,8 @@ pub enum ExportRegistrationError {
     DuplicateModuleSpecifier,
     /// A TypeScript declaration name is not a supported identifier path.
     InvalidTypeScriptName,
+    /// A Rust type has no sound mapping in the active Ogma TypeScript/Runtime profile.
+    UnsupportedTypeMapping,
     /// A generated module omitted a function callback or supplied an extra callback.
     FunctionBindingMismatch,
     /// Rolling back a partially registered module failed.
@@ -264,6 +266,9 @@ impl fmt::Display for ExportRegistrationError {
             }
             Self::InvalidTypeScriptName => formatter
                 .write_str("export name cannot be represented safely in a TypeScript declaration"),
+            Self::UnsupportedTypeMapping => formatter.write_str(
+                "Rust export type has no sound mapping in the active Ogma TypeScript/Runtime profile",
+            ),
             Self::FunctionBindingMismatch => formatter
                 .write_str("module function descriptors and host callback bindings do not match"),
             Self::RegistrationRollbackFailed => {

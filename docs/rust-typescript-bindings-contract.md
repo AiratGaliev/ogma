@@ -19,7 +19,7 @@ The generator emits ambient declarations from validated descriptors. It does not
 | --- | --- |
 | `bool` | `boolean` |
 | `i8..i32`, `u8..u32` | `number` |
-| `i64`, `u64` | `bigint` (preserves the full Rust integer range) |
+| `i64`, `u64` | rejected until the Runtime implements BigInt and checked conversion |
 | `f32`, `f64` | `number` |
 | `String`, elided `&str` input | `string` |
 | unit result | `void` |
@@ -28,7 +28,7 @@ The generator emits ambient declarations from validated descriptors. It does not
 | exported struct | `interface` with descriptor fields and receiver methods |
 | exported enum | discriminated union using the reserved `__ogma_variant` property; an empty enum maps to `never` |
 
-Nested `Option` and `Result` descriptors retain their argument trees. Only canonical `Option`/`Result` paths and supported primitive/String leaf types are accepted. Aliases, collections, borrowed returns, unsupported references and unknown Rust types fail during macro expansion or descriptor validation. The declaration generator returns a typed error for names that cannot safely be represented in TypeScript.
+Nested `Option` and `Result` descriptors retain their argument trees. Only canonical `Option`/`Result` paths and supported primitive/String leaf types are accepted. Aliases, collections, borrowed returns, unsupported references and unknown Rust types fail during macro expansion or descriptor validation. The declaration generator returns a typed error for names and Rust types that cannot safely be represented in the active TypeScript/Runtime profile. In particular, `i64`/`u64` remain available in Rust export metadata but fail module registration with `UnsupportedTypeMapping` until the Runtime BigInt feature and checked conversion contract are implemented; silently emitting `bigint` would advertise a value category the current Runtime cannot represent.
 
 Function/type namespace paths use dot-separated export names. Output ordering is deterministic by module specifier, type/function name, field name and enum variant name. Unchanged registered metadata produces byte-identical output; consumers can use module version and descriptor metadata as a cache input for incremental declaration generation.
 
