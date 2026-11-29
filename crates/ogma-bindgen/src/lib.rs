@@ -267,7 +267,7 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     validate_options(&options)?;
     if options.required_capabilities_set || options.effects_set {
         return Err(syn::Error::new(
-            input.attrs.span(),
+            input.span(),
             "capabilities and effects are only valid for function exports",
         ));
     }
