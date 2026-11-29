@@ -602,10 +602,7 @@ fn typescript_return_type(
     };
     thrown_types.sort();
     thrown_types.dedup();
-    Ok((
-        result_type,
-        Some(thrown_types.join(" | ")),
-    ))
+    Ok((result_type, Some(thrown_types.join(" | "))))
 }
 
 fn add_throws_annotation(declaration: &mut String, error_type: Option<String>) {
