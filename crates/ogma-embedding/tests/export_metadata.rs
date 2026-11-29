@@ -64,20 +64,20 @@ fn derive_emits_deterministic_versioned_struct_and_enum_descriptors() {
 #[test]
 fn attribute_emits_signature_capability_and_receiver_metadata() {
     assert_eq!(add(2.0, 3.0), 5.0);
-    assert_eq!(__OGMA_EXPORT_ADD.function_id, 42);
-    assert_eq!(__OGMA_EXPORT_ADD.name, "math.add");
-    assert_eq!(__OGMA_EXPORT_ADD.signature, "fn(f64, f64) -> f64");
+    assert_eq!(__OGMA_EXPORT_add.function_id, 42);
+    assert_eq!(__OGMA_EXPORT_add.name, "math.add");
+    assert_eq!(__OGMA_EXPORT_add.signature, "fn(f64, f64) -> f64");
     assert_eq!(
-        __OGMA_EXPORT_ADD.signature_id,
+        __OGMA_EXPORT_add.signature_id,
         stable_export_id("fn(f64, f64) -> f64")
     );
-    assert_eq!(__OGMA_EXPORT_ADD.required_capabilities, 0x2);
-    assert_eq!(__OGMA_EXPORT_ADD.effects, 4);
+    assert_eq!(__OGMA_EXPORT_add.required_capabilities, 0x2);
+    assert_eq!(__OGMA_EXPORT_add.effects, 4);
 
-    assert_eq!(Vec2::__OGMA_EXPORT_LENGTH.receiver, ExportReceiver::Shared);
-    assert_eq!(Vec2::__OGMA_EXPORT_SET.receiver, ExportReceiver::Mutable);
-    assert_eq!(Vec2::__OGMA_EXPORT_LENGTH.name, "Vec2.length");
-    assert_eq!(Vec2::__OGMA_EXPORT_LENGTH.signature, "fn(&Self) -> f64");
+    assert_eq!(Vec2::__OGMA_EXPORT_length.receiver, ExportReceiver::Shared);
+    assert_eq!(Vec2::__OGMA_EXPORT_set.receiver, ExportReceiver::Mutable);
+    assert_eq!(Vec2::__OGMA_EXPORT_length.name, "Vec2.length");
+    assert_eq!(Vec2::__OGMA_EXPORT_length.signature, "fn(&Self) -> f64");
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn generated_function_and_type_metadata_register_through_public_context_api() {
     let mut context = runtime.create_context().expect("Context");
 
     let slot = context.register_export(
-        &__OGMA_EXPORT_ADD,
+        &__OGMA_EXPORT_add,
         |_call, _arguments| Ok(HostCallCompletion::Throw(Value::number(9.0))),
     )
     .expect("generated function descriptor registers through the production host registry");
@@ -126,7 +126,7 @@ fn registration_rejects_incompatible_runtime_and_metadata_versions() {
     let mut runtime = engine.create_runtime().expect("Runtime");
     let context = runtime.create_context().expect("Context");
 
-    let mut wrong_runtime = __OGMA_EXPORT_ADD;
+    let mut wrong_runtime = __OGMA_EXPORT_add;
     wrong_runtime.runtime_abi_major = 2;
     let error = context.register_export(
         &wrong_runtime,
@@ -135,7 +135,7 @@ fn registration_rejects_incompatible_runtime_and_metadata_versions() {
     .expect_err("a descriptor for a different Runtime ABI must be rejected");
     assert_eq!(error, ogma_embedding::ExportRegistrationError::RuntimeAbiMismatch);
 
-    let mut wrong_metadata = __OGMA_EXPORT_ADD;
+    let mut wrong_metadata = __OGMA_EXPORT_add;
     wrong_metadata.metadata_abi_major = 2;
     let error = context.register_export(
         &wrong_metadata,

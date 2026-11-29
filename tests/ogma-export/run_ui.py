@@ -82,6 +82,29 @@ impl Vec2 {
             None,
         ),
         (
+            "case_distinct_function_names",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn foo(value: f64) -> f64 { value }
+#[ogma_export]
+pub fn FOO(value: f64) -> f64 { value }
+""",
+            None,
+        ),
+        (
+            "non_primitive_type_with_primitive_name",
+            """
+use ogma_embedding::ogma_export;
+mod external {
+    pub type f64 = i32;
+}
+#[ogma_export]
+pub fn invalid(value: external::f64) -> external::f64 { value }
+""",
+            "unsupported Ogma export type",
+        ),
+        (
             "private_function",
             """
 use ogma_embedding::ogma_export;

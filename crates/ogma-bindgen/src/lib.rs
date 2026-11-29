@@ -392,17 +392,17 @@ fn parse_value_type(
             let segments = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>();
             let last = segments.last().map(String::as_str).unwrap_or_default();
             let (kind, name) = match last {
-                "bool" => (quote!(::ogma_embedding::ExportValueKind::Bool), "bool"),
-                "i8" => (quote!(::ogma_embedding::ExportValueKind::I8), "i8"),
-                "i16" => (quote!(::ogma_embedding::ExportValueKind::I16), "i16"),
-                "i32" => (quote!(::ogma_embedding::ExportValueKind::I32), "i32"),
-                "i64" => (quote!(::ogma_embedding::ExportValueKind::I64), "i64"),
-                "u8" => (quote!(::ogma_embedding::ExportValueKind::U8), "u8"),
-                "u16" => (quote!(::ogma_embedding::ExportValueKind::U16), "u16"),
-                "u32" => (quote!(::ogma_embedding::ExportValueKind::U32), "u32"),
-                "u64" => (quote!(::ogma_embedding::ExportValueKind::U64), "u64"),
-                "f32" => (quote!(::ogma_embedding::ExportValueKind::F32), "f32"),
-                "f64" => (quote!(::ogma_embedding::ExportValueKind::F64), "f64"),
+                "bool" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::Bool), "bool"),
+                "i8" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I8), "i8"),
+                "i16" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I16), "i16"),
+                "i32" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I32), "i32"),
+                "i64" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I64), "i64"),
+                "u8" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U8), "u8"),
+                "u16" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U16), "u16"),
+                "u32" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U32), "u32"),
+                "u64" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U64), "u64"),
+                "f32" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::F32), "f32"),
+                "f64" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::F64), "f64"),
                 "String"
                     if (segments.len() == 1 && segments[0] == "String")
                         || (segments.len() == 3 && segments[0] == "std" && segments[1] == "string" && segments[2] == "String")
@@ -661,7 +661,7 @@ fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<Toke
     let info = describe_signature(&function.sig, false)?;
     let function_name = &function.sig.ident;
     let descriptor = export_descriptor(function_name, None, &options, info);
-    let descriptor_name = format_ident!("__OGMA_EXPORT_{}", function_name.to_string().to_uppercase());
+    let descriptor_name = format_ident!("__OGMA_EXPORT_{}", function_name);
 
     Ok(quote! {
         #function
@@ -730,7 +730,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
         let descriptor = export_descriptor(method_name, Some(&method_type), &method_options, info);
         let descriptor_name = format_ident!(
             "__OGMA_EXPORT_{}",
-            method_name.to_string().to_uppercase()
+            method_name.to_string()
         );
         descriptors.push(quote! {
             #[doc(hidden)]
