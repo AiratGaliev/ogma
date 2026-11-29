@@ -526,7 +526,7 @@ fn parse_value_type(
                         "Option<()> cannot be represented without collapsing Some(()) and None",
                     ));
                 }
-                if path_last == "Option" && is_option_type(&type_arguments[0]) {
+                if path_last == "Option" && is_option_type(type_arguments[0]) {
                     return Err(syn::Error::new(
                         type_arguments[0].span(),
                         "nested Option cannot be represented without collapsing Rust states",
