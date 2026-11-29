@@ -573,8 +573,8 @@ fn render_type_declaration(
                 .iter()
                 .any(|variant| variant.fields.iter().any(|field| field.name == method_name)),
         };
-        let conflicts_with_enum_tag = descriptor.kind == ExportedTypeKind::Enum
-            && method_name == "__ogma_variant";
+        let conflicts_with_enum_tag =
+            descriptor.kind == ExportedTypeKind::Enum && method_name == "__ogma_variant";
         if conflicts_with_field || conflicts_with_enum_tag {
             return Err(ExportRegistrationError::InvalidTypeScriptName);
         }
