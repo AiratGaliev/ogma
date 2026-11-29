@@ -6,7 +6,7 @@
 
 The repository root is the only production Cargo workspace. It pins Rust **1.100.0** in `rust-toolchain.toml`, including the `rustfmt` and `clippy` components. All production crates inherit version, edition, MSRV, license, repository metadata and lint policy from the root manifest.
 
-The root `Cargo.lock` covers the eight production workspace members. The complete `benchmarks/` tree is excluded: each M0 proof/benchmark keeps its own manifest, lockfile, dependency resolution and task-specific CI. In particular, the nested `benchmarks/parser-frontend` workspace remains independent. Do not move M0 projects into the root workspace or replace their lockfiles with the root lockfile.
+The root `Cargo.lock` covers the nine production workspace members. The complete `benchmarks/` tree is excluded: each M0 proof/benchmark keeps its own manifest, lockfile, dependency resolution and task-specific CI. In particular, the nested `benchmarks/parser-frontend` workspace remains independent. Do not move M0 projects into the root workspace or replace their lockfiles with the root lockfile.
 
 ## Package ownership
 
@@ -19,7 +19,7 @@ The root `Cargo.lock` covers the eight production workspace members. The complet
 | `ogma-compiler` | Compiler-owned semantic analysis and lowering of frontend syntax into verified Core IR v1 documents (OGM-42); later Core IR-to-OGMB compilation (OGM-45) | `ogma-frontend`, `ogma-core-ir`, `ogma-bytecode` |
 | `ogma-interpreter` | Execution of verified portable bytecode using the shared Runtime (OGM-46) | `ogma-bytecode`, `ogma-runtime` |
 | `ogma-bindgen` | OGM-55 derive/attribute proc macros that generate checked, versioned Rust export metadata | `syn`, `quote`, `proc-macro2` (compile-time only) |
-| `ogma-embedding` | Consumer-facing Rust Runtime/Context and host-call API (OGM-47) | `ogma-interpreter`, `ogma-runtime` |
+| `ogma-embedding` | Consumer-facing Rust Runtime/Context and host-call API plus generated export-metadata registration (OGM-47/55) | `ogma-interpreter`, `ogma-runtime`, `ogma-bindgen` |
 | `ogma-cli` | Single M1 `ogma` executable; compile/inspect/run orchestration, diagnostics, sidecar compilation-unit and filesystem-to-precompiled-module resolver adapter (OGM-93) | `ogma-compiler`, `ogma-frontend`, `ogma-bytecode`, `ogma-embedding`, `ogma-runtime`, `oxc_allocator` |
 
 The dependency graph is intentionally acyclic. Arrows point from a dependency to the crate that consumes it:
