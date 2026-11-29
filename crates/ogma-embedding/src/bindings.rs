@@ -659,13 +659,13 @@ fn render_method_signature(
         "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
         descriptor.function_id, descriptor.signature, descriptor.required_capabilities, declaration
     );
-    add_throws_annotation(&mut annotated, thrown_type);
     if descriptor.effects != 0 {
         annotated = annotated.replace(
             " */",
             &format!(" * @ogma-effects 0x{:08x}\n */", descriptor.effects),
         );
     }
+    add_throws_annotation(&mut annotated, thrown_type);
     Ok(annotated)
 }
 
@@ -820,13 +820,13 @@ fn render_function_declaration(
         "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
         descriptor.function_id, descriptor.signature, descriptor.required_capabilities, declaration
     );
-    add_throws_annotation(&mut annotated, thrown_type);
     if descriptor.effects != 0 {
         annotated = annotated.replace(
             " */",
             &format!(" * @ogma-effects 0x{:08x}\n */", descriptor.effects),
         );
     }
+    add_throws_annotation(&mut annotated, thrown_type);
     write_namespaced_declaration(output, namespaces, &annotated);
     Ok(())
 }
