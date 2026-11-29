@@ -21,11 +21,10 @@ use std::time::{Duration, Instant};
 
 mod exports;
 pub use exports::{
-    ExportFieldDescriptor, ExportFunctionDescriptor, ExportParameterDescriptor,
-    ExportReceiver, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
-    ExportValueTypeDescriptor, ExportVariantDescriptor, ExportedTypeKind, OgmaExport,
-    EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR,
-    stable_export_id,
+    EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFieldDescriptor,
+    ExportFunctionDescriptor, ExportParameterDescriptor, ExportReceiver, ExportRegistrationError,
+    ExportTypeDescriptor, ExportValueKind, ExportValueTypeDescriptor, ExportVariantDescriptor,
+    ExportedTypeKind, OgmaExport, stable_export_id,
 };
 pub use ogma_bindgen::{OgmaExport, ogma_export};
 

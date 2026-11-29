@@ -1,8 +1,8 @@
 //! Consumer-facing tests for generated Ogma export metadata and registration.
 
 use ogma_embedding::{
-    Engine, EngineConfig, ExportReceiver, ExportValueKind, HostCallCompletion,
-    OgmaExport, Value, ogma_export, stable_export_id,
+    Engine, EngineConfig, ExportReceiver, ExportValueKind, HostCallCompletion, OgmaExport, Value,
+    ogma_export, stable_export_id,
 };
 
 #[derive(OgmaExport)]
@@ -14,7 +14,9 @@ pub struct Vec2 {
 
 #[derive(OgmaExport)]
 #[ogma(name = "game.OtherVec", id = 512)]
-pub struct ConflictingVec { pub value: f64 }
+pub struct ConflictingVec {
+    pub value: f64,
+}
 
 #[derive(OgmaExport)]
 pub enum Direction {
@@ -58,7 +60,10 @@ fn derive_emits_deterministic_versioned_struct_and_enum_descriptors() {
     assert_eq!(direction.kind, ogma_embedding::ExportedTypeKind::Enum);
     assert_eq!(direction.variants.len(), 3);
     assert_eq!(direction.variants[2].name, "Diagonal");
-    assert_eq!(direction.variants[2].fields[0].value_type.kind, ExportValueKind::F32);
+    assert_eq!(
+        direction.variants[2].fields[0].value_type.kind,
+        ExportValueKind::F32
+    );
 }
 
 #[test]
@@ -86,11 +91,11 @@ fn generated_function_and_type_metadata_register_through_public_context_api() {
     let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
     let mut context = runtime.create_context().expect("Context");
 
-    let slot = context.register_export(
-        &__OGMA_EXPORT_add,
-        |_call, _arguments| Ok(HostCallCompletion::Throw(Value::number(9.0))),
-    )
-    .expect("generated function descriptor registers through the production host registry");
+    let slot = context
+        .register_export(&__OGMA_EXPORT_add, |_call, _arguments| {
+            Ok(HostCallCompletion::Throw(Value::number(9.0)))
+        })
+        .expect("generated function descriptor registers through the production host registry");
     assert_eq!(slot.abi_major, ogma_embedding::ABI_VERSION);
 
     let vector = context
@@ -113,11 +118,16 @@ fn type_catalog_rejects_conflicting_stable_ids() {
     let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
     let mut runtime = engine.create_runtime().expect("Runtime");
     let mut context = runtime.create_context().expect("Context");
-    context.register_exported_type::<Vec2>().expect("first type descriptor");
+    context
+        .register_exported_type::<Vec2>()
+        .expect("first type descriptor");
     let error = context
         .register_exported_type::<ConflictingVec>()
         .expect_err("conflicting stable type ids must be rejected");
-    assert_eq!(error, ogma_embedding::ExportRegistrationError::DuplicateTypeId);
+    assert_eq!(
+        error,
+        ogma_embedding::ExportRegistrationError::DuplicateTypeId
+    );
 }
 
 #[test]
@@ -128,19 +138,25 @@ fn registration_rejects_incompatible_runtime_and_metadata_versions() {
 
     let mut wrong_runtime = __OGMA_EXPORT_add;
     wrong_runtime.runtime_abi_major = 2;
-    let error = context.register_export(
-        &wrong_runtime,
-        |_call, _arguments| Ok(HostCallCompletion::Throw(Value::number(0.0))),
-    )
-    .expect_err("a descriptor for a different Runtime ABI must be rejected");
-    assert_eq!(error, ogma_embedding::ExportRegistrationError::RuntimeAbiMismatch);
+    let error = context
+        .register_export(&wrong_runtime, |_call, _arguments| {
+            Ok(HostCallCompletion::Throw(Value::number(0.0)))
+        })
+        .expect_err("a descriptor for a different Runtime ABI must be rejected");
+    assert_eq!(
+        error,
+        ogma_embedding::ExportRegistrationError::RuntimeAbiMismatch
+    );
 
     let mut wrong_metadata = __OGMA_EXPORT_add;
     wrong_metadata.metadata_abi_major = 2;
-    let error = context.register_export(
-        &wrong_metadata,
-        |_call, _arguments| Ok(HostCallCompletion::Throw(Value::number(0.0))),
-    )
-    .expect_err("an unsupported metadata schema must be rejected");
-    assert_eq!(error, ogma_embedding::ExportRegistrationError::MetadataVersionMismatch);
+    let error = context
+        .register_export(&wrong_metadata, |_call, _arguments| {
+            Ok(HostCallCompletion::Throw(Value::number(0.0)))
+        })
+        .expect_err("an unsupported metadata schema must be rejected");
+    assert_eq!(
+        error,
+        ogma_embedding::ExportRegistrationError::MetadataVersionMismatch
+    );
 }

@@ -9,9 +9,8 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{
-    Attribute, Data, DeriveInput, Fields, FnArg, GenericParam, ImplItem, ItemFn, ItemImpl,
-    Lit, LitStr, Pat, ReturnType, Type, Visibility, parse_macro_input,
-    spanned::Spanned,
+    Attribute, Data, DeriveInput, Fields, FnArg, GenericParam, ImplItem, ItemFn, ItemImpl, Lit,
+    LitStr, Pat, ReturnType, Type, Visibility, parse_macro_input, spanned::Spanned,
 };
 
 const MAX_EXPORT_NAME_BYTES: usize = 128;
@@ -172,7 +171,10 @@ fn options_from_attributes(attributes: &[Attribute]) -> syn::Result<ExportOption
     for attribute in attributes {
         if attribute.path().is_ident("ogma") {
             if found.is_some() {
-                return Err(syn::Error::new(attribute.span(), "duplicate ogma metadata attribute"));
+                return Err(syn::Error::new(
+                    attribute.span(),
+                    "duplicate ogma metadata attribute",
+                ));
             }
             found = Some(attribute.parse_args::<ExportOptions>()?);
         }
@@ -182,10 +184,7 @@ fn options_from_attributes(attributes: &[Attribute]) -> syn::Result<ExportOption
 
 fn validate_export_name(name: &LitStr) -> syn::Result<()> {
     let value = name.value();
-    if value.is_empty()
-        || value.len() > MAX_EXPORT_NAME_BYTES
-        || value.as_bytes().contains(&0)
-    {
+    if value.is_empty() || value.len() > MAX_EXPORT_NAME_BYTES || value.as_bytes().contains(&0) {
         return Err(syn::Error::new(
             name.span(),
             "export name must be non-empty, contain no NUL byte and fit the 128-byte host name limit",
@@ -224,22 +223,23 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
         .as_ref()
         .map(|name| quote!(#name))
         .unwrap_or_else(|| quote!(stringify!(#type_name)));
-    let type_id = options
-        .id
-        .map(|id| quote!(#id))
-        .unwrap_or_else(|| {
-            quote!(::ogma_embedding::stable_export_id(concat!(
-                module_path!(),
-                "::",
-                stringify!(#type_name)
-            )))
-        });
+    let type_id = options.id.map(|id| quote!(#id)).unwrap_or_else(|| {
+        quote!(::ogma_embedding::stable_export_id(concat!(
+            module_path!(),
+            "::",
+            stringify!(#type_name)
+        )))
+    });
     let rust_path = quote!(concat!(module_path!(), "::", stringify!(#type_name)));
 
     let (kind, fields, variants) = match &input.data {
         Data::Struct(data) => {
             let fields = describe_fields(&data.fields, true)?;
-            (quote!(::ogma_embedding::ExportedTypeKind::Struct), fields, Vec::new())
+            (
+                quote!(::ogma_embedding::ExportedTypeKind::Struct),
+                fields,
+                Vec::new(),
+            )
         }
         Data::Enum(data) => {
             let mut variants = Vec::new();
@@ -253,7 +253,11 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 });
             }
-            (quote!(::ogma_embedding::ExportedTypeKind::Enum), Vec::new(), variants)
+            (
+                quote!(::ogma_embedding::ExportedTypeKind::Enum),
+                Vec::new(),
+                variants,
+            )
         }
         Data::Union(data) => {
             return Err(syn::Error::new(
@@ -383,30 +387,68 @@ fn parse_value_type(
             })
         }
         Type::Path(path) if path.qself.is_none() => {
-            if path.path.segments.iter().any(|segment| !matches!(&segment.arguments, syn::PathArguments::None)) {
+            if path
+                .path
+                .segments
+                .iter()
+                .any(|segment| !matches!(&segment.arguments, syn::PathArguments::None))
+            {
                 return Err(syn::Error::new(
                     path.span(),
                     "generic and container types are not supported by the initial Ogma export profile",
                 ));
             }
-            let segments = path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>();
+            let segments = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect::<Vec<_>>();
             let last = segments.last().map(String::as_str).unwrap_or_default();
             let (kind, name) = match last {
-                "bool" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::Bool), "bool"),
-                "i8" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I8), "i8"),
-                "i16" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I16), "i16"),
-                "i32" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I32), "i32"),
-                "i64" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::I64), "i64"),
-                "u8" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U8), "u8"),
-                "u16" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U16), "u16"),
-                "u32" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U32), "u32"),
-                "u64" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::U64), "u64"),
-                "f32" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::F32), "f32"),
-                "f64" if segments.len() == 1 => (quote!(::ogma_embedding::ExportValueKind::F64), "f64"),
+                "bool" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::Bool), "bool")
+                }
+                "i8" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::I8), "i8")
+                }
+                "i16" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::I16), "i16")
+                }
+                "i32" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::I32), "i32")
+                }
+                "i64" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::I64), "i64")
+                }
+                "u8" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::U8), "u8")
+                }
+                "u16" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::U16), "u16")
+                }
+                "u32" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::U32), "u32")
+                }
+                "u64" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::U64), "u64")
+                }
+                "f32" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::F32), "f32")
+                }
+                "f64" if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::F64), "f64")
+                }
                 "String"
                     if (segments.len() == 1 && segments[0] == "String")
-                        || (segments.len() == 3 && segments[0] == "std" && segments[1] == "string" && segments[2] == "String")
-                        || (segments.len() == 3 && segments[0] == "alloc" && segments[1] == "string" && segments[2] == "String") =>
+                        || (segments.len() == 3
+                            && segments[0] == "std"
+                            && segments[1] == "string"
+                            && segments[2] == "String")
+                        || (segments.len() == 3
+                            && segments[0] == "alloc"
+                            && segments[1] == "string"
+                            && segments[2] == "String") =>
                 {
                     (quote!(::ogma_embedding::ExportValueKind::String), "String")
                 }
@@ -464,22 +506,40 @@ fn describe_signature(
         "generic export functions and explicit lifetime parameters are not supported",
     )?;
     if signature.asyncness.is_some() {
-        return Err(syn::Error::new(signature.span(), "async export functions are not supported; the Ogma async bridge is a separate feature"));
+        return Err(syn::Error::new(
+            signature.span(),
+            "async export functions are not supported; the Ogma async bridge is a separate feature",
+        ));
     }
     if signature.unsafety.is_some() {
-        return Err(syn::Error::new(signature.span(), "unsafe Rust functions cannot be exported"));
+        return Err(syn::Error::new(
+            signature.span(),
+            "unsafe Rust functions cannot be exported",
+        ));
     }
     if signature.constness.is_some() {
-        return Err(syn::Error::new(signature.span(), "const Rust functions cannot be exported"));
+        return Err(syn::Error::new(
+            signature.span(),
+            "const Rust functions cannot be exported",
+        ));
     }
     if signature.abi.is_some() {
-        return Err(syn::Error::new(signature.span(), "extern functions cannot be exported through the safe Rust callback API"));
+        return Err(syn::Error::new(
+            signature.span(),
+            "extern functions cannot be exported through the safe Rust callback API",
+        ));
     }
     if signature.variadic.is_some() {
-        return Err(syn::Error::new(signature.span(), "variadic export functions are not supported"));
+        return Err(syn::Error::new(
+            signature.span(),
+            "variadic export functions are not supported",
+        ));
     }
     if signature.inputs.len() > 4096 {
-        return Err(syn::Error::new(signature.inputs.span(), "export functions cannot have more than 4096 inputs"));
+        return Err(syn::Error::new(
+            signature.inputs.span(),
+            "export functions cannot have more than 4096 inputs",
+        ));
     }
 
     let mut parameters = Vec::new();
@@ -544,11 +604,7 @@ fn describe_signature(
         },
         ReturnType::Type(_, ty) => parse_value_type(ty, false, true)?,
     };
-    let signature_text = format!(
-        "fn({}) -> {}",
-        signature_types.join(", "),
-        result.name
-    );
+    let signature_text = format!("fn({}) -> {}", signature_types.join(", "), result.name);
 
     Ok(FunctionInfo {
         parameters,
@@ -581,26 +637,23 @@ fn export_descriptor(
     let result_kind = info.result.kind;
     let result_type = LitStr::new(&info.result.name, Span::call_site());
     let signature = LitStr::new(&info.signature, Span::call_site());
-    let function_id = options
-        .id
-        .map(|id| quote!(#id))
-        .unwrap_or_else(|| {
-            if let Some(type_name) = type_name {
-                quote!(::ogma_embedding::stable_export_id(concat!(
-                    module_path!(),
-                    "::",
-                    stringify!(#type_name),
-                    "::",
-                    stringify!(#function_name)
-                )))
-            } else {
-                quote!(::ogma_embedding::stable_export_id(concat!(
-                    module_path!(),
-                    "::",
-                    stringify!(#function_name)
-                )))
-            }
-        });
+    let function_id = options.id.map(|id| quote!(#id)).unwrap_or_else(|| {
+        if let Some(type_name) = type_name {
+            quote!(::ogma_embedding::stable_export_id(concat!(
+                module_path!(),
+                "::",
+                stringify!(#type_name),
+                "::",
+                stringify!(#function_name)
+            )))
+        } else {
+            quote!(::ogma_embedding::stable_export_id(concat!(
+                module_path!(),
+                "::",
+                stringify!(#function_name)
+            )))
+        }
+    });
     let rust_path = if let Some(type_name) = type_name {
         quote!(concat!(
             module_path!(),
@@ -619,7 +672,11 @@ fn export_descriptor(
             quote!(#name)
         }
     } else if let Some(type_name) = type_name {
-        quote!(concat!(stringify!(#type_name), ".", stringify!(#function_name)))
+        quote!(concat!(
+            stringify!(#type_name),
+            ".",
+            stringify!(#function_name)
+        ))
     } else {
         quote!(stringify!(#function_name))
     };
@@ -691,7 +748,11 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
         ));
     };
     if self_type.qself.is_some()
-        || self_type.path.segments.iter().any(|segment| !matches!(&segment.arguments, syn::PathArguments::None))
+        || self_type
+            .path
+            .segments
+            .iter()
+            .any(|segment| !matches!(&segment.arguments, syn::PathArguments::None))
     {
         return Err(syn::Error::new(
             implementation.self_ty.span(),
@@ -728,10 +789,7 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
         }
         let method_name = &method.sig.ident;
         let descriptor = export_descriptor(method_name, Some(&method_type), &method_options, info);
-        let descriptor_name = format_ident!(
-            "__OGMA_EXPORT_{}",
-            method_name.to_string()
-        );
+        let descriptor_name = format_ident!("__OGMA_EXPORT_{}", method_name.to_string());
         descriptors.push(quote! {
             #[doc(hidden)]
             #[allow(non_upper_case_globals)]

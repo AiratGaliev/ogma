@@ -8,8 +8,8 @@ use std::fmt;
 
 use crate::{
     ABI_MINOR, ABI_VERSION, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER,
-    EFFECT_MAY_THROW, HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError,
-    HostCallCompletion, HostCallContext, HostError, Value,
+    EFFECT_MAY_THROW, HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor,
+    HostFunctionSlot, HostRegistrationError, Value,
 };
 
 /// Major version of the generated export-metadata schema.
@@ -224,14 +224,26 @@ pub enum ExportRegistrationError {
 impl fmt::Display for ExportRegistrationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MetadataVersionMismatch => formatter.write_str("unsupported Ogma export metadata version"),
-            Self::RuntimeAbiMismatch => formatter.write_str("export metadata requires an incompatible Runtime ABI"),
-            Self::InvalidFunctionDescriptor => formatter.write_str("invalid Ogma export function descriptor"),
-            Self::InvalidTypeDescriptor => formatter.write_str("invalid Ogma exported type descriptor"),
+            Self::MetadataVersionMismatch => {
+                formatter.write_str("unsupported Ogma export metadata version")
+            }
+            Self::RuntimeAbiMismatch => {
+                formatter.write_str("export metadata requires an incompatible Runtime ABI")
+            }
+            Self::InvalidFunctionDescriptor => {
+                formatter.write_str("invalid Ogma export function descriptor")
+            }
+            Self::InvalidTypeDescriptor => {
+                formatter.write_str("invalid Ogma exported type descriptor")
+            }
             Self::DuplicateTypeId => formatter.write_str("duplicate exported type id"),
             Self::DuplicateTypeName => formatter.write_str("duplicate exported type name"),
-            Self::AllocationFailed => formatter.write_str("failed to allocate exported type metadata entry"),
-            Self::HostRegistration(error) => write!(formatter, "host function registration failed: {error:?}"),
+            Self::AllocationFailed => {
+                formatter.write_str("failed to allocate exported type metadata entry")
+            }
+            Self::HostRegistration(error) => {
+                write!(formatter, "host function registration failed: {error:?}")
+            }
         }
     }
 }
@@ -244,9 +256,7 @@ fn validate_versions(
     runtime_major: u16,
     runtime_minor: u16,
 ) -> Result<(), ExportRegistrationError> {
-    if metadata_major != EXPORT_METADATA_ABI_MAJOR
-        || metadata_minor > EXPORT_METADATA_ABI_MINOR
-    {
+    if metadata_major != EXPORT_METADATA_ABI_MAJOR || metadata_minor > EXPORT_METADATA_ABI_MINOR {
         return Err(ExportRegistrationError::MetadataVersionMismatch);
     }
     if runtime_major != ABI_VERSION || runtime_minor > ABI_MINOR {
@@ -294,7 +304,9 @@ pub(crate) fn validate_export_function_descriptor(
         || descriptor.signature.is_empty()
         || descriptor.signature.as_bytes().contains(&0)
         || descriptor.signature_id != stable_export_id(descriptor.signature)
-        || descriptor.effects & !(EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER) != 0
+        || descriptor.effects
+            & !(EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER)
+            != 0
         || !valid_value_type(descriptor.result, true, false)
         || descriptor.parameters.len() > 4096
     {
@@ -304,7 +316,9 @@ pub(crate) fn validate_export_function_descriptor(
         if parameter.name.is_empty()
             || parameter.name.as_bytes().contains(&0)
             || !valid_value_type(parameter.value_type, false, true)
-            || descriptor.parameters[..index].iter().any(|prior| prior.name == parameter.name)
+            || descriptor.parameters[..index]
+                .iter()
+                .any(|prior| prior.name == parameter.name)
         {
             return Err(ExportRegistrationError::InvalidFunctionDescriptor);
         }
@@ -343,7 +357,9 @@ pub(crate) fn validate_export_type_descriptor(
         if field.name.is_empty()
             || field.name.as_bytes().contains(&0)
             || !valid_value_type(field.value_type, false, false)
-            || descriptor.fields[..index].iter().any(|prior| prior.name == field.name)
+            || descriptor.fields[..index]
+                .iter()
+                .any(|prior| prior.name == field.name)
         {
             return Err(ExportRegistrationError::InvalidTypeDescriptor);
         }
@@ -351,7 +367,9 @@ pub(crate) fn validate_export_type_descriptor(
     for (index, variant) in descriptor.variants.iter().enumerate() {
         if variant.name.is_empty()
             || variant.name.as_bytes().contains(&0)
-            || descriptor.variants[..index].iter().any(|prior| prior.name == variant.name)
+            || descriptor.variants[..index]
+                .iter()
+                .any(|prior| prior.name == variant.name)
         {
             return Err(ExportRegistrationError::InvalidTypeDescriptor);
         }
@@ -359,7 +377,9 @@ pub(crate) fn validate_export_type_descriptor(
             if field.name.is_empty()
                 || field.name.as_bytes().contains(&0)
                 || !valid_value_type(field.value_type, false, false)
-                || variant.fields[..field_index].iter().any(|prior| prior.name == field.name)
+                || variant.fields[..field_index]
+                    .iter()
+                    .any(|prior| prior.name == field.name)
             {
                 return Err(ExportRegistrationError::InvalidTypeDescriptor);
             }
