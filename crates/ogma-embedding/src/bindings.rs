@@ -10,9 +10,11 @@ use crate::exports::{validate_export_function_descriptor, validate_export_type_d
 use crate::{
     ABI_MINOR, ABI_VERSION, EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR,
     ExportFunctionDescriptor, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
-    ExportValueTypeDescriptor, ExportedTypeKind, HostCallCompletion, HostCallContext, HostError,
-    HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, Value,
+    ExportValueTypeDescriptor, ExportedTypeKind, ExportReceiver, HostCallCompletion, HostCallContext,
+    HostError, HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, Value, OgmaType,
+    FromOgmaValue, IntoOgmaValue,
 };
+use crate::typed_bindings::argument_count_error;
 
 /// Static descriptor shared by module registration and declaration generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,25 +42,120 @@ pub struct ExportModuleDescriptor {
 type ExportHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
     + 'static;
 
-/// A generated function descriptor paired with its host callback.
+/// A descriptor paired with a checked adapter inferred from a Rust function pointer.
 pub struct ExportFunctionBinding {
     descriptor: &'static ExportFunctionDescriptor,
+    signature: String,
     callback: Box<ExportHostCallback>,
 }
 
 impl ExportFunctionBinding {
-    /// Associates a generated function descriptor with a host callback.
-    pub fn new<F>(descriptor: &'static ExportFunctionDescriptor, callback: F) -> Self
+    fn from_callback<F>(
+        descriptor: &'static ExportFunctionDescriptor,
+        signature: String,
+        callback: F,
+    ) -> Self
     where
         F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
             + 'static,
     {
         Self {
             descriptor,
+            signature,
             callback: Box::new(callback),
         }
     }
 }
+
+macro_rules! export_function_binding_factory {
+    ($plain:ident, $fallible:ident, $arity:literal $(, $argument_type:ident => $argument_name:ident @ $index:literal)*) => {
+        impl ExportFunctionBinding {
+            /// Creates a checked adapter for a Rust function returning a supported value.
+            #[doc(hidden)]
+            pub fn $plain<R $(, $argument_type)*>(
+                descriptor: &'static ExportFunctionDescriptor,
+                function: fn($($argument_type),*) -> R,
+            ) -> Self
+            where
+                $($argument_type: FromOgmaValue + 'static,)*
+                R: IntoOgmaValue + 'static,
+            {
+                let signature = format!(
+                    "fn({}) -> {}",
+                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*].join(", "),
+                    <R as OgmaType>::rust_type_name(),
+                );
+                Self::from_callback(descriptor, signature, move |call, arguments| {
+                    if arguments.len() != $arity {
+                        return Err(argument_count_error(call, $arity, arguments.len()));
+                    }
+                    $(let $argument_name = <$argument_type as FromOgmaValue>::from_ogma_value(
+                        call,
+                        arguments[$index],
+                    )?;)*
+                    let result = function($($argument_name),*);
+                    let value = result.into_ogma_value(call)?;
+                    Ok(HostCallCompletion::Normal(value))
+                })
+            }
+
+            /// Creates a checked adapter that maps Rust Err(E) to a JavaScript throw completion.
+            #[doc(hidden)]
+            pub fn $fallible<T, E $(, $argument_type)*>(
+                descriptor: &'static ExportFunctionDescriptor,
+                function: fn($($argument_type),*) -> Result<T, E>,
+            ) -> Self
+            where
+                $($argument_type: FromOgmaValue + 'static,)*
+                T: IntoOgmaValue + 'static,
+                E: IntoOgmaValue + 'static,
+            {
+                let signature = format!(
+                    "fn({}) -> {}",
+                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*].join(", "),
+                    <Result<T, E> as OgmaType>::rust_type_name(),
+                );
+                Self::from_callback(descriptor, signature, move |call, arguments| {
+                    if arguments.len() != $arity {
+                        return Err(argument_count_error(call, $arity, arguments.len()));
+                    }
+                    $(let $argument_name = <$argument_type as FromOgmaValue>::from_ogma_value(
+                        call,
+                        arguments[$index],
+                    )?;)*
+                    match function($($argument_name),*) {
+                        Ok(value) => {
+                            let value = value.into_ogma_value(call)?;
+                            Ok(HostCallCompletion::Normal(value))
+                        }
+                        Err(error) => {
+                            let error = error.into_ogma_value(call)?;
+                            Ok(HostCallCompletion::Throw(error))
+                        }
+                    }
+                })
+            }
+        }
+    };
+}
+
+export_function_binding_factory!(from_fn0, from_fn0_result, 0);
+export_function_binding_factory!(from_fn1, from_fn1_result, 1, A0 => arg0 @ 0);
+export_function_binding_factory!(from_fn2, from_fn2_result, 2, A0 => arg0 @ 0, A1 => arg1 @ 1);
+export_function_binding_factory!(from_fn3, from_fn3_result, 3, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2);
+export_function_binding_factory!(from_fn4, from_fn4_result, 4, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3);
+export_function_binding_factory!(from_fn5, from_fn5_result, 5, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4);
+export_function_binding_factory!(from_fn6, from_fn6_result, 6, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5);
+export_function_binding_factory!(from_fn7, from_fn7_result, 7, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6);
+export_function_binding_factory!(from_fn8, from_fn8_result, 8, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7);
+export_function_binding_factory!(from_fn9, from_fn9_result, 9, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8);
+export_function_binding_factory!(from_fn10, from_fn10_result, 10, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9);
+export_function_binding_factory!(from_fn11, from_fn11_result, 11, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10);
+export_function_binding_factory!(from_fn12, from_fn12_result, 12, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11);
+export_function_binding_factory!(from_fn13, from_fn13_result, 13, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12);
+export_function_binding_factory!(from_fn14, from_fn14_result, 14, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13);
+export_function_binding_factory!(from_fn15, from_fn15_result, 15, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13, A14 => arg14 @ 14);
+export_function_binding_factory!(from_fn16, from_fn16_result, 16, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13, A14 => arg14 @ 14, A15 => arg15 @ 15);
 
 /// Successfully registered descriptor/slot pair retained for declaration parity.
 pub(crate) struct RegisteredExportFunction {
@@ -164,6 +261,12 @@ impl crate::Context<'_> {
                 return Err(ExportRegistrationError::FunctionBindingMismatch);
             };
             if matches.next().is_some() || supplied[index].descriptor != *descriptor {
+                return Err(ExportRegistrationError::FunctionBindingMismatch);
+            }
+            if descriptor.receiver != ExportReceiver::None {
+                return Err(ExportRegistrationError::UnsupportedTypeMapping);
+            }
+            if supplied[index].signature != descriptor.signature {
                 return Err(ExportRegistrationError::FunctionBindingMismatch);
             }
             let binding = supplied.swap_remove(index);
@@ -468,21 +571,34 @@ fn typescript_type(
             format!("{} | undefined", typescript_type(descriptor.arguments[0])?)
         }
         ExportValueKind::Result => {
-            if descriptor.arguments.len() != 2 {
-                return Err(ExportRegistrationError::InvalidFunctionDescriptor);
-            }
-            format!(
-                "OgmaResult<{}, {}>",
-                typescript_type(descriptor.arguments[0])?,
-                typescript_type(descriptor.arguments[1])?
-            )
+            return Err(ExportRegistrationError::UnsupportedTypeMapping);
         }
     })
 }
 
-fn contains_result(descriptor: ExportValueTypeDescriptor) -> bool {
-    descriptor.kind == ExportValueKind::Result
-        || descriptor.arguments.iter().copied().any(contains_result)
+fn typescript_return_type(
+    descriptor: ExportValueTypeDescriptor,
+) -> Result<(String, Option<String>), ExportRegistrationError> {
+    if descriptor.kind == ExportValueKind::Result {
+        if descriptor.arguments.len() != 2 {
+            return Err(ExportRegistrationError::InvalidFunctionDescriptor);
+        }
+        Ok((
+            typescript_type(descriptor.arguments[0])?,
+            Some(typescript_type(descriptor.arguments[1])?),
+        ))
+    } else {
+        Ok((typescript_type(descriptor)?, None))
+    }
+}
+
+fn add_throws_annotation(declaration: &mut String, error_type: Option<String>) {
+    if let Some(error_type) = error_type {
+        *declaration = declaration.replace(
+            " */",
+            &format!(" * @throws {{{error_type}}}\n */"),
+        );
+    }
 }
 
 fn write_namespaced_declaration(output: &mut String, namespaces: &[&str], declaration: &str) {
@@ -519,16 +635,18 @@ fn render_method_signature(
             typescript_type(parameter.value_type)?
         ));
     }
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
     let declaration = format!(
         "{}({}): {};",
         method_name,
         parameters.join(", "),
-        typescript_type(descriptor.result)?
+        result_type
     );
     let mut annotated = format!(
         "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
         descriptor.function_id, descriptor.signature, descriptor.required_capabilities, declaration
     );
+    add_throws_annotation(&mut annotated, thrown_type);
     if descriptor.effects != 0 {
         annotated = annotated.replace(
             " */",
@@ -678,16 +796,18 @@ fn render_function_declaration(
             typescript_type(parameter.value_type)?
         ));
     }
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
     let declaration = format!(
         "export function {}({}): {};",
         name[0],
         parameters.join(", "),
-        typescript_type(descriptor.result)?
+        result_type
     );
     let mut annotated = format!(
         "/** @ogma-function-id {}\n * @ogma-signature {}\n * @ogma-required-capabilities 0x{:016x}\n */\n{}",
         descriptor.function_id, descriptor.signature, descriptor.required_capabilities, declaration
     );
+    add_throws_annotation(&mut annotated, thrown_type);
     if descriptor.effects != 0 {
         annotated = annotated.replace(
             " */",
@@ -732,40 +852,6 @@ fn render_module_declaration(
         module.runtime_abi_minor,
         module.required_capabilities
     );
-
-    let needs_result = module.types.iter().any(|ty| {
-        ty.fields
-            .iter()
-            .any(|field| contains_result(field.value_type))
-            || ty.variants.iter().any(|variant| {
-                variant
-                    .fields
-                    .iter()
-                    .any(|field| contains_result(field.value_type))
-            })
-    }) || functions.iter().any(|function| {
-        contains_result(function.result)
-            || function
-                .parameters
-                .iter()
-                .any(|parameter| contains_result(parameter.value_type))
-    });
-    if needs_result {
-        let result_type_collision = module
-            .types
-            .iter()
-            .any(|descriptor| descriptor.name == "OgmaResult")
-            || functions
-                .iter()
-                .any(|descriptor| descriptor.name.split('.').next() == Some("OgmaResult"));
-        if result_type_collision {
-            return Err(ExportRegistrationError::InvalidTypeScriptName);
-        }
-        let _ = writeln!(
-            output,
-            "  export type OgmaResult<T, E> = {{ readonly ok: true; readonly value: T }} | {{ readonly ok: false; readonly error: E }};\n"
-        );
-    }
 
     let mut types = module.types.to_vec();
     types.sort_by(|left, right| left.name.cmp(right.name));

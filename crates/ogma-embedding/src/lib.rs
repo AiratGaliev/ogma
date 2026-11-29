@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 
 mod bindings;
 mod exports;
+mod typed_bindings;
 use bindings::RegisteredExportFunction;
 pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
+pub use typed_bindings::{FromOgmaValue, IntoOgmaValue, OgmaType};
 pub use exports::{
     EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFieldDescriptor,
     ExportFunctionDescriptor, ExportParameterDescriptor, ExportReceiver, ExportRegistrationError,
