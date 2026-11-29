@@ -1,7 +1,7 @@
 //! Consumer-facing tests for generated Ogma export metadata and registration.
 
 use ogma_embedding::{
-    Engine, EngineConfig, ExportFunctionBinding, ExportFunctionDescriptor, ExportModuleDescriptor,
+    Engine, EngineConfig, ExportFunctionDescriptor, ExportModuleDescriptor,
     ExportReceiver, ExportRegistrationError, ExportTypeDescriptor, ExportValueKind,
     HostCallCompletion, OgmaExport, Value, ogma_export, stable_export_id,
 };
