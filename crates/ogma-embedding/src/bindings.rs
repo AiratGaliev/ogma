@@ -37,9 +37,8 @@ pub struct ExportModuleDescriptor {
     pub types: &'static [&'static ExportTypeDescriptor],
 }
 
-type ExportHostCallback =
-    dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
-        + 'static;
+type ExportHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
+    + 'static;
 
 /// A generated function descriptor paired with its host callback.
 pub struct ExportFunctionBinding {
