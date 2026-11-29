@@ -115,8 +115,6 @@ static GAME_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_add,
     &__OGMA_EXPORT_parse,
     &__OGMA_EXPORT_complete,
-    &Vec2::__OGMA_EXPORT_length,
-    &Vec2::__OGMA_EXPORT_set,
 ];
 
 static GAME_TYPES: &[&ExportTypeDescriptor] = &[
@@ -335,31 +333,17 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
         .register_export_module(
             &GAME_MODULE,
             vec![
-                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
+                __OGMA_BINDING_parse(),
+                __OGMA_BINDING_complete(),
+                __OGMA_BINDING_add(),
+                __OGMA_BINDING_maybe(),
             ],
         )
-        .expect("the complete static table registers through the production host registry");
+        .expect("the generated typed adapters register through the production host registry");
 
     assert_eq!(slots.len(), GAME_FUNCTIONS.len());
     assert_eq!(context.exported_modules().len(), 1);
-    assert_eq!(context.exported_functions().len(), 6);
+    assert_eq!(context.exported_functions().len(), 4);
     assert_eq!(
         context
             .lookup_exported_function("ogma:game", "math.add")
@@ -367,12 +351,11 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
             .required_capabilities,
         0x2
     );
-    assert_eq!(
+    assert!(
         context
             .lookup_exported_function("ogma:game", "Vec2.length")
-            .expect("inherent methods share the module descriptor table")
-            .receiver,
-        ExportReceiver::Shared
+            .is_none(),
+        "receiver methods are not advertised before object adapters are implemented"
     );
     assert!(
         context
@@ -393,10 +376,11 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
     assert!(declarations.contains("health: number | undefined;"));
     assert!(declarations.contains("score: number;"));
     assert!(declarations.contains("export type Empty = never;"));
-    assert!(declarations.contains("OgmaResult<number, string>"));
-    assert!(declarations.contains("OgmaResult<void, string>"));
-    assert!(declarations.contains("length(): number;"));
-    assert!(declarations.contains("set(x: number, y: number): void;"));
+    assert!(declarations.contains("export function parse(value: string): number;"));
+    assert!(declarations.contains("@throws {string}"));
+    assert!(declarations.contains("export function complete(): void;"));
+    assert!(!declarations.contains("OgmaResult"));
+    assert!(!declarations.contains("length(): number;"));
     assert!(!declarations.contains(": any"));
 }
 
@@ -408,7 +392,7 @@ fn static_module_registration_rejects_missing_or_duplicate_bindings() {
 
     let missing = context
         .register_export_module(&GAME_MODULE, Vec::new())
-        .expect_err("every descriptor must have exactly one callback");
+        .expect_err("every descriptor must have exactly one typed adapter");
     assert_eq!(missing, ExportRegistrationError::FunctionBindingMismatch);
     assert!(context.exported_modules().is_empty());
 
@@ -416,27 +400,13 @@ fn static_module_registration_rejects_missing_or_duplicate_bindings() {
         .register_export_module(
             &GAME_MODULE,
             vec![
-                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
+                __OGMA_BINDING_maybe(),
+                __OGMA_BINDING_maybe(),
+                __OGMA_BINDING_parse(),
+                __OGMA_BINDING_complete(),
             ],
         )
-        .expect_err("duplicate and missing callbacks must fail before publishing the module");
+        .expect_err("duplicate and missing typed adapters must fail before publishing the module");
     assert_eq!(duplicate, ExportRegistrationError::FunctionBindingMismatch);
     assert!(context.exported_modules().is_empty());
     assert!(context.exported_functions().is_empty());
@@ -457,24 +427,10 @@ fn static_module_registration_rolls_back_after_host_registry_conflict() {
         .register_export_module(
             &GAME_MODULE,
             vec![
-                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
+                __OGMA_BINDING_maybe(),
+                __OGMA_BINDING_add(),
+                __OGMA_BINDING_parse(),
+                __OGMA_BINDING_complete(),
             ],
         )
         .expect_err("duplicate host function ids abort the module registration");
@@ -508,24 +464,10 @@ fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
         .register_export_module(
             &GAME_MODULE,
             vec![
-                ExportFunctionBinding::new(&__OGMA_EXPORT_maybe, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_add, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
-                ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_set, |_call, _arguments| {
-                    Ok(HostCallCompletion::Normal(Value::undefined()))
-                }),
+                __OGMA_BINDING_maybe(),
+                __OGMA_BINDING_add(),
+                __OGMA_BINDING_parse(),
+                __OGMA_BINDING_complete(),
             ],
         )
         .expect("module registers");
@@ -542,7 +484,7 @@ fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
         .expect("declarations regenerate");
     assert!(!declarations.contains("export function add("));
     assert!(declarations.contains("export function maybe("));
-    assert!(declarations.contains("length(): number;"));
+    assert!(!declarations.contains("length(): number;"));
 }
 
 #[test]
@@ -553,13 +495,7 @@ fn module_registration_rejects_field_and_method_name_collisions_before_side_effe
     let table_version = context.host_function_registry().table_version();
 
     let error = context
-        .register_export_module(
-            &COLLISION_MODULE,
-            vec![ExportFunctionBinding::new(
-                &Collision::__OGMA_EXPORT_length,
-                |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
-            )],
-        )
+        .register_export_module(&COLLISION_MODULE, Vec::new())
         .expect_err("a TypeScript interface cannot expose a property and method with one name");
 
     assert_eq!(error, ExportRegistrationError::InvalidTypeScriptName);
@@ -579,13 +515,7 @@ fn module_registration_preflights_receiver_and_declaration_errors_before_side_ef
     let table_version = context.host_function_registry().table_version();
 
     let error = context
-        .register_export_module(
-            &MISSING_RECEIVER_MODULE,
-            vec![ExportFunctionBinding::new(
-                &Vec2::__OGMA_EXPORT_length,
-                |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
-            )],
-        )
+        .register_export_module(&MISSING_RECEIVER_MODULE, Vec::new())
         .expect_err("receiver method without its exported owner type must fail preflight");
 
     assert_eq!(error, ExportRegistrationError::InvalidTypeScriptName);
