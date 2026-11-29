@@ -40,6 +40,11 @@ pub enum Direction {
     },
 }
 
+/// Empty Rust enums map to the empty TypeScript union `never`.
+#[derive(OgmaExport)]
+#[ogma(name = "game.Empty", id = 514)]
+pub enum Empty {}
+
 /// Exported type containing an optional field and an exact 64-bit integer.
 #[derive(OgmaExport)]
 #[ogma(name = "game.Stats", id = 513)]
@@ -60,6 +65,12 @@ pub fn maybe(value: Option<i32>) -> Option<i32> {
 #[ogma_export(name = "parse", id = 44)]
 pub fn parse(value: String) -> Result<i32, String> {
     value.parse().map_err(|_| "invalid integer".to_owned())
+}
+
+/// Returns a unit success value while preserving the Result discriminant.
+#[ogma_export(name = "complete", id = 45)]
+pub fn complete() -> Result<(), String> {
+    Ok(())
 }
 
 /// Adds two floating-point values; metadata carries a required host capability.
@@ -87,12 +98,14 @@ static GAME_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_maybe,
     &__OGMA_EXPORT_add,
     &__OGMA_EXPORT_parse,
+    &__OGMA_EXPORT_complete,
     &Vec2::__OGMA_EXPORT_length,
     &Vec2::__OGMA_EXPORT_set,
 ];
 
 static GAME_TYPES: &[&ExportTypeDescriptor] = &[
     &__OGMA_EXPORT_TYPE_Direction,
+    &__OGMA_EXPORT_TYPE_Empty,
     &__OGMA_EXPORT_TYPE_Stats,
     &__OGMA_EXPORT_TYPE_Vec2,
 ];
@@ -107,6 +120,21 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     required_capabilities: 0x1,
     functions: GAME_FUNCTIONS,
     types: GAME_TYPES,
+};
+
+static MISSING_RECEIVER_TYPES: &[&ExportTypeDescriptor] = &[];
+static MISSING_RECEIVER_FUNCTIONS: &[&ExportFunctionDescriptor] =
+    &[&Vec2::__OGMA_EXPORT_length];
+static MISSING_RECEIVER_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
+    metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+    metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+    runtime_abi_major: ogma_embedding::ABI_VERSION,
+    runtime_abi_minor: ogma_embedding::ABI_MINOR,
+    specifier: "ogma:missing-receiver",
+    version: "1.0.0",
+    required_capabilities: 0,
+    functions: MISSING_RECEIVER_FUNCTIONS,
+    types: MISSING_RECEIVER_TYPES,
 };
 
 #[test]
@@ -240,6 +268,11 @@ fn option_and_result_metadata_preserve_nested_type_arguments() {
         __OGMA_EXPORT_parse.result.arguments[1].kind,
         ExportValueKind::String
     );
+    assert_eq!(__OGMA_EXPORT_complete.result.kind, ExportValueKind::Result);
+    assert_eq!(
+        __OGMA_EXPORT_complete.result.arguments[0].kind,
+        ExportValueKind::Unit
+    );
 }
 
 #[test]
@@ -253,6 +286,9 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
             &GAME_MODULE,
             vec![
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
@@ -273,7 +309,7 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
 
     assert_eq!(slots.len(), GAME_FUNCTIONS.len());
     assert_eq!(context.exported_modules().len(), 1);
-    assert_eq!(context.exported_functions().len(), 5);
+    assert_eq!(context.exported_functions().len(), 6);
     assert_eq!(
         context
             .lookup_exported_function("ogma:game", "math.add")
@@ -306,11 +342,11 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
     );
     assert!(declarations.contains("health: number | undefined;"));
     assert!(declarations.contains("score: bigint;"));
+    assert!(declarations.contains("export type Empty = never;"));
     assert!(declarations.contains("OgmaResult<number, string>"));
-    assert!(declarations.contains("export function length(this: game.Vec2): number;"));
-    assert!(
-        declarations.contains("export function set(this: game.Vec2, x: number, y: number): void;")
-    );
+    assert!(declarations.contains("OgmaResult<void, string>"));
+    assert!(declarations.contains("length(): number;"));
+    assert!(declarations.contains("set(x: number, y: number): void;"));
     assert!(!declarations.contains(": any"));
 }
 
@@ -337,6 +373,9 @@ fn static_module_registration_rejects_missing_or_duplicate_bindings() {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
@@ -375,6 +414,9 @@ fn static_module_registration_rolls_back_after_host_registry_conflict() {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
                 ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
@@ -417,6 +459,9 @@ fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
                 ExportFunctionBinding::new(&__OGMA_EXPORT_parse, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
+                ExportFunctionBinding::new(&__OGMA_EXPORT_complete, |_call, _arguments| {
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                }),
                 ExportFunctionBinding::new(&Vec2::__OGMA_EXPORT_length, |_call, _arguments| {
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 }),
@@ -439,6 +484,30 @@ fn unregistering_a_module_slot_removes_it_from_generated_declarations() {
         .expect("declarations regenerate");
     assert!(!declarations.contains("export function add("));
     assert!(declarations.contains("export function maybe("));
+    assert!(declarations.contains("length(): number;"));
+}
+
+#[test]
+fn module_registration_preflights_receiver_and_declaration_errors_before_side_effects() {
+    let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    let table_version = context.host_function_registry().table_version();
+
+    let error = context
+        .register_export_module(
+            &MISSING_RECEIVER_MODULE,
+            vec![ExportFunctionBinding::new(
+                &Vec2::__OGMA_EXPORT_length,
+                |_call, _arguments| Ok(HostCallCompletion::Normal(Value::undefined())),
+            )],
+        )
+        .expect_err("receiver method without its exported owner type must fail preflight");
+
+    assert_eq!(error, ExportRegistrationError::InvalidTypeScriptName);
+    assert_eq!(context.host_function_registry().table_version(), table_version);
+    assert!(context.exported_modules().is_empty());
+    assert!(context.exported_functions().is_empty());
 }
 
 #[test]
