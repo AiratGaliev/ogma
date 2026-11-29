@@ -233,6 +233,13 @@ impl crate::Context<'_> {
         {
             return Err(ExportRegistrationError::DuplicateModuleSpecifier);
         }
+        if module
+            .functions
+            .iter()
+            .any(|descriptor| descriptor.receiver != ExportReceiver::None)
+        {
+            return Err(ExportRegistrationError::UnsupportedTypeMapping);
+        }
 
         let mut supplied = Vec::new();
         for binding in bindings {

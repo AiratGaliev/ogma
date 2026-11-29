@@ -1015,11 +1015,11 @@ fn generated_binding_factory(
         }
     };
 
-    let factory = format_ident!(
-        "from_fn{}_{}",
-        arity,
-        if fallible { "result" } else { "" }
-    );
+    let factory = if fallible {
+        format_ident!("from_fn{}_result", arity)
+    } else {
+        format_ident!("from_fn{}", arity)
+    };
     Ok(Some(quote! {
         ::ogma_embedding::ExportFunctionBinding::#factory(#descriptor, #function)
     }))
