@@ -107,6 +107,12 @@ function invokeMaybeNone(callback: any): number | undefined {
 function invokeMaybeSome(callback: any): number | undefined {
     return callback(41);
 }
+function invokeMaybeNull(callback: any): number | undefined {
+    return callback(null);
+}
+function invokeMaybeFractional(callback: any): number | undefined {
+    return callback(1.5);
+}
 function invokeParse(callback: any): number {
     return callback("42");
 }
@@ -135,6 +141,8 @@ function invokeWrongArity(callback: any): number {
     let invoke_add = find_function("invokeAdd");
     let invoke_maybe_none = find_function("invokeMaybeNone");
     let invoke_maybe_some = find_function("invokeMaybeSome");
+    let invoke_maybe_null = find_function("invokeMaybeNull");
+    let invoke_maybe_fractional = find_function("invokeMaybeFractional");
     let invoke_parse = find_function("invokeParse");
     let invoke_parse_error = find_function("invokeParseError");
     let invoke_wrong_type = find_function("invokeWrongType");
@@ -195,6 +203,26 @@ function invokeWrongArity(callback: any): number {
         report.completion,
         ExecutionCompletion::Return(value) if value.as_number() == Some(41.0)
     ));
+
+    let maybe_value = context.resolve(maybe).expect("resolve maybe callback");
+    let report = context
+        .execute(
+            &invoke_maybe_null,
+            &[maybe_value],
+            ExecutionRequest::default(),
+        )
+        .expect("null is not collapsed into None");
+    assert!(matches!(report.completion, ExecutionCompletion::Throw(_)));
+
+    let maybe_value = context.resolve(maybe).expect("resolve maybe callback");
+    let report = context
+        .execute(
+            &invoke_maybe_fractional,
+            &[maybe_value],
+            ExecutionRequest::default(),
+        )
+        .expect("fractional Number is rejected for i32");
+    assert!(matches!(report.completion, ExecutionCompletion::Throw(_)));
 
     let parse_value = context.resolve(parse).expect("resolve parse callback");
     let report = context

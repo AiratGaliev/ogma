@@ -38,6 +38,7 @@ declare module "ogma:game" {
      * @ogma-signature fn(f64, f64) -> f64
      * @ogma-required-capabilities 0x0000000000000002
      * @ogma-effects 0x00000004
+     * @throws {string}
      */
     export function add(left: number, right: number): number;
   }
@@ -45,6 +46,7 @@ declare module "ogma:game" {
   /** @ogma-function-id 43
    * @ogma-signature fn(Option<i32>) -> Option<i32>
    * @ogma-required-capabilities 0x0000000000000000
+   * @throws {string}
    */
   export function maybe(value: number | undefined): number | undefined;
 

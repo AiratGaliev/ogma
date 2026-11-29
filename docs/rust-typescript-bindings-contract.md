@@ -36,7 +36,7 @@ Automatic adapters accept at most 16 parameters. Numeric input is checked withou
 | `Result<T, E>` return | `T` with JSDoc `@throws {E}` | Ok returns T; Err completes as JavaScript throw |
 | unit return | `void` | JavaScript `undefined` |
 
-`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; declaration output records the error type in a `@throws` annotation.
+`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; checked argument-conversion failures also throw a JavaScript string. Declaration output records both paths in `@throws` (for example, `@throws {E | string}`).
 
 The macro rejects unsupported adapter signatures at compile time. The runtime registration path independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback can no longer claim a descriptor for a different Rust signature.
 

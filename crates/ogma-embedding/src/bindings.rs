@@ -585,18 +585,28 @@ fn typescript_type(
 
 fn typescript_return_type(
     descriptor: ExportValueTypeDescriptor,
+    has_parameters: bool,
 ) -> Result<(String, Option<String>), ExportRegistrationError> {
-    if descriptor.kind == ExportValueKind::Result {
+    let mut thrown_types = Vec::new();
+    let result_type = if descriptor.kind == ExportValueKind::Result {
         if descriptor.arguments.len() != 2 {
             return Err(ExportRegistrationError::InvalidFunctionDescriptor);
         }
-        Ok((
-            typescript_type(descriptor.arguments[0])?,
-            Some(typescript_type(descriptor.arguments[1])?),
-        ))
+        thrown_types.push(typescript_type(descriptor.arguments[1])?);
+        typescript_type(descriptor.arguments[0])?
     } else {
-        Ok((typescript_type(descriptor)?, None))
+        typescript_type(descriptor)?
+    };
+    if has_parameters {
+        // Checked argument conversions deliberately throw a JS String on mismatch.
+        thrown_types.push("string".to_owned());
     }
+    thrown_types.sort();
+    thrown_types.dedup();
+    Ok((
+        result_type,
+        (!thrown_types.is_empty()).then(|| thrown_types.join(" | ")),
+    ))
 }
 
 fn add_throws_annotation(declaration: &mut String, error_type: Option<String>) {
@@ -639,7 +649,7 @@ fn render_method_signature(
             typescript_type(parameter.value_type)?
         ));
     }
-    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result, !descriptor.parameters.is_empty())?;
     let declaration = format!(
         "{}({}): {};",
         method_name,
@@ -800,7 +810,7 @@ fn render_function_declaration(
             typescript_type(parameter.value_type)?
         ));
     }
-    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result, !descriptor.parameters.is_empty())?;
     let declaration = format!(
         "export function {}({}): {};",
         name[0],
