@@ -206,6 +206,15 @@ pub fn invalid(value: Option<()>) -> Option<()> { value }
             "Option<()> cannot be represented",
         ),
         (
+            "nested_option",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: Option<Option<i32>>) -> Option<Option<i32>> { value }
+""",
+            "nested Option cannot be represented",
+        ),
+        (
             "private_struct_field",
             """
 use ogma_embedding::OgmaExport;
@@ -237,7 +246,7 @@ pub unsafe fn raw(value: u64) -> u64 { value }
     for name, source, expected_error in fixtures:
         run_fixture(name, source, expected_error)
 
-    print(f"OGM-55 compile fixture suite passed ({len(fixtures)} fixtures).")
+    print(f"Rust export macro compile fixture suite passed ({len(fixtures)} fixtures).")
     return 0
 
 
@@ -245,5 +254,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (OSError, RuntimeError) as error:
-        print(f"OGM-55 fixture failure: {error}", file=sys.stderr)
+        print(f"Rust export macro fixture failure: {error}", file=sys.stderr)
         raise SystemExit(1)

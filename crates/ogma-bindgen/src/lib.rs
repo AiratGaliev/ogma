@@ -423,6 +423,15 @@ fn value_type_descriptor_tokens(info: &ValueTypeInfo) -> TokenStream2 {
     }
 }
 
+fn is_option_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Path(path)
+            if path.qself.is_none()
+                && path.path.segments.last().is_some_and(|segment| segment.ident == "Option")
+    )
+}
+
 fn parse_value_type(
     ty: &Type,
     allow_str_reference: bool,
@@ -515,6 +524,12 @@ fn parse_value_type(
                     return Err(syn::Error::new(
                         type_arguments[0].span(),
                         "Option<()> cannot be represented without collapsing Some(()) and None",
+                    ));
+                }
+                if path_last == "Option" && is_option_type(&type_arguments[0]) {
+                    return Err(syn::Error::new(
+                        type_arguments[0].span(),
+                        "nested Option cannot be represented without collapsing Rust states",
                     ));
                 }
                 let nested = type_arguments

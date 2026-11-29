@@ -321,6 +321,7 @@ fn valid_value_type(value: ExportValueTypeDescriptor, allow_unit: bool, allow_st
         ExportValueKind::String => no_arguments && value.rust_type == "String",
         ExportValueKind::Option => {
             value.arguments.len() == 1
+                && value.arguments[0].kind != ExportValueKind::Option
                 && valid_value_type(value.arguments[0], false, false)
                 && value.rust_type == format!("Option<{}>", value.arguments[0].rust_type)
         }
