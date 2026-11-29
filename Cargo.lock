@@ -395,9 +395,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ogma-bindgen"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "ogma-embedding"
 version = "0.1.0"
 dependencies = [
+ "ogma-bindgen",
  "ogma-compiler",
  "ogma-core-ir",
  "ogma-frontend",

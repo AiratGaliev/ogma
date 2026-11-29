@@ -18,10 +18,13 @@ The root `Cargo.lock` covers the eight production workspace members. The complet
 | `ogma-bytecode` | Portable OGMB container, decoding/encoding and verifier boundary (OGM-45) | None |
 | `ogma-compiler` | Compiler-owned semantic analysis and lowering of frontend syntax into verified Core IR v1 documents (OGM-42); later Core IR-to-OGMB compilation (OGM-45) | `ogma-frontend`, `ogma-core-ir`, `ogma-bytecode` |
 | `ogma-interpreter` | Execution of verified portable bytecode using the shared Runtime (OGM-46) | `ogma-bytecode`, `ogma-runtime` |
+| `ogma-bindgen` | OGM-55 derive/attribute proc macros that generate checked, versioned Rust export metadata | `syn`, `quote`, `proc-macro2` (compile-time only) |
 | `ogma-embedding` | Consumer-facing Rust Runtime/Context and host-call API (OGM-47) | `ogma-interpreter`, `ogma-runtime` |
 | `ogma-cli` | Single M1 `ogma` executable; compile/inspect/run orchestration, diagnostics, sidecar compilation-unit and filesystem-to-precompiled-module resolver adapter (OGM-93) | `ogma-compiler`, `ogma-frontend`, `ogma-bytecode`, `ogma-embedding`, `ogma-runtime`, `oxc_allocator` |
 
 The dependency graph is intentionally acyclic. Arrows point from a dependency to the crate that consumes it:
+
+The `ogma-bindgen` proc-macro crate is a compile-time dependency of `ogma-embedding`. It depends only on Rust syntax/token libraries; its generated code targets the public export-metadata API in `ogma-embedding`. It does not depend on Runtime, Heap, Interpreter or compiler internals, and no production execution crate depends on `ogma-bindgen`.
 
 ```text
 ogma-frontend ─────┐
@@ -33,6 +36,7 @@ ogma-runtime ──────┴──> ogma-interpreter
 
 ogma-interpreter ──┐
 ogma-runtime ──────┴──> ogma-embedding
+ogma-bindgen ───────────────> ogma-embedding (proc-macro expansion only)
 ```
 
 The `ogma-runtime` and `ogma-bytecode` packages do not depend on compile-time crates. The interpreter path is `ogma-interpreter → ogma-bytecode + ogma-runtime`; the embedding path adds only the embedding facade. Neither path depends on `ogma-compiler`, `ogma-frontend` or `ogma-core-ir`. A CI dependency-tree assertion protects this boundary.
