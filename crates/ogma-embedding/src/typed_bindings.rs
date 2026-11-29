@@ -4,7 +4,8 @@
 //! opaque Rust object handles, borrowed views and wider numeric mappings belong
 //! to the follow-up interop work.
 
-use crate::{HostCallContext, HostError, Value, ValueType};
+use crate::{HostCallContext, HostError, Value};
+use ogma_runtime::ValueType;
 
 /// Supplies the canonical Rust spelling used to verify an adapter against its descriptor.
 pub trait OgmaType {
@@ -232,10 +233,12 @@ impl FromOgmaValue for String {
         if value.value_type() != ValueType::String {
             return Err(conversion_error(context, "expected a JavaScript String"));
         }
-        let units = context
-            .string_utf16(value)
-            .map_err(HostError::Runtime)?;
-        String::from_utf16(&units).map_err(|_| {
+        let decoded = String::from_utf16(
+            context
+                .string_utf16(value)
+                .map_err(HostError::Runtime)?,
+        );
+        decoded.map_err(|_| {
             conversion_error(
                 context,
                 "JavaScript String contains an unpaired UTF-16 surrogate",

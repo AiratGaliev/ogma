@@ -1055,7 +1055,9 @@ fn expand_function(function: ItemFn, options: ExportOptions) -> syn::Result<Toke
         pub const #descriptor_name: ::ogma_embedding::ExportFunctionDescriptor = #descriptor;
 
         #(#conditional)*
+        #[doc = "Creates the checked host adapter generated for this Rust function."]
         #[doc(hidden)]
+        #[allow(non_snake_case)]
         pub fn #binding_name() -> ::ogma_embedding::ExportFunctionBinding {
             #binding_factory
         }
@@ -1140,7 +1142,9 @@ fn expand_impl(implementation: ItemImpl, options: ExportOptions) -> syn::Result<
             let binding_name = format_ident!("__OGMA_BINDING_{}", method_name);
             binding_factories.push(quote! {
                 #(#method_conditional)*
+                #[doc = "Creates the checked host adapter generated for this Rust function."]
                 #[doc(hidden)]
+                #[allow(non_snake_case)]
                 pub fn #binding_name() -> ::ogma_embedding::ExportFunctionBinding {
                     #binding_factory
                 }

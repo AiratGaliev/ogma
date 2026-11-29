@@ -288,12 +288,12 @@ impl HostCallContext<'_> {
         self.heap.allocate_string(text)
     }
 
-    /// Copies a managed JavaScript String's UTF-16 code units.
+    /// Borrows the exact UTF-16 code units of a managed JavaScript String.
     ///
-    /// This deliberately preserves unpaired surrogates. Higher-level Rust
-    /// bindings decide whether the units can be represented as UTF-8 String.
-    pub fn string_utf16(&self, value: Value) -> Result<Vec<u16>, HeapError> {
-        self.heap.string_utf16(value).map(<[u16]>::to_vec)
+    /// The returned slice preserves unpaired surrogates and cannot outlive
+    /// this synchronous callback context.
+    pub fn string_utf16(&self, value: Value) -> Result<&[u16], HeapError> {
+        self.heap.string_utf16(value)
     }
 
     /// Runs tracing collection while preserving all currently registered roots.

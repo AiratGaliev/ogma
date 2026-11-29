@@ -6,8 +6,6 @@ declare module "ogma:game" {
    * @ogma-runtime-abi 1.0
    * @ogma-required-capabilities 0x0000000000000001
    */
-  export type OgmaResult<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E };
-
   export type Direction = { readonly __ogma_variant: "Diagonal"; readonly x: number; readonly y: number; } | { readonly __ogma_variant: "North"; } | { readonly __ogma_variant: "South"; };
 
   export namespace game {
@@ -25,24 +23,15 @@ declare module "ogma:game" {
     export interface Vec2 {
       readonly x: number;
       readonly y: number;
-      /** @ogma-function-id 15638195855308688233
-       * @ogma-signature fn(&Self) -> f64
-       * @ogma-required-capabilities 0x0000000000000000
-       */
-      length(): number;
-      /** @ogma-function-id 17917225533189721239
-       * @ogma-signature fn(&mut Self, f64, f64) -> ()
-       * @ogma-required-capabilities 0x0000000000000000
-       */
-      set(x: number, y: number): void;
     }
   }
 
   /** @ogma-function-id 45
    * @ogma-signature fn() -> Result<(), String>
    * @ogma-required-capabilities 0x0000000000000000
+   * @throws {string}
    */
-  export function complete(): OgmaResult<void, string>;
+  export function complete(): void;
 
   export namespace math {
     /** @ogma-function-id 42
@@ -62,8 +51,9 @@ declare module "ogma:game" {
   /** @ogma-function-id 44
    * @ogma-signature fn(String) -> Result<i32, String>
    * @ogma-required-capabilities 0x0000000000000000
+   * @throws {string}
    */
-  export function parse(value: string): OgmaResult<number, string>;
+  export function parse(value: string): number;
 
 }
 

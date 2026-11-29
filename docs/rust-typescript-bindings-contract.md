@@ -5,45 +5,63 @@
 
 ## Source of truth
 
-The `OgmaExport` derive and `ogma_export` attribute remain the compile-time source of Rust export metadata. A consumer groups generated function descriptors and exported type descriptors into one static `ExportModuleDescriptor`. That same table is passed to `Context::register_export_module` and is the source for `Context::generate_typescript_declarations`.
+The `OgmaExport` derive and `ogma_export` attribute emit versioned metadata. For supported free functions and receiver-less associated functions, `ogma_export` also emits a hidden `__OGMA_BINDING_<function>()` factory. The factory binds the actual Rust function pointer to a checked adapter; consumers do not write a parallel callback closure or repeat the function signature.
 
-The module table owns the module specifier, version, module-level capability mask, function descriptor set and exported type set. Every function descriptor must have exactly one callback binding. Missing, duplicate or unrelated bindings fail before registration. Module capabilities are ORed with each function's capability mask and continue to be enforced by the existing `HostFunctionRegistry`.
+A consumer groups descriptors into one static `ExportModuleDescriptor`. The same descriptor table is passed to `Context::register_export_module` and drives `Context::generate_typescript_declarations`. Every function descriptor must have exactly one generated binding. Missing, duplicate, unrelated or signature-incompatible bindings fail before registration.
 
-Registration is transactional: if one host function cannot be registered, all slots created by that registration attempt are unregistered before the error is returned. Descriptor validation, ABI checks, duplicate checks and callback-to-descriptor matching happen before publishing the module to the Context catalogue. The catalogue tracks unregistered slots so generated declarations do not continue advertising functions that were removed from the runtime registry.
+Registration is transactional: if a host function cannot be registered, all slots created by that attempt are unregistered before the error is returned. Module capabilities are ORed with each function's capability mask and enforced by the existing `HostFunctionRegistry`. Removing a slot also removes the function from generated declarations.
 
-## TypeScript declaration mappings
+## Automatic adapter profile
 
-The generator emits ambient declarations from validated descriptors. It does not infer types from Rust source strings and never widens unsupported values to `any`.
+OGM-56 generates checked adapters for synchronous, safe, non-generic free functions and receiver-less associated functions using:
 
-| Rust export metadata | TypeScript declaration |
-| --- | --- |
-| `bool` | `boolean` |
-| `i8..i32`, `u8..u32` | `number` |
-| `i64`, `u64` | rejected until the Runtime implements BigInt and checked conversion |
-| `f32`, `f64` | `number` |
-| `String`, elided `&str` input | `string` |
-| unit result | `void` |
-| `Option<T>` | `T | undefined` |
-| `Result<T, E>` | `OgmaResult<T, E>`, a discriminated `ok/value` or `ok/error` union; `Result<(), E>` maps success payload to `void` |
-| exported struct | `interface` with descriptor fields and receiver methods |
-| exported enum | discriminated union using the reserved `__ogma_variant` property; an empty enum maps to `never` |
+- `bool`;
+- `i8..i32` and `u8..u32`;
+- `f32` and `f64`;
+- owned `String`;
+- `Option<T>` over one supported scalar/String leaf;
+- `Result<T, E>` as a function result, where `T` is unit, a supported scalar/String leaf or supported `Option<T>`, and `E` is a supported scalar/String leaf;
+- unit return.
 
-Nested `Option` and `Result` descriptors retain their argument trees. Only canonical `Option`/`Result` paths and supported primitive/String leaf types are accepted. Aliases, collections, borrowed returns, unsupported references and unknown Rust types fail during macro expansion or descriptor validation. The declaration generator returns a typed error for names and Rust types that cannot safely be represented in the active TypeScript/Runtime profile. In particular, `i64`/`u64` remain available in Rust export metadata but fail module registration with `UnsupportedTypeMapping` until the Runtime BigInt feature and checked conversion contract are implemented; silently emitting `bigint` would advertise a value category the current Runtime cannot represent.
+Automatic adapters accept at most 16 parameters. Numeric input is checked without JavaScript coercion: booleans and strings are not converted to numbers, integers must be finite and integral, and integer ranges are validated before conversion. `f32` rejects finite values that overflow to infinity. `String` borrows the managed UTF-16 code units and copies once into a Rust `String`; unpaired surrogates are rejected rather than silently replaced.
 
-Function/type namespace paths use dot-separated export names. Output ordering is deterministic by module specifier, type/function name, field name and enum variant name. Unchanged registered metadata produces byte-identical output; consumers can use module version and descriptor metadata as a cache input for incremental declaration generation.
+| Rust type | TypeScript declaration | Runtime behavior |
+| --- | --- | --- |
+| `bool` | `boolean` | Boolean tag only |
+| `i8..i32`, `u8..u32` | `number` | Checked integral Number conversion |
+| `i64`, `u64` | unsupported | Rejected until BigInt exists |
+| `f32`, `f64` | `number` | Number only; finite f64-to-f32 overflow rejected |
+| owned `String` | `string` | UTF-16 decoded; unpaired surrogates rejected |
+| `Option<T>` | `T \| undefined` | `undefined` is None; `null` is not treated as None |
+| `Result<T, E>` return | `T` with JSDoc `@throws {E}` | Ok returns T; Err completes as JavaScript throw |
+| unit return | `void` | JavaScript `undefined` |
 
-## Registration API example
+`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; declaration output records the error type in a `@throws` annotation.
 
-A Rust consumer declares the module table once and supplies explicit callbacks:
+The macro rejects unsupported adapter signatures at compile time. The runtime registration path independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback can no longer claim a descriptor for a different Rust signature.
+
+## Metadata-only type descriptions and deferred mappings
+
+`OgmaExport` can describe public struct/enum fields for declaration output, but that alone does not make those objects passable through a host call. Instance methods with `&self`/`&mut self`, struct/enum argument/result conversion, object handles, borrows and ownership transfer are not automatically registered by OGM-56. Receiver-bearing function descriptors are rejected during module registration until the object/handle contract exists.
+
+`i64`/`u64`, borrowed `&str` adapter arguments, aliases, collections, arbitrary references, generic/async functions and unsupported Rust types are rejected for automatic adapters. Metadata-only types that have no sound TypeScript/runtime mapping fail declaration preflight with an explicit error rather than being widened to `any`.
+
+This is the intentional OGM-56/OGM-57 boundary: OGM-56 owns generation of callable adapter factories and the currently supported primitive/String profile; OGM-57 owns the broader Rust↔JS conversions, object handles, scoped/persistent lifetime rules, reentrancy and ownership semantics.
+
+## Registration example
+
+The public API is built from the generated descriptor and factory:
 
 ```rust
+#[ogma_export(name = "math.add")]
+pub fn add(left: f64, right: f64) -> f64 {
+    left + right
+}
+
 static GAME_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_add,
-    &__OGMA_EXPORT_parse,
 ];
-static GAME_TYPES: &[&ExportTypeDescriptor] = &[
-    &__OGMA_EXPORT_TYPE_Player,
-];
+
 static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     metadata_abi_major: EXPORT_METADATA_ABI_MAJOR,
     metadata_abi_minor: EXPORT_METADATA_ABI_MINOR,
@@ -53,27 +71,24 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     version: "1.0.0",
     required_capabilities: 0,
     functions: GAME_FUNCTIONS,
-    types: GAME_TYPES,
+    types: &[],
 };
 
 let slots = context.register_export_module(
     &GAME_MODULE,
-    vec![
-        ExportFunctionBinding::new(&__OGMA_EXPORT_add, add_callback),
-        ExportFunctionBinding::new(&__OGMA_EXPORT_parse, parse_callback),
-    ],
+    vec![__OGMA_BINDING_add()],
 )?;
 let declarations = context.generate_typescript_declarations()?;
 ```
 
-A small consumer fixture is provided at `crates/ogma-embedding/tests/fixtures/ogma-game-consumer.ts`; the exact declaration output is snapshotted in `ogma-game.d.ts`. Receiver methods are emitted on their exported interface (or as an intersection on enum unions), not as unrelated namespace functions. Module registration pre-renders the complete declaration surface before publishing host functions, so a missing receiver type or other declaration diagnostic cannot leave a partially usable module. The Rust integration test creates the module using the actual generated descriptors, registers every callback, checks lookup/capabilities and compares the generated declaration byte-for-byte with the snapshot.
+A consumer fixture is provided at `crates/ogma-embedding/tests/fixtures/ogma-game-consumer.ts`; its deterministic declaration output is snapshotted in `ogma-game.d.ts`. The embedding integration suite exercises generated factories through the actual Interpreter, including normal results, Option/undefined, Result-to-throw, bad input type and wrong arity.
 
-The callback ABI intentionally remains `HostCallContext` plus `Value`. This issue does **not** generate typed conversion wrappers or scoped object handles. A host callback that returns Rust `Result<T, E>` must currently encode the declared `OgmaResult` representation itself. OGM-57 owns safe runtime conversion traits, null/undefined conversion, ownership and handle semantics. Keeping that boundary explicit avoids claiming that a declaration generator provides a conversion path not yet implemented in Runtime.
+## Determinism and compatibility
 
-## Metadata compatibility
+Function/type paths use dot-separated export names. Output ordering is deterministic by module specifier, type/function name, field name and enum variant name. Unchanged registered metadata produces byte-identical output. Module version and descriptor metadata can be used as incremental-generation cache inputs.
 
-The nested type-argument descriptor shape advances the export metadata schema to **1.1**; the Runtime ABI remains **1.0**. Consumers must compile the matching `ogma-bindgen` and `ogma-embedding` versions together so generated metadata contains the required argument slices. Unsupported/newer metadata schema versions and incompatible Runtime ABIs fail closed.
+The nested type-argument descriptor shape advances export metadata schema to **1.1**; the Runtime ABI remains **1.0**. Consumers must compile matching `ogma-bindgen` and `ogma-embedding` versions together. Unsupported/newer metadata schema versions and incompatible Runtime ABIs fail closed.
 
 ## Verification
 
-The focused integration test is `cargo test -p ogma-embedding --test export_metadata --locked`. The repository Fast CI additionally runs formatting, workspace clippy/tests and the repository's pinned verifier/conformance checks on the topic PR. Full browser/runtime acceptance belongs to the integrated `dev → test` promotion candidate, not this feature PR.
+The focused suites are `cargo test -p ogma-embedding --test export_metadata --locked` and `cargo test -p ogma-embedding --test consumer_smoke --locked`. Fast CI also runs workspace formatting, Clippy/tests and the Rust export macro compile fixtures. Full Test262 and broad runtime conformance are promotion-lane checks, not feature-PR checks.

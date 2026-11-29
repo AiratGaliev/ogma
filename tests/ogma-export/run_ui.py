@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile-pass/compile-fail checks for the OGM-55 procedural macros."""
+"""Compile-pass/compile-fail checks for generated Rust export metadata and adapters."""
 
 from __future__ import annotations
 
@@ -215,6 +215,24 @@ pub fn invalid(value: Option<Option<i32>>) -> Option<Option<i32>> { value }
             "nested Option cannot be represented",
         ),
         (
+            "unsupported_borrowed_string_adapter",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: &str) -> i32 { value.len() as i32 }
+""",
+            "automatic Ogma adapters support",
+        ),
+        (
+            "unsupported_wide_integer_adapter",
+            """
+use ogma_embedding::ogma_export;
+#[ogma_export]
+pub fn invalid(value: u64) -> u64 { value }
+""",
+            "automatic Ogma adapters support",
+        ),
+        (
             "private_struct_field",
             """
 use ogma_embedding::OgmaExport;
@@ -246,7 +264,7 @@ pub unsafe fn raw(value: u64) -> u64 { value }
     for name, source, expected_error in fixtures:
         run_fixture(name, source, expected_error)
 
-    print(f"Rust export macro compile fixture suite passed ({len(fixtures)} fixtures).")
+    print(f"Rust export metadata/adapter compile fixture suite passed ({len(fixtures)} fixtures).")
     return 0
 
 
