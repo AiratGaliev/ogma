@@ -847,7 +847,7 @@ fn declaration_files_are_not_executable_compile_inputs() {
     for extension in ["d.ts", "d.mts", "d.cts"] {
         let source = directory.path().join(format!("types.{extension}"));
         let artifact = directory.path().join(format!("types-{extension}.ogmb"));
-        fs::write(&source, "export interface Shape { value: number }\\n")
+        fs::write(&source, "export interface Shape { value: number }\n")
             .expect("write declaration file");
 
         let result = compile(&source, &artifact, None);

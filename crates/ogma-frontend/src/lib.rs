@@ -2281,8 +2281,12 @@ mod typescript_profile_tests {
             .find(|function| function.name == "identity")
             .expect("runtime function remains");
         let start = identity.span.start_byte as usize;
-        assert_eq!(&code[start..start + "function".len()], "function");
-        assert!(identity.span.end_byte as usize <= code.len());
+        let end = identity.span.end_byte as usize;
+        assert_eq!(
+            &code[start..end],
+            "function identity<T extends Value = Value>(value: T): T { return value; }",
+            "type erasure must retain the exact source range of runtime nodes"
+        );
 
         let debug = format!("{:?}", parsed.program.body);
         assert!(!debug.contains("TSTypeAliasDeclaration"));
