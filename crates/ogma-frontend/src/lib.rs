@@ -2298,9 +2298,7 @@ mod typescript_profile_tests {
 
     #[test]
     fn generated_host_module_consumer_is_valid_ogma_typescript_input() {
-        let code = include_str!(
-            "../../ogma-embedding/tests/fixtures/ogma-game-consumer.ts"
-        );
+        let code = include_str!("../../ogma-embedding/tests/fixtures/ogma-game-consumer.ts");
         let allocator = Allocator::default();
         let source = SourceFile::new(
             "ogma-game-consumer",
