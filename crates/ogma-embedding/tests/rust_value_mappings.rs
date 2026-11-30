@@ -1,5 +1,8 @@
 //! End-to-end checked Rust ↔ JavaScript mapping and handle-lifetime tests.
 
+// These public types are compile-time export fixtures in a private integration-test crate.
+#![allow(missing_docs)]
+
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     Engine, EngineConfig, ExecutionCompletion, ExecutionRequest, ExportFunctionDescriptor,
@@ -746,7 +749,7 @@ fn persistent_typed_handles_are_rooted_runtime_affine_and_generation_checked() {
     assert!(context.persist_function(object).is_err());
 
     let mut other_runtime = engine.create_runtime().expect("second Runtime");
-    let mut other_context = other_runtime.create_context().expect("second Context");
+    let other_context = other_runtime.create_context().expect("second Context");
     assert_eq!(
         other_context.resolve_object(object_handle).unwrap_err(),
         ogma_embedding::HeapError::WrongHeap
