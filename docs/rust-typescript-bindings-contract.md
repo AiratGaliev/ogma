@@ -1,58 +1,92 @@
 # Rust exports to TypeScript declarations and host modules
 
-**Status:** OGM-56 production embedding contract
-**Implementation:** `ogma-bindgen` export descriptors and `ogma-embedding::Context`
+**Status:** OGM-57 checked mapping and lifetime contract
+**Implementation:** `ogma-bindgen`, `ogma-embedding::Context` and the existing Runtime host-call boundary
 
 ## Source of truth
 
-The `OgmaExport` derive and `ogma_export` attribute emit versioned metadata. For supported free functions and receiver-less associated functions, `ogma_export` also emits a hidden `__OGMA_BINDING_<function>()` factory. The factory binds the actual Rust function pointer to a checked adapter; consumers do not write a parallel callback closure or repeat the function signature.
+The `OgmaExport` derive and `ogma_export` attribute emit versioned descriptors. For supported free functions and receiver-less associated functions, `ogma_export` also emits a hidden `__OGMA_BINDING_<function>()` factory. The factory binds the actual Rust function pointer to a checked adapter; consumers do not write a parallel callback closure or repeat the function signature.
 
 A consumer groups descriptors into one static `ExportModuleDescriptor`. The same descriptor table is passed to `Context::register_export_module` and drives `Context::generate_typescript_declarations`. Every function descriptor must have exactly one generated binding. Missing, duplicate, unrelated or signature-incompatible bindings fail before registration.
 
 Registration is transactional: if a host function cannot be registered, all slots created by that attempt are unregistered before the error is returned. Module capabilities are ORed with each function's capability mask and enforced by the existing `HostFunctionRegistry`. Removing a slot also removes the function from generated declarations.
 
-## Automatic adapter profile
+## Automatic value-mapping profile
 
-OGM-56 generates checked adapters for synchronous, safe, non-generic free functions and receiver-less associated functions using:
+Generated adapters support synchronous, safe, non-generic free functions and receiver-less associated functions with:
 
-- `bool`;
-- `i8..i32` and `u8..u32`;
+- `bool`, `i8..i64` and `u8..u64`;
 - `f32` and `f64`;
 - owned `String`;
-- `Option<T>` over one supported scalar/String leaf;
-- `Result<T, E>` as a function result, where `T` is unit, a supported scalar/String leaf or supported `Option<T>`, and `E` is a supported scalar/String leaf;
-- unit return.
+- public, non-generic structs/enums deriving `OgmaExport`;
+- recursive `Option<T>` and `Result<T, E>` shapes over supported mapped values (subject to the restrictions below);
+- unit return and unit values inside `Result`.
 
-Automatic adapters accept at most 16 parameters and validate exact arity (including rejecting extra arguments to zero-parameter functions). Numeric input is checked without JavaScript coercion: booleans and strings are not converted to numbers, integers must be finite and integral, and integer ranges are validated before conversion. `f32` rejects finite values that overflow to infinity. `String` borrows the managed UTF-16 code units and copies once into a Rust `String`; unpaired surrogates are rejected rather than silently replaced.
+Automatic adapters accept at most 16 parameters and validate exact arity. No JavaScript coercion is performed. Booleans, strings, null and objects are not coerced into numbers. Integer inputs must be finite, integral and within the target mapping's range. `f32` rejects finite values that overflow to infinity.
 
 | Rust type | TypeScript declaration | Runtime behavior |
 | --- | --- | --- |
 | `bool` | `boolean` | Boolean tag only |
-| `i8..i32`, `u8..u32` | `number` | Checked integral Number conversion |
-| `i64`, `u64` | unsupported | Rejected until BigInt exists |
+| `i8..i32`, `u8..u32` | `number` | Checked integral Number conversion and Rust range validation |
+| `i64`, `u64` | `number` | Checked exact JavaScript safe-integer subset: [-9007199254740991, 9007199254740991]; values outside it are rejected in both directions |
 | `f32`, `f64` | `number` | Number only; finite f64-to-f32 overflow rejected |
-| owned `String` | `string` | UTF-16 decoded; unpaired surrogates rejected |
-| `Option<T>` | `T \| undefined` | `undefined` is None; `null` is not treated as None |
-| `Result<T, E>` return | `T` with JSDoc `@throws {E | string}` | Ok returns T; Err and checked adapter failures complete as JavaScript throw |
+| owned `String` | `string` | UTF-16 decoded and copied into Rust-owned UTF-8; unpaired surrogates are rejected |
+| `OgmaExport` struct | exported TypeScript interface | Own data properties copied recursively to/from a fresh ordinary JS object |
+| `OgmaExport` enum | discriminated TypeScript union | Own `__ogma_variant` string selects the Rust variant; fields are copied recursively |
+| `Option<T>` | `T \| undefined` | Only `undefined` is None; `null` is not collapsed into None |
+| `Result<T, E>` as a record field/input | discriminated `{ __ogma_result: "ok"; value: T } \| { __ogma_result: "err"; error: E }` | Both branches are copied as an ordinary object |
+| `Result<T, E>` as a function result | `T` with JSDoc `@throws {E \| string}` | Ok returns T; Err and checked adapter failures complete as JavaScript throw |
 | unit return | `void` | JavaScript `undefined` |
 
-`Result<T, E>` is deliberately **not** represented as an `OgmaResult` object. The current Runtime has no generic object builder or checked struct/enum conversion path, so advertising an object union would be a false contract. The adapter maps `Err(E)` to `HostCallCompletion::Throw`; checked argument-conversion failures and wrong argument counts also throw a JavaScript string. Declaration output records both paths in `@throws` (for example, `@throws {E | string}`). The lower-level `Context::register_export` callback API remains available for hand-written host integrations, but it does not populate the generated module catalogue or claim a typed conversion contract.
+The `i64`/`u64` mapping deliberately does **not** claim the full Rust integer domain. The current Runtime exposes JavaScript Number, not BigInt. Therefore only values in the exact safe-integer range are accepted. TypeScript represents this as `number`; the Rust adapter enforces the narrower domain at runtime. This avoids silent precision loss.
 
-The macro rejects unsupported adapter signatures at compile time. The runtime registration path independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback can no longer claim a descriptor for a different Rust signature.
+A derived struct maps to an ordinary object with its public field names as own data properties. Tuple fields use their zero-based decimal indices. The conversion copies owned Rust values and JavaScript values; it never exposes Rust layout, an address, a borrowed Rust reference or a reference-counted Rust object to JavaScript. A derived enum maps to an ordinary object with a string `__ogma_variant` discriminator and its variant fields. Unit, tuple and named variants are supported. Unknown discriminants, missing/wrongly typed fields and incompatible values throw a JavaScript TypeError.
 
-## Metadata-only type descriptions and deferred mappings
+Record conversion reads **own data properties only**. It does not consult prototypes or invoke accessors. Extra JavaScript properties are ignored. New objects are created for Rust-to-JavaScript conversion and populated with own enumerable, writable, configurable data properties. This keeps conversion deterministic and avoids invoking user-controlled getters/setters while Rust values are being borrowed.
 
-`OgmaExport` can describe public struct/enum fields for declaration output, but that alone does not make those objects passable through a host call. Instance methods with `&self`/`&mut self`, struct/enum argument/result conversion, object handles, borrows and ownership transfer are not automatically registered by OGM-56. Receiver-bearing function descriptors are rejected during module registration until the object/handle contract exists.
+`Option<T>` uses `undefined` for None and preserves `null` as a distinct, invalid value unless the mapped inner type explicitly supports it. Nested Option is rejected because it would collapse Rust states. For record fields and input arguments, `Result<T, E>` is an ordinary discriminated object. For a function's outermost return type, it retains host-call semantics: Ok becomes a normal completion and Err becomes a JavaScript throw. Checked argument conversion failures and wrong argument counts also throw.
 
-`i64`/`u64`, borrowed `&str` adapter arguments, aliases, collections, arbitrary references, generic/async functions and unsupported Rust types are rejected for automatic adapters. Metadata-only types that have no sound TypeScript/runtime mapping fail declaration preflight with an explicit error rather than being widened to `any`.
+The generated macro rejects unsupported signatures at compile time. Runtime registration independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback cannot claim a descriptor for a different Rust signature.
 
-This is the intentional OGM-56/OGM-57 boundary: OGM-56 owns generation of callable adapter factories and the currently supported primitive/String profile; OGM-57 owns the broader Rust↔JS conversions, object handles, scoped/persistent lifetime rules, reentrancy and ownership semantics.
+## Opaque handles and lifetime rules
+
+The Runtime's existing `HostHandle` is the sole identity token for a managed JavaScript value. It carries a heap identity, slot index and generation; it exposes neither `Value` bits nor a heap pointer. The typed wrappers `PersistentObjectHandle` and `PersistentFunctionHandle` restrict the allowed value category while retaining those existing checks.
+
+- Persistent handles are bound to the owning Runtime and thread. They are `!Send` and `!Sync`; attempting to resolve one through another Runtime fails with `WrongHeap`.
+- A handle is a tracing-GC root until released. `Context::release_object` and `Context::release_function` deterministically invalidate the generation. Every copied token then fails with `StaleHostHandle`. Dropping an unused token does not silently release the root; ownership is explicit.
+- A resolved `Value` is transient. Retain it again before a later allocation/collection if it must survive independently of other roots.
+- Persistent roots are not tied to a JavaScript finalizer and are not released by GC. The embedding must call the matching release API.
+- The typed wrappers do not change the underlying Runtime ABI or publish internal object/function pointers.
+
+`HostCallContext::with_scoped_value` creates a temporary root and lends a `ScopedHostValue` only to a synchronous closure. The wrapper offers checked primitive reads, a UTF-16 callback and nested own-property borrows, but no Runtime/Context reference, allocation, GC, nested execution or callback invocation. Child property borrows receive their own nested root. All scoped roots are released on normal return, error or Rust unwind. The wrapper cannot be returned from the closure because its borrow lifetime is scoped to that call. This is the supported path for reading a managed value while a Rust slice/reference is live; JavaScript reentrancy is unavailable through that borrow.
+
+No mutex is held across a JavaScript call. Runtime/Context and all persistent handles remain owner-thread-only. The separate async Rust task bridge, cross-thread scheduler payloads and transferable command queues are not introduced here; those belong to OGM-58 and its scheduler contract.
+
+## Errors, exceptions and panics
+
+A checked conversion failure is returned as the existing host `HostError::Throw` with a JavaScript TypeError value. A user Rust function returning `Result<T, E>` preserves the established completion mapping: `Ok(T)` is normal and `Err(E)` is Throw. Heap/Runtime faults remain Runtime host errors rather than being silently coerced.
+
+The host callback boundary already catches Rust panics before they can unwind through the interpreter/ABI. A panic is represented by the documented `HostError::Panicked` failure path. New adapters use that same boundary; they do not install a second panic handler or allow unwind across C/host ABI boundaries. Scoped-root Drop guards release their roots during unwinding.
+
+## Deliberate exclusions
+
+- Exported instance methods with `&self`/`&mut self` still produce metadata but are not registered as callable JS methods. This task does not add Rust object proxies or a second host-object registry.
+- Borrowed Rust return values, `&str` adapter arguments, arbitrary references, raw pointers, generics, aliases, collections and arbitrary user coercions are not supported.
+- BigInt and the full 64-bit integer range are not supported until a Runtime BigInt value exists.
+- Async exports, cross-thread task scheduling and Promise/host scheduler integration remain in OGM-58.
+- The generic M1 Runtime ABI and object model are unchanged.
 
 ## Registration example
 
-The public API is built from the generated descriptor and factory:
+The public API is built from generated descriptors and factories:
 
 ```rust
+#[derive(OgmaExport)]
+pub struct Vec2 {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[ogma_export(name = "math.add")]
 pub fn add(left: f64, right: f64) -> f64 {
     left + right
@@ -60,6 +94,9 @@ pub fn add(left: f64, right: f64) -> f64 {
 
 static GAME_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_add,
+];
+static GAME_TYPES: &[&ExportTypeDescriptor] = &[
+    &__OGMA_EXPORT_TYPE_Vec2,
 ];
 
 static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
@@ -71,7 +108,7 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     version: "1.0.0",
     required_capabilities: 0,
     functions: GAME_FUNCTIONS,
-    types: &[],
+    types: GAME_TYPES,
 };
 
 let slots = context.register_export_module(
@@ -81,14 +118,3 @@ let slots = context.register_export_module(
 let declarations = context.generate_typescript_declarations()?;
 ```
 
-A consumer fixture is provided at `crates/ogma-embedding/tests/fixtures/ogma-game-consumer.ts`; its deterministic declaration output is snapshotted in `ogma-game.d.ts`. The embedding integration suite exercises generated factories through the actual Interpreter, including normal results, Option/undefined, Result-to-throw, bad input type and wrong arity.
-
-## Determinism and compatibility
-
-Function/type paths use dot-separated export names. Output ordering is deterministic by module specifier, type/function name, field name and enum variant name. Unchanged registered metadata produces byte-identical output. Module version and descriptor metadata can be used as incremental-generation cache inputs.
-
-The nested type-argument descriptor shape advances export metadata schema to **1.1**; the Runtime ABI remains **1.0**. Consumers must compile matching `ogma-bindgen` and `ogma-embedding` versions together. Unsupported/newer metadata schema versions and incompatible Runtime ABIs fail closed.
-
-## Verification
-
-The focused suites are `cargo test -p ogma-embedding --test export_metadata --locked` and `cargo test -p ogma-embedding --test consumer_smoke --locked`. Fast CI also runs workspace formatting, Clippy/tests and the Rust export macro compile fixtures. Full Test262 and broad runtime conformance are promotion-lane checks, not feature-PR checks.

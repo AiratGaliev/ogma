@@ -2,7 +2,7 @@
 
 declare module "ogma:game" {
   /** @ogma-version 1.0.0
-   * @ogma-metadata-abi 1.1
+   * @ogma-metadata-abi 1.2
    * @ogma-runtime-abi 1.0
    * @ogma-required-capabilities 0x0000000000000001
    */

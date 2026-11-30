@@ -1,8 +1,8 @@
 //! Static Rust export modules, transactional host registration and TypeScript declarations.
 //!
 //! Generated declarations and static module registration consume the same
-//! immutable descriptors. OGM-56 supplies checked primitive/String adapters;
-//! object receivers, opaque handles and scoped ownership remain in OGM-57.
+//! immutable descriptors. Typed adapters use checked primitive, owned record,
+//! enum and scoped-value mappings without exposing Rust memory layout.
 
 use std::fmt::Write as _;
 
@@ -559,6 +559,7 @@ fn quote_ts_property(value: &str) -> String {
 
 fn typescript_type(
     descriptor: ExportValueTypeDescriptor,
+    types: &[&ExportTypeDescriptor],
 ) -> Result<String, ExportRegistrationError> {
     Ok(match descriptor.kind {
         ExportValueKind::Unit => "void".to_owned(),
@@ -566,39 +567,56 @@ fn typescript_type(
         ExportValueKind::I8
         | ExportValueKind::I16
         | ExportValueKind::I32
+        | ExportValueKind::I64
         | ExportValueKind::U8
         | ExportValueKind::U16
         | ExportValueKind::U32
+        | ExportValueKind::U64
         | ExportValueKind::F32
         | ExportValueKind::F64 => "number".to_owned(),
-        ExportValueKind::I64 | ExportValueKind::U64 => {
-            return Err(ExportRegistrationError::UnsupportedTypeMapping);
-        }
         ExportValueKind::String | ExportValueKind::Str => "string".to_owned(),
+        ExportValueKind::Object => {
+            let matches = types.iter().filter(|ty| {
+                ty.rust_path.rsplit("::").next().is_some_and(|name| name == descriptor.rust_type)
+            }).collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err(ExportRegistrationError::UnsupportedTypeMapping);
+            }
+            qualified_name_parts(matches[0].name)?;
+            matches[0].name.to_owned()
+        }
         ExportValueKind::Option => {
             if descriptor.arguments.len() != 1 {
                 return Err(ExportRegistrationError::InvalidFunctionDescriptor);
             }
-            format!("{} | undefined", typescript_type(descriptor.arguments[0])?)
+            format!("{} | undefined", typescript_type(descriptor.arguments[0], types)?)
         }
         ExportValueKind::Result => {
-            return Err(ExportRegistrationError::UnsupportedTypeMapping);
+            if descriptor.arguments.len() != 2 {
+                return Err(ExportRegistrationError::InvalidFunctionDescriptor);
+            }
+            let ok = typescript_type(descriptor.arguments[0], types)?;
+            let error = typescript_type(descriptor.arguments[1], types)?;
+            format!(
+                "{{ readonly __ogma_result: \"ok\"; readonly value: {ok} }} | {{ readonly __ogma_result: \"err\"; readonly error: {error} }}"
+            )
         }
     })
 }
 
 fn typescript_return_type(
     descriptor: ExportValueTypeDescriptor,
+    types: &[&ExportTypeDescriptor],
 ) -> Result<(String, Option<String>), ExportRegistrationError> {
     let mut thrown_types = vec!["string".to_owned()];
     let result_type = if descriptor.kind == ExportValueKind::Result {
         if descriptor.arguments.len() != 2 {
             return Err(ExportRegistrationError::InvalidFunctionDescriptor);
         }
-        thrown_types.push(typescript_type(descriptor.arguments[1])?);
-        typescript_type(descriptor.arguments[0])?
+        thrown_types.push(typescript_type(descriptor.arguments[1], types)?);
+        typescript_type(descriptor.arguments[0], types)?
     } else {
-        typescript_type(descriptor)?
+        typescript_type(descriptor, types)?
     };
     thrown_types.sort();
     thrown_types.dedup();
@@ -628,6 +646,7 @@ fn write_namespaced_declaration(output: &mut String, namespaces: &[&str], declar
 
 fn render_method_signature(
     descriptor: &ExportFunctionDescriptor,
+    types: &[&ExportTypeDescriptor],
 ) -> Result<String, ExportRegistrationError> {
     let parts = qualified_name_parts(descriptor.name)?;
     let method_name = parts
@@ -642,10 +661,10 @@ fn render_method_signature(
         parameters.push(format!(
             "{}: {}",
             parameter.name,
-            typescript_type(parameter.value_type)?
+            typescript_type(parameter.value_type, types)?
         ));
     }
-    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result, types)?;
     let declaration = format!(
         "{}({}): {};",
         method_name,
@@ -669,6 +688,7 @@ fn render_method_signature(
 fn render_type_declaration(
     descriptor: &ExportTypeDescriptor,
     functions: &[&ExportFunctionDescriptor],
+    types: &[&ExportTypeDescriptor],
     output: &mut String,
 ) -> Result<(), ExportRegistrationError> {
     let parts = qualified_name_parts(descriptor.name)?;
@@ -714,7 +734,7 @@ fn render_type_declaration(
             let mut fields = descriptor.fields.iter().collect::<Vec<_>>();
             fields.sort_by(|left, right| left.name.cmp(right.name));
             for field in fields {
-                let value_type = typescript_type(field.value_type)?;
+                let value_type = typescript_type(field.value_type, types)?;
                 let _ = writeln!(
                     body,
                     "  readonly {}: {};",
@@ -723,7 +743,7 @@ fn render_type_declaration(
                 );
             }
             for method in methods {
-                for line in render_method_signature(method)?.lines() {
+                for line in render_method_signature(method, types)?.lines() {
                     let _ = writeln!(body, "  {line}");
                 }
             }
@@ -742,7 +762,7 @@ fn render_type_declaration(
                 let mut fields = variant.fields.iter().collect::<Vec<_>>();
                 fields.sort_by(|left, right| left.name.cmp(right.name));
                 for field in fields {
-                    let value_type = typescript_type(field.value_type)?;
+                    let value_type = typescript_type(field.value_type, types)?;
                     let _ = write!(
                         member,
                         "readonly {}: {}; ",
@@ -763,7 +783,7 @@ fn render_type_declaration(
             } else {
                 let mut body = format!("export type {} = ({}) & {{\n", name[0], enum_surface);
                 for method in methods {
-                    for line in render_method_signature(method)?.lines() {
+                    for line in render_method_signature(method, types)?.lines() {
                         let _ = writeln!(body, "  {line}");
                     }
                 }
@@ -803,10 +823,10 @@ fn render_function_declaration(
         parameters.push(format!(
             "{}: {}",
             parameter.name,
-            typescript_type(parameter.value_type)?
+            typescript_type(parameter.value_type, types)?
         ));
     }
-    let (result_type, thrown_type) = typescript_return_type(descriptor.result)?;
+    let (result_type, thrown_type) = typescript_return_type(descriptor.result, types)?;
     let declaration = format!(
         "export function {}({}): {};",
         name[0],
@@ -866,7 +886,7 @@ fn render_module_declaration(
     let mut types = module.types.to_vec();
     types.sort_by(|left, right| left.name.cmp(right.name));
     for descriptor in types {
-        render_type_declaration(descriptor, functions, output)?;
+        render_type_declaration(descriptor, functions, module.types, output)?;
         output.push('\n');
     }
 

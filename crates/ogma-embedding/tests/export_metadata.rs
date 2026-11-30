@@ -156,7 +156,7 @@ static MISSING_RECEIVER_TYPES: &[&ExportTypeDescriptor] = &[];
 #[derive(OgmaExport)]
 #[ogma(name = "game.Wide", id = 515)]
 pub struct Wide {
-    /// Full-range integer is intentionally not registered as a JavaScript type yet.
+    /// Values outside the JavaScript safe-integer range fail checked conversion.
     pub value: u64,
 }
 
@@ -528,23 +528,19 @@ fn module_registration_preflights_receiver_and_declaration_errors_before_side_ef
 }
 
 #[test]
-fn module_registration_rejects_bigint_mapping_until_runtime_support_exists() {
+fn module_registration_maps_u64_to_checked_javascript_safe_integer_number() {
     let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
     let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
     let mut context = runtime.create_context().expect("Context");
-    let table_version = context.host_function_registry().table_version();
 
-    let error = context
+    context
         .register_export_module(&UNSUPPORTED_WIDE_MODULE, Vec::new())
-        .expect_err("i64/u64 cannot be exposed as BigInt before Runtime BigInt support exists");
-
-    assert_eq!(error, ExportRegistrationError::UnsupportedTypeMapping);
-    assert_eq!(
-        context.host_function_registry().table_version(),
-        table_version
-    );
-    assert!(context.exported_modules().is_empty());
-    assert!(context.exported_types().is_empty());
+        .expect("u64 has a checked JavaScript safe-integer Number mapping");
+    let declarations = context
+        .generate_typescript_declarations()
+        .expect("u64 declaration is a TypeScript number");
+    assert!(declarations.contains("readonly value: number;"));
+    assert_eq!(context.exported_types().len(), 1);
 }
 
 #[test]
