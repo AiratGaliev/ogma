@@ -492,6 +492,7 @@ fn generated_struct_enum_option_result_and_integer_mappings_round_trip() {
             |call, arguments| {
                 let kind = arguments
                     .first()
+                    .copied()
                     .and_then(Value::as_number)
                     .ok_or(HostError::Denied)? as u32;
                 let label = arguments.get(1).copied();
