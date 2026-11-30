@@ -750,6 +750,10 @@ impl Context<'_> {
             self.flush_pending_promise_reactions_for(&job_host_functions)?;
         }
 
+        // A Future may complete during the last callback of this bounded turn.
+        // Transfer it now so the host is told to pump again instead of waiting
+        // for a wake that has already been delivered.
+        self.flush_async_task_completions()?;
         let outcome = if self.pending_promise_jobs() == 0 {
             if self.pending_async_tasks() > 0 {
                 JobPumpOutcome::PendingExternalWork
