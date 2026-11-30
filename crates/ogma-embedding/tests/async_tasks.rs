@@ -1193,9 +1193,15 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     );
     assert_eq!(context.pending_promise_jobs(), 0);
 
-    context.release(async_handle).expect("release async callback");
-    context.release(first_handle).expect("release first reaction callback");
-    context.release(second_handle).expect("release second reaction callback");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(first_handle)
+        .expect("release first reaction callback");
+    context
+        .release(second_handle)
+        .expect("release second reaction callback");
     context.collect().expect("collect all Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
