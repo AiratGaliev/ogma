@@ -13,7 +13,7 @@ use crate::{
     ExportFunctionDescriptor, ExportReceiver, ExportRegistrationError, ExportTypeDescriptor,
     ExportValueKind, ExportValueTypeDescriptor, ExportedTypeKind, FromOgmaValue,
     HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor, HostFunctionSlot,
-    HostRegistrationError, ToOgmaValue, OgmaType, Value,
+    HostRegistrationError, OgmaType, ToOgmaValue, Value,
 };
 
 /// Static descriptor shared by module registration and declaration generation.
