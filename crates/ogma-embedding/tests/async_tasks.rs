@@ -1153,25 +1153,39 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     context
         .load_module(compile_module(
             r#"
-            function attach(promise, first, second) {
+            function start(callback) {
+                return callback(40);
+            }
+            function subscribe(promise, first, second) {
                 Promise.resolve(promise).then(first);
                 Promise.resolve(promise).then(second);
-            }
-            function start(callback, first, second) {
-                attach(callback(40), first, second);
             }
             "#,
         ))
         .expect("load multiple reaction fixture");
     let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
     let start = function_id(&context, "start");
+    let started = context
+        .execute(&start, &[async_callback], ExecutionRequest::default())
+        .expect("start one async operation");
+    let promise = match started.completion {
+        ogma_embedding::ExecutionCompletion::Return(value)
+            if value.value_type() == ogma_embedding::ValueType::Promise =>
+        {
+            value
+        }
+        completion => panic!("expected async export to return a Promise, got {completion:?}"),
+    };
+    let promise_handle = context.persist(promise).expect("persist async Promise");
+    let subscribe = function_id(&context, "subscribe");
+    let promise = context.resolve(promise_handle).expect("resolve async Promise");
     context
         .execute(
-            &start,
-            &[async_callback, first_callback, second_callback],
+            &subscribe,
+            &[promise, first_callback, second_callback],
             ExecutionRequest::default(),
         )
-        .expect("attach two reactions to one pending async Promise");
+        .expect("attach two reactions to the same pending async Promise");
     assert_eq!(context.pending_async_tasks(), 1);
     assert_eq!(context.pending_promise_jobs(), 0);
 
@@ -1195,6 +1209,9 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     );
     assert_eq!(context.pending_promise_jobs(), 0);
 
+    context
+        .release(promise_handle)
+        .expect("release async Promise");
     context
         .release(async_handle)
         .expect("release async callback");
