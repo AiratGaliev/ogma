@@ -392,6 +392,10 @@ impl AsyncTaskRegistry {
         if maximum == 0 {
             return Ok(completed);
         }
+        let mut failed = Vec::new();
+        failed
+            .try_reserve(self.tasks.len())
+            .map_err(|_| ogma_runtime::HeapError::AllocationFailed)?;
 
         let mut mailbox = self
             .mailbox
@@ -418,10 +422,6 @@ impl AsyncTaskRegistry {
         drop(mailbox);
 
         if completed.len() < maximum {
-            let mut failed = Vec::new();
-            failed
-                .try_reserve(self.tasks.len())
-                .map_err(|_| ogma_runtime::HeapError::AllocationFailed)?;
             failed.extend(self.tasks.iter().filter_map(|(task_id, record)| {
                 (record.state.load(Ordering::Acquire) == TASK_MAILBOX_FAILED).then_some(*task_id)
             }));
