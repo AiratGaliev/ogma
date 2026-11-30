@@ -3050,6 +3050,10 @@ impl HostFunctionRegistry {
         std::mem::take(&mut *self.pending_promise_reactions.borrow_mut())
     }
 
+    fn pending_promise_reaction_count(&self) -> usize {
+        self.pending_promise_reactions.borrow().len()
+    }
+
     fn cancel_promise_reactions(&self, heap: &mut Heap) -> Result<usize, HeapError> {
         let pending = self.take_promise_reactions();
         let count = pending.len();
