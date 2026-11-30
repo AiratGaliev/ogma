@@ -794,7 +794,13 @@ impl Context<'_> {
     pub fn cancel_pending_promise_jobs(&mut self) -> Result<usize, JobQueueError> {
         let mut cancelled = 0;
         let mut first_error = None;
-        for (root, accounting) in self.runtime.async_tasks.borrow_mut().cancel_all() {
+        for (root, accounting, host_functions) in self.runtime.async_tasks.borrow_mut().cancel_all() {
+            match host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
+                Ok(reactions) => cancelled += reactions,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
             if let Err(error) = self.runtime.heap.release_host_handle(root) {
                 first_error.get_or_insert(error);
             }
@@ -804,6 +810,12 @@ impl Context<'_> {
             cancelled += 1;
         }
         while let Some(job) = self.runtime.jobs.queue.pop_front() {
+            match job.host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
+                Ok(reactions) => cancelled += reactions,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
             if let Err(error) = release_job_roots(&mut self.runtime.heap, job) {
                 first_error.get_or_insert(error);
             }
@@ -827,18 +839,22 @@ impl Context<'_> {
             return Err(JobQueueError::ReentrantPump);
         }
         self.runtime.jobs.state = JobQueueState::Shutdown;
-        for (root, accounting) in self.runtime.async_tasks.borrow_mut().shutdown() {
-            self.runtime
-                .heap
-                .release_host_handle(root)
-                .map_err(JobQueueError::Heap)?;
-            self.runtime
-                .heap
-                .release_external_memory(accounting)
-                .map_err(JobQueueError::Heap)?;
+        let mut first_error = None;
+        for (root, accounting, host_functions) in self.runtime.async_tasks.borrow_mut().shutdown() {
+            if let Err(error) = host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
+                first_error.get_or_insert(JobQueueError::Heap(error));
+            }
+            if let Err(error) = self.runtime.heap.release_host_handle(root) {
+                first_error.get_or_insert(JobQueueError::Heap(error));
+            }
+            if let Err(error) = self.runtime.heap.release_external_memory(accounting) {
+                first_error.get_or_insert(JobQueueError::Heap(error));
+            }
         }
-        self.cancel_pending_promise_jobs()?;
-        Ok(())
+        if let Err(error) = self.cancel_pending_promise_jobs() {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Returns the number of callbacks currently waiting in the FIFO queue.

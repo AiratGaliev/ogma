@@ -771,6 +771,63 @@ fn async_host_callback_can_be_started_from_a_nested_promise_reaction() {
 }
 
 #[test]
+fn cancellation_after_context_recreation_releases_old_staged_reactions() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let (async_handle, marker_handle) = {
+        let mut context = runtime.create_context().expect("initial Context");
+        context.set_async_task_executor(executor.clone());
+        let slots = register_async_exports(&mut context);
+        let (marker_handle, marker_callback) = make_number_recorder(
+            &mut context,
+            94_030,
+            "test.old-context-marker",
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let (async_handle, async_callback) = make_callback(&mut context, slots[2]);
+        context
+            .load_module(compile_module(
+                "function start(callback, mark) { Promise.resolve(1).then(mark); callback(); }",
+            ))
+            .expect("load old-context cleanup fixture");
+        let start = function_id(&context, "start");
+        context
+            .execute(
+                &start,
+                &[async_callback, marker_callback],
+                ExecutionRequest::default(),
+            )
+            .expect("stage a Promise reaction and start an async task");
+        assert_eq!(context.pending_async_tasks(), 1);
+        assert_eq!(context.pending_promise_jobs(), 1);
+        assert_eq!(executor.pending_count(), 1);
+        (async_handle, marker_handle)
+    };
+
+    let mut resumed = runtime.create_context().expect("replacement Context");
+    let cancelled = resumed
+        .cancel_pending_promise_jobs()
+        .expect("cancel task and old-context PromiseJobs");
+    assert_eq!(cancelled, 2, "one task and one staged Promise reaction are released");
+    assert_eq!(resumed.pending_async_tasks(), 0);
+    assert_eq!(resumed.pending_promise_jobs(), 0);
+    assert_eq!(executor.pending_count(), 0, "old Future is aborted");
+    resumed
+        .release(async_handle)
+        .expect("release old async Function root");
+    resumed
+        .release(marker_handle)
+        .expect("release old marker Function root");
+    resumed.collect().expect("collect old-context Promise records");
+    assert_eq!(
+        resumed.heap_stats().external_memory_bytes,
+        0,
+        "staged reactions from a retained old registry must release their heap charges"
+    );
+}
+
+#[test]
 fn async_task_completion_survives_context_recreation() {
     let engine = Engine::new(EngineConfig::default()).expect("Engine");
     let mut runtime = engine.create_runtime().expect("Runtime");

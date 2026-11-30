@@ -480,7 +480,9 @@ impl AsyncTaskRegistry {
         })
     }
 
-    pub(super) fn cancel_all(&mut self) -> Vec<(HostHandle, ExternalMemoryCharge)> {
+    pub(super) fn cancel_all(
+        &mut self,
+    ) -> Vec<(HostHandle, ExternalMemoryCharge, HostFunctionRegistry)> {
         let (queued_completions, records) = {
             let mut mailbox = self
                 .mailbox
@@ -503,12 +505,14 @@ impl AsyncTaskRegistry {
             if let Some(abort) = record.abort {
                 let _ = catch_unwind(AssertUnwindSafe(|| abort.abort()));
             }
-            released.push((record.promise, record.accounting));
+            released.push((record.promise, record.accounting, record.host_functions));
         }
         released
     }
 
-    pub(super) fn shutdown(&mut self) -> Vec<(HostHandle, ExternalMemoryCharge)> {
+    pub(super) fn shutdown(
+        &mut self,
+    ) -> Vec<(HostHandle, ExternalMemoryCharge, HostFunctionRegistry)> {
         let released = self.cancel_all();
         self.closed = true;
         let mut mailbox = self

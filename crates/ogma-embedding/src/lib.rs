@@ -447,7 +447,8 @@ pub struct Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        for (root, accounting) in self.async_tasks.borrow_mut().shutdown() {
+        for (root, accounting, host_functions) in self.async_tasks.borrow_mut().shutdown() {
+            let _ = host_functions.cancel_promise_reactions(&mut self.heap);
             let _ = self.heap.release_host_handle(root);
             let _ = self.heap.release_external_memory(accounting);
         }
