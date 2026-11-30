@@ -621,7 +621,7 @@ fn validate_enum_variant_fields(fields: &Fields) -> syn::Result<()> {
     if let Fields::Named(named) = fields {
         for field in &named.named {
             if let Some(ident) = field.ident.as_ref()
-                && ident.to_string() == "__ogma_variant"
+                && ident == "__ogma_variant"
             {
                 return Err(syn::Error::new(
                     ident.span(),
