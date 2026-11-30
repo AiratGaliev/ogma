@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context as TaskContext, Wake, Waker};
+use std::task::{Context as TaskContext, Waker};
 
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
@@ -15,21 +15,25 @@ use ogma_embedding::{
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
 
+/// Resolves a number after the host executor polls the returned future.
 #[ogma_export(id = 94_001)]
 pub async fn async_add(value: i32) -> i32 {
     value + 1
 }
 
+/// Rejects with an owned String when the host executor polls the future.
 #[ogma_export(id = 94_002)]
 pub async fn async_error() -> Result<i32, String> {
     Err("async error".to_owned())
 }
 
+/// Remains pending until explicitly cancelled by the host.
 #[ogma_export(id = 94_003)]
 pub async fn async_pending() -> i32 {
     std::future::pending::<i32>().await
 }
 
+/// Panics while polled to verify panic-to-rejection conversion.
 #[ogma_export(id = 94_004)]
 pub async fn async_panic() -> i32 {
     panic!("async future panic");
@@ -111,8 +115,7 @@ impl AsyncTaskExecutor for ManualExecutor {
 
 impl ManualExecutor {
     fn poll_all(&self) {
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut task_context = TaskContext::from_waker(&waker);
+        let mut task_context = TaskContext::from_waker(Waker::noop());
         let mut tasks = self
             .tasks
             .lock()
@@ -141,12 +144,6 @@ impl ManualExecutor {
             .expect("executor has a pending task")
             .id
     }
-}
-
-struct NoopWake;
-
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
 }
 
 fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
