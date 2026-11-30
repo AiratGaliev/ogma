@@ -397,18 +397,24 @@ impl AsyncTaskRegistry {
             .try_reserve(self.tasks.len())
             .map_err(|_| ogma_runtime::HeapError::AllocationFailed)?;
 
-        let mut mailbox = self
-            .mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while completed.len() < maximum {
-            let Some(envelope) = mailbox.queue.pop_front() else {
+            // Pop under the mailbox lock, but drop stale envelopes after the
+            // guard has gone away: an owned payload may have user-defined Drop.
+            let envelope = self
+                .mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queue
+                .pop_front();
+            let Some(envelope) = envelope else {
                 break;
             };
             let Some(record) = self.tasks.remove(&envelope.task_id) else {
+                drop(envelope);
                 continue;
             };
             if record.state.load(Ordering::Acquire) != TASK_COMPLETED {
+                drop(envelope);
                 continue;
             }
             completed.push(CompletedAsyncTask {
@@ -419,7 +425,6 @@ impl AsyncTaskRegistry {
                 accounting: record.accounting,
             });
         }
-        drop(mailbox);
 
         if completed.len() < maximum {
             failed.extend(self.tasks.iter().filter_map(|(task_id, record)| {
@@ -450,8 +455,13 @@ impl AsyncTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = self.tasks.remove(&task_id)?;
         record.state.store(TASK_CANCELLED, Ordering::Release);
-        mailbox.queue.retain(|entry| entry.task_id != task_id);
+        let queued_completion = mailbox
+            .queue
+            .iter()
+            .position(|entry| entry.task_id == task_id)
+            .and_then(|index| mailbox.queue.remove(index));
         drop(mailbox);
+        drop(queued_completion);
         if let Some(abort) = record.abort {
             let _ = catch_unwind(AssertUnwindSafe(|| abort.abort()));
         }
@@ -467,20 +477,23 @@ impl AsyncTaskRegistry {
     }
 
     pub(super) fn cancel_all(&mut self) -> Vec<(HostHandle, ExternalMemoryCharge)> {
-        let mut mailbox = self
-            .mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mailbox.queue.clear();
-        let records = self
-            .tasks
-            .drain()
-            .map(|(_, record)| record)
-            .collect::<Vec<_>>();
-        for record in &records {
-            record.state.store(TASK_CANCELLED, Ordering::Release);
-        }
-        drop(mailbox);
+        let (queued_completions, records) = {
+            let mut mailbox = self
+                .mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let queued_completions = std::mem::take(&mut mailbox.queue);
+            let records = self
+                .tasks
+                .drain()
+                .map(|(_, record)| record)
+                .collect::<Vec<_>>();
+            for record in &records {
+                record.state.store(TASK_CANCELLED, Ordering::Release);
+            }
+            (queued_completions, records)
+        };
+        drop(queued_completions);
         let mut released = Vec::with_capacity(records.len());
         for record in records {
             if let Some(abort) = record.abort {
