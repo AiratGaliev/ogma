@@ -950,6 +950,7 @@ struct FunctionInfo {
     result: ValueTypeInfo,
     receiver: TokenStream2,
     signature: String,
+    is_async: bool,
 }
 
 fn describe_signature(
@@ -960,12 +961,7 @@ fn describe_signature(
         &signature.generics,
         "generic export functions and explicit lifetime parameters are not supported",
     )?;
-    if signature.asyncness.is_some() {
-        return Err(syn::Error::new(
-            signature.span(),
-            "async export functions are not supported; the Ogma async bridge is a separate feature",
-        ));
-    }
+    let is_async = signature.asyncness.is_some();
     if signature.unsafety.is_some() {
         return Err(syn::Error::new(
             signature.span(),
@@ -1060,13 +1056,19 @@ fn describe_signature(
         },
         ReturnType::Type(_, ty) => parse_value_type(ty, false, true)?,
     };
-    let signature_text = format!("fn({}) -> {}", signature_types.join(", "), result.name);
+    let signature_text = format!(
+        "{}fn({}) -> {}",
+        if is_async { "async " } else { "" },
+        signature_types.join(", "),
+        result.name
+    );
 
     Ok(FunctionInfo {
         parameters,
         result,
         receiver,
         signature: signature_text,
+        is_async,
     })
 }
 
@@ -1132,7 +1134,12 @@ fn export_descriptor(
         quote!(stringify!(#function_name))
     };
     let required_capabilities = options.required_capabilities;
-    let effects = options.effects;
+    let effects = options.effects
+        | if info.is_async {
+            ::ogma_embedding::EFFECT_MAY_SUSPEND
+        } else {
+            0
+        };
     let receiver = info.receiver;
 
     quote! {
@@ -1313,10 +1320,11 @@ fn generated_binding_factory(
         }
     };
 
-    let factory = if fallible {
-        format_ident!("from_fn{}_result", arity)
-    } else {
-        format_ident!("from_fn{}", arity)
+    let factory = match (signature.asyncness.is_some(), fallible) {
+        (false, false) => format_ident!("from_fn{}", arity),
+        (false, true) => format_ident!("from_fn{}_result", arity),
+        (true, false) => format_ident!("from_async_fn{}", arity),
+        (true, true) => format_ident!("from_async_fn{}_result", arity),
     };
     Ok(Some(quote! {
         ::ogma_embedding::ExportFunctionBinding::#factory(#descriptor, #function)

@@ -14,14 +14,21 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+mod async_tasks;
 mod bindings;
 mod exports;
 mod typed_bindings;
+use async_tasks::AsyncTaskRegistry;
+pub use async_tasks::{
+    AsyncHostCall, AsyncHostCompletion, AsyncHostValue, AsyncTaskAbortHandle, AsyncTaskExecutor,
+    AsyncTaskExecutorError, AsyncTaskId, HostTaskFuture,
+};
 use bindings::RegisteredExportFunction;
 pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
 pub use exports::{
@@ -412,6 +419,7 @@ impl Engine {
             abi_runtime: Rc::new(OgmaRuntime::new(id)),
             next_context_id: 1,
             jobs: JobScheduler::default(),
+            async_tasks: Rc::new(RefCell::new(AsyncTaskRegistry::default())),
             module_graph_roots: Vec::new(),
             _thread_affinity: PhantomData,
         })
@@ -430,8 +438,18 @@ pub struct Runtime {
     abi_runtime: Rc<OgmaRuntime>,
     next_context_id: u64,
     jobs: JobScheduler,
+    async_tasks: Rc<RefCell<AsyncTaskRegistry>>,
     module_graph_roots: Vec<HostHandle>,
     _thread_affinity: PhantomData<Rc<()>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        for (root, accounting) in self.async_tasks.borrow_mut().shutdown() {
+            let _ = self.heap.release_host_handle(root);
+            let _ = self.heap.release_external_memory(accounting);
+        }
+    }
 }
 
 impl Runtime {
@@ -475,6 +493,7 @@ impl Runtime {
             self.heap.identity(),
         )
         .map_err(RuntimeError::HostRegistry)?;
+        host_functions.attach_async_tasks(Rc::downgrade(&self.async_tasks));
         host_functions.set_max_pending_jobs(self.config.max_pending_jobs);
         Ok(Context {
             runtime: self,
@@ -1468,6 +1487,37 @@ impl Context<'_> {
             + 'static,
     {
         self.host_functions.register(descriptor, callback)
+    }
+
+    /// Registers an asynchronous Rust host function that returns a Promise.
+    pub fn register_async_host_function<F>(
+        &self,
+        descriptor: HostFunctionDescriptor,
+        callback: F,
+    ) -> Result<HostFunctionSlot, HostRegistrationError>
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+            + 'static,
+    {
+        self.host_functions.register_async(descriptor, callback)
+    }
+
+    /// Installs the host-owned executor used by asynchronous Rust exports.
+    ///
+    /// The executor is shared by all Contexts created from this Runtime.
+    pub fn set_async_task_executor(&mut self, executor: Arc<dyn AsyncTaskExecutor>) {
+        self.runtime.async_tasks.borrow_mut().set_executor(Some(executor));
+    }
+
+    /// Removes the current host executor; existing tasks retain their executor.
+    pub fn clear_async_task_executor(&mut self) {
+        self.runtime.async_tasks.borrow_mut().set_executor(None);
+    }
+
+    /// Returns the number of unresolved Rust futures owned by this Runtime.
+    #[must_use]
+    pub fn pending_async_tasks(&self) -> usize {
+        self.runtime.async_tasks.borrow().pending_count()
     }
 
     /// Registers a fixed-signature C-compatible host function.
@@ -2847,10 +2897,13 @@ pub unsafe extern "C" fn ogma_context_sum_numbers(
 
 type RustHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
     + 'static;
+type AsyncRustHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+    + 'static;
 
 #[derive(Clone)]
 enum HostHandler {
     Rust(Rc<RustHostCallback>),
+    RustAsync(Rc<AsyncRustHostCallback>),
     C(CHostHandler),
 }
 
@@ -2914,6 +2967,7 @@ pub struct HostFunctionRegistry {
     pending_promise_reactions: Rc<RefCell<VecDeque<QueuedPromiseReaction>>>,
     module_owners: Rc<RefCell<Vec<Rc<ExecutableModule>>>>,
     max_pending_jobs: Cell<usize>,
+    async_tasks: Rc<RefCell<Weak<RefCell<AsyncTaskRegistry>>>>,
 }
 
 impl HostFunctionRegistry {
@@ -2943,11 +2997,30 @@ impl HostFunctionRegistry {
             pending_promise_reactions: Rc::new(RefCell::new(VecDeque::new())),
             module_owners: Rc::new(RefCell::new(Vec::new())),
             max_pending_jobs: Cell::new(1024),
+            async_tasks: Rc::new(RefCell::new(Weak::new())),
         })
+    }
+
+    pub(crate) fn attach_async_tasks(&self, tasks: Weak<RefCell<AsyncTaskRegistry>>) {
+        *self.async_tasks.borrow_mut() = tasks;
     }
 
     pub(crate) fn set_max_pending_jobs(&self, maximum: usize) {
         self.max_pending_jobs.set(maximum);
+    }
+
+    fn async_pending_count(&self) -> usize {
+        self.async_tasks
+            .borrow()
+            .upgrade()
+            .map_or(0, |tasks| tasks.borrow().pending_count())
+    }
+
+    fn async_executor_available(&self) -> bool {
+        self.async_tasks
+            .borrow()
+            .upgrade()
+            .is_some_and(|tasks| tasks.borrow().has_executor())
     }
 
     fn register_module_owner(&self, module: Rc<ExecutableModule>) -> Result<(), HeapError> {
@@ -3000,7 +3073,7 @@ impl HostFunctionRegistry {
         };
         let mut queue = self.pending_promise_reactions.borrow_mut();
         let capacity = self.max_pending_jobs.get();
-        if queue.len() >= capacity {
+        if queue.len().saturating_add(self.async_pending_count()) >= capacity {
             return Err(HostError::CallbackFailed);
         }
         queue
@@ -3068,13 +3141,32 @@ impl HostFunctionRegistry {
         F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
             + 'static,
     {
-        self.validate_rust_descriptor(&descriptor)?;
+        self.validate_rust_descriptor(&descriptor, false)?;
         self.insert(descriptor, HostHandler::Rust(Rc::new(callback)))
+    }
+
+    /// Registers an asynchronous Rust callback that returns a JavaScript Promise.
+    ///
+    /// The Runtime must have a host-provided executor installed. The callback
+    /// creates a pending Promise and returns an owned Rust future; completion
+    /// is converted and settled only during an explicit PromiseJobs pump.
+    pub fn register_async<F>(
+        &self,
+        descriptor: HostFunctionDescriptor,
+        callback: F,
+    ) -> Result<HostFunctionSlot, HostRegistrationError>
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+            + 'static,
+    {
+        self.validate_rust_descriptor(&descriptor, true)?;
+        self.insert(descriptor, HostHandler::RustAsync(Rc::new(callback)))
     }
 
     fn validate_rust_descriptor(
         &self,
         descriptor: &HostFunctionDescriptor,
+        asynchronous: bool,
     ) -> Result<(), HostRegistrationError> {
         self.ensure_owner_thread()?;
         if descriptor.function_id == 0
@@ -3082,7 +3174,7 @@ impl HostFunctionRegistry {
             || descriptor.name.len() > MAX_HOST_NAME_BYTES
             || descriptor.name.as_bytes().contains(&0)
             || descriptor.effects & !KNOWN_EFFECTS != 0
-            || descriptor.effects & EFFECT_MAY_SUSPEND != 0
+            || (descriptor.effects & EFFECT_MAY_SUSPEND != 0) != asynchronous
         {
             return Err(HostRegistrationError::InvalidDescriptor);
         }
@@ -3379,6 +3471,41 @@ impl HostFunctionRegistry {
                     Err(_) => Err(HostError::Panicked),
                 }
             }
+            HostHandler::RustAsync(callback) => {
+                if !self.async_executor_available() {
+                    let reason = context
+                        .create_string("Error: asynchronous host task executor is not configured")
+                        .map_err(HostError::Runtime)?;
+                    let promise = context
+                        .create_rejected_promise(reason)
+                        .map_err(HostError::Runtime)?;
+                    return Ok(HostCallCompletion::Normal(promise));
+                }
+                if self.async_pending_count()
+                    .saturating_add(self.pending_promise_reaction_count())
+                    >= self.max_pending_jobs.get()
+                {
+                    let reason = context
+                        .create_string("RangeError: asynchronous host task queue is full")
+                        .map_err(HostError::Runtime)?;
+                    let promise = context
+                        .create_rejected_promise(reason)
+                        .map_err(HostError::Runtime)?;
+                    return Ok(HostCallCompletion::Normal(promise));
+                }
+                let call = match catch_unwind(AssertUnwindSafe(|| callback(context, arguments))) {
+                    Ok(result) => result?,
+                    Err(_) => return Err(HostError::Panicked),
+                };
+                let (promise, future) = call.into_parts();
+                let tasks = self
+                    .async_tasks
+                    .borrow()
+                    .upgrade()
+                    .ok_or(HostError::CallbackFailed)?;
+                tasks.borrow_mut().register(context, promise, future, self.clone())?;
+                Ok(HostCallCompletion::Normal(promise))
+            }
             HostHandler::C(handler) => {
                 let host_context = (context as *mut HostCallContext<'_>).cast::<c_void>();
                 let _scope = self
@@ -3665,7 +3792,7 @@ impl Context<'_> {
             }
 
             let capacity = self.runtime.config.max_pending_jobs;
-            if self.runtime.jobs.queue.len() >= capacity {
+            if self.runtime.jobs.queue.len().saturating_add(self.runtime.async_tasks.borrow().pending_count()) >= capacity {
                 break;
             }
             self.runtime
@@ -3745,6 +3872,9 @@ impl Context<'_> {
                 arguments,
                 promise_child: Some(reaction.child),
                 promise_rejected: reaction.rejected,
+                async_task_id: None,
+                async_promise: None,
+                async_completion: None,
                 host_functions: registry.clone(),
                 accounting: reaction.accounting,
             });

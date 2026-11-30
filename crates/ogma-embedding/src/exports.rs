@@ -8,7 +8,7 @@ use std::fmt;
 
 use crate::{
     ABI_MINOR, ABI_VERSION, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER,
-    EFFECT_MAY_THROW, HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor,
+    EFFECT_MAY_SUSPEND, EFFECT_MAY_THROW, HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor,
     HostFunctionSlot, HostRegistrationError, Value,
 };
 
@@ -367,7 +367,11 @@ pub(crate) fn validate_export_function_descriptor(
         || descriptor.signature.as_bytes().contains(&0)
         || descriptor.signature_id != stable_export_id(descriptor.signature)
         || descriptor.effects
-            & !(EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER)
+            & !(EFFECT_MAY_ALLOCATE
+                | EFFECT_MAY_GC
+                | EFFECT_MAY_THROW
+                | EFFECT_MAY_SUSPEND
+                | EFFECT_MAY_REENTER)
             != 0
         || !valid_value_type(descriptor.result, true, false)
         || descriptor.parameters.len() > 4096
@@ -388,7 +392,8 @@ pub(crate) fn validate_export_function_descriptor(
             .map(|parameter| parameter.value_type.rust_type),
     );
     let canonical_signature = format!(
-        "fn({}) -> {}",
+        "{}fn({}) -> {}",
+        if descriptor.effects & EFFECT_MAY_SUSPEND != 0 { "async " } else { "" },
         signature_types.join(", "),
         descriptor.result.rust_type
     );

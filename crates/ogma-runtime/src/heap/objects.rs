@@ -2088,6 +2088,14 @@ impl Heap {
         Ok(value)
     }
 
+    /// Allocates a pending ECMAScript Promise.
+    ///
+    /// Settlement remains an explicit host/runtime operation; this method does
+    /// not schedule work or introduce an executor.
+    pub fn promise_pending(&mut self) -> Result<Value, HeapError> {
+        self.allocate_promise_record(super::PromiseState::Pending)
+    }
+
     /// Allocates an already fulfilled Promise for an ordinary JavaScript value.
     pub fn promise_resolve(&mut self, value: Value) -> Result<Value, HeapError> {
         if let Some(reference) = value.gc_ref()

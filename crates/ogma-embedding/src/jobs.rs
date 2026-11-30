@@ -11,9 +11,9 @@ use std::time::Instant;
 use ogma_runtime::{ExternalMemoryCharge, HeapError, HostHandle};
 
 use crate::{
-    ConfigurationError, Context, ExecutableModule, ExecutionCompletion, ExecutionInterruption,
-    ExecutionRequest, HostFunctionRegistry, InterpreterError, PersistentCompletion,
-    PersistentHandle, Value,
+    AsyncHostCompletion, AsyncHostValue, AsyncTaskId, ConfigurationError, Context,
+    ExecutableModule, ExecutionCompletion, ExecutionInterruption, ExecutionRequest, HostCallContext,
+    HostFunctionRegistry, HostError, InterpreterError, PersistentCompletion, PersistentHandle, Value,
 };
 
 #[derive(Default)]
@@ -29,6 +29,9 @@ pub(super) struct PendingJob {
     pub(super) arguments: Vec<HostHandle>,
     pub(super) promise_child: Option<HostHandle>,
     pub(super) promise_rejected: bool,
+    pub(super) async_task_id: Option<AsyncTaskId>,
+    pub(super) async_promise: Option<HostHandle>,
+    pub(super) async_completion: Option<AsyncHostCompletion>,
     pub(super) host_functions: HostFunctionRegistry,
     pub(super) accounting: ExternalMemoryCharge,
 }
@@ -62,6 +65,8 @@ pub enum JobPumpOutcome {
     JobThrew,
     /// A callback reached an execution cancellation/deadline/fuel boundary.
     Interrupted,
+    /// No PromiseJob is runnable, but Rust futures are still awaiting host executor completion.
+    PendingExternalWork,
 }
 
 /// Result of one host-driven bounded job-pump call.
@@ -153,7 +158,7 @@ impl Context<'_> {
             return Err(JobQueueError::ShuttingDown);
         }
         let capacity = self.runtime.config.max_pending_jobs;
-        if self.pending_promise_jobs() >= capacity {
+        if self.pending_promise_jobs().saturating_add(self.pending_async_tasks()) >= capacity {
             return Err(JobQueueError::QueueFull { capacity });
         }
         if arguments.len() > crate::MAX_HOST_ARGUMENTS {
@@ -234,6 +239,9 @@ impl Context<'_> {
             arguments: argument_roots,
             promise_child: None,
             promise_rejected: false,
+            async_task_id: None,
+            async_promise: None,
+            async_completion: None,
             host_functions: self.host_functions.clone(),
             accounting,
         });
@@ -330,11 +338,78 @@ impl Context<'_> {
         }
 
         let outcome = if self.pending_promise_jobs() == 0 {
-            JobPumpOutcome::Progress
+            if self.pending_async_tasks() > 0 {
+                JobPumpOutcome::PendingExternalWork
+            } else {
+                JobPumpOutcome::Progress
+            }
         } else {
             JobPumpOutcome::BudgetExhausted
         };
         Ok(JobPumpReport::new(outcome, jobs_executed))
+    }
+
+    fn flush_async_task_completions(&mut self) -> Result<usize, JobQueueError> {
+        let remaining = self.runtime.config.max_pending_jobs
+            .saturating_sub(self.runtime.jobs.queue.len());
+        if remaining == 0 {
+            return Ok(0);
+        }
+        self.runtime.jobs.queue.try_reserve(remaining)
+            .map_err(|_| JobQueueError::AllocationFailed)?;
+        let completed = self.runtime.async_tasks.borrow_mut()
+            .take_completed()
+            .map_err(JobQueueError::Heap)?;
+        if completed.is_empty() {
+            return Ok(0);
+        }
+        let count = completed.len();
+        for task in completed {
+            self.runtime.jobs.queue.push_back(PendingJob {
+                module: None,
+                callback: None,
+                arguments: Vec::new(),
+                promise_child: None,
+                promise_rejected: false,
+                async_task_id: Some(task.task_id),
+                async_promise: Some(task.promise),
+                async_completion: Some(task.completion),
+                host_functions: task.host_functions,
+                accounting: task.accounting,
+            });
+        }
+        Ok(count)
+    }
+
+    /// Cancels one Rust future. Its Promise rejection is delivered by the next explicit pump.
+    pub fn cancel_async_task(&mut self, task_id: AsyncTaskId) -> Result<bool, JobQueueError> {
+        if let Some(job) = self.runtime.jobs.queue.iter_mut()
+            .find(|job| job.async_task_id == Some(task_id))
+        {
+            job.async_completion = Some(AsyncHostCompletion::Rejected(
+                AsyncHostValue::error("AbortError: asynchronous host task was cancelled"),
+            ));
+            job.async_task_id = None;
+            return Ok(true);
+        }
+        self.runtime.jobs.queue.try_reserve(1)
+            .map_err(|_| JobQueueError::AllocationFailed)?;
+        let Some(task) = self.runtime.async_tasks.borrow_mut().cancel(task_id) else {
+            return Ok(false);
+        };
+        self.runtime.jobs.queue.push_back(PendingJob {
+            module: None,
+            callback: None,
+            arguments: Vec::new(),
+            promise_child: None,
+            promise_rejected: false,
+            async_task_id: Some(task.task_id),
+            async_promise: Some(task.promise),
+            async_completion: Some(task.completion),
+            host_functions: task.host_functions,
+            accounting: task.accounting,
+        });
+        Ok(true)
     }
 
     fn pump_promise_jobs_inner(
@@ -348,14 +423,81 @@ impl Context<'_> {
             // evaluation are staged by the shared Host registry. Transfer
             // them before observing Idle or dispatching the next FIFO entry.
             self.flush_pending_promise_reactions()?;
-            let Some(job) = self.runtime.jobs.queue.pop_front() else {
-                let outcome = if jobs_executed == 0 {
+            self.flush_async_task_completions()?;
+            let Some(mut job) = self.runtime.jobs.queue.pop_front() else {
+                let outcome = if self.pending_async_tasks() > 0 {
+                    JobPumpOutcome::PendingExternalWork
+                } else if jobs_executed == 0 {
                     JobPumpOutcome::Idle
                 } else {
                     JobPumpOutcome::Progress
                 };
                 return Ok(JobPumpReport::new(outcome, jobs_executed));
             };
+
+            if let Some(completion) = job.async_completion.take() {
+                let Some(promise_root) = job.async_promise else {
+                    let _ = release_job_roots(&mut self.runtime.heap, job);
+                    return Err(JobQueueError::Interpreter(
+                        InterpreterError::InvalidMetadata(
+                            "asynchronous Promise completion is missing its Promise root".to_owned(),
+                        ),
+                    ));
+                };
+                let promise = match self.runtime.heap.resolve_host_handle(promise_root) {
+                    Ok(promise) => promise,
+                    Err(error) => {
+                        let _ = release_job_roots(&mut self.runtime.heap, job);
+                        return Err(JobQueueError::Heap(error));
+                    }
+                };
+                let (value_root, rejected) = match materialize_async_completion(
+                    &mut self.runtime.heap,
+                    completion,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let _ = release_job_roots(&mut self.runtime.heap, job);
+                        return Err(error);
+                    }
+                };
+                let value = match self.runtime.heap.resolve_host_handle(value_root) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = self.runtime.heap.release_host_handle(value_root);
+                        let _ = release_job_roots(&mut self.runtime.heap, job);
+                        return Err(JobQueueError::Heap(error));
+                    }
+                };
+                let state = if rejected {
+                    ogma_runtime::PromiseState::Rejected(value)
+                } else {
+                    ogma_runtime::PromiseState::Fulfilled(value)
+                };
+                let reactions = match self.runtime.heap.settle_promise(promise, state) {
+                    Ok(reactions) => reactions,
+                    Err(error) => {
+                        let _ = self.runtime.heap.release_host_handle(value_root);
+                        let _ = release_job_roots(&mut self.runtime.heap, job);
+                        return Err(JobQueueError::Heap(error));
+                    }
+                };
+                if let Err(error) = self.runtime.heap.release_host_handle(value_root) {
+                    let _ = release_job_roots(&mut self.runtime.heap, job);
+                    return Err(JobQueueError::Heap(error));
+                }
+                let host = job.host_functions.clone();
+                for reaction in reactions {
+                    if let Err(error) = host.queue_promise_reaction(&mut self.runtime.heap, reaction) {
+                        let _ = release_job_roots(&mut self.runtime.heap, job);
+                        return Err(map_promise_reaction_error(error));
+                    }
+                }
+                release_job_roots(&mut self.runtime.heap, job)?;
+                jobs_executed += 1;
+                self.flush_pending_promise_reactions_for(&host)?;
+                continue;
+            }
 
             let arguments = match job
                 .arguments
@@ -608,10 +750,19 @@ impl Context<'_> {
         }
     }
 
-    /// Cancels all pending jobs and releases their callback/argument roots.
+    /// Cancels all pending jobs and releases their callback/argument/task roots.
     pub fn cancel_pending_promise_jobs(&mut self) -> Result<usize, JobQueueError> {
         let mut cancelled = 0;
         let mut first_error = None;
+        for (root, accounting) in self.runtime.async_tasks.borrow_mut().cancel_all() {
+            if let Err(error) = self.runtime.heap.release_host_handle(root) {
+                first_error.get_or_insert(error);
+            }
+            if let Err(error) = self.runtime.heap.release_external_memory(accounting) {
+                first_error.get_or_insert(error);
+            }
+            cancelled += 1;
+        }
         while let Some(job) = self.runtime.jobs.queue.pop_front() {
             if let Err(error) = release_job_roots(&mut self.runtime.heap, job) {
                 first_error.get_or_insert(error);
@@ -636,6 +787,10 @@ impl Context<'_> {
             return Err(JobQueueError::ReentrantPump);
         }
         self.runtime.jobs.state = JobQueueState::Shutdown;
+        for (root, accounting) in self.runtime.async_tasks.borrow_mut().shutdown() {
+            self.runtime.heap.release_host_handle(root).map_err(JobQueueError::Heap)?;
+            self.runtime.heap.release_external_memory(accounting).map_err(JobQueueError::Heap)?;
+        }
         self.cancel_pending_promise_jobs()?;
         Ok(())
     }
@@ -705,6 +860,54 @@ fn map_promise_reaction_error(error: crate::HostError) -> JobQueueError {
     }
 }
 
+fn materialize_async_completion(
+    heap: &mut crate::Heap,
+    completion: AsyncHostCompletion,
+) -> Result<(HostHandle, bool), JobQueueError> {
+    let (payload, initially_rejected) = match completion {
+        AsyncHostCompletion::Fulfilled(payload) => (payload, false),
+        AsyncHostCompletion::Rejected(payload) => (payload, true),
+    };
+    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        HostCallContext::with_completion_context(heap, |context| {
+            let (value, rejected) = match payload.into_value(context) {
+                Ok(value) => (value, initially_rejected),
+                Err(HostError::Throw(value)) => (value, true),
+                Err(error) => (
+                    context
+                        .create_string(&format!("Error: asynchronous result conversion failed: {error:?}"))
+                        .map_err(HostError::Runtime)?,
+                    true,
+                ),
+            };
+            let root = context.retain_value(value).map_err(HostError::Runtime)?;
+            Ok::<_, HostError>((root.into_host_handle(), rejected))
+        })
+    }));
+    match converted {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => materialize_async_rejection(
+            heap,
+            format!("Error: asynchronous result conversion failed: {error:?}"),
+        ),
+        Err(_) => materialize_async_rejection(
+            heap,
+            "Error: asynchronous host completion conversion panicked".to_owned(),
+        ),
+    }
+}
+
+fn materialize_async_rejection(
+    heap: &mut crate::Heap,
+    message: String,
+) -> Result<(HostHandle, bool), JobQueueError> {
+    HostCallContext::with_completion_context(heap, |context| {
+        let value = context.create_string(&message).map_err(JobQueueError::Heap)?;
+        let root = context.retain_value(value).map_err(JobQueueError::Heap)?;
+        Ok((root.into_host_handle(), true))
+    })
+}
+
 fn release_job_roots(heap: &mut crate::Heap, job: PendingJob) -> Result<(), HeapError> {
     let mut first_error = None;
     for root in job.arguments {
@@ -718,6 +921,11 @@ fn release_job_roots(heap: &mut crate::Heap, job: PendingJob) -> Result<(), Heap
         first_error.get_or_insert(error);
     }
     if let Some(root) = job.promise_child
+        && let Err(error) = heap.release_host_handle(root)
+    {
+        first_error.get_or_insert(error);
+    }
+    if let Some(root) = job.async_promise
         && let Err(error) = heap.release_host_handle(root)
     {
         first_error.get_or_insert(error);
