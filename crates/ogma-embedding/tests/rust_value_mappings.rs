@@ -135,6 +135,14 @@ pub fn make_result(value: bool) -> Result<Point, String> {
 }
 
 #[derive(ogma_embedding::OgmaExport)]
+#[ogma(name = "mapping.TupleRecord", id = 60_006)]
+pub struct TupleRecord(pub i32, pub String);
+
+#[derive(ogma_embedding::OgmaExport)]
+#[ogma(name = "mapping.UnitRecord", id = 60_007)]
+pub struct UnitRecord;
+
+#[derive(ogma_embedding::OgmaExport)]
 #[ogma(name = "mapping.DropRecord", id = 60_005)]
 pub struct DropRecord {
     pub value: i32,
@@ -146,6 +154,16 @@ impl Drop for DropRecord {
 
 #[ogma_export(id = 60_108)]
 pub fn echo_drop_record(value: DropRecord) -> DropRecord {
+    value
+}
+
+#[ogma_export(id = 60_115)]
+pub fn echo_tuple_record(value: TupleRecord) -> TupleRecord {
+    value
+}
+
+#[ogma_export(id = 60_116)]
+pub fn echo_unit_record(value: UnitRecord) -> UnitRecord {
     value
 }
 
@@ -164,6 +182,8 @@ static FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_echo_u8,
     &__OGMA_EXPORT_echo_u16,
     &__OGMA_EXPORT_echo_u32,
+    &__OGMA_EXPORT_echo_tuple_record,
+    &__OGMA_EXPORT_echo_unit_record,
 ];
 
 static TYPES: &[&ExportTypeDescriptor] = &[
@@ -172,6 +192,8 @@ static TYPES: &[&ExportTypeDescriptor] = &[
     &__OGMA_EXPORT_TYPE_Direction,
     &__OGMA_EXPORT_TYPE_Empty,
     &__OGMA_EXPORT_TYPE_DropRecord,
+    &__OGMA_EXPORT_TYPE_TupleRecord,
+    &__OGMA_EXPORT_TYPE_UnitRecord,
 ];
 
 static MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
@@ -278,12 +300,29 @@ function invokePointNull(callback) {
         result: { __ogma_result: "ok", value: 1 }
     });
 }
+function invokePointNullRecord(callback) { return callback(null); }
+function invokeResultInvalidTag(callback) {
+    return callback({ __ogma_result: "unknown", value: 1 });
+}
 function invokeDirection(callback) {
     const direction = callback({ __ogma_variant: "Diagonal", x: 3, y: 4 });
     return direction.x + direction.y;
 }
 function invokeDirectionOverflow(callback) {
     return callback({ __ogma_variant: "Diagonal", x: 3.5e38, y: 1 });
+}
+function invokeUnitDirection(callback) {
+    const north = callback({ __ogma_variant: "North" });
+    const unit = callback({ __ogma_variant: "Unit" });
+    return north.__ogma_variant === "North" && unit.__ogma_variant === "Unit";
+}
+function invokeTupleRecord(callback) {
+    const record = callback({ "0": 12, "1": "tuple" });
+    return record["0"] + (record["1"] === "tuple" ? 1 : 0);
+}
+function invokeUnitRecord(callback) {
+    const record = callback({});
+    return record !== null && typeof record === "object";
 }
 function invokePair(callback) {
     const direction = callback({ __ogma_variant: "Pair", "0": 7, "1": "east" });
@@ -329,6 +368,8 @@ function invokeInteger(callback, value) { return callback(value); }
                 __OGMA_BINDING_echo_u8(),
                 __OGMA_BINDING_echo_u16(),
                 __OGMA_BINDING_echo_u32(),
+                __OGMA_BINDING_echo_tuple_record(),
+                __OGMA_BINDING_echo_unit_record(),
             ],
         )
         .expect("all descriptors have checked generated adapters");
@@ -346,9 +387,14 @@ function invokeInteger(callback, value) { return callback(value); }
     let invoke_maybe_point_none = function_id(&context, "invokeMaybePointNone");
     let invoke_maybe_point_some = function_id(&context, "invokeMaybePointSome");
     let invoke_point_null = function_id(&context, "invokePointNull");
+    let invoke_point_null_record = function_id(&context, "invokePointNullRecord");
+    let invoke_result_invalid_tag = function_id(&context, "invokeResultInvalidTag");
     let invoke_point_invalid_surrogate = function_id(&context, "invokePointInvalidSurrogate");
     let invoke_direction = function_id(&context, "invokeDirection");
     let invoke_direction_overflow = function_id(&context, "invokeDirectionOverflow");
+    let invoke_unit_direction = function_id(&context, "invokeUnitDirection");
+    let invoke_tuple_record = function_id(&context, "invokeTupleRecord");
+    let invoke_unit_record = function_id(&context, "invokeUnitRecord");
     let invoke_pair = function_id(&context, "invokePair");
     let invoke_unknown = function_id(&context, "invokeUnknownDirection");
     let invoke_result_input = function_id(&context, "invokeResultInput");
@@ -392,7 +438,18 @@ function invokeInteger(callback, value) { return callback(value); }
                 &[values[0]],
                 ExecutionRequest::default()
             )
-            .expect("null conversion is a JS throw")
+            .expect("null field conversion is a JS throw")
+            .completion,
+        ExecutionCompletion::Throw(_)
+    ));
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_point_null_record,
+                &[values[0]],
+                ExecutionRequest::default()
+            )
+            .expect("null cannot be converted into an exported record")
             .completion,
         ExecutionCompletion::Throw(_)
     ));
@@ -433,10 +490,47 @@ function invokeInteger(callback, value) { return callback(value); }
             .completion,
         ExecutionCompletion::Throw(_)
     ));
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_unit_direction,
+                &[values[2]],
+                ExecutionRequest::default()
+            )
+            .expect("unit enum variants round-trip")
+            .completion,
+        ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+    ));
+    assert_eq!(
+        returned_number(&mut context, &invoke_tuple_record, &[values[14]]),
+        13.0
+    );
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_unit_record,
+                &[values[15]],
+                ExecutionRequest::default()
+            )
+            .expect("unit struct round-trip")
+            .completion,
+        ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+    ));
     assert_eq!(
         returned_number(&mut context, &invoke_result_input, &[values[3]]),
         -1.0
     );
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_result_invalid_tag,
+                &[values[3]],
+                ExecutionRequest::default()
+            )
+            .expect("unknown Result discriminator is rejected")
+            .completion,
+        ExecutionCompletion::Throw(_)
+    ));
 
     let max_safe = Value::number(9_007_199_254_740_991.0);
     assert_eq!(
