@@ -1170,7 +1170,7 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
         .expect("start one async operation");
     let promise = match started.completion {
         ogma_embedding::ExecutionCompletion::Return(value)
-            if value.value_type() == ogma_embedding::ValueType::Promise =>
+            if value.value_type() == ogma_embedding::ValueType::Object =>
         {
             value
         }
