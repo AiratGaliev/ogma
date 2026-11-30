@@ -889,8 +889,12 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
     assert_eq!(context.pending_async_tasks(), 0);
     assert_eq!(context.pending_promise_jobs(), 0);
 
-    context.release(async_handle).expect("release async Function");
-    context.release(poller_handle).expect("release executor poller");
+    context
+        .release(async_handle)
+        .expect("release async Function");
+    context
+        .release(poller_handle)
+        .expect("release executor poller");
     context.collect().expect("collect settled Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
