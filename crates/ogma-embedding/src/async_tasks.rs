@@ -524,22 +524,37 @@ fn post_completion(
     envelope: CompletionEnvelope,
     executor: &Arc<dyn AsyncTaskExecutor>,
 ) {
-    let posted = {
+    post_completion_with_reservation(mailbox, state, envelope, executor, |queue| {
+        queue.try_reserve(1).is_ok()
+    });
+}
+
+fn post_completion_with_reservation(
+    mailbox: &Arc<Mutex<CompletionMailbox>>,
+    state: &AtomicU8,
+    envelope: CompletionEnvelope,
+    executor: &Arc<dyn AsyncTaskExecutor>,
+    reserve_slot: impl FnOnce(&mut VecDeque<CompletionEnvelope>) -> bool,
+) {
+    // A failed reservation is itself an owner-thread event: the next pump
+    // converts TASK_MAILBOX_FAILED into a Promise rejection. Wake the host for
+    // both a queued completion and this allocation-failure fallback.
+    let notify_owner = {
         let mut mailbox = mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if mailbox.closed || state.load(Ordering::Acquire) != TASK_ACTIVE {
             false
-        } else if mailbox.queue.try_reserve(1).is_err() {
+        } else if !reserve_slot(&mut mailbox.queue) {
             state.store(TASK_MAILBOX_FAILED, Ordering::Release);
-            false
+            true
         } else {
             state.store(TASK_COMPLETED, Ordering::Release);
             mailbox.queue.push_back(envelope);
             true
         }
     };
-    if posted {
+    if notify_owner {
         let _ = catch_unwind(AssertUnwindSafe(|| executor.wake()));
     }
 }
@@ -562,3 +577,96 @@ impl<F: Future> Future for CatchUnwindFuture<F> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct WakeCountingExecutor {
+        wakes: AtomicUsize,
+    }
+
+    impl AsyncTaskExecutor for WakeCountingExecutor {
+        fn spawn(
+            &self,
+            _task_id: AsyncTaskId,
+            _future: HostTaskFuture,
+        ) -> Result<Box<dyn AsyncTaskAbortHandle>, AsyncTaskExecutorError> {
+            Err(AsyncTaskExecutorError::new(
+                "the post-completion unit test does not spawn tasks",
+            ))
+        }
+
+        fn wake(&self) {
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn mailbox_allocation_failure_wakes_owner_for_rejection_fallback() {
+        let mailbox = Arc::new(Mutex::new(CompletionMailbox::default()));
+        let state = AtomicU8::new(TASK_ACTIVE);
+        let executor = Arc::new(WakeCountingExecutor {
+            wakes: AtomicUsize::new(0),
+        });
+        let task_id = AsyncTaskId {
+            id: 1,
+            generation: 1,
+        };
+
+        post_completion_with_reservation(
+            &mailbox,
+            &state,
+            CompletionEnvelope {
+                task_id,
+                completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(
+                    "mailbox allocation failed",
+                )),
+            },
+            &(executor.clone() as Arc<dyn AsyncTaskExecutor>),
+            |_| false,
+        );
+
+        assert_eq!(state.load(Ordering::Acquire), TASK_MAILBOX_FAILED);
+        assert!(mailbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue
+            .is_empty());
+        assert_eq!(executor.wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancelled_or_closed_tasks_do_not_wake_the_owner() {
+        let mailbox = Arc::new(Mutex::new(CompletionMailbox {
+            queue: VecDeque::new(),
+            closed: true,
+        }));
+        let state = AtomicU8::new(TASK_CANCELLED);
+        let executor = Arc::new(WakeCountingExecutor {
+            wakes: AtomicUsize::new(0),
+        });
+        let task_id = AsyncTaskId {
+            id: 1,
+            generation: 1,
+        };
+
+        post_completion_with_reservation(
+            &mailbox,
+            &state,
+            CompletionEnvelope {
+                task_id,
+                completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(
+                    "late completion",
+                )),
+            },
+            &(executor.clone() as Arc<dyn AsyncTaskExecutor>),
+            |_| panic!("closed mailbox must not reserve a slot"),
+        );
+
+        assert_eq!(executor.wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(state.load(Ordering::Acquire), TASK_CANCELLED);
+    }
+}
+
