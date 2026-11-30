@@ -700,7 +700,7 @@ fn async_task_completion_and_nested_host_callback_survive_context_recreation() {
                     move |_call, arguments| {
                         let value = arguments
                             .first()
-                            .and_then(Value::as_number)
+                            .and_then(|value| value.as_number())
                             .unwrap_or_default();
                         recorded_value.store(value as usize, Ordering::Release);
                         Ok(HostCallCompletion::Normal(Value::undefined()))
