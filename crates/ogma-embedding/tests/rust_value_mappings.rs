@@ -233,6 +233,26 @@ fn returned_number(
     }
 }
 
+fn thrown_message(
+    context: &mut ogma_embedding::Context<'_>,
+    function: &str,
+    arguments: &[Value],
+) -> String {
+    let completion = context
+        .execute(function, arguments, ExecutionRequest::default())
+        .expect("JavaScript consumer completes")
+        .completion;
+    let ExecutionCompletion::Throw(value) = completion else {
+        panic!("expected JavaScript throw, got {completion:?}");
+    };
+    String::from_utf16(
+        &context
+            .read_string_utf16(value)
+            .expect("host conversion errors use string throw payloads"),
+    )
+    .expect("error payload is valid UTF-16")
+}
+
 #[test]
 fn generated_struct_enum_option_result_and_integer_mappings_round_trip() {
     let engine = Engine::new(EngineConfig::default()).expect("Engine");
@@ -453,17 +473,10 @@ function invokeInteger(callback, value) { return callback(value); }
             .completion,
         ExecutionCompletion::Throw(_)
     ));
-    assert!(matches!(
-        context
-            .execute(
-                &invoke_point_invalid_surrogate,
-                &[values[0]],
-                ExecutionRequest::default()
-            )
-            .expect("unpaired UTF-16 surrogate is a JS throw")
-            .completion,
-        ExecutionCompletion::Throw(_)
-    ));
+    assert!(
+        thrown_message(&mut context, &invoke_point_invalid_surrogate, &[values[0]])
+            .starts_with("TypeError: ")
+    );
     assert_eq!(
         returned_number(&mut context, &invoke_direction, &[values[2]]),
         7.0
@@ -472,17 +485,10 @@ function invokeInteger(callback, value) { return callback(value); }
         returned_number(&mut context, &invoke_pair, &[values[2]]),
         8.0
     );
-    assert!(matches!(
-        context
-            .execute(
-                &invoke_direction_overflow,
-                &[values[2]],
-                ExecutionRequest::default()
-            )
-            .expect("finite Number that overflows f32 is rejected")
-            .completion,
-        ExecutionCompletion::Throw(_)
-    ));
+    assert!(
+        thrown_message(&mut context, &invoke_direction_overflow, &[values[2]])
+            .starts_with("RangeError: ")
+    );
     assert!(matches!(
         context
             .execute(&invoke_unknown, &[values[2]], ExecutionRequest::default())
@@ -545,17 +551,14 @@ function invokeInteger(callback, value) { return callback(value); }
         ),
         -9_007_199_254_740_991.0
     );
-    assert!(matches!(
-        context
-            .execute(
-                &invoke_i64,
-                &[values[4], Value::number(9_007_199_254_740_992.0)],
-                ExecutionRequest::default()
-            )
-            .expect("unsafe integer is rejected")
-            .completion,
-        ExecutionCompletion::Throw(_)
-    ));
+    assert!(
+        thrown_message(
+            &mut context,
+            &invoke_i64,
+            &[values[4], Value::number(9_007_199_254_740_992.0)]
+        )
+        .starts_with("RangeError: ")
+    );
     assert!(matches!(
         context
             .execute(
@@ -638,17 +641,10 @@ function invokeInteger(callback, value) { return callback(value); }
             ));
         }
     }
-    assert!(matches!(
-        context
-            .execute(
-                &invoke_integer,
-                &[values[10], Value::boolean(true)],
-                ExecutionRequest::default()
-            )
-            .expect("boolean is not coerced to an integer")
-            .completion,
-        ExecutionCompletion::Throw(_)
-    ));
+    assert!(
+        thrown_message(&mut context, &invoke_integer, &[values[10], Value::boolean(true)])
+            .starts_with("TypeError: ")
+    );
 
     for handle in callbacks {
         context.release(handle).expect("release callback root");

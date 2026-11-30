@@ -50,6 +50,10 @@ fn conversion_error(context: &mut HostCallContext<'_>, message: &str) -> HostErr
     context.type_error(message)
 }
 
+fn conversion_range_error(context: &mut HostCallContext<'_>, message: &str) -> HostError {
+    context.range_error(message)
+}
+
 fn number_value(context: &mut HostCallContext<'_>, value: Value) -> Result<f64, HostError> {
     value
         .as_number()
@@ -133,14 +137,16 @@ macro_rules! impl_integer_mapping {
                 value: Value,
             ) -> Result<Self, HostError> {
                 let number = number_value(context, value)?;
-                if !number.is_finite()
-                    || number.fract() != 0.0
-                    || number < <$type>::MIN as f64
-                    || number > <$type>::MAX as f64
-                {
+                if !number.is_finite() || number.fract() != 0.0 {
                     return Err(conversion_error(
                         context,
-                        concat!("expected an integer in the range of ", stringify!($type)),
+                        concat!("expected an integer for Rust ", stringify!($type)),
+                    ));
+                }
+                if number < <$type>::MIN as f64 || number > <$type>::MAX as f64 {
+                    return Err(conversion_range_error(
+                        context,
+                        concat!("integer is outside the range of Rust ", stringify!($type)),
                     ));
                 }
                 Ok(number as $type)
@@ -174,14 +180,16 @@ macro_rules! impl_unsigned_mapping {
                 value: Value,
             ) -> Result<Self, HostError> {
                 let number = number_value(context, value)?;
-                if !number.is_finite()
-                    || number.fract() != 0.0
-                    || number < 0.0
-                    || number > <$type>::MAX as f64
-                {
+                if !number.is_finite() || number.fract() != 0.0 {
                     return Err(conversion_error(
                         context,
-                        concat!("expected a non-negative integer in the range of ", stringify!($type)),
+                        concat!("expected an integer for Rust ", stringify!($type)),
+                    ));
+                }
+                if number < 0.0 || number > <$type>::MAX as f64 {
+                    return Err(conversion_range_error(
+                        context,
+                        concat!("integer is outside the range of Rust ", stringify!($type)),
                     ));
                 }
                 Ok(number as $type)
@@ -219,12 +227,11 @@ macro_rules! impl_safe_64bit_integer {
                 value: Value,
             ) -> Result<Self, HostError> {
                 let number = number_value(context, value)?;
-                if !number.is_finite()
-                    || number.fract() != 0.0
-                    || number < $minimum
-                    || number > $maximum
-                {
+                if !number.is_finite() || number.fract() != 0.0 {
                     return Err(conversion_error(context, $message));
+                }
+                if number < $minimum || number > $maximum {
+                    return Err(conversion_range_error(context, $message));
                 }
                 Ok(number as $type)
             }
@@ -233,7 +240,7 @@ macro_rules! impl_safe_64bit_integer {
         impl ToOgmaValue for $type {
             fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
                 if (*self as f64) < $minimum || (*self as f64) > $maximum {
-                    return Err(conversion_error(context, $message));
+                    return Err(conversion_range_error(context, $message));
                 }
                 Ok(Value::number(*self as f64))
             }
@@ -265,7 +272,7 @@ impl FromOgmaValue for f32 {
         let number = number_value(context, value)?;
         let converted = number as f32;
         if number.is_finite() && !converted.is_finite() {
-            return Err(conversion_error(context, "Number is outside the f32 range"));
+            return Err(conversion_range_error(context, "Number is outside the f32 range"));
         }
         Ok(converted)
     }

@@ -64,7 +64,7 @@ No mutex is held across a JavaScript call. Runtime/Context and all persistent ha
 
 ## Errors, exceptions and panics
 
-A checked conversion failure is returned as the existing host `HostError::Throw` with a JavaScript TypeError value. A user Rust function returning `Result<T, E>` preserves the established completion mapping: `Ok(T)` is normal and `Err(E)` is Throw. Heap/Runtime faults remain Runtime host errors rather than being silently coerced.
+A checked type/shape conversion failure is returned as `HostError::Throw` with the Runtime's `TypeError: ` string prefix. Numeric values outside the supported integer or `f32` range use the matching `RangeError: ` prefix. These are string throw-payloads, matching the current Runtime convention; they are not yet ECMAScript `Error` instances. A user Rust function returning `Result<T, E>` preserves the established completion mapping: `Ok(T)` is normal and `Err(E)` is Throw. Heap/Runtime faults remain Runtime host errors rather than being silently coerced.
 
 The host callback boundary already catches Rust panics before they can unwind through the interpreter/ABI. A panic is represented by the documented `HostError::Panicked` failure path. New adapters use that same boundary; they do not install a second panic handler or allow unwind across C/host ABI boundaries. Scoped-root Drop guards release their roots during unwinding.
 

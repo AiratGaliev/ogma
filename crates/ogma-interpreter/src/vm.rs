@@ -480,9 +480,17 @@ impl HostCallContext<'_> {
         }
     }
 
-    /// Creates a JavaScript TypeError value for a rejected host conversion.
+    /// Creates a TypeError throw payload using the Runtime's prefixed-string convention.
     pub fn type_error(&mut self, message: &str) -> HostError {
-        match self.create_string(message) {
+        match self.create_string(&format!("TypeError: {message}")) {
+            Ok(value) => HostError::Throw(value),
+            Err(error) => HostError::Runtime(error),
+        }
+    }
+
+    /// Creates a RangeError throw payload using the Runtime's prefixed-string convention.
+    pub fn range_error(&mut self, message: &str) -> HostError {
+        match self.create_string(&format!("RangeError: {message}")) {
             Ok(value) => HostError::Throw(value),
             Err(error) => HostError::Runtime(error),
         }
