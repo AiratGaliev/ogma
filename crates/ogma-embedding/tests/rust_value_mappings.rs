@@ -88,22 +88,34 @@ pub fn echo_u64(value: u64) -> u64 {
 }
 
 #[ogma_export(id = 60_109)]
-pub fn echo_i8(value: i8) -> i8 { value }
+pub fn echo_i8(value: i8) -> i8 {
+    value
+}
 
 #[ogma_export(id = 60_110)]
-pub fn echo_i16(value: i16) -> i16 { value }
+pub fn echo_i16(value: i16) -> i16 {
+    value
+}
 
 #[ogma_export(id = 60_111)]
-pub fn echo_i32(value: i32) -> i32 { value }
+pub fn echo_i32(value: i32) -> i32 {
+    value
+}
 
 #[ogma_export(id = 60_112)]
-pub fn echo_u8(value: u8) -> u8 { value }
+pub fn echo_u8(value: u8) -> u8 {
+    value
+}
 
 #[ogma_export(id = 60_113)]
-pub fn echo_u16(value: u16) -> u16 { value }
+pub fn echo_u16(value: u16) -> u16 {
+    value
+}
 
 #[ogma_export(id = 60_114)]
-pub fn echo_u32(value: u32) -> u32 { value }
+pub fn echo_u32(value: u32) -> u32 {
+    value
+}
 
 #[ogma_export(id = 60_107)]
 pub fn make_result(value: bool) -> Result<Point, String> {
@@ -619,9 +631,9 @@ fn export_metadata_marks_owned_records_and_documents_the_safe_integer_profile() 
         .generate_typescript_declarations()
         .expect("declarations render all mappings");
     assert!(declarations.contains("readonly health: number | undefined;"));
-    assert!(declarations.contains("readonly result: { readonly __ogma_result: \\"ok\\";"));
+    assert!(declarations.contains(r#"readonly result: { readonly __ogma_result: "ok";"#));
     assert!(declarations.contains("readonly meta: mapping.Meta;"));
-    assert!(declarations.contains("readonly __ogma_variant: \\"Diagonal\\";"));
+    assert!(declarations.contains(r#"readonly __ogma_variant: "Diagonal";"#));
     assert!(declarations.contains("echo_point(value: mapping.Point): mapping.Point;"));
     assert!(declarations.contains("@throws {string}"));
     assert!(!declarations.contains(": any"));

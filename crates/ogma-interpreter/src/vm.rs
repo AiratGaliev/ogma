@@ -336,7 +336,9 @@ impl ScopedHostValue<'_> {
     /// Returns whether this scoped value is JavaScript undefined.
     pub fn is_undefined(&self) -> Result<bool, HeapError> {
         let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
-        self.heap.resolve_host_handle(handle).map(Value::is_undefined)
+        self.heap
+            .resolve_host_handle(handle)
+            .map(Value::is_undefined)
     }
 
     /// Runs a synchronous read-only borrow of the exact UTF-16 string units.
@@ -344,10 +346,7 @@ impl ScopedHostValue<'_> {
     /// The callback receives no Runtime or execution context, so it cannot
     /// re-enter JavaScript while the slice is borrowed. Its result cannot
     /// contain a reference tied to the callback's temporary slice.
-    pub fn with_string_utf16<R>(
-        &self,
-        callback: impl FnOnce(&[u16]) -> R,
-    ) -> Result<R, HeapError> {
+    pub fn with_string_utf16<R>(&self, callback: impl FnOnce(&[u16]) -> R) -> Result<R, HeapError> {
         let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
         let value = self.heap.resolve_host_handle(handle)?;
         let units = self.heap.string_utf16(value)?;
@@ -457,9 +456,8 @@ impl HostCallContext<'_> {
         // The temporary root must be released even when a user-supplied
         // conversion closure panics. Re-throw only after cleanup so the
         // existing host callback boundary can translate the panic to Panicked.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            operation(self, object)
-        }));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self, object)));
         let cleanup = self.heap.release_host_handle(root.0);
         match (result, cleanup) {
             (Ok(Ok(value)), Ok(())) => Ok(value),
@@ -486,7 +484,10 @@ impl HostCallContext<'_> {
         value: Value,
         operation: impl FnOnce(&mut ScopedHostValue<'_>) -> Result<R, HostError>,
     ) -> Result<R, HostError> {
-        let handle = self.heap.retain_host_value(value).map_err(HostError::Runtime)?;
+        let handle = self
+            .heap
+            .retain_host_value(value)
+            .map_err(HostError::Runtime)?;
         let mut scoped = ScopedHostValue {
             heap: self.heap,
             handle: Some(handle),

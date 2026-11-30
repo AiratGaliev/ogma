@@ -41,8 +41,7 @@ pub use ogma_interpreter::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
     ExecutionInterruption, ExecutionReport, Host, HostCallCompletion, HostCallContext,
     HostCallRoot, HostError, InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport,
-    ScopedHostValue,
-    ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction,
+    ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
 pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value, ValueType};
@@ -1978,7 +1977,10 @@ impl Context<'_> {
     }
 
     /// Promotes a JavaScript Function to an opaque persistent handle.
-    pub fn persist_function(&mut self, value: Value) -> Result<PersistentFunctionHandle, HeapError> {
+    pub fn persist_function(
+        &mut self,
+        value: Value,
+    ) -> Result<PersistentFunctionHandle, HeapError> {
         if value.value_type() != ValueType::Function {
             return Err(HeapError::NotCallable);
         }

@@ -576,9 +576,15 @@ fn typescript_type(
         | ExportValueKind::F64 => "number".to_owned(),
         ExportValueKind::String | ExportValueKind::Str => "string".to_owned(),
         ExportValueKind::Object => {
-            let matches = types.iter().filter(|ty| {
-                ty.rust_path.rsplit("::").next().is_some_and(|name| name == descriptor.rust_type)
-            }).collect::<Vec<_>>();
+            let matches = types
+                .iter()
+                .filter(|ty| {
+                    ty.rust_path
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|name| name == descriptor.rust_type)
+                })
+                .collect::<Vec<_>>();
             if matches.len() != 1 {
                 return Err(ExportRegistrationError::UnsupportedTypeMapping);
             }
@@ -589,7 +595,10 @@ fn typescript_type(
             if descriptor.arguments.len() != 1 {
                 return Err(ExportRegistrationError::InvalidFunctionDescriptor);
             }
-            format!("{} | undefined", typescript_type(descriptor.arguments[0], types)?)
+            format!(
+                "{} | undefined",
+                typescript_type(descriptor.arguments[0], types)?
+            )
         }
         ExportValueKind::Result => {
             if descriptor.arguments.len() != 2 {

@@ -60,7 +60,10 @@ fn require_record(context: &mut HostCallContext<'_>, value: Value) -> Result<(),
     if value.value_type() == ValueType::Object {
         Ok(())
     } else {
-        Err(conversion_error(context, "expected a JavaScript Object record"))
+        Err(conversion_error(
+            context,
+            "expected a JavaScript Object record",
+        ))
     }
 }
 
@@ -333,7 +336,10 @@ impl FromOgmaValue for () {
         if value.is_undefined() {
             Ok(())
         } else {
-            Err(conversion_error(context, "expected undefined for Rust unit"))
+            Err(conversion_error(
+                context,
+                "expected undefined for Rust unit",
+            ))
         }
     }
 }

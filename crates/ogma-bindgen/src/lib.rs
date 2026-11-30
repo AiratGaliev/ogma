@@ -399,7 +399,8 @@ fn generate_struct_value_impl(type_name: &syn::Ident, fields: &Fields) -> TokenS
             quote!(Self { #(#entries),* })
         }
         Fields::Unnamed(unnamed) => {
-            let entries = (0..unnamed.unnamed.len()).map(|index| format_ident!("__ogma_field_{index}"));
+            let entries =
+                (0..unnamed.unnamed.len()).map(|index| format_ident!("__ogma_field_{index}"));
             quote!(Self(#(#entries),*))
         }
         Fields::Unit => quote!(Self),
@@ -889,10 +890,7 @@ fn parse_value_type(
                     (quote!(::ogma_embedding::ExportValueKind::Unit), "()")
                 }
                 _ if segments.len() == 1 => {
-                    (
-                        quote!(::ogma_embedding::ExportValueKind::Object),
-                        last,
-                    )
+                    (quote!(::ogma_embedding::ExportValueKind::Object), last)
                 }
                 _ => {
                     return Err(syn::Error::new(
@@ -1198,7 +1196,9 @@ fn adapter_leaf_supported(ty: &Type, allow_unit: bool) -> bool {
         .map(|segment| segment.ident.to_string())
         .collect::<Vec<_>>();
     match segments.last().map(String::as_str).unwrap_or_default() {
-        "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => segments.len() == 1,
+        "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => {
+            segments.len() == 1
+        },
         "String" => {
             (segments.len() == 1 && segments[0] == "String")
                 || (segments.len() == 3 && segments[0] == "std" && segments[1] == "string")
@@ -1217,8 +1217,10 @@ fn adapter_input_supported(ty: &Type) -> bool {
     }
     if let Some(arguments) = canonical_container_arguments(ty, "Result") {
         return arguments.len() == 2
-            && (adapter_leaf_supported(arguments[0], true) || adapter_input_supported(arguments[0]))
-            && (adapter_leaf_supported(arguments[1], true) || adapter_input_supported(arguments[1]));
+            && (adapter_leaf_supported(arguments[0], true)
+                || adapter_input_supported(arguments[0]))
+            && (adapter_leaf_supported(arguments[1], true)
+                || adapter_input_supported(arguments[1]));
     }
     false
 }

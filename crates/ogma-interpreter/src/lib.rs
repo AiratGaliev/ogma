@@ -19,8 +19,7 @@ pub use vm::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
     ExecutionInterruption, ExecutionOptions, ExecutionReport, Host, HostCallCompletion,
     HostCallContext, HostCallRoot, HostError, InstructionLocation, InterpreterError,
-    ScopedHostValue,
-    ModuleBindingLink, NoHost,
+    ModuleBindingLink, NoHost, ScopedHostValue,
 };
 
 #[cfg(debug_assertions)]

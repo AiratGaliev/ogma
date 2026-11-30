@@ -326,7 +326,10 @@ fn valid_value_type(value: ExportValueTypeDescriptor, allow_unit: bool, allow_st
                 && !value.rust_type.is_empty()
                 && value.rust_type.len() <= 128
                 && value.rust_type.as_bytes()[0].is_ascii_alphabetic()
-                && value.rust_type.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && value
+                    .rust_type
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         }
         ExportValueKind::Option => {
             value.arguments.len() == 1
