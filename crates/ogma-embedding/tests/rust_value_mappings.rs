@@ -86,8 +86,19 @@ fn add_fixture_meta(
                 .map_err(HostError::Runtime)?,
         };
         define_fixture_property(context, meta, "label", label)?;
-        let payload_key = if finished_tag == "err" { "error" } else { "value" };
-        add_fixture_result(context, meta, "finished", finished_tag, payload_key, finished_payload)?;
+        let payload_key = if finished_tag == "err" {
+            "error"
+        } else {
+            "value"
+        };
+        add_fixture_result(
+            context,
+            meta,
+            "finished",
+            finished_tag,
+            payload_key,
+            finished_payload,
+        )?;
         define_fixture_property(context, parent, "meta", meta)?;
         Ok(())
     })
@@ -192,44 +203,44 @@ fn make_mapping_fixture(
             )?;
             Ok(point)
         }),
-        10..=15 => context.with_rooted_object(|context,direction| {
-            let (tag,x,y)=match kind {
-                10=>("Diagonal",Some(3.0),Some(4.0)),
-                11=>("Diagonal",Some(3.5e38),Some(1.0)),
-                12=>("North",None,None),
-                13=>("Unknown",None,None),
-                14=>("Pair",None,None),
-                _=>("Unit",None,None),
+        10..=15 => context.with_rooted_object(|context, direction| {
+            let (tag, x, y) = match kind {
+                10 => ("Diagonal", Some(3.0), Some(4.0)),
+                11 => ("Diagonal", Some(3.5e38), Some(1.0)),
+                12 => ("North", None, None),
+                13 => ("Unknown", None, None),
+                14 => ("Pair", None, None),
+                _ => ("Unit", None, None),
             };
-            let tag=context.create_string(tag).map_err(HostError::Runtime)?;
-            define_fixture_property(context,direction,"__ogma_variant",tag)?;
-            if let (Some(x),Some(y))=(x,y) {
-                define_fixture_property(context,direction,"x",Value::number(x))?;
-                define_fixture_property(context,direction,"y",Value::number(y))?;
+            let tag = context.create_string(tag).map_err(HostError::Runtime)?;
+            define_fixture_property(context, direction, "__ogma_variant", tag)?;
+            if let (Some(x), Some(y)) = (x, y) {
+                define_fixture_property(context, direction, "x", Value::number(x))?;
+                define_fixture_property(context, direction, "y", Value::number(y))?;
             }
-            if kind==14 {
-                define_fixture_property(context,direction,"0",Value::number(7.0))?;
-                let east=context.create_string("east").map_err(HostError::Runtime)?;
-                define_fixture_property(context,direction,"1",east)?;
+            if kind == 14 {
+                define_fixture_property(context, direction, "0", Value::number(7.0))?;
+                let east = context.create_string("east").map_err(HostError::Runtime)?;
+                define_fixture_property(context, direction, "1", east)?;
             }
             Ok(direction)
         }),
-        20 => context.with_rooted_object(|context,record| {
-            define_fixture_property(context,record,"0",Value::number(12.0))?;
-            let text=context.create_string("tuple").map_err(HostError::Runtime)?;
-            define_fixture_property(context,record,"1",text)?;
+        20 => context.with_rooted_object(|context, record| {
+            define_fixture_property(context, record, "0", Value::number(12.0))?;
+            let text = context.create_string("tuple").map_err(HostError::Runtime)?;
+            define_fixture_property(context, record, "1", text)?;
             Ok(record)
         }),
-        21 => context.with_rooted_object(|_context,record| Ok(record)),
-        30 => context.with_rooted_object(|context,record| {
-            define_fixture_property(context,record,"value",Value::number(29.0))?;
+        21 => context.with_rooted_object(|_context, record| Ok(record)),
+        30 => context.with_rooted_object(|context, record| {
+            define_fixture_property(context, record, "value", Value::number(29.0))?;
             Ok(record)
         }),
-        40 => context.with_rooted_object(|context,result| {
-            let tag=context.create_string("err").map_err(HostError::Runtime)?;
-            define_fixture_property(context,result,"__ogma_result",tag)?;
-            let error=context.create_string("expected").map_err(HostError::Runtime)?;
-            define_fixture_property(context,result,"error",error)?;
+        40 => context.with_rooted_object(|context, result| {
+            let tag = context.create_string("err").map_err(HostError::Runtime)?;
+            define_fixture_property(context, result, "__ogma_result", tag)?;
+            let error = context.create_string("expected").map_err(HostError::Runtime)?;
+            define_fixture_property(context, result, "error", error)?;
             Ok(result)
         }),
         _ => Err(HostError::Denied),
@@ -504,7 +515,9 @@ fn generated_struct_enum_option_result_and_integer_mappings_round_trip() {
     let factory_handle = context
         .create_host_function(factory_slot)
         .expect("create mapping fixture factory");
-    let factory_value = context.resolve(factory_handle).expect("resolve fixture factory");
+    let factory_value = context
+        .resolve(factory_handle)
+        .expect("resolve fixture factory");
 
     context
         .load_module(compile_module(
@@ -720,11 +733,7 @@ function invokeInteger(callback, value) {
         .starts_with("TypeError: ")
     );
     assert_eq!(
-        returned_number(
-            &mut context,
-            &invoke_direction,
-            &[values[2], factory_value]
-        ),
+        returned_number(&mut context, &invoke_direction, &[values[2], factory_value]),
         7.0
     );
     assert!(matches!(
@@ -932,7 +941,9 @@ function invokeInteger(callback, value) {
         .starts_with("TypeError: ")
     );
 
-    context.release(factory_handle).expect("release fixture factory root");
+    context
+        .release(factory_handle)
+        .expect("release fixture factory root");
     context
         .unregister_host_function(factory_slot)
         .expect("unregister fixture factory");
