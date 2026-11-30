@@ -76,6 +76,27 @@ The host callback boundary already catches Rust panics before they can unwind th
 - Async exports, cross-thread task scheduling and Promise/host scheduler integration remain in OGM-58.
 - The generic M1 Runtime ABI and object model are unchanged.
 
+## Determinism and compatibility
+
+The export-metadata schema is **1.2** (EXPORT_METADATA_ABI_MAJOR = 1,
+EXPORT_METADATA_ABI_MINOR = 2). The Runtime embedding ABI remains **1.0**
+(ABI_VERSION = 1, ABI_MINOR = 0); this change adds mapping behavior and typed
+wrappers without changing the fixed-layout Runtime ABI records.
+
+Registration requires an exact metadata and Runtime ABI major version and rejects
+a descriptor whose minor version is newer than the consumer. Older minor
+versions within the same major are accepted only through the fields and value
+kinds that the current validator understands; unsupported value kinds and
+incompatible descriptors fail closed before registration side effects.
+
+Generated export IDs use deterministic FNV-1a over the canonical export symbol
+or signature unless the consumer supplies an explicit non-zero ID. TypeScript
+declaration output is sorted by module specifier, exported type/function name,
+field name and enum variant name. Repeating generation from the same validated
+descriptor set produces byte-identical output. The descriptor table is the
+single source for both registration and declarations, so registration changes
+cannot silently diverge from the generated TypeScript surface.
+
 ## Registration example
 
 The public API is built from generated descriptors and factories:

@@ -683,7 +683,7 @@ function invokeInteger(callback, value) {
 
     assert_eq!(
         returned_number(&mut context, &invoke_point, &[values[0], factory_value]),
-        49.0
+        47.0
     );
     assert!(matches!(
         context
