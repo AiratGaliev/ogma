@@ -258,6 +258,10 @@ impl AsyncTaskRegistry {
         self.tasks.len()
     }
 
+    pub(super) fn contains(&self, task_id: AsyncTaskId) -> bool {
+        self.tasks.contains_key(&task_id)
+    }
+
     pub(super) fn register(
         &mut self,
         context: &mut HostCallContext<'_>,
