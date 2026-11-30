@@ -13,7 +13,7 @@ use crate::{
     ExportFunctionDescriptor, ExportReceiver, ExportRegistrationError, ExportTypeDescriptor,
     ExportValueKind, ExportValueTypeDescriptor, ExportedTypeKind, FromOgmaValue,
     HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor, HostFunctionSlot,
-    HostRegistrationError, IntoOgmaValue, OgmaType, Value,
+    HostRegistrationError, ToOgmaValue, OgmaType, Value,
 };
 
 /// Static descriptor shared by module registration and declaration generation.
@@ -78,7 +78,7 @@ macro_rules! export_function_binding_factory {
             ) -> Self
             where
                 $($argument_type: FromOgmaValue + 'static,)*
-                R: IntoOgmaValue + 'static,
+                R: ToOgmaValue + 'static,
             {
                 let argument_types: Vec<String> =
                     vec![$(<$argument_type as OgmaType>::rust_type_name()),*];
@@ -96,7 +96,7 @@ macro_rules! export_function_binding_factory {
                         arguments[$index],
                     )?;)*
                     let result = function($($argument_name),*);
-                    let value = result.into_ogma_value(call)?;
+                    let value = result.to_ogma_value(call)?;
                     Ok(HostCallCompletion::Normal(value))
                 })
             }
@@ -109,8 +109,8 @@ macro_rules! export_function_binding_factory {
             ) -> Self
             where
                 $($argument_type: FromOgmaValue + 'static,)*
-                T: IntoOgmaValue + 'static,
-                E: IntoOgmaValue + 'static,
+                T: ToOgmaValue + 'static,
+                E: ToOgmaValue + 'static,
             {
                 let argument_types: Vec<String> =
                     vec![$(<$argument_type as OgmaType>::rust_type_name()),*];
@@ -129,11 +129,11 @@ macro_rules! export_function_binding_factory {
                     )?;)*
                     match function($($argument_name),*) {
                         Ok(value) => {
-                            let value = value.into_ogma_value(call)?;
+                            let value = value.to_ogma_value(call)?;
                             Ok(HostCallCompletion::Normal(value))
                         }
                         Err(error) => {
-                            let error = error.into_ogma_value(call)?;
+                            let error = error.to_ogma_value(call)?;
                             Ok(HostCallCompletion::Throw(error))
                         }
                     }
