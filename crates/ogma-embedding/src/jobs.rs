@@ -747,7 +747,11 @@ impl Context<'_> {
         }
 
         let outcome = if self.pending_promise_jobs() == 0 {
-            JobPumpOutcome::Progress
+            if self.pending_async_tasks() > 0 {
+                JobPumpOutcome::PendingExternalWork
+            } else {
+                JobPumpOutcome::Progress
+            }
         } else {
             JobPumpOutcome::BudgetExhausted
         };

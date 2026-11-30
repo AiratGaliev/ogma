@@ -395,6 +395,8 @@ fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
     let second = context
         .pump_promise_jobs(None)
         .expect("second bounded turn");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(executor.pending_count(), 1);
     assert_eq!(second.outcome, JobPumpOutcome::PendingExternalWork);
     assert_eq!(second.jobs_executed, 1);
     assert_eq!(

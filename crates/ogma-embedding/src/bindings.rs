@@ -953,6 +953,11 @@ fn render_function_declaration(
         ));
     }
     let (result_type, thrown_type) = typescript_return_type(descriptor.result, types)?;
+    let result_type = if descriptor.effects & crate::EFFECT_MAY_SUSPEND != 0 {
+        format!("Promise<{result_type}>")
+    } else {
+        result_type
+    };
     let declaration = format!(
         "export function {}({}): {};",
         name[0],
