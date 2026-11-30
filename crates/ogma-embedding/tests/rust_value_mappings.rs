@@ -182,9 +182,9 @@ fn make_mapping_fixture(
                     FixturePayload::Value(Value::number(1.0)),
                 ),
             };
-            define_fixture_property(context,point,"x",Value::number(x))?;
-            define_fixture_property(context,point,"y",Value::number(y))?;
-            define_fixture_property(context,point,"health",health)?;
+            define_fixture_property(context, point, "x", Value::number(x))?;
+            define_fixture_property(context, point, "y", Value::number(y))?;
+            define_fixture_property(context, point, "health", health)?;
             add_fixture_meta(
                 context,
                 point,
@@ -198,7 +198,11 @@ fn make_mapping_fixture(
                 point,
                 "result",
                 result_tag,
-                if result_tag == "err" { "error" } else { "value" },
+                if result_tag == "err" {
+                    "error"
+                } else {
+                    "value"
+                },
                 result_payload,
             )?;
             Ok(point)
@@ -239,7 +243,9 @@ fn make_mapping_fixture(
         40 => context.with_rooted_object(|context, result| {
             let tag = context.create_string("err").map_err(HostError::Runtime)?;
             define_fixture_property(context, result, "__ogma_result", tag)?;
-            let error = context.create_string("expected").map_err(HostError::Runtime)?;
+            let error = context
+                .create_string("expected")
+                .map_err(HostError::Runtime)?;
             define_fixture_property(context, result, "error", error)?;
             Ok(result)
         }),
