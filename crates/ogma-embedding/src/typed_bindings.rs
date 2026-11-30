@@ -231,10 +231,7 @@ macro_rules! impl_safe_64bit_integer {
         }
 
         impl ToOgmaValue for $type {
-            fn to_ogma_value(
-                &self,
-                context: &mut HostCallContext<'_>,
-            ) -> Result<Value, HostError> {
+            fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
                 if (*self as f64) < $minimum || (*self as f64) > $maximum {
                     return Err(conversion_error(context, $message));
                 }
