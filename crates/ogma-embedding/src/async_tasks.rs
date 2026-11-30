@@ -629,11 +629,13 @@ mod tests {
         );
 
         assert_eq!(state.load(Ordering::Acquire), TASK_MAILBOX_FAILED);
-        assert!(mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .queue
-            .is_empty());
+        assert!(
+            mailbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .queue
+                .is_empty()
+        );
         assert_eq!(executor.wakes.load(Ordering::Relaxed), 1);
     }
 
@@ -657,9 +659,7 @@ mod tests {
             &state,
             CompletionEnvelope {
                 task_id,
-                completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(
-                    "late completion",
-                )),
+                completion: AsyncHostCompletion::Rejected(AsyncHostValue::error("late completion")),
             },
             &(executor.clone() as Arc<dyn AsyncTaskExecutor>),
             |_| panic!("closed mailbox must not reserve a slot"),
