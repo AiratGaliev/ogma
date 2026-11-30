@@ -584,7 +584,7 @@ fn generate_enum_value_impl(
                 &self,
                 _context: &mut ::ogma_embedding::HostCallContext<'_>,
             ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {
-                match self {}
+                match *self {}
             }
         }
     } else {
