@@ -3,8 +3,8 @@
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     Engine, EngineConfig, ExecutionCompletion, ExecutionRequest, ExportFunctionDescriptor,
-    ExportModuleDescriptor, ExportTypeDescriptor, ExportValueKind, HostFunctionDescriptor,
-    Value, ogma_export,
+    ExportModuleDescriptor, ExportTypeDescriptor, ExportValueKind, HostFunctionDescriptor, Value,
+    ogma_export,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -341,7 +341,11 @@ function invokeInteger(callback, value) { return callback(value); }
     ));
     assert!(matches!(
         context
-            .execute(&invoke_point_null, &[values[0]], ExecutionRequest::default())
+            .execute(
+                &invoke_point_null,
+                &[values[0]],
+                ExecutionRequest::default()
+            )
             .expect("null conversion is a JS throw")
             .completion,
         ExecutionCompletion::Throw(_)
@@ -372,7 +376,11 @@ function invokeInteger(callback, value) { return callback(value); }
         9_007_199_254_740_991.0
     );
     assert_eq!(
-        returned_number(&mut context, &invoke_i64, &[values[4], Value::number(-9_007_199_254_740_991.0)]),
+        returned_number(
+            &mut context,
+            &invoke_i64,
+            &[values[4], Value::number(-9_007_199_254_740_991.0)]
+        ),
         -9_007_199_254_740_991.0
     );
     assert!(matches!(
@@ -413,7 +421,10 @@ function invokeInteger(callback, value) { return callback(value); }
         returned_number(&mut context, &invoke_result_success, &[values[6]]),
         12.0
     );
-    assert_eq!(returned_number(&mut context, &invoke_drop, &[values[7]]), 29.0);
+    assert_eq!(
+        returned_number(&mut context, &invoke_drop, &[values[7]]),
+        29.0
+    );
 
     let integer_bounds = [
         (8, -128.0, 127.0, -129.0, 128.0),
@@ -489,11 +500,17 @@ fn persistent_typed_handles_are_rooted_runtime_affine_and_generation_checked() {
 
     context.collect().expect("GC preserves both typed roots");
     assert_eq!(
-        context.resolve_object(object_handle).expect("object survives GC").value_type(),
+        context
+            .resolve_object(object_handle)
+            .expect("object survives GC")
+            .value_type(),
         ogma_embedding::ValueType::Object
     );
     assert_eq!(
-        context.resolve_function(function_handle).expect("function survives GC").value_type(),
+        context
+            .resolve_function(function_handle)
+            .expect("function survives GC")
+            .value_type(),
         ogma_embedding::ValueType::Function
     );
     assert!(context.persist_object(Value::number(1.0)).is_err());
@@ -522,7 +539,10 @@ fn persistent_typed_handles_are_rooted_runtime_affine_and_generation_checked() {
         ogma_embedding::HeapError::StaleHostHandle
     );
     assert_eq!(
-        context.resolve_object(replacement_handle).expect("new generation resolves").value_type(),
+        context
+            .resolve_object(replacement_handle)
+            .expect("new generation resolves")
+            .value_type(),
         ogma_embedding::ValueType::Object
     );
 
@@ -537,9 +557,13 @@ fn persistent_typed_handles_are_rooted_runtime_affine_and_generation_checked() {
         context.release_object(object_handle).unwrap_err(),
         ogma_embedding::HeapError::StaleHostHandle
     );
-    context.release_object(replacement_handle).expect("release replacement root");
+    context
+        .release_object(replacement_handle)
+        .expect("release replacement root");
 
-    context.release(callback).expect("release original callback root");
+    context
+        .release(callback)
+        .expect("release original callback root");
     context
         .unregister_host_function(slot)
         .expect("unregister callback");
@@ -560,13 +584,12 @@ fn callback_scoped_value_borrow_exposes_no_reentrant_execution_and_releases_its_
         .register_host_function(
             HostFunctionDescriptor::new(61_002, "mapping.scoped"),
             |call, arguments| {
-                let number = call
-                    .with_scoped_value(arguments[0], |value| {
-                        value
-                            .as_number()
-                            .map_err(ogma_interpreter::HostError::Runtime)?
-                            .ok_or(ogma_interpreter::HostError::Denied)
-                    })?;
+                let number = call.with_scoped_value(arguments[0], |value| {
+                    value
+                        .as_number()
+                        .map_err(ogma_interpreter::HostError::Runtime)?
+                        .ok_or(ogma_interpreter::HostError::Denied)
+                })?;
                 Ok(ogma_embedding::HostCallCompletion::Normal(Value::number(
                     number + 1.0,
                 )))
@@ -588,7 +611,9 @@ fn callback_scoped_value_borrow_exposes_no_reentrant_execution_and_releases_its_
         report.completion,
         ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
     ));
-    context.collect().expect("scoped value root released after callback");
+    context
+        .collect()
+        .expect("scoped value root released after callback");
     context.release(callback).expect("release callback root");
     context
         .unregister_host_function(slot)

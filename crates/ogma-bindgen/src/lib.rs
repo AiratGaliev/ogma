@@ -1198,7 +1198,7 @@ fn adapter_leaf_supported(ty: &Type, allow_unit: bool) -> bool {
     match segments.last().map(String::as_str).unwrap_or_default() {
         "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => {
             segments.len() == 1
-        },
+        }
         "String" => {
             (segments.len() == 1 && segments[0] == "String")
                 || (segments.len() == 3 && segments[0] == "std" && segments[1] == "string")
