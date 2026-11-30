@@ -159,11 +159,7 @@ impl Context<'_> {
             return Err(JobQueueError::ShuttingDown);
         }
         let capacity = self.runtime.config.max_pending_jobs;
-        if self
-            .pending_promise_jobs()
-            .saturating_add(self.pending_async_tasks())
-            >= capacity
-        {
+        if self.pending_promise_jobs() >= capacity {
             return Err(JobQueueError::QueueFull { capacity });
         }
         if arguments.len() > crate::MAX_HOST_ARGUMENTS {
@@ -372,7 +368,7 @@ impl Context<'_> {
             .runtime
             .async_tasks
             .borrow_mut()
-            .take_completed()
+            .take_completed(remaining)
             .map_err(JobQueueError::Heap)?;
         if completed.is_empty() {
             return Ok(0);

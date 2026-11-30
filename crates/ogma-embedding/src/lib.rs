@@ -419,7 +419,9 @@ impl Engine {
             abi_runtime: Rc::new(OgmaRuntime::new(id)),
             next_context_id: 1,
             jobs: JobScheduler::default(),
-            async_tasks: Rc::new(RefCell::new(AsyncTaskRegistry::default())),
+            async_tasks: Rc::new(RefCell::new(AsyncTaskRegistry::new(
+                self.config.max_pending_jobs,
+            ))),
             module_graph_roots: Vec::new(),
             _thread_affinity: PhantomData,
         })
@@ -3012,18 +3014,18 @@ impl HostFunctionRegistry {
         self.max_pending_jobs.set(maximum);
     }
 
-    fn async_pending_count(&self) -> usize {
-        self.async_tasks
-            .borrow()
-            .upgrade()
-            .map_or(0, |tasks| tasks.borrow().pending_count())
-    }
-
     fn async_executor_available(&self) -> bool {
         self.async_tasks
             .borrow()
             .upgrade()
             .is_some_and(|tasks| tasks.borrow().has_executor())
+    }
+
+    fn async_task_capacity_reached(&self) -> bool {
+        self.async_tasks
+            .borrow()
+            .upgrade()
+            .is_none_or(|tasks| tasks.borrow().is_at_capacity())
     }
 
     fn register_module_owner(&self, module: Rc<ExecutableModule>) -> Result<(), HeapError> {
@@ -3046,10 +3048,6 @@ impl HostFunctionRegistry {
 
     fn take_promise_reactions(&self) -> VecDeque<QueuedPromiseReaction> {
         std::mem::take(&mut *self.pending_promise_reactions.borrow_mut())
-    }
-
-    fn pending_promise_reaction_count(&self) -> usize {
-        self.pending_promise_reactions.borrow().len()
     }
 
     fn cancel_promise_reactions(&self, heap: &mut Heap) -> Result<usize, HeapError> {
@@ -3076,7 +3074,7 @@ impl HostFunctionRegistry {
         };
         let mut queue = self.pending_promise_reactions.borrow_mut();
         let capacity = self.max_pending_jobs.get();
-        if queue.len().saturating_add(self.async_pending_count()) >= capacity {
+        if queue.len() >= capacity {
             return Err(HostError::CallbackFailed);
         }
         queue
@@ -3484,11 +3482,7 @@ impl HostFunctionRegistry {
                         .map_err(HostError::Runtime)?;
                     return Ok(HostCallCompletion::Normal(promise));
                 }
-                if self
-                    .async_pending_count()
-                    .saturating_add(self.pending_promise_reaction_count())
-                    >= self.max_pending_jobs.get()
-                {
+                if self.async_task_capacity_reached() {
                     let reason = context
                         .create_string("RangeError: asynchronous host task queue is full")
                         .map_err(HostError::Runtime)?;
@@ -3798,14 +3792,7 @@ impl Context<'_> {
             }
 
             let capacity = self.runtime.config.max_pending_jobs;
-            if self
-                .runtime
-                .jobs
-                .queue
-                .len()
-                .saturating_add(self.runtime.async_tasks.borrow().pending_count())
-                >= capacity
-            {
+            if self.runtime.jobs.queue.len() >= capacity {
                 break;
             }
             self.runtime

@@ -218,6 +218,7 @@ pub(super) struct CompletedAsyncTask {
 
 /// Task table shared by all Contexts of one Runtime.
 pub(super) struct AsyncTaskRegistry {
+    capacity: usize,
     next_id: u64,
     next_generation: u64,
     tasks: HashMap<AsyncTaskId, AsyncTaskRecord>,
@@ -226,9 +227,10 @@ pub(super) struct AsyncTaskRegistry {
     closed: bool,
 }
 
-impl Default for AsyncTaskRegistry {
-    fn default() -> Self {
+impl AsyncTaskRegistry {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
+            capacity,
             next_id: 1,
             next_generation: 1,
             tasks: HashMap::new(),
@@ -237,9 +239,11 @@ impl Default for AsyncTaskRegistry {
             closed: false,
         }
     }
-}
 
-impl AsyncTaskRegistry {
+    pub(super) fn is_at_capacity(&self) -> bool {
+        self.tasks.len() >= self.capacity
+    }
+
     pub(super) fn set_executor(&mut self, executor: Option<Arc<dyn AsyncTaskExecutor>>) {
         if !self.closed {
             self.executor = executor;
@@ -254,19 +258,6 @@ impl AsyncTaskRegistry {
         self.tasks.len()
     }
 
-    pub(super) fn ready_count(&self) -> usize {
-        let mailbox = self
-            .mailbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mailbox.queue.len().saturating_add(
-            self.tasks
-                .values()
-                .filter(|record| record.state.load(Ordering::Acquire) == TASK_MAILBOX_FAILED)
-                .count(),
-        )
-    }
-
     pub(super) fn register(
         &mut self,
         context: &mut HostCallContext<'_>,
@@ -274,7 +265,7 @@ impl AsyncTaskRegistry {
         future: Pin<Box<dyn Future<Output = AsyncHostCompletion> + Send + 'static>>,
         host_functions: HostFunctionRegistry,
     ) -> Result<AsyncTaskId, HostError> {
-        if self.closed {
+        if self.closed || self.is_at_capacity() {
             return Err(HostError::CallbackFailed);
         }
         if !context.is_pending_promise(promise) {
@@ -392,17 +383,24 @@ impl AsyncTaskRegistry {
 
     pub(super) fn take_completed(
         &mut self,
+        maximum: usize,
     ) -> Result<Vec<CompletedAsyncTask>, ogma_runtime::HeapError> {
-        let ready = self.ready_count();
         let mut completed = Vec::new();
         completed
-            .try_reserve(ready)
+            .try_reserve(maximum)
             .map_err(|_| ogma_runtime::HeapError::AllocationFailed)?;
+        if maximum == 0 {
+            return Ok(completed);
+        }
+
         let mut mailbox = self
             .mailbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while let Some(envelope) = mailbox.queue.pop_front() {
+        while completed.len() < maximum {
+            let Some(envelope) = mailbox.queue.pop_front() else {
+                break;
+            };
             let Some(record) = self.tasks.remove(&envelope.task_id) else {
                 continue;
             };
@@ -417,25 +415,29 @@ impl AsyncTaskRegistry {
                 accounting: record.accounting,
             });
         }
-        let mut failed = self
-            .tasks
-            .iter()
-            .filter_map(|(task_id, record)| {
+        drop(mailbox);
+
+        if completed.len() < maximum {
+            let mut failed = Vec::new();
+            failed
+                .try_reserve(self.tasks.len())
+                .map_err(|_| ogma_runtime::HeapError::AllocationFailed)?;
+            failed.extend(self.tasks.iter().filter_map(|(task_id, record)| {
                 (record.state.load(Ordering::Acquire) == TASK_MAILBOX_FAILED).then_some(*task_id)
-            })
-            .collect::<Vec<_>>();
-        failed.sort_unstable_by_key(|task_id| (task_id.id, task_id.generation));
-        for task_id in failed {
-            if let Some(record) = self.tasks.remove(&task_id) {
-                completed.push(CompletedAsyncTask {
-                    task_id,
-                    promise: record.promise,
-                    completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(
-                        "Error: asynchronous task completion could not be queued",
-                    )),
-                    host_functions: record.host_functions,
-                    accounting: record.accounting,
-                });
+            }));
+            failed.sort_unstable_by_key(|task_id| (task_id.id, task_id.generation));
+            for task_id in failed.into_iter().take(maximum - completed.len()) {
+                if let Some(record) = self.tasks.remove(&task_id) {
+                    completed.push(CompletedAsyncTask {
+                        task_id,
+                        promise: record.promise,
+                        completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(
+                            "Error: asynchronous task completion could not be queued",
+                        )),
+                        host_functions: record.host_functions,
+                        accounting: record.accounting,
+                    });
+                }
             }
         }
         Ok(completed)
