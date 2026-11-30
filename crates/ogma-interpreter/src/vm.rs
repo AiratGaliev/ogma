@@ -433,8 +433,10 @@ impl HostCallContext<'_> {
         heap: &mut Heap,
         operation: impl FnOnce(&mut HostCallContext<'_>) -> R,
     ) -> R {
-        let mut options = ExecutionOptions::default();
-        options.max_call_depth = 0;
+        let options = ExecutionOptions {
+            max_call_depth: 0,
+            ..ExecutionOptions::default()
+        };
         let mut state = ExecutionState::new(&options)
             .expect("default asynchronous completion execution options are valid");
         let mut context = HostCallContext {
