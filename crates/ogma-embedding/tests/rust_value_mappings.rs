@@ -248,6 +248,30 @@ function invokePointNone(callback) {
         && point.result.__ogma_result === "err"
         && point.meta.finished.__ogma_result === "err";
 }
+function invokeMaybePointNone(callback) {
+    return callback(undefined) === undefined;
+}
+function invokeMaybePointSome(callback) {
+    const point = callback({
+        x: 2, y: 3, health: undefined,
+        meta: {
+            label: "some",
+            finished: { __ogma_result: "ok", value: undefined }
+        },
+        result: { __ogma_result: "ok", value: 5 }
+    });
+    return point.x + point.y;
+}
+function invokePointInvalidSurrogate(callback) {
+    return callback({
+        x: 1, y: 2, health: undefined,
+        meta: {
+            label: "\uD800",
+            finished: { __ogma_result: "ok", value: undefined }
+        },
+        result: { __ogma_result: "ok", value: 1 }
+    });
+}
 function invokePointNull(callback) {
     return callback({
         x: 1, y: 2, health: null, meta: { label: "bad" },
@@ -257,6 +281,9 @@ function invokePointNull(callback) {
 function invokeDirection(callback) {
     const direction = callback({ __ogma_variant: "Diagonal", x: 3, y: 4 });
     return direction.x + direction.y;
+}
+function invokeDirectionOverflow(callback) {
+    return callback({ __ogma_variant: "Diagonal", x: 3.5e38, y: 1 });
 }
 function invokePair(callback) {
     const direction = callback({ __ogma_variant: "Pair", "0": 7, "1": "east" });
@@ -316,8 +343,12 @@ function invokeInteger(callback, value) { return callback(value); }
 
     let invoke_point = function_id(&context, "invokePoint");
     let invoke_point_none = function_id(&context, "invokePointNone");
+    let invoke_maybe_point_none = function_id(&context, "invokeMaybePointNone");
+    let invoke_maybe_point_some = function_id(&context, "invokeMaybePointSome");
     let invoke_point_null = function_id(&context, "invokePointNull");
+    let invoke_point_invalid_surrogate = function_id(&context, "invokePointInvalidSurrogate");
     let invoke_direction = function_id(&context, "invokeDirection");
+    let invoke_direction_overflow = function_id(&context, "invokeDirectionOverflow");
     let invoke_pair = function_id(&context, "invokePair");
     let invoke_unknown = function_id(&context, "invokeUnknownDirection");
     let invoke_result_input = function_id(&context, "invokeResultInput");
@@ -342,11 +373,37 @@ function invokeInteger(callback, value) { return callback(value); }
     assert!(matches!(
         context
             .execute(
+                &invoke_maybe_point_none,
+                &[values[1]],
+                ExecutionRequest::default()
+            )
+            .expect("top-level Option::None")
+            .completion,
+        ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+    ));
+    assert_eq!(
+        returned_number(&mut context, &invoke_maybe_point_some, &[values[1]]),
+        5.0
+    );
+    assert!(matches!(
+        context
+            .execute(
                 &invoke_point_null,
                 &[values[0]],
                 ExecutionRequest::default()
             )
             .expect("null conversion is a JS throw")
+            .completion,
+        ExecutionCompletion::Throw(_)
+    ));
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_point_invalid_surrogate,
+                &[values[0]],
+                ExecutionRequest::default()
+            )
+            .expect("unpaired UTF-16 surrogate is a JS throw")
             .completion,
         ExecutionCompletion::Throw(_)
     ));
@@ -358,6 +415,17 @@ function invokeInteger(callback, value) { return callback(value); }
         returned_number(&mut context, &invoke_pair, &[values[2]]),
         8.0
     );
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_direction_overflow,
+                &[values[2]],
+                ExecutionRequest::default()
+            )
+            .expect("finite Number that overflows f32 is rejected")
+            .completion,
+        ExecutionCompletion::Throw(_)
+    ));
     assert!(matches!(
         context
             .execute(&invoke_unknown, &[values[2]], ExecutionRequest::default())
@@ -391,6 +459,17 @@ function invokeInteger(callback, value) { return callback(value); }
                 ExecutionRequest::default()
             )
             .expect("unsafe integer is rejected")
+            .completion,
+        ExecutionCompletion::Throw(_)
+    ));
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_i64,
+                &[values[4], Value::number(-9_007_199_254_740_992.0)],
+                ExecutionRequest::default()
+            )
+            .expect("negative unsafe integer is rejected")
             .completion,
         ExecutionCompletion::Throw(_)
     ));
@@ -465,6 +544,17 @@ function invokeInteger(callback, value) { return callback(value); }
             ));
         }
     }
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_integer,
+                &[values[10], Value::boolean(true)],
+                ExecutionRequest::default()
+            )
+            .expect("boolean is not coerced to an integer")
+            .completion,
+        ExecutionCompletion::Throw(_)
+    ));
 
     for handle in callbacks {
         context.release(handle).expect("release callback root");
