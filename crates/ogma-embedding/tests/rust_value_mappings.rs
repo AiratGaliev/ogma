@@ -185,10 +185,19 @@ fn make_mapping_fixture(
             define_fixture_property(context, point, "x", Value::number(x))?;
             define_fixture_property(context, point, "y", Value::number(y))?;
             define_fixture_property(context, point, "health", health)?;
+            let label = if kind == 3 {
+                Some(
+                    context
+                        .create_string_utf16(&[0xD800])
+                        .map_err(HostError::Runtime)?,
+                )
+            } else {
+                label
+            };
             add_fixture_meta(
                 context,
                 point,
-                if kind == 3 { label } else { None },
+                label,
                 label_text,
                 finished_tag,
                 finished_payload,
@@ -543,7 +552,7 @@ function invokeMaybePointSome(callback, factory) {
     return point.x + point.y;
 }
 function invokePointInvalidSurrogate(callback, factory) {
-    return callback(factory(3, "\uD800"));
+    return callback(factory(3));
 }
 function invokePointNull(callback, factory) {
     return callback(factory(4));

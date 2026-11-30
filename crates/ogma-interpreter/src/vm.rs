@@ -538,6 +538,14 @@ impl HostCallContext<'_> {
         self.heap.allocate_string(text)
     }
 
+    /// Allocates a JavaScript String from exact UTF-16 code units.
+    ///
+    /// Unlike Rust strings, UTF-16 input may contain lone surrogates. This is
+    /// useful when an embedder must preserve the exact JavaScript string value.
+    pub fn create_string_utf16(&mut self, units: &[u16]) -> Result<Value, HeapError> {
+        self.heap.allocate_string_utf16(units)
+    }
+
     /// Borrows the exact UTF-16 code units of a managed JavaScript String.
     ///
     /// The returned slice preserves unpaired surrogates and cannot outlive
