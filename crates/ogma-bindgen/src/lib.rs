@@ -620,13 +620,11 @@ fn generate_enum_value_impl(
 fn validate_enum_variant_fields(fields: &Fields) -> syn::Result<()> {
     if let Fields::Named(named) = fields {
         for field in &named.named {
-            if field
-                .ident
-                .as_ref()
-                .is_some_and(|ident| ident.to_string() == "__ogma_variant")
+            if let Some(ident) = field.ident.as_ref()
+                && ident.to_string() == "__ogma_variant"
             {
                 return Err(syn::Error::new(
-                    field.ident.span(),
+                    ident.span(),
                     "__ogma_variant is reserved for the Ogma enum discriminator",
                 ));
             }
