@@ -467,6 +467,12 @@ impl Context<'_> {
             };
 
             if let Some(completion) = job.async_completion.take() {
+                let host = job.host_functions.clone();
+                // The completion job has already been removed from the FIFO.
+                // Recompute capacity now, otherwise its own queue slot would
+                // incorrectly consume the last PromiseJobs slot while settling
+                // reactions attached to the pending Promise.
+                self.refresh_promise_reaction_capacity(&host);
                 let Some(promise_root) = job.async_promise else {
                     let _ = release_job_roots(&mut self.runtime.heap, job);
                     return Err(JobQueueError::Interpreter(
@@ -516,7 +522,6 @@ impl Context<'_> {
                     let _ = release_job_roots(&mut self.runtime.heap, job);
                     return Err(JobQueueError::Heap(error));
                 }
-                let host = job.host_functions.clone();
                 for reaction in reactions {
                     if let Err(error) =
                         host.queue_promise_reaction(&mut self.runtime.heap, reaction)

@@ -348,6 +348,7 @@ fn async_exports_generate_promise_types_and_complete_only_during_host_pump() {
 fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
     let engine = Engine::new(EngineConfig {
         max_jobs_per_pump: 1,
+        max_pending_jobs: 1,
         ..EngineConfig::default()
     })
     .expect("Engine");
@@ -929,6 +930,13 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
     let mut context = runtime.create_context().expect("Context");
     context.set_async_task_executor(executor.clone());
     let slots = register_async_exports(&mut context);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (record_handle, record_callback) = make_number_recorder(
+        &mut context,
+        94_031,
+        "test.final-callback-record",
+        Arc::clone(&events),
+    );
     let poller_executor = Arc::clone(&executor);
     let poller_slot = context
         .register_host_function(
@@ -942,7 +950,7 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
     let (poller_handle, poller_callback) = make_callback(&mut context, poller_slot);
     context
         .load_module(compile_module(
-            "function start(callback, poll) { callback(41); Promise.resolve(1).then(poll); }",
+            "function start(callback, poll, record) { Promise.resolve(callback(41)).then(record); Promise.resolve(1).then(poll); }",
         ))
         .expect("load final-callback race fixture");
     let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
@@ -950,7 +958,7 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
     context
         .execute(
             &start,
-            &[async_callback, poller_callback],
+            &[async_callback, poller_callback, record_callback],
             ExecutionRequest::default(),
         )
         .expect("start async task and queue executor poll callback");
@@ -973,9 +981,22 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
         .pump_promise_jobs(None)
         .expect("settle completion on the next bounded turn");
     assert_eq!(second.jobs_executed, 1);
-    assert_eq!(second.outcome, JobPumpOutcome::Progress);
+    assert_eq!(second.outcome, JobPumpOutcome::BudgetExhausted);
     assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let third = context
+        .pump_promise_jobs(None)
+        .expect("dispatch the Promise reaction on its own bounded turn");
+    assert_eq!(third.jobs_executed, 1);
+    assert_eq!(third.outcome, JobPumpOutcome::Progress);
     assert_eq!(context.pending_promise_jobs(), 0);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![42.0]
+    );
 
     context
         .release(async_handle)
@@ -983,6 +1004,9 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
     context
         .release(poller_handle)
         .expect("release executor poller");
+    context
+        .release(record_handle)
+        .expect("release Promise reaction recorder");
     context.collect().expect("collect settled Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
