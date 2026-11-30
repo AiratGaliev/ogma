@@ -772,7 +772,11 @@ fn async_host_callback_can_be_started_from_a_nested_promise_reaction() {
 
 #[test]
 fn cancellation_after_context_recreation_releases_old_staged_reactions() {
-    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
     let mut runtime = engine.create_runtime().expect("Runtime");
     let executor = Arc::new(ManualExecutor::default());
     let (async_handle, marker_handle) = {
@@ -806,6 +810,19 @@ fn cancellation_after_context_recreation_releases_old_staged_reactions() {
     };
 
     let mut resumed = runtime.create_context().expect("replacement Context");
+    assert_eq!(
+        resumed.pending_promise_jobs(),
+        1,
+        "staged reactions retained by an earlier Context count against the Runtime-wide bound"
+    );
+    let task_id = executor.first_task_id();
+    assert!(matches!(
+        resumed.cancel_async_task(task_id),
+        Err(JobQueueError::QueueFull { capacity: 1 })
+    ));
+    assert_eq!(resumed.pending_async_tasks(), 1, "backpressure does not cancel the task");
+    assert_eq!(executor.pending_count(), 1, "the executor still owns the Future");
+
     let cancelled = resumed
         .cancel_pending_promise_jobs()
         .expect("cancel task and old-context PromiseJobs");

@@ -868,7 +868,7 @@ impl Context<'_> {
             .jobs
             .queue
             .len()
-            .saturating_add(self.host_functions.pending_promise_reaction_count())
+            .saturating_add(self.pending_promise_reactions_across_registries())
     }
 
     /// Returns the current job-queue lifecycle state.

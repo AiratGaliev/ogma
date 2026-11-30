@@ -262,6 +262,10 @@ impl AsyncTaskRegistry {
         self.tasks.contains_key(&task_id)
     }
 
+    pub(super) fn host_function_registries(&self) -> impl Iterator<Item = &HostFunctionRegistry> {
+        self.tasks.values().map(|task| &task.host_functions)
+    }
+
     pub(super) fn register(
         &mut self,
         context: &mut HostCallContext<'_>,

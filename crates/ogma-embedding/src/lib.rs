@@ -3051,7 +3051,11 @@ impl HostFunctionRegistry {
         std::mem::take(&mut *self.pending_promise_reactions.borrow_mut())
     }
 
-    fn pending_promise_reaction_count(&self) -> usize {
+    pub(crate) fn registry_id(&self) -> u64 {
+        self.inner.id
+    }
+
+    pub(crate) fn pending_promise_reaction_count(&self) -> usize {
         self.pending_promise_reactions.borrow().len()
     }
 
@@ -3753,19 +3757,60 @@ fn callback_status_to_host_error(
 
 /// Validated, loaded Rust execution facade for one Runtime.
 impl Context<'_> {
+    fn retained_host_function_registries(&self) -> Vec<HostFunctionRegistry> {
+        let mut registry_ids = Vec::new();
+        let mut registries = Vec::new();
+        let mut include = |registry: &HostFunctionRegistry| {
+            let id = registry.registry_id();
+            if !registry_ids.contains(&id) {
+                registry_ids.push(id);
+                registries.push(registry.clone());
+            }
+        };
+
+        include(&self.host_functions);
+        for job in &self.runtime.jobs.queue {
+            include(&job.host_functions);
+        }
+        for registry in self.runtime.async_tasks.borrow().host_function_registries() {
+            include(registry);
+        }
+        registries
+    }
+
+    fn pending_promise_reactions_excluding(&self, excluded_registry_id: u64) -> usize {
+        self.retained_host_function_registries()
+            .iter()
+            .filter(|registry| registry.registry_id() != excluded_registry_id)
+            .map(HostFunctionRegistry::pending_promise_reaction_count)
+            .sum()
+    }
+
+    fn pending_promise_reactions_across_registries(&self) -> usize {
+        self.retained_host_function_registries()
+            .iter()
+            .map(HostFunctionRegistry::pending_promise_reaction_count)
+            .sum()
+    }
+
     fn refresh_promise_reaction_capacity(&self, registry: &HostFunctionRegistry) {
-        registry.set_max_pending_jobs(
-            self.runtime
-                .config
-                .max_pending_jobs
-                .saturating_sub(self.runtime.jobs.queue.len()),
-        );
+        let capacity = self
+            .runtime
+            .config
+            .max_pending_jobs
+            .saturating_sub(self.runtime.jobs.queue.len())
+            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()));
+        registry.set_max_pending_jobs(capacity);
     }
 
     fn flush_pending_promise_reactions(&mut self) -> Result<usize, JobQueueError> {
-        let registry = self.host_functions.clone();
-        self.refresh_promise_reaction_capacity(&registry);
-        self.flush_pending_promise_reactions_for(&registry)
+        let registries = self.retained_host_function_registries();
+        let mut enqueued = 0;
+        for registry in registries {
+            self.refresh_promise_reaction_capacity(&registry);
+            enqueued += self.flush_pending_promise_reactions_for(&registry)?;
+        }
+        Ok(enqueued)
     }
 
     /// Transfers reactions staged by this or an earlier Context into Runtime FIFO.
@@ -3777,6 +3822,11 @@ impl Context<'_> {
         &mut self,
         registry: &HostFunctionRegistry,
     ) -> Result<usize, JobQueueError> {
+        let capacity = self
+            .runtime
+            .config
+            .max_pending_jobs
+            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()));
         let mut pending = registry.pending_promise_reactions.borrow_mut();
         let mut enqueued = 0;
 
@@ -3796,7 +3846,6 @@ impl Context<'_> {
                 };
             }
 
-            let capacity = self.runtime.config.max_pending_jobs;
             if self.runtime.jobs.queue.len() >= capacity {
                 break;
             }
