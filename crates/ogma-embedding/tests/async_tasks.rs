@@ -1125,6 +1125,82 @@ fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
 }
 
 #[test]
+fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let first_events = Arc::new(Mutex::new(Vec::new()));
+    let second_events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (first_handle, first_callback) = make_number_recorder(
+        &mut context,
+        94_040,
+        "test.multiple-reaction-first",
+        Arc::clone(&first_events),
+    );
+    let (second_handle, second_callback) = make_number_recorder(
+        &mut context,
+        94_041,
+        "test.multiple-reaction-second",
+        Arc::clone(&second_events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, first, second) {
+                const promise = callback(40);
+                promise.then(first);
+                promise.then(second);
+            }
+            "#,
+        ))
+        .expect("load multiple reaction fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, first_callback, second_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("attach two reactions to one pending async Promise");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    executor.poll_all();
+    let report = context
+        .pump_promise_jobs(None)
+        .expect("settle Promise and preserve all registered reactions");
+    assert_eq!(report.outcome, JobPumpOutcome::Progress);
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert_eq!(
+        *second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    context.release(async_handle).expect("release async callback");
+    context.release(first_handle).expect("release first reaction callback");
+    context.release(second_handle).expect("release second reaction callback");
+    context.collect().expect("collect all Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
 fn async_task_and_promise_job_capacities_are_bounded_independently() {
     let engine = Engine::new(EngineConfig {
         max_pending_jobs: 1,
