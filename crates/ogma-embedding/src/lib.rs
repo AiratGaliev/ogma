@@ -31,7 +31,7 @@ pub use exports::{
     ExportedTypeKind, OgmaExport, stable_export_id,
 };
 pub use ogma_bindgen::{OgmaExport, ogma_export};
-pub use typed_bindings::{FromOgmaValue, IntoOgmaValue, OgmaType};
+pub use typed_bindings::{FromOgmaValue, OgmaType, OgmaValue, ToOgmaValue};
 
 mod jobs;
 pub use jobs::{JobPumpOutcome, JobPumpReport, JobQueueError, JobQueueState};
@@ -41,10 +41,10 @@ pub use ogma_interpreter::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
     ExecutionInterruption, ExecutionReport, Host, HostCallCompletion, HostCallContext,
     HostCallRoot, HostError, InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport,
-    ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction,
+    ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
-pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value};
+pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value, ValueType};
 use ogma_runtime::{
     Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, ScopeToken,
 };
@@ -1951,6 +1951,56 @@ impl Context<'_> {
             .map(PersistentHandle)
     }
 
+    /// Promotes an ordinary JavaScript object to an opaque persistent handle.
+    ///
+    /// The handle is Runtime- and thread-affine, survives tracing GC, and must
+    /// be released explicitly. It does not expose the object's heap address or layout.
+    pub fn persist_object(&mut self, value: Value) -> Result<PersistentObjectHandle, HeapError> {
+        if value.value_type() != ValueType::Object {
+            return Err(HeapError::InvalidObjectKind);
+        }
+        self.persist(value).map(PersistentObjectHandle)
+    }
+
+    /// Resolves a persistent object handle to a transient Runtime Value.
+    pub fn resolve_object(&self, handle: PersistentObjectHandle) -> Result<Value, HeapError> {
+        let value = self.resolve(handle.0)?;
+        if value.value_type() != ValueType::Object {
+            return Err(HeapError::InvalidObjectKind);
+        }
+        Ok(value)
+    }
+
+    /// Releases a persistent object handle and invalidates its generation.
+    pub fn release_object(&mut self, handle: PersistentObjectHandle) -> Result<(), HeapError> {
+        self.release(handle.0)
+    }
+
+    /// Promotes a JavaScript Function to an opaque persistent handle.
+    pub fn persist_function(
+        &mut self,
+        value: Value,
+    ) -> Result<PersistentFunctionHandle, HeapError> {
+        if value.value_type() != ValueType::Function {
+            return Err(HeapError::NotCallable);
+        }
+        self.persist(value).map(PersistentFunctionHandle)
+    }
+
+    /// Resolves a persistent Function handle to a transient Runtime Value.
+    pub fn resolve_function(&self, handle: PersistentFunctionHandle) -> Result<Value, HeapError> {
+        let value = self.resolve(handle.0)?;
+        if value.value_type() != ValueType::Function {
+            return Err(HeapError::NotCallable);
+        }
+        Ok(value)
+    }
+
+    /// Releases a persistent Function handle and invalidates its generation.
+    pub fn release_function(&mut self, handle: PersistentFunctionHandle) -> Result<(), HeapError> {
+        self.release(handle.0)
+    }
+
     /// Resolves a persistent handle to a transient Runtime value.
     pub fn resolve(&self, handle: PersistentHandle) -> Result<Value, HeapError> {
         self.runtime.heap.resolve_host_handle(handle.0)
@@ -1985,6 +2035,40 @@ impl Context<'_> {
     #[must_use]
     pub const fn pending_job_limit(&self) -> usize {
         self.runtime.config.max_pending_jobs
+    }
+}
+
+/// Typed persistent handle for an ordinary JavaScript object.
+///
+/// This token is opaque, generation checked, Runtime/thread affine and !Send/!Sync.
+/// Its GC root remains active until Context::release_object is called.
+///
+/// ```compile_fail
+/// use ogma_embedding::PersistentObjectHandle;
+/// fn require_send<T: Send>(_: T) {}
+/// fn cannot_transfer(handle: PersistentObjectHandle) {
+///     require_send(handle);
+/// }
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PersistentObjectHandle(PersistentHandle);
+
+impl std::fmt::Debug for PersistentObjectHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PersistentObjectHandle(<opaque>)")
+    }
+}
+
+/// Typed persistent handle for a JavaScript Function.
+///
+/// This token is opaque, generation checked, Runtime/thread affine and !Send/!Sync.
+/// Its GC root remains active until Context::release_function is called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PersistentFunctionHandle(PersistentHandle);
+
+impl std::fmt::Debug for PersistentFunctionHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PersistentFunctionHandle(<opaque>)")
     }
 }
 

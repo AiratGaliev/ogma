@@ -75,7 +75,14 @@ pub struct Vec2 { pub x: f64, pub y: f64 }
 pub struct Metadata {
     pub optional: Option<i32>,
     pub completion: Result<(), String>,
+    pub vector: Vec2,
 }
+
+#[ogma_export]
+pub fn echo_vector(value: Vec2) -> Vec2 { value }
+
+#[ogma_export]
+pub fn echo_metadata(value: Metadata) -> Metadata { value }
 
 #[ogma_export(required_capabilities = 2, effects = 4)]
 pub fn add(left: f64, right: f64) -> f64 { left + right }
@@ -224,13 +231,36 @@ pub fn invalid(value: &str) -> i32 { value.len() as i32 }
             "automatic Ogma adapters support",
         ),
         (
-            "unsupported_wide_integer_adapter",
+            "safe_64bit_integer_adapter",
             """
 use ogma_embedding::ogma_export;
 #[ogma_export]
-pub fn invalid(value: u64) -> u64 { value }
+pub fn echo_signed(value: i64) -> i64 { value }
+#[ogma_export]
+pub fn echo_unsigned(value: u64) -> u64 { value }
 """,
-            "automatic Ogma adapters support",
+            None,
+        ),
+        (
+            "unexported_record_type",
+            """
+use ogma_embedding::ogma_export;
+pub struct NotExported { pub value: i32 }
+#[ogma_export]
+pub fn invalid(value: NotExported) -> i32 { value.value }
+""",
+            "FromOgmaValue",
+        ),
+        (
+            "reserved_enum_discriminator_field",
+            """
+use ogma_embedding::OgmaExport;
+#[derive(OgmaExport)]
+pub enum Invalid {
+    Variant { __ogma_variant: String },
+}
+""",
+            "__ogma_variant is reserved for the Ogma enum discriminator",
         ),
         (
             "private_struct_field",

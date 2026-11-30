@@ -1,9 +1,8 @@
 //! Procedural macros for declaring checked Rust exports to Ogma.
 //!
-//! The generated output contains static descriptors and typed adapter factories.
-//! Adapters use the checked OGM-56 primitive/String mapping profile; object
-//! receivers and opaque object handles are deliberately rejected until the
-//! scoped-handle mapping work is implemented.
+//! The generated output contains static descriptors, owned record conversions and
+//! checked typed adapter factories. JavaScript objects cross the boundary only
+//! as ordinary data records; Rust layout and references are never exposed.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -19,9 +18,10 @@ const SUPPORTED_EFFECTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
 /// Derives a static, versioned metadata descriptor for a public Rust struct or enum.
 ///
 /// Supported fields include bool, fixed-width integers through 64 bits, f32,
-/// f64, String and recursive Option/Result forms over those leaf types. Generic
-/// aliases, collections, private fields and references are rejected. The derive
-/// emits metadata only; it does not generate value conversions.
+/// f64, String, and recursive Option/Result forms over those leaf types or other
+/// exported structs/enums. Generic types, aliases, private fields and references
+/// are rejected. The derive emits owned JavaScript record conversions; it never
+/// exposes Rust memory layout or long-lived Rust references.
 #[proc_macro_derive(OgmaExport, attributes(ogma))]
 pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -33,10 +33,10 @@ pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
 /// Marks a public free function or an inherent impl block as a Rust host export.
 ///
 /// Free functions and associated functions without a receiver also receive a
-/// hidden typed binding factory. Instance methods retain metadata but cannot
-/// be registered automatically until Rust object/receiver mappings exist.
-/// Automatic adapters currently support bool, i8-i32, u8-u32, f32/f64,
-/// owned String, Option<T> and Result<T, E> over supported values.
+/// hidden typed binding factory. Automatic adapters support primitives, checked
+/// safe-integer i64/u64, owned String, exported record types, Option<T> and
+/// Result<T, E> over supported values. Async, borrowed returns and Rust object
+/// receiver proxies remain outside this synchronous mapping profile.
 #[proc_macro_attribute]
 pub fn ogma_export(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attributes as ExportOptions);
@@ -289,18 +289,21 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
     });
     let rust_path = quote!(concat!(module_path!(), "::", stringify!(#type_name)));
 
-    let (kind, fields, variants) = match &input.data {
+    let (kind, fields, variants, value_impl) = match &input.data {
         Data::Struct(data) => {
             let fields = describe_fields(&data.fields, true)?;
+            let value_impl = generate_struct_value_impl(type_name, &data.fields);
             (
                 quote!(::ogma_embedding::ExportedTypeKind::Struct),
                 fields,
                 Vec::new(),
+                value_impl,
             )
         }
         Data::Enum(data) => {
             let mut variants = Vec::new();
             for variant in &data.variants {
+                validate_enum_variant_fields(&variant.fields)?;
                 let name = LitStr::new(&variant.ident.to_string(), variant.ident.span());
                 let fields = describe_fields(&variant.fields, false)?;
                 variants.push(quote! {
@@ -310,10 +313,12 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 });
             }
+            let value_impl = generate_enum_value_impl(type_name, &data.variants);
             (
                 quote!(::ogma_embedding::ExportedTypeKind::Enum),
                 Vec::new(),
                 variants,
+                value_impl,
             )
         }
         Data::Union(data) => {
@@ -346,7 +351,286 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
                 &#type_descriptor_name
             }
         }
+
+        impl ::ogma_embedding::OgmaType for #type_name {
+            fn rust_type_name() -> String {
+                stringify!(#type_name).to_owned()
+            }
+        }
+
+        impl ::ogma_embedding::OgmaValue for #type_name {
+            #value_impl
+        }
     })
+}
+
+fn generate_struct_value_impl(type_name: &syn::Ident, fields: &Fields) -> TokenStream2 {
+    let _ = type_name;
+    let bindings = match fields {
+        Fields::Named(named) => named.named.iter().enumerate().map(|(index, field)| {
+            let name = field.ident.as_ref().expect("named field");
+            let key = LitStr::new(&name.to_string(), name.span());
+            let local = format_ident!("__ogma_field_{index}");
+            let ty = &field.ty;
+            quote! {
+                let __ogma_raw = context.read_own_property(value, #key)
+                    .map_err(::ogma_embedding::HostError::Runtime)?;
+                let #local = <#ty as ::ogma_embedding::FromOgmaValue>::from_ogma_value(context, __ogma_raw)?;
+            }
+        }).collect::<Vec<_>>(),
+        Fields::Unnamed(unnamed) => unnamed.unnamed.iter().enumerate().map(|(index, field)| {
+            let key = LitStr::new(&index.to_string(), field.span());
+            let local = format_ident!("__ogma_field_{index}");
+            let ty = &field.ty;
+            quote! {
+                let __ogma_raw = context.read_own_property(value, #key)
+                    .map_err(::ogma_embedding::HostError::Runtime)?;
+                let #local = <#ty as ::ogma_embedding::FromOgmaValue>::from_ogma_value(context, __ogma_raw)?;
+            }
+        }).collect::<Vec<_>>(),
+        Fields::Unit => Vec::new(),
+    };
+    let constructor = match fields {
+        Fields::Named(named) => {
+            let entries = named.named.iter().enumerate().map(|(index, field)| {
+                let name = field.ident.as_ref().expect("named field");
+                let local = format_ident!("__ogma_field_{index}");
+                quote!(#name: #local)
+            });
+            quote!(Self { #(#entries),* })
+        }
+        Fields::Unnamed(unnamed) => {
+            let entries =
+                (0..unnamed.unnamed.len()).map(|index| format_ident!("__ogma_field_{index}"));
+            quote!(Self(#(#entries),*))
+        }
+        Fields::Unit => quote!(Self),
+    };
+    let writes = match fields {
+        Fields::Named(named) => named.named.iter().enumerate().map(|(index, field)| {
+            let name = field.ident.as_ref().expect("named field");
+            let key = LitStr::new(&name.to_string(), name.span());
+            let member = syn::Member::Named(name.clone());
+            let ty = &field.ty;
+            let local = format_ident!("__ogma_value_{index}");
+            quote! {
+                let #local = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(&self.#member, context)?;
+                context.define_own_data_property(object, #key, #local)
+                    .map_err(::ogma_embedding::HostError::Runtime)?;
+            }
+        }).collect::<Vec<_>>(),
+        Fields::Unnamed(unnamed) => unnamed.unnamed.iter().enumerate().map(|(index, field)| {
+            let key = LitStr::new(&index.to_string(), field.span());
+            let member = syn::Member::Unnamed(syn::Index::from(index));
+            let ty = &field.ty;
+            let local = format_ident!("__ogma_value_{index}");
+            quote! {
+                let #local = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(&self.#member, context)?;
+                context.define_own_data_property(object, #key, #local)
+                    .map_err(::ogma_embedding::HostError::Runtime)?;
+            }
+        }).collect::<Vec<_>>(),
+        Fields::Unit => Vec::new(),
+    };
+
+    quote! {
+        fn from_ogma_value(
+            context: &mut ::ogma_embedding::HostCallContext<'_>,
+            value: ::ogma_embedding::Value,
+        ) -> Result<Self, ::ogma_embedding::HostError> {
+            if value.value_type() != ::ogma_embedding::ValueType::Object {
+                return Err(context.type_error("expected an ordinary JavaScript record"));
+            }
+            #(#bindings)*
+            Ok(#constructor)
+        }
+
+        fn to_ogma_value(
+            &self,
+            context: &mut ::ogma_embedding::HostCallContext<'_>,
+        ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {
+            context.with_rooted_object(|context, object| {
+                #(#writes)*
+                Ok(object)
+            })
+        }
+    }
+}
+
+fn generate_enum_value_impl(
+    _type_name: &syn::Ident,
+    variants: &syn::punctuated::Punctuated<syn::Variant, syn::Token![,]>,
+) -> TokenStream2 {
+    let read_arms = variants.iter().map(|variant| {
+        let variant_name = &variant.ident;
+        let variant_tag = LitStr::new(&variant_name.to_string(), variant_name.span());
+        let fields = match &variant.fields {
+            Fields::Named(named) => {
+                let reads = named.named.iter().enumerate().map(|(index, field)| {
+                    let name = field.ident.as_ref().expect("named enum field");
+                    let key = LitStr::new(&name.to_string(), name.span());
+                    let local = format_ident!("__ogma_field_{index}");
+                    let ty = &field.ty;
+                    quote! {
+                        let __ogma_raw = context.read_own_property(value, #key)
+                            .map_err(::ogma_embedding::HostError::Runtime)?;
+                        let #local = <#ty as ::ogma_embedding::FromOgmaValue>::from_ogma_value(context, __ogma_raw)?;
+                    }
+                });
+                let constructor = named.named.iter().enumerate().map(|(index, field)| {
+                    let name = field.ident.as_ref().expect("named enum field");
+                    let local = format_ident!("__ogma_field_{index}");
+                    quote!(#name: #local)
+                });
+                quote! { #(#reads)* Ok(Self::#variant_name { #(#constructor),* }) }
+            }
+            Fields::Unnamed(unnamed) => {
+                let reads = unnamed.unnamed.iter().enumerate().map(|(index, field)| {
+                    let key = LitStr::new(&index.to_string(), field.span());
+                    let local = format_ident!("__ogma_field_{index}");
+                    let ty = &field.ty;
+                    quote! {
+                        let __ogma_raw = context.read_own_property(value, #key)
+                            .map_err(::ogma_embedding::HostError::Runtime)?;
+                        let #local = <#ty as ::ogma_embedding::FromOgmaValue>::from_ogma_value(context, __ogma_raw)?;
+                    }
+                });
+                let constructor = (0..unnamed.unnamed.len()).map(|index| format_ident!("__ogma_field_{index}"));
+                quote! { #(#reads)* Ok(Self::#variant_name(#(#constructor),*)) }
+            }
+            Fields::Unit => quote!(Ok(Self::#variant_name)),
+        };
+        quote!(#variant_tag => { #fields })
+    }).collect::<Vec<_>>();
+
+    let write_arms = variants.iter().map(|variant| {
+        let variant_name = &variant.ident;
+        let variant_tag = LitStr::new(&variant_name.to_string(), variant_name.span());
+        let tag_value = quote! {
+            let __ogma_variant = context.create_string(#variant_tag)
+                .map_err(::ogma_embedding::HostError::Runtime)?;
+            context.define_own_data_property(object, "__ogma_variant", __ogma_variant)
+                .map_err(::ogma_embedding::HostError::Runtime)?;
+        };
+        match &variant.fields {
+            Fields::Named(named) => {
+                let pattern = named.named.iter().map(|field| field.ident.as_ref().expect("field"));
+                let writes = named.named.iter().enumerate().map(|(index, field)| {
+                    let name = field.ident.as_ref().expect("field");
+                    let key = LitStr::new(&name.to_string(), name.span());
+                    let ty = &field.ty;
+                    let local = name;
+                    let value = format_ident!("__ogma_value_{index}");
+                    quote! {
+                        let #value = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(#local, context)?;
+                        context.define_own_data_property(object, #key, #value)
+                            .map_err(::ogma_embedding::HostError::Runtime)?;
+                    }
+                });
+                quote! {
+                    Self::#variant_name { #(#pattern),* } => {
+                        context.with_rooted_object(|context, object| {
+                            #tag_value
+                            #(#writes)*
+                            Ok(object)
+                        })
+                    }
+                }
+            }
+            Fields::Unnamed(unnamed) => {
+                let pattern = (0..unnamed.unnamed.len()).map(|index| format_ident!("__ogma_field_{index}"));
+                let writes = unnamed.unnamed.iter().enumerate().map(|(index, field)| {
+                    let key = LitStr::new(&index.to_string(), field.span());
+                    let ty = &field.ty;
+                    let local = format_ident!("__ogma_field_{index}");
+                    let value = format_ident!("__ogma_value_{index}");
+                    quote! {
+                        let #value = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(#local, context)?;
+                        context.define_own_data_property(object, #key, #value)
+                            .map_err(::ogma_embedding::HostError::Runtime)?;
+                    }
+                });
+                quote! {
+                    Self::#variant_name(#(#pattern),*) => {
+                        context.with_rooted_object(|context, object| {
+                            #tag_value
+                            #(#writes)*
+                            Ok(object)
+                        })
+                    }
+                }
+            }
+            Fields::Unit => quote! {
+                Self::#variant_name => {
+                    context.with_rooted_object(|context, object| {
+                        #tag_value
+                        Ok(object)
+                    })
+                }
+            },
+        }
+    }).collect::<Vec<_>>();
+
+    if variants.is_empty() {
+        quote! {
+            fn from_ogma_value(
+                context: &mut ::ogma_embedding::HostCallContext<'_>,
+                _value: ::ogma_embedding::Value,
+            ) -> Result<Self, ::ogma_embedding::HostError> {
+                Err(context.type_error("an empty Rust enum has no JavaScript representation"))
+            }
+
+            fn to_ogma_value(
+                &self,
+                _context: &mut ::ogma_embedding::HostCallContext<'_>,
+            ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {
+                match *self {}
+            }
+        }
+    } else {
+        quote! {
+            fn from_ogma_value(
+                context: &mut ::ogma_embedding::HostCallContext<'_>,
+                value: ::ogma_embedding::Value,
+            ) -> Result<Self, ::ogma_embedding::HostError> {
+                if value.value_type() != ::ogma_embedding::ValueType::Object {
+                    return Err(context.type_error("expected an ordinary JavaScript enum record"));
+                }
+                let tag_value = context.read_own_property(value, "__ogma_variant")
+                    .map_err(::ogma_embedding::HostError::Runtime)?;
+                let tag = <String as ::ogma_embedding::FromOgmaValue>::from_ogma_value(context, tag_value)?;
+                match tag.as_str() {
+                    #(#read_arms,)*
+                    _ => Err(context.type_error("unknown Rust enum variant discriminator")),
+                }
+            }
+
+            fn to_ogma_value(
+                &self,
+                context: &mut ::ogma_embedding::HostCallContext<'_>,
+            ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {
+                match self {
+                    #(#write_arms,)*
+                }
+            }
+        }
+    }
+}
+
+fn validate_enum_variant_fields(fields: &Fields) -> syn::Result<()> {
+    if let Fields::Named(named) = fields {
+        for field in &named.named {
+            if let Some(ident) = field.ident.as_ref()
+                && ident == "__ogma_variant"
+            {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "__ogma_variant is reserved for the Ogma enum discriminator",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn describe_fields(fields: &Fields, require_public: bool) -> syn::Result<Vec<TokenStream2>> {
@@ -622,11 +906,14 @@ fn parse_value_type(
                 "()" if allow_unit && segments.len() == 1 => {
                     (quote!(::ogma_embedding::ExportValueKind::Unit), "()")
                 }
+                _ if segments.len() == 1 => {
+                    (quote!(::ogma_embedding::ExportValueKind::Object), last)
+                }
                 _ => {
                     return Err(syn::Error::new(
                         path.span(),
                         format!(
-                            "unsupported Ogma export type '{}'; supported types are bool, i8-i64, u8-u64, f32, f64, String, Option<T>, Result<T, E> and elided &str inputs",
+                            "unsupported Ogma export type '{}'; named exported structs/enums, primitives, String, Option<T> and Result<T, E> are supported",
                             quote!(#ty)
                         ),
                     ));
@@ -926,32 +1213,48 @@ fn adapter_leaf_supported(ty: &Type, allow_unit: bool) -> bool {
         .map(|segment| segment.ident.to_string())
         .collect::<Vec<_>>();
     match segments.last().map(String::as_str).unwrap_or_default() {
-        "bool" | "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "f32" | "f64" => segments.len() == 1,
+        "bool" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" => {
+            segments.len() == 1
+        }
         "String" => {
             (segments.len() == 1 && segments[0] == "String")
                 || (segments.len() == 3 && segments[0] == "std" && segments[1] == "string")
                 || (segments.len() == 3 && segments[0] == "alloc" && segments[1] == "string")
         }
-        _ => false,
+        _ => segments.len() == 1 && segments[0] != "String",
     }
 }
 
 fn adapter_input_supported(ty: &Type) -> bool {
-    if adapter_leaf_supported(ty, false) {
+    if adapter_leaf_supported(ty, true) {
         return true;
     }
-    canonical_container_arguments(ty, "Option").is_some_and(|arguments| {
-        arguments.len() == 1 && adapter_leaf_supported(arguments[0], false)
-    })
+    if let Some(arguments) = canonical_container_arguments(ty, "Option") {
+        return arguments.len() == 1 && adapter_input_supported(arguments[0]);
+    }
+    if let Some(arguments) = canonical_container_arguments(ty, "Result") {
+        return arguments.len() == 2
+            && (adapter_leaf_supported(arguments[0], true)
+                || adapter_input_supported(arguments[0]))
+            && (adapter_leaf_supported(arguments[1], true)
+                || adapter_input_supported(arguments[1]));
+    }
+    false
 }
 
 fn adapter_output_supported(ty: &Type) -> bool {
     if adapter_leaf_supported(ty, true) {
         return true;
     }
-    canonical_container_arguments(ty, "Option").is_some_and(|arguments| {
-        arguments.len() == 1 && adapter_leaf_supported(arguments[0], false)
-    })
+    if let Some(arguments) = canonical_container_arguments(ty, "Option") {
+        return arguments.len() == 1 && adapter_output_supported(arguments[0]);
+    }
+    if let Some(arguments) = canonical_container_arguments(ty, "Result") {
+        return arguments.len() == 2
+            && adapter_output_supported(arguments[0])
+            && adapter_output_supported(arguments[1]);
+    }
+    false
 }
 
 fn generated_binding_factory(
@@ -980,7 +1283,7 @@ fn generated_binding_factory(
         if !adapter_input_supported(&argument.ty) {
             return Err(syn::Error::new(
                 argument.ty.span(),
-                "automatic Ogma adapters support bool, i8-i32, u8-u32, f32/f64, String and Option<T>; references, i64/u64 and object types require additional mapping support",
+                "automatic Ogma adapters support primitives, safe-integer i64/u64, String, exported record types and Option<T>; borrowed references and unsupported aliases are not exportable",
             ));
         }
     }
@@ -991,11 +1294,11 @@ fn generated_binding_factory(
             if let Some(arguments) = canonical_container_arguments(ty, "Result") {
                 if arguments.len() != 2
                     || !adapter_output_supported(arguments[0])
-                    || !adapter_leaf_supported(arguments[1], false)
+                    || !adapter_output_supported(arguments[1])
                 {
                     return Err(syn::Error::new(
                         ty.span(),
-                        "automatic Result adapters require a supported Ok value and a supported scalar/String Err value",
+                        "automatic Result adapters require supported Ok and Err values",
                     ));
                 }
                 true
@@ -1004,7 +1307,7 @@ fn generated_binding_factory(
             } else {
                 return Err(syn::Error::new(
                     ty.span(),
-                    "automatic Ogma adapters support unit, bool, i8-i32, u8-u32, f32/f64, String, Option<T> and Result<T, E> results",
+                    "automatic Ogma adapters support unit, primitives, safe-integer i64/u64, String, exported records, Option<T> and Result<T, E> results",
                 ));
             }
         }

@@ -38,7 +38,7 @@ use ogma_bytecode::{
 use ogma_runtime::{
     BindingDefinition, BindingId, CallActivation, CaptureDefinition, CaptureMode, CollectionReport,
     FunctionDefinition, FunctionId, FunctionKind, Heap, HeapError, HostFunctionToken, HostHandle,
-    LexicalEnvironment, PromiseReaction, ScopeToken, Value, ValueType,
+    LexicalEnvironment, PromiseReaction, PropertyDescriptor, ScopeToken, Value, ValueType,
 };
 
 /// Cancellation signal shared with a host control thread.
@@ -271,7 +271,257 @@ pub struct HostCallContext<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HostCallRoot(HostHandle);
 
+/// A callback-scoped, GC-rooted JavaScript value borrow.
+///
+/// The wrapper owns a temporary Runtime root and borrows the heap mutably.
+/// It cannot be transferred to another thread:
+///
+/// ```compile_fail
+/// use ogma_interpreter::{HostCallContext, HostError, ScopedHostValue};
+/// use ogma_runtime::Value;
+/// fn require_send<T: Send>(_: T) {}
+/// fn check(context: &mut HostCallContext<'_>, value: Value) {
+///     let _ = context.with_scoped_value(value, |borrow| {
+///         require_send(borrow);
+///         Ok::<(), HostError>(())
+///     });
+/// }
+/// ```
+///
+/// A reference to the borrowed UTF-16 slice cannot escape the scope:
+///
+/// ```compile_fail
+/// use ogma_interpreter::{HostCallContext, HostError};
+/// use ogma_runtime::Value;
+/// fn leak<'a>(context: &mut HostCallContext<'_>, value: Value) -> &'a [u16] {
+///     context.with_scoped_value(value, |borrow| {
+///         borrow
+///             .with_string_utf16(|units| units)
+///             .map_err(HostError::Runtime)
+///     }).expect("scoped read")
+/// }
+/// ```
+///
+/// Reentrant use of the HostCallContext is rejected while the scoped borrow is live:
+///
+/// ```compile_fail
+/// use ogma_interpreter::{HostCallContext, HostError};
+/// use ogma_runtime::Value;
+/// fn cannot_reenter(context: &mut HostCallContext<'_>, value: Value) {
+///     let _ = context.with_scoped_value(value, |_borrow| {
+///         let _ = context.create_object();
+///         Ok::<(), HostError>(())
+///     });
+/// }
+/// ```
+/// It cannot outlive the callback scope, is not Send/Sync, and deliberately
+/// exposes no operation that can execute JavaScript while the borrow is live.
+pub struct ScopedHostValue<'scope> {
+    heap: &'scope mut Heap,
+    handle: Option<HostHandle>,
+}
+
+impl ScopedHostValue<'_> {
+    /// Returns the JavaScript value category while the temporary root is live.
+    pub fn value_type(&self) -> Result<ValueType, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        self.heap.resolve_host_handle(handle).map(Value::value_type)
+    }
+
+    /// Returns the Number value, if this scoped value is a Number.
+    pub fn as_number(&self) -> Result<Option<f64>, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        self.heap.resolve_host_handle(handle).map(Value::as_number)
+    }
+
+    /// Returns the Boolean value, if this scoped value is a Boolean.
+    pub fn as_boolean(&self) -> Result<Option<bool>, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        self.heap.resolve_host_handle(handle).map(Value::as_boolean)
+    }
+
+    /// Returns whether this scoped value is JavaScript null.
+    pub fn is_null(&self) -> Result<bool, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        self.heap.resolve_host_handle(handle).map(Value::is_null)
+    }
+
+    /// Returns whether this scoped value is JavaScript undefined.
+    pub fn is_undefined(&self) -> Result<bool, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        self.heap
+            .resolve_host_handle(handle)
+            .map(Value::is_undefined)
+    }
+
+    /// Runs a synchronous read-only borrow of the exact UTF-16 string units.
+    ///
+    /// The callback receives no Runtime or execution context, so it cannot
+    /// re-enter JavaScript while the slice is borrowed. Its result cannot
+    /// contain a reference tied to the callback's temporary slice.
+    pub fn with_string_utf16<R>(&self, callback: impl FnOnce(&[u16]) -> R) -> Result<R, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        let value = self.heap.resolve_host_handle(handle)?;
+        let units = self.heap.string_utf16(value)?;
+        Ok(callback(units))
+    }
+
+    /// Borrows an own data property through a nested scoped root.
+    ///
+    /// No transient Value or heap reference escapes this callback. The child
+    /// root is released on success, error or unwind.
+    pub fn with_own_property<R>(
+        &mut self,
+        name: &str,
+        operation: impl FnOnce(&mut ScopedHostValue<'_>) -> Result<R, HeapError>,
+    ) -> Result<Option<R>, HeapError> {
+        let handle = self.handle.ok_or(HeapError::StaleHostHandle)?;
+        let object = self.heap.resolve_host_handle(handle)?;
+        let key = self.heap.intern_property_key(name)?;
+        let Some(descriptor) = self.heap.get_own_property_descriptor(object, key)? else {
+            return Ok(None);
+        };
+        let child = self.heap.retain_host_value(descriptor.value)?;
+        let mut scoped = ScopedHostValue {
+            heap: self.heap,
+            handle: Some(child),
+        };
+        let result = operation(&mut scoped);
+        let cleanup = scoped.close();
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(Some(value)),
+            (Err(error), Ok(())) => Err(error),
+            (_, Err(error)) => Err(error),
+        }
+    }
+
+    /// Explicitly closes the borrow and releases its temporary GC root.
+    pub fn close(mut self) -> Result<(), HeapError> {
+        let handle = self.handle.take().ok_or(HeapError::StaleHostHandle)?;
+        self.heap.release_host_handle(handle)
+    }
+}
+
+impl Drop for ScopedHostValue<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.heap.release_host_handle(handle);
+        }
+    }
+}
+
 impl HostCallContext<'_> {
+    /// Creates a plain ECMAScript object in the active Runtime.
+    pub fn create_object(&mut self) -> Result<Value, HeapError> {
+        self.heap.allocate_object()
+    }
+
+    /// Reads an own data property, returning undefined when the key is absent.
+    ///
+    /// Inherited properties are intentionally ignored by Rust record conversion.
+    pub fn read_own_property(&mut self, object: Value, name: &str) -> Result<Value, HeapError> {
+        if object.value_type() != ValueType::Object {
+            return Err(HeapError::InvalidObjectKind);
+        }
+        let key = self.heap.intern_property_key(name)?;
+        Ok(self
+            .heap
+            .get_own_property_descriptor(object, key)?
+            .map_or_else(Value::undefined, |descriptor| descriptor.value))
+    }
+
+    /// Defines an own enumerable, writable and configurable data property.
+    pub fn define_own_data_property(
+        &mut self,
+        object: Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        if object.value_type() != ValueType::Object {
+            return Err(HeapError::InvalidObjectKind);
+        }
+        let key = self.heap.intern_property_key(name)?;
+        if self.heap.define_own_property(
+            object,
+            key,
+            PropertyDescriptor::data(value, true, true, true),
+        )? {
+            Ok(())
+        } else {
+            Err(HeapError::ReadOnlyProperty)
+        }
+    }
+
+    /// Runs an operation with an object rooted across allocations and collections.
+    ///
+    /// The root is released on both success and error. The returned Value is
+    /// transient; the host-call dispatcher roots normal/throw completions.
+    pub fn with_rooted_object<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Self, Value) -> Result<R, HostError>,
+    ) -> Result<R, HostError> {
+        let object = self.heap.allocate_object().map_err(HostError::Runtime)?;
+        let root = self
+            .heap
+            .retain_host_value(object)
+            .map(HostCallRoot)
+            .map_err(HostError::Runtime)?;
+        // The temporary root must be released even when a user-supplied
+        // conversion closure panics. Re-throw only after cleanup so the
+        // existing host callback boundary can translate the panic to Panicked.
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self, object)));
+        let cleanup = self.heap.release_host_handle(root.0);
+        match (result, cleanup) {
+            (Ok(Ok(value)), Ok(())) => Ok(value),
+            (Ok(Err(error)), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(HostError::Runtime(error)),
+            (Err(payload), _) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Creates a TypeError throw payload using the Runtime's prefixed-string convention.
+    pub fn type_error(&mut self, message: &str) -> HostError {
+        match self.create_string(&format!("TypeError: {message}")) {
+            Ok(value) => HostError::Throw(value),
+            Err(error) => HostError::Runtime(error),
+        }
+    }
+
+    /// Creates a RangeError throw payload using the Runtime's prefixed-string convention.
+    pub fn range_error(&mut self, message: &str) -> HostError {
+        match self.create_string(&format!("RangeError: {message}")) {
+            Ok(value) => HostError::Throw(value),
+            Err(error) => HostError::Runtime(error),
+        }
+    }
+
+    /// Borrows a value for one synchronous scope without exposing execution access.
+    ///
+    /// No JavaScript callback, nested execution, allocation or collection can be
+    /// requested through the scoped wrapper. Its GC root is released on exit.
+    pub fn with_scoped_value<R>(
+        &mut self,
+        value: Value,
+        operation: impl FnOnce(&mut ScopedHostValue<'_>) -> Result<R, HostError>,
+    ) -> Result<R, HostError> {
+        let handle = self
+            .heap
+            .retain_host_value(value)
+            .map_err(HostError::Runtime)?;
+        let mut scoped = ScopedHostValue {
+            heap: self.heap,
+            handle: Some(handle),
+        };
+        let result = operation(&mut scoped);
+        let cleanup = scoped.close();
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) => Err(error),
+            (_, Err(error)) => Err(HostError::Runtime(error)),
+        }
+    }
+
     /// Returns the JavaScript receiver supplied to this host function call.
     ///
     /// Calls emitted by static host-capability instructions use undefined;
@@ -286,6 +536,14 @@ impl HostCallContext<'_> {
     /// performing another operation that may allocate or collect.
     pub fn create_string(&mut self, text: &str) -> Result<Value, HeapError> {
         self.heap.allocate_string(text)
+    }
+
+    /// Allocates a JavaScript String from exact UTF-16 code units.
+    ///
+    /// Unlike Rust strings, UTF-16 input may contain lone surrogates. This is
+    /// useful when an embedder must preserve the exact JavaScript string value.
+    pub fn create_string_utf16(&mut self, units: &[u16]) -> Result<Value, HeapError> {
+        self.heap.allocate_string_utf16(units)
     }
 
     /// Borrows the exact UTF-16 code units of a managed JavaScript String.
