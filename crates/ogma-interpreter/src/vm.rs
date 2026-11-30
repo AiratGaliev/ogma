@@ -300,6 +300,18 @@ pub struct HostCallRoot(HostHandle);
 ///             .map_err(HostError::Runtime)
 ///     }).expect("scoped read")
 /// }
+/// 
+/// Reentrant use of the HostCallContext is rejected while the scoped borrow is live:
+/// 
+/// ```compile_fail
+/// use ogma_interpreter::{HostCallContext, HostError};
+/// use ogma_runtime::Value;
+/// fn cannot_reenter(context: &mut HostCallContext<'_>, value: Value) {
+///     let _ = context.with_scoped_value(value, |_borrow| {
+///         let _ = context.create_object();
+///         Ok::<(), HostError>(())
+///     });
+/// }
 /// ```
 /// It cannot outlive the callback scope, is not Send/Sync, and deliberately
 /// exposes no operation that can execute JavaScript while the borrow is live.
