@@ -126,6 +126,7 @@ pub fn make_result(value: bool) -> Result<Point, String> {
             health: None,
             meta: Meta {
                 label: "generated".to_owned(),
+                finished: Ok(()),
             },
             result: Ok(5),
         })
@@ -744,7 +745,7 @@ fn persistent_typed_handles_are_rooted_runtime_affine_and_generation_checked() {
     assert!(context.persist_object(Value::number(1.0)).is_err());
     assert!(context.persist_function(object).is_err());
 
-    let other_runtime = engine.create_runtime().expect("second Runtime");
+    let mut other_runtime = engine.create_runtime().expect("second Runtime");
     let mut other_context = other_runtime.create_context().expect("second Context");
     assert_eq!(
         other_context.resolve_object(object_handle).unwrap_err(),
