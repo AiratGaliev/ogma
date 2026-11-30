@@ -794,7 +794,8 @@ impl Context<'_> {
     pub fn cancel_pending_promise_jobs(&mut self) -> Result<usize, JobQueueError> {
         let mut cancelled = 0;
         let mut first_error = None;
-        for (root, accounting, host_functions) in self.runtime.async_tasks.borrow_mut().cancel_all() {
+        for (root, accounting, host_functions) in self.runtime.async_tasks.borrow_mut().cancel_all()
+        {
             match host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
                 Ok(reactions) => cancelled += reactions,
                 Err(error) => {
@@ -810,7 +811,10 @@ impl Context<'_> {
             cancelled += 1;
         }
         while let Some(job) = self.runtime.jobs.queue.pop_front() {
-            match job.host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
+            match job
+                .host_functions
+                .cancel_promise_reactions(&mut self.runtime.heap)
+            {
                 Ok(reactions) => cancelled += reactions,
                 Err(error) => {
                     first_error.get_or_insert(error);

@@ -809,7 +809,10 @@ fn cancellation_after_context_recreation_releases_old_staged_reactions() {
     let cancelled = resumed
         .cancel_pending_promise_jobs()
         .expect("cancel task and old-context PromiseJobs");
-    assert_eq!(cancelled, 2, "one task and one staged Promise reaction are released");
+    assert_eq!(
+        cancelled, 2,
+        "one task and one staged Promise reaction are released"
+    );
     assert_eq!(resumed.pending_async_tasks(), 0);
     assert_eq!(resumed.pending_promise_jobs(), 0);
     assert_eq!(executor.pending_count(), 0, "old Future is aborted");
@@ -819,7 +822,9 @@ fn cancellation_after_context_recreation_releases_old_staged_reactions() {
     resumed
         .release(marker_handle)
         .expect("release old marker Function root");
-    resumed.collect().expect("collect old-context Promise records");
+    resumed
+        .collect()
+        .expect("collect old-context Promise records");
     assert_eq!(
         resumed.heap_stats().external_memory_bytes,
         0,
@@ -1009,9 +1014,21 @@ fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
         context.cancel_async_task(task_id),
         Err(JobQueueError::QueueFull { capacity: 1 })
     ));
-    assert_eq!(context.pending_async_tasks(), 1, "failed cancellation is non-mutating");
-    assert_eq!(executor.pending_count(), 1, "the Future remains owned by the executor");
-    assert_eq!(context.pending_promise_jobs(), 1, "the PromiseJobs bound is preserved");
+    assert_eq!(
+        context.pending_async_tasks(),
+        1,
+        "failed cancellation is non-mutating"
+    );
+    assert_eq!(
+        executor.pending_count(),
+        1,
+        "the Future remains owned by the executor"
+    );
+    assert_eq!(
+        context.pending_promise_jobs(),
+        1,
+        "the PromiseJobs bound is preserved"
+    );
 
     let first = context
         .pump_promise_jobs(None)
@@ -1020,9 +1037,17 @@ fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
     assert_eq!(first.outcome, JobPumpOutcome::PendingExternalWork);
     assert_eq!(context.pending_promise_jobs(), 0);
 
-    assert!(context.cancel_async_task(task_id).expect("retry cancellation after capacity frees"));
+    assert!(
+        context
+            .cancel_async_task(task_id)
+            .expect("retry cancellation after capacity frees")
+    );
     assert_eq!(context.pending_async_tasks(), 0);
-    assert_eq!(executor.pending_count(), 0, "cancellation aborts the executor-owned Future");
+    assert_eq!(
+        executor.pending_count(),
+        0,
+        "cancellation aborts the executor-owned Future"
+    );
     assert_eq!(context.pending_promise_jobs(), 1);
     let cancelled = context
         .pump_promise_jobs(None)
@@ -1030,14 +1055,24 @@ fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
     assert_eq!(cancelled.outcome, JobPumpOutcome::Progress);
     assert_eq!(context.pending_promise_jobs(), 0);
     assert_eq!(
-        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![ogma_embedding::ValueType::String]
     );
 
-    context.release(async_handle).expect("release async callback");
-    context.release(mark_handle).expect("release marker callback");
-    context.release(failure_handle).expect("release rejection handler");
-    context.collect().expect("collect cancelled Promise records");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(mark_handle)
+        .expect("release marker callback");
+    context
+        .release(failure_handle)
+        .expect("release rejection handler");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 
