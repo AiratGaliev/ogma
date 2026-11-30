@@ -839,7 +839,7 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
     let mut runtime = engine.create_runtime().expect("Runtime");
     let executor = Arc::new(ManualExecutor::default());
     let mut context = runtime.create_context().expect("Context");
-    context.set_async_task_executor(Arc::clone(&executor));
+    context.set_async_task_executor(executor.clone());
     let slots = register_async_exports(&mut context);
     let poller_executor = Arc::clone(&executor);
     let poller_slot = context
