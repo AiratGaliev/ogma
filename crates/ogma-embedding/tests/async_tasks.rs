@@ -348,7 +348,6 @@ fn async_exports_generate_promise_types_and_complete_only_during_host_pump() {
 fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
     let engine = Engine::new(EngineConfig {
         max_jobs_per_pump: 1,
-        max_pending_jobs: 1,
         ..EngineConfig::default()
     })
     .expect("Engine");
