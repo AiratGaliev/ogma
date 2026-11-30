@@ -158,9 +158,6 @@ impl Context<'_> {
         if self.runtime.jobs.state == JobQueueState::Shutdown {
             return Err(JobQueueError::ShuttingDown);
         }
-        if !self.runtime.async_tasks.borrow().contains(task_id) {
-            return Ok(false);
-        }
         let capacity = self.runtime.config.max_pending_jobs;
         if self.pending_promise_jobs() >= capacity {
             return Err(JobQueueError::QueueFull { capacity });
@@ -415,6 +412,9 @@ impl Context<'_> {
             )));
             job.async_task_id = None;
             return Ok(true);
+        }
+        if !self.runtime.async_tasks.borrow().contains(task_id) {
+            return Ok(false);
         }
         let capacity = self.runtime.config.max_pending_jobs;
         if self.pending_promise_jobs() >= capacity {
