@@ -167,6 +167,21 @@ pub fn echo_unit_record(value: UnitRecord) -> UnitRecord {
     value
 }
 
+#[ogma_export(id = 60_117)]
+pub fn echo_bool(value: bool) -> bool {
+    value
+}
+
+#[ogma_export(id = 60_118)]
+pub fn overflow_i64() -> i64 {
+    i64::MAX
+}
+
+#[ogma_export(id = 60_119)]
+pub fn overflow_u64() -> u64 {
+    u64::MAX
+}
+
 static FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_echo_point,
     &__OGMA_EXPORT_maybe_point,
@@ -184,6 +199,9 @@ static FUNCTIONS: &[&ExportFunctionDescriptor] = &[
     &__OGMA_EXPORT_echo_u32,
     &__OGMA_EXPORT_echo_tuple_record,
     &__OGMA_EXPORT_echo_unit_record,
+    &__OGMA_EXPORT_echo_bool,
+    &__OGMA_EXPORT_overflow_i64,
+    &__OGMA_EXPORT_overflow_u64,
 ];
 
 static TYPES: &[&ExportTypeDescriptor] = &[
@@ -344,6 +362,8 @@ function invokeUnitRecord(callback) {
     const record = callback({});
     return record !== null && typeof record === "object";
 }
+function invokeBoolean(callback, value) { return callback(value); }
+function invokeLargeIntegerOutput(callback) { return callback(); }
 function invokePair(callback) {
     const direction = callback({ __ogma_variant: "Pair", "0": 7, "1": "east" });
     return direction["0"] + (direction["1"] === "east" ? 1 : 0);
@@ -390,6 +410,9 @@ function invokeInteger(callback, value) { return callback(value); }
                 __OGMA_BINDING_echo_u32(),
                 __OGMA_BINDING_echo_tuple_record(),
                 __OGMA_BINDING_echo_unit_record(),
+                __OGMA_BINDING_echo_bool(),
+                __OGMA_BINDING_overflow_i64(),
+                __OGMA_BINDING_overflow_u64(),
             ],
         )
         .expect("all descriptors have checked generated adapters");
@@ -415,6 +438,8 @@ function invokeInteger(callback, value) { return callback(value); }
     let invoke_unit_direction = function_id(&context, "invokeUnitDirection");
     let invoke_tuple_record = function_id(&context, "invokeTupleRecord");
     let invoke_unit_record = function_id(&context, "invokeUnitRecord");
+    let invoke_boolean = function_id(&context, "invokeBoolean");
+    let invoke_large_integer_output = function_id(&context, "invokeLargeIntegerOutput");
     let invoke_pair = function_id(&context, "invokePair");
     let invoke_unknown = function_id(&context, "invokeUnknownDirection");
     let invoke_result_input = function_id(&context, "invokeResultInput");
@@ -522,6 +547,25 @@ function invokeInteger(callback, value) { return callback(value); }
             .completion,
         ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
     ));
+    assert!(matches!(
+        context
+            .execute(
+                &invoke_boolean,
+                &[values[16], Value::boolean(true)],
+                ExecutionRequest::default()
+            )
+            .expect("bool round-trip")
+            .completion,
+        ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+    ));
+    assert!(
+        thrown_message(&mut context, &invoke_large_integer_output, &[values[17]])
+            .starts_with("RangeError: ")
+    );
+    assert!(
+        thrown_message(&mut context, &invoke_large_integer_output, &[values[18]])
+            .starts_with("RangeError: ")
+    );
     assert_eq!(
         returned_number(&mut context, &invoke_result_input, &[values[3]]),
         -1.0
