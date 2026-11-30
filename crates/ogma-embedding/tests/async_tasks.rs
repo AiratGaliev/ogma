@@ -8,9 +8,8 @@ use std::task::{Context as TaskContext, Waker};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     AsyncTaskAbortHandle, AsyncTaskExecutor, AsyncTaskExecutorError, AsyncTaskId, Engine,
-    EngineConfig, ExecutionRequest, ExportFunctionDescriptor,
-    ExportModuleDescriptor, HostCallCompletion, HostFunctionDescriptor, HostTaskFuture,
-    JobPumpOutcome, Value, ogma_export,
+    EngineConfig, ExecutionRequest, ExportFunctionDescriptor, ExportModuleDescriptor,
+    HostCallCompletion, HostFunctionDescriptor, HostTaskFuture, JobPumpOutcome, Value, ogma_export,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
