@@ -413,7 +413,7 @@ fn generate_struct_value_impl(type_name: &syn::Ident, fields: &Fields) -> TokenS
             let ty = &field.ty;
             let local = format_ident!("__ogma_value_{index}");
             quote! {
-                let #local = <#ty as ::ogma_embedding::IntoOgmaValue>::into_ogma_value(&self.#member, context)?;
+                let #local = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(&self.#member, context)?;
                 context.define_own_data_property(object, #key, #local)
                     .map_err(::ogma_embedding::HostError::Runtime)?;
             }
@@ -424,7 +424,7 @@ fn generate_struct_value_impl(type_name: &syn::Ident, fields: &Fields) -> TokenS
             let ty = &field.ty;
             let local = format_ident!("__ogma_value_{index}");
             quote! {
-                let #local = <#ty as ::ogma_embedding::IntoOgmaValue>::into_ogma_value(&self.#member, context)?;
+                let #local = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(&self.#member, context)?;
                 context.define_own_data_property(object, #key, #local)
                     .map_err(::ogma_embedding::HostError::Runtime)?;
             }
@@ -444,7 +444,7 @@ fn generate_struct_value_impl(type_name: &syn::Ident, fields: &Fields) -> TokenS
             Ok(#constructor)
         }
 
-        fn into_ogma_value(
+        fn to_ogma_value(
             &self,
             context: &mut ::ogma_embedding::HostCallContext<'_>,
         ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {
@@ -521,7 +521,7 @@ fn generate_enum_value_impl(
                     let local = name;
                     let value = format_ident!("__ogma_value_{index}");
                     quote! {
-                        let #value = <#ty as ::ogma_embedding::IntoOgmaValue>::into_ogma_value(#local, context)?;
+                        let #value = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(#local, context)?;
                         context.define_own_data_property(object, #key, #value)
                             .map_err(::ogma_embedding::HostError::Runtime)?;
                     }
@@ -544,7 +544,7 @@ fn generate_enum_value_impl(
                     let local = format_ident!("__ogma_field_{index}");
                     let value = format_ident!("__ogma_value_{index}");
                     quote! {
-                        let #value = <#ty as ::ogma_embedding::IntoOgmaValue>::into_ogma_value(#local, context)?;
+                        let #value = <#ty as ::ogma_embedding::ToOgmaValue>::to_ogma_value(#local, context)?;
                         context.define_own_data_property(object, #key, #value)
                             .map_err(::ogma_embedding::HostError::Runtime)?;
                     }
@@ -579,7 +579,7 @@ fn generate_enum_value_impl(
                 Err(context.type_error("an empty Rust enum has no JavaScript representation"))
             }
 
-            fn into_ogma_value(
+            fn to_ogma_value(
                 &self,
                 _context: &mut ::ogma_embedding::HostCallContext<'_>,
             ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {
@@ -604,7 +604,7 @@ fn generate_enum_value_impl(
                 }
             }
 
-            fn into_ogma_value(
+            fn to_ogma_value(
                 &self,
                 context: &mut ::ogma_embedding::HostCallContext<'_>,
             ) -> Result<::ogma_embedding::Value, ::ogma_embedding::HostError> {

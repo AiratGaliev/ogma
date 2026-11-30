@@ -31,7 +31,7 @@ pub use exports::{
     ExportedTypeKind, OgmaExport, stable_export_id,
 };
 pub use ogma_bindgen::{OgmaExport, ogma_export};
-pub use typed_bindings::{FromOgmaValue, IntoOgmaValue, OgmaType, OgmaValue};
+pub use typed_bindings::{FromOgmaValue, OgmaType, OgmaValue, ToOgmaValue};
 
 mod jobs;
 pub use jobs::{JobPumpOutcome, JobPumpReport, JobQueueError, JobQueueState};

@@ -19,7 +19,7 @@ pub trait OgmaValue: OgmaType + Sized {
     fn from_ogma_value(context: &mut HostCallContext<'_>, value: Value) -> Result<Self, HostError>;
 
     /// Copies this Rust value into a fresh ordinary JavaScript record without moving its fields.
-    fn into_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError>;
+    fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError>;
 }
 
 /// Converts a JavaScript value into an owned Rust argument.
@@ -29,9 +29,9 @@ pub trait FromOgmaValue: OgmaType + Sized {
 }
 
 /// Converts a Rust result into a JavaScript value without consuming it.
-pub trait IntoOgmaValue: OgmaType {
+pub trait ToOgmaValue: OgmaType {
     /// Creates the corresponding JavaScript value in the active Runtime.
-    fn into_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError>;
+    fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError>;
 }
 
 impl<T: OgmaValue> FromOgmaValue for T {
@@ -40,9 +40,9 @@ impl<T: OgmaValue> FromOgmaValue for T {
     }
 }
 
-impl<T: OgmaValue> IntoOgmaValue for T {
-    fn into_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
-        <T as OgmaValue>::into_ogma_value(self, context)
+impl<T: OgmaValue> ToOgmaValue for T {
+    fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+        <T as OgmaValue>::to_ogma_value(self, context)
     }
 }
 
@@ -113,8 +113,8 @@ impl FromOgmaValue for bool {
     }
 }
 
-impl IntoOgmaValue for bool {
-    fn into_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl ToOgmaValue for bool {
+    fn to_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::boolean(*self))
     }
 }
@@ -147,8 +147,8 @@ macro_rules! impl_integer_mapping {
             }
         }
 
-        impl IntoOgmaValue for $type {
-            fn into_ogma_value(
+        impl ToOgmaValue for $type {
+            fn to_ogma_value(
                 &self,
                 _context: &mut HostCallContext<'_>,
             ) -> Result<Value, HostError> {
@@ -188,8 +188,8 @@ macro_rules! impl_unsigned_mapping {
             }
         }
 
-        impl IntoOgmaValue for $type {
-            fn into_ogma_value(
+        impl ToOgmaValue for $type {
+            fn to_ogma_value(
                 &self,
                 _context: &mut HostCallContext<'_>,
             ) -> Result<Value, HostError> {
@@ -230,8 +230,8 @@ macro_rules! impl_safe_64bit_integer {
             }
         }
 
-        impl IntoOgmaValue for $type {
-            fn into_ogma_value(
+        impl ToOgmaValue for $type {
+            fn to_ogma_value(
                 &self,
                 context: &mut HostCallContext<'_>,
             ) -> Result<Value, HostError> {
@@ -274,8 +274,8 @@ impl FromOgmaValue for f32 {
     }
 }
 
-impl IntoOgmaValue for f32 {
-    fn into_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl ToOgmaValue for f32 {
+    fn to_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::number(f64::from(*self)))
     }
 }
@@ -292,8 +292,8 @@ impl FromOgmaValue for f64 {
     }
 }
 
-impl IntoOgmaValue for f64 {
-    fn into_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl ToOgmaValue for f64 {
+    fn to_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::number(*self))
     }
 }
@@ -319,8 +319,8 @@ impl FromOgmaValue for String {
     }
 }
 
-impl IntoOgmaValue for String {
-    fn into_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl ToOgmaValue for String {
+    fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         context.create_string(self).map_err(HostError::Runtime)
     }
 }
@@ -344,8 +344,8 @@ impl FromOgmaValue for () {
     }
 }
 
-impl IntoOgmaValue for () {
-    fn into_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl ToOgmaValue for () {
+    fn to_ogma_value(&self, _context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         Ok(Value::undefined())
     }
 }
@@ -366,10 +366,10 @@ impl<T: FromOgmaValue> FromOgmaValue for Option<T> {
     }
 }
 
-impl<T: IntoOgmaValue> IntoOgmaValue for Option<T> {
-    fn into_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl<T: ToOgmaValue> ToOgmaValue for Option<T> {
+    fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         match self {
-            Some(value) => value.into_ogma_value(context),
+            Some(value) => value.to_ogma_value(context),
             None => Ok(Value::undefined()),
         }
     }
@@ -405,20 +405,20 @@ impl<T: FromOgmaValue, E: FromOgmaValue> FromOgmaValue for Result<T, E> {
     }
 }
 
-impl<T: IntoOgmaValue, E: IntoOgmaValue> IntoOgmaValue for Result<T, E> {
-    fn into_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
+impl<T: ToOgmaValue, E: ToOgmaValue> ToOgmaValue for Result<T, E> {
+    fn to_ogma_value(&self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         context.with_rooted_object(|context, object| {
             match self {
                 Ok(value) => {
                     let tag = context.create_string("ok").map_err(HostError::Runtime)?;
                     set_property(context, object, "__ogma_result", tag)?;
-                    let value = value.into_ogma_value(context)?;
+                    let value = value.to_ogma_value(context)?;
                     set_property(context, object, "value", value)?;
                 }
                 Err(error) => {
                     let tag = context.create_string("err").map_err(HostError::Runtime)?;
                     set_property(context, object, "__ogma_result", tag)?;
-                    let error = error.into_ogma_value(context)?;
+                    let error = error.to_ogma_value(context)?;
                     set_property(context, object, "error", error)?;
                 }
             }
