@@ -1137,12 +1137,7 @@ fn export_descriptor(
         quote!(stringify!(#function_name))
     };
     let required_capabilities = options.required_capabilities;
-    let effects = options.effects
-        | if info.is_async {
-            EFFECT_MAY_SUSPEND
-        } else {
-            0
-        };
+    let effects = options.effects | if info.is_async { EFFECT_MAY_SUSPEND } else { 0 };
     let receiver = info.receiver;
 
     quote! {
