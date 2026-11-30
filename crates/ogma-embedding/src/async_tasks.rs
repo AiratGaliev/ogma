@@ -669,4 +669,3 @@ mod tests {
         assert_eq!(state.load(Ordering::Acquire), TASK_CANCELLED);
     }
 }
-
