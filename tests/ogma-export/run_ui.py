@@ -252,6 +252,17 @@ pub fn invalid(value: NotExported) -> i32 { value.value }
             "FromOgmaValue",
         ),
         (
+            "reserved_enum_discriminator_field",
+            """
+use ogma_embedding::OgmaExport;
+#[derive(OgmaExport)]
+pub enum Invalid {
+    Variant { __ogma_variant: String },
+}
+""",
+            "__ogma_variant is reserved for the Ogma enum discriminator",
+        ),
+        (
             "private_struct_field",
             """
 use ogma_embedding::OgmaExport;

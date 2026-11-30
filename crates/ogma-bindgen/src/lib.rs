@@ -303,6 +303,7 @@ fn expand_derive(input: DeriveInput) -> syn::Result<TokenStream2> {
         Data::Enum(data) => {
             let mut variants = Vec::new();
             for variant in &data.variants {
+                validate_enum_variant_fields(&variant.fields)?;
                 let name = LitStr::new(&variant.ident.to_string(), variant.ident.span());
                 let fields = describe_fields(&variant.fields, false)?;
                 variants.push(quote! {
@@ -614,6 +615,24 @@ fn generate_enum_value_impl(
             }
         }
     }
+}
+
+fn validate_enum_variant_fields(fields: &Fields) -> syn::Result<()> {
+    if let Fields::Named(named) = fields {
+        for field in &named.named {
+            if field
+                .ident
+                .as_ref()
+                .is_some_and(|ident| ident.to_string() == "__ogma_variant")
+            {
+                return Err(syn::Error::new(
+                    field.ident.span(),
+                    "__ogma_variant is reserved for the Ogma enum discriminator",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn describe_fields(fields: &Fields, require_public: bool) -> syn::Result<Vec<TokenStream2>> {
