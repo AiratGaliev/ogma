@@ -1506,7 +1506,10 @@ impl Context<'_> {
     ///
     /// The executor is shared by all Contexts created from this Runtime.
     pub fn set_async_task_executor(&mut self, executor: Arc<dyn AsyncTaskExecutor>) {
-        self.runtime.async_tasks.borrow_mut().set_executor(Some(executor));
+        self.runtime
+            .async_tasks
+            .borrow_mut()
+            .set_executor(Some(executor));
     }
 
     /// Removes the current host executor; existing tasks retain their executor.
@@ -3481,7 +3484,8 @@ impl HostFunctionRegistry {
                         .map_err(HostError::Runtime)?;
                     return Ok(HostCallCompletion::Normal(promise));
                 }
-                if self.async_pending_count()
+                if self
+                    .async_pending_count()
                     .saturating_add(self.pending_promise_reaction_count())
                     >= self.max_pending_jobs.get()
                 {
@@ -3503,7 +3507,9 @@ impl HostFunctionRegistry {
                     .borrow()
                     .upgrade()
                     .ok_or(HostError::CallbackFailed)?;
-                tasks.borrow_mut().register(context, promise, future, self.clone())?;
+                tasks
+                    .borrow_mut()
+                    .register(context, promise, future, self.clone())?;
                 Ok(HostCallCompletion::Normal(promise))
             }
             HostHandler::C(handler) => {
@@ -3792,7 +3798,14 @@ impl Context<'_> {
             }
 
             let capacity = self.runtime.config.max_pending_jobs;
-            if self.runtime.jobs.queue.len().saturating_add(self.runtime.async_tasks.borrow().pending_count()) >= capacity {
+            if self
+                .runtime
+                .jobs
+                .queue
+                .len()
+                .saturating_add(self.runtime.async_tasks.borrow().pending_count())
+                >= capacity
+            {
                 break;
             }
             self.runtime

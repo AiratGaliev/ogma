@@ -8,8 +8,8 @@ use std::fmt;
 
 use crate::{
     ABI_MINOR, ABI_VERSION, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER,
-    EFFECT_MAY_SUSPEND, EFFECT_MAY_THROW, HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor,
-    HostFunctionSlot, HostRegistrationError, Value,
+    EFFECT_MAY_SUSPEND, EFFECT_MAY_THROW, HostCallCompletion, HostCallContext, HostError,
+    HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, Value,
 };
 
 /// Major version of the generated export-metadata schema.
@@ -393,7 +393,11 @@ pub(crate) fn validate_export_function_descriptor(
     );
     let canonical_signature = format!(
         "{}fn({}) -> {}",
-        if descriptor.effects & EFFECT_MAY_SUSPEND != 0 { "async " } else { "" },
+        if descriptor.effects & EFFECT_MAY_SUSPEND != 0 {
+            "async "
+        } else {
+            ""
+        },
         signature_types.join(", "),
         descriptor.result.rust_type
     );

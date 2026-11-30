@@ -52,7 +52,9 @@ impl AsyncTaskExecutorError {
     /// Creates an executor error with a host-readable diagnostic.
     #[must_use]
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into() }
+        Self {
+            message: message.into(),
+        }
     }
 
     /// Returns the executor diagnostic.
@@ -129,7 +131,9 @@ impl AsyncHostValue {
     where
         T: ToOgmaValue + Send + 'static,
     {
-        Self { payload: Box::new(value) }
+        Self {
+            payload: Box::new(value),
+        }
     }
 
     /// Creates a JavaScript String rejection payload without touching the Runtime.
@@ -138,10 +142,7 @@ impl AsyncHostValue {
         Self::new(message.into())
     }
 
-    pub(crate) fn into_value(
-        self,
-        context: &mut HostCallContext<'_>,
-    ) -> Result<Value, HostError> {
+    pub(crate) fn into_value(self, context: &mut HostCallContext<'_>) -> Result<Value, HostError> {
         self.payload.into_value(context)
     }
 }
@@ -171,7 +172,10 @@ impl AsyncHostCall {
     where
         F: Future<Output = AsyncHostCompletion> + Send + 'static,
     {
-        Self { promise, future: Box::pin(future) }
+        Self {
+            promise,
+            future: Box::pin(future),
+        }
     }
 
     pub(crate) fn into_parts(
@@ -251,10 +255,13 @@ impl AsyncTaskRegistry {
     }
 
     pub(super) fn ready_count(&self) -> usize {
-        let mailbox = self.mailbox.lock()
+        let mailbox = self
+            .mailbox
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         mailbox.queue.len().saturating_add(
-            self.tasks.values()
+            self.tasks
+                .values()
                 .filter(|record| record.state.load(Ordering::Acquire) == TASK_MAILBOX_FAILED)
                 .count(),
         )
@@ -274,13 +281,19 @@ impl AsyncTaskRegistry {
             return Err(HostError::InvalidCompletion);
         }
         let executor = self.executor.clone().ok_or(HostError::CallbackFailed)?;
-        self.tasks.try_reserve(1)
+        self.tasks
+            .try_reserve(1)
             .map_err(|_| HostError::Runtime(ogma_runtime::HeapError::AllocationFailed))?;
 
         let id = self.next_id;
         let generation = self.next_generation;
-        self.next_id = self.next_id.checked_add(1).ok_or(HostError::CallbackFailed)?;
-        self.next_generation = self.next_generation.checked_add(1)
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(HostError::CallbackFailed)?;
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
             .ok_or(HostError::CallbackFailed)?;
         let task_id = AsyncTaskId { id, generation };
         let root = context.retain_value(promise).map_err(HostError::Runtime)?;
@@ -295,17 +308,22 @@ impl AsyncTaskRegistry {
         };
         let root = root.into_host_handle();
         let state = Arc::new(AtomicU8::new(TASK_ACTIVE));
-        self.tasks.insert(task_id, AsyncTaskRecord {
-            promise: root,
-            host_functions,
-            abort: None,
-            state: Arc::clone(&state),
-            accounting,
-        });
+        self.tasks.insert(
+            task_id,
+            AsyncTaskRecord {
+                promise: root,
+                host_functions,
+                abort: None,
+                state: Arc::clone(&state),
+                accounting,
+            },
+        );
 
         let mailbox = Arc::clone(&self.mailbox);
         let wake_executor = Arc::clone(&executor);
-        let guarded = CatchUnwindFuture { future: Box::pin(future) };
+        let guarded = CatchUnwindFuture {
+            future: Box::pin(future),
+        };
         let task = async move {
             let completion = match guarded.await {
                 Ok(completion) => completion,
@@ -316,7 +334,10 @@ impl AsyncTaskRegistry {
             post_completion(
                 &mailbox,
                 &state,
-                CompletionEnvelope { task_id, completion },
+                CompletionEnvelope {
+                    task_id,
+                    completion,
+                },
                 &wake_executor,
             );
         };
@@ -328,23 +349,31 @@ impl AsyncTaskRegistry {
                 }
             }
             Ok(Err(error)) => {
-                let state = self.tasks.get(&task_id)
-                    .expect("task record was inserted before spawn").state.clone();
+                let state = self
+                    .tasks
+                    .get(&task_id)
+                    .expect("task record was inserted before spawn")
+                    .state
+                    .clone();
                 post_completion(
                     &self.mailbox,
                     &state,
                     CompletionEnvelope {
                         task_id,
-                        completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(
-                            format!("Error: asynchronous task executor rejected the task: {error}"),
-                        )),
+                        completion: AsyncHostCompletion::Rejected(AsyncHostValue::error(format!(
+                            "Error: asynchronous task executor rejected the task: {error}"
+                        ))),
                     },
                     &executor,
                 );
             }
             Err(_) => {
-                let state = self.tasks.get(&task_id)
-                    .expect("task record was inserted before spawn").state.clone();
+                let state = self
+                    .tasks
+                    .get(&task_id)
+                    .expect("task record was inserted before spawn")
+                    .state
+                    .clone();
                 post_completion(
                     &self.mailbox,
                     &state,
@@ -366,9 +395,12 @@ impl AsyncTaskRegistry {
     ) -> Result<Vec<CompletedAsyncTask>, ogma_runtime::HeapError> {
         let ready = self.ready_count();
         let mut completed = Vec::new();
-        completed.try_reserve(ready)
+        completed
+            .try_reserve(ready)
             .map_err(|_| ogma_runtime::HeapError::AllocationFailed)?;
-        let mut mailbox = self.mailbox.lock()
+        let mut mailbox = self
+            .mailbox
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while let Some(envelope) = mailbox.queue.pop_front() {
             let Some(record) = self.tasks.remove(&envelope.task_id) else {
@@ -385,9 +417,13 @@ impl AsyncTaskRegistry {
                 accounting: record.accounting,
             });
         }
-        let mut failed = self.tasks.iter().filter_map(|(task_id, record)| {
-            (record.state.load(Ordering::Acquire) == TASK_MAILBOX_FAILED).then_some(*task_id)
-        }).collect::<Vec<_>>();
+        let mut failed = self
+            .tasks
+            .iter()
+            .filter_map(|(task_id, record)| {
+                (record.state.load(Ordering::Acquire) == TASK_MAILBOX_FAILED).then_some(*task_id)
+            })
+            .collect::<Vec<_>>();
         failed.sort_unstable_by_key(|task_id| (task_id.id, task_id.generation));
         for task_id in failed {
             if let Some(record) = self.tasks.remove(&task_id) {
@@ -406,7 +442,9 @@ impl AsyncTaskRegistry {
     }
 
     pub(super) fn cancel(&mut self, task_id: AsyncTaskId) -> Option<CompletedAsyncTask> {
-        let mut mailbox = self.mailbox.lock()
+        let mut mailbox = self
+            .mailbox
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = self.tasks.remove(&task_id)?;
         record.state.store(TASK_CANCELLED, Ordering::Release);
@@ -427,10 +465,16 @@ impl AsyncTaskRegistry {
     }
 
     pub(super) fn cancel_all(&mut self) -> Vec<(HostHandle, ExternalMemoryCharge)> {
-        let mut mailbox = self.mailbox.lock()
+        let mut mailbox = self
+            .mailbox
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         mailbox.queue.clear();
-        let records = self.tasks.drain().map(|(_, record)| record).collect::<Vec<_>>();
+        let records = self
+            .tasks
+            .drain()
+            .map(|(_, record)| record)
+            .collect::<Vec<_>>();
         for record in &records {
             record.state.store(TASK_CANCELLED, Ordering::Release);
         }
@@ -448,7 +492,9 @@ impl AsyncTaskRegistry {
     pub(super) fn shutdown(&mut self) -> Vec<(HostHandle, ExternalMemoryCharge)> {
         let released = self.cancel_all();
         self.closed = true;
-        let mut mailbox = self.mailbox.lock()
+        let mut mailbox = self
+            .mailbox
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         mailbox.closed = true;
         mailbox.queue.clear();
@@ -464,7 +510,8 @@ fn post_completion(
     executor: &Arc<dyn AsyncTaskExecutor>,
 ) {
     let posted = {
-        let mut mailbox = mailbox.lock()
+        let mut mailbox = mailbox
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if mailbox.closed || state.load(Ordering::Acquire) != TASK_ACTIVE {
             false
@@ -491,10 +538,7 @@ impl<F> Unpin for CatchUnwindFuture<F> {}
 impl<F: Future> Future for CatchUnwindFuture<F> {
     type Output = Result<F::Output, ()>;
 
-    fn poll(
-        self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-    ) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         match catch_unwind(AssertUnwindSafe(|| this.future.as_mut().poll(context))) {
             Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),

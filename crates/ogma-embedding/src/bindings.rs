@@ -10,12 +10,11 @@ use std::future::Future;
 use crate::exports::{validate_export_function_descriptor, validate_export_type_descriptor};
 use crate::typed_bindings::argument_count_error;
 use crate::{
-    ABI_MINOR, ABI_VERSION, EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, AsyncHostCall,
-    AsyncHostCompletion, AsyncHostValue, ExportFunctionDescriptor, ExportReceiver,
-    ExportRegistrationError, ExportTypeDescriptor,
-    ExportValueKind, ExportValueTypeDescriptor, ExportedTypeKind, FromOgmaValue,
-    HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor, HostFunctionSlot,
-    HostRegistrationError, OgmaType, ToOgmaValue, Value,
+    ABI_MINOR, ABI_VERSION, AsyncHostCall, AsyncHostCompletion, AsyncHostValue,
+    EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFunctionDescriptor, ExportReceiver,
+    ExportRegistrationError, ExportTypeDescriptor, ExportValueKind, ExportValueTypeDescriptor,
+    ExportedTypeKind, FromOgmaValue, HostCallCompletion, HostCallContext, HostError,
+    HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, OgmaType, ToOgmaValue, Value,
 };
 
 /// Static descriptor shared by module registration and declaration generation.
@@ -164,7 +163,7 @@ macro_rules! export_function_binding_factory {
                     }
                 })
             }
-            
+
             /// Creates an asynchronous adapter for a Rust function returning a supported value.
             #[doc(hidden)]
             pub fn $async_plain<R, Fut $(, $argument_type)*>(
@@ -247,7 +246,13 @@ macro_rules! export_function_binding_factory {
     };
 }
 
-export_function_binding_factory!(from_fn0, from_fn0_result, from_async_fn0, from_async_fn0_result, 0);
+export_function_binding_factory!(
+    from_fn0,
+    from_fn0_result,
+    from_async_fn0,
+    from_async_fn0_result,
+    0
+);
 export_function_binding_factory!(from_fn1, from_fn1_result, from_async_fn1, from_async_fn1_result, 1, A0 => arg0 @ 0);
 export_function_binding_factory!(from_fn2, from_fn2_result, from_async_fn2, from_async_fn2_result, 2, A0 => arg0 @ 0, A1 => arg1 @ 1);
 export_function_binding_factory!(from_fn3, from_fn3_result, from_async_fn3, from_async_fn3_result, 3, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2);
