@@ -8,7 +8,7 @@ use std::task::{Context as TaskContext, Waker};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     AsyncTaskAbortHandle, AsyncTaskExecutor, AsyncTaskExecutorError, AsyncTaskId, Engine,
-    EngineConfig, ExecutionCompletion, ExecutionRequest, ExportFunctionDescriptor,
+    EngineConfig, ExecutionRequest, ExportFunctionDescriptor,
     ExportModuleDescriptor, HostCallCompletion, HostFunctionDescriptor, HostTaskFuture,
     JobPumpOutcome, Value, ogma_export,
 };
