@@ -830,6 +830,72 @@ fn async_task_completion_survives_context_recreation() {
 }
 
 #[test]
+fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
+    let engine = Engine::new(EngineConfig {
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(Arc::clone(&executor));
+    let slots = register_async_exports(&mut context);
+    let poller_executor = Arc::clone(&executor);
+    let poller_slot = context
+        .register_host_function(
+            HostFunctionDescriptor::new(94_027, "test.poll-executor"),
+            move |_call, _arguments| {
+                poller_executor.poll_all();
+                Ok(HostCallCompletion::Normal(Value::undefined()))
+            },
+        )
+        .expect("register executor poll callback");
+    let (poller_handle, poller_callback) = make_callback(&mut context, poller_slot);
+    context
+        .load_module(compile_module(
+            "function start(callback, poll) { callback(41); Promise.resolve(1).then(poll); }",
+        ))
+        .expect("load final-callback race fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, poller_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start async task and queue executor poll callback");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("run final callback which completes the Future");
+    assert_eq!(first.jobs_executed, 1);
+    assert_eq!(
+        first.outcome,
+        JobPumpOutcome::BudgetExhausted,
+        "the completion is already runnable and must not be reported as external work"
+    );
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("settle completion on the next bounded turn");
+    assert_eq!(second.jobs_executed, 1);
+    assert_eq!(second.outcome, JobPumpOutcome::Progress);
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    context.release(async_handle).expect("release async Function");
+    context.release(poller_handle).expect("release executor poller");
+    context.collect().expect("collect settled Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
 fn async_task_and_promise_job_capacities_are_bounded_independently() {
     let engine = Engine::new(EngineConfig {
         max_pending_jobs: 1,

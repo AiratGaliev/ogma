@@ -338,6 +338,10 @@ impl Context<'_> {
             }
         }
 
+        // A Future may complete while the final callback of this bounded
+        // turn is executing. Transfer such completions before deciding whether
+        // the host has runnable work or is genuinely waiting on external work.
+        self.flush_async_task_completions()?;
         let outcome = if self.pending_promise_jobs() == 0 {
             if self.pending_async_tasks() > 0 {
                 JobPumpOutcome::PendingExternalWork
