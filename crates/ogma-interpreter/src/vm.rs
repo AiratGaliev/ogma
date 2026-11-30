@@ -300,9 +300,10 @@ pub struct HostCallRoot(HostHandle);
 ///             .map_err(HostError::Runtime)
 ///     }).expect("scoped read")
 /// }
-/// 
+/// ```
+///
 /// Reentrant use of the HostCallContext is rejected while the scoped borrow is live:
-/// 
+///
 /// ```compile_fail
 /// use ogma_interpreter::{HostCallContext, HostError};
 /// use ogma_runtime::Value;
