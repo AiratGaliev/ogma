@@ -820,8 +820,16 @@ fn cancellation_after_context_recreation_releases_old_staged_reactions() {
         resumed.cancel_async_task(task_id),
         Err(JobQueueError::QueueFull { capacity: 1 })
     ));
-    assert_eq!(resumed.pending_async_tasks(), 1, "backpressure does not cancel the task");
-    assert_eq!(executor.pending_count(), 1, "the executor still owns the Future");
+    assert_eq!(
+        resumed.pending_async_tasks(),
+        1,
+        "backpressure does not cancel the task"
+    );
+    assert_eq!(
+        executor.pending_count(),
+        1,
+        "the executor still owns the Future"
+    );
 
     let cancelled = resumed
         .cancel_pending_promise_jobs()
