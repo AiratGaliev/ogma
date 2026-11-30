@@ -396,6 +396,9 @@ impl Context<'_> {
     }
 
     /// Cancels one Rust future. Its Promise rejection is delivered by the next explicit pump.
+    ///
+    /// Returns `QueueFull` without cancelling the task when the bounded PromiseJobs
+    /// queue (including staged reactions) has no capacity for the rejection job.
     pub fn cancel_async_task(&mut self, task_id: AsyncTaskId) -> Result<bool, JobQueueError> {
         if let Some(job) = self
             .runtime
@@ -409,6 +412,10 @@ impl Context<'_> {
             )));
             job.async_task_id = None;
             return Ok(true);
+        }
+        let capacity = self.runtime.config.max_pending_jobs;
+        if self.pending_promise_jobs() >= capacity {
+            return Err(JobQueueError::QueueFull { capacity });
         }
         self.runtime
             .jobs

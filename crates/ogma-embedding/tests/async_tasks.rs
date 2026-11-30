@@ -9,7 +9,8 @@ use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     AsyncTaskAbortHandle, AsyncTaskExecutor, AsyncTaskExecutorError, AsyncTaskId, Engine,
     EngineConfig, ExecutionRequest, ExportFunctionDescriptor, ExportModuleDescriptor,
-    HostCallCompletion, HostFunctionDescriptor, HostTaskFuture, JobPumpOutcome, Value, ogma_export,
+    HostCallCompletion, HostFunctionDescriptor, HostTaskFuture, JobPumpOutcome, JobQueueError,
+    Value, ogma_export,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -896,6 +897,90 @@ fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
         .release(poller_handle)
         .expect("release executor poller");
     context.collect().expect("collect settled Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let types = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (failure_handle, failure_callback) = make_type_recorder(
+        &mut context,
+        94_028,
+        "test.cancel-backpressure",
+        Arc::clone(&types),
+    );
+    let (mark_handle, mark_callback) = make_number_recorder(
+        &mut context,
+        94_029,
+        "test.cancel-backpressure-mark",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, mark, onFailure) {
+                Promise.resolve(1).then(function() { mark(1); });
+                Promise.resolve(callback()).catch(onFailure);
+            }
+            "#,
+        ))
+        .expect("load cancellation backpressure fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[2]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, mark_callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("queue one Promise reaction and start one async task");
+
+    let task_id = executor.first_task_id();
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 1);
+    assert!(matches!(
+        context.cancel_async_task(task_id),
+        Err(JobQueueError::QueueFull { capacity: 1 })
+    ));
+    assert_eq!(context.pending_async_tasks(), 1, "failed cancellation is non-mutating");
+    assert_eq!(executor.pending_count(), 1, "the Future remains owned by the executor");
+    assert_eq!(context.pending_promise_jobs(), 1, "the PromiseJobs bound is preserved");
+
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("drain the existing PromiseJob");
+    assert_eq!(first.jobs_executed, 1);
+    assert_eq!(first.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    assert!(context.cancel_async_task(task_id).expect("retry cancellation after capacity frees"));
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(executor.pending_count(), 0, "cancellation aborts the executor-owned Future");
+    assert_eq!(context.pending_promise_jobs(), 1);
+    let cancelled = context
+        .pump_promise_jobs(None)
+        .expect("settle the cancellation rejection");
+    assert_eq!(cancelled.outcome, JobPumpOutcome::Progress);
+    assert_eq!(context.pending_promise_jobs(), 0);
+    assert_eq!(
+        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+
+    context.release(async_handle).expect("release async callback");
+    context.release(mark_handle).expect("release marker callback");
+    context.release(failure_handle).expect("release rejection handler");
+    context.collect().expect("collect cancelled Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 
