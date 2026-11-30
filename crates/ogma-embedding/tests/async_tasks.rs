@@ -206,17 +206,20 @@ fn make_number_recorder(
     events: Arc<Mutex<Vec<f64>>>,
 ) -> (ogma_embedding::PersistentHandle, Value) {
     let slot = context
-        .register_host_function(HostFunctionDescriptor::new(id, name), move |_call, arguments| {
-            let value = arguments
-                .first()
-                .and_then(|value| (*value).as_number())
-                .unwrap_or(f64::NAN);
-            events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(value);
-            Ok(HostCallCompletion::Normal(Value::undefined()))
-        })
+        .register_host_function(
+            HostFunctionDescriptor::new(id, name),
+            move |_call, arguments| {
+                let value = arguments
+                    .first()
+                    .and_then(|value| (*value).as_number())
+                    .unwrap_or(f64::NAN);
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(value);
+                Ok(HostCallCompletion::Normal(Value::undefined()))
+            },
+        )
         .expect("register Number recorder");
     make_callback(context, slot)
 }
@@ -228,17 +231,21 @@ fn make_type_recorder(
     events: Arc<Mutex<Vec<ogma_embedding::ValueType>>>,
 ) -> (ogma_embedding::PersistentHandle, Value) {
     let slot = context
-        .register_host_function(HostFunctionDescriptor::new(id, name), move |_call, arguments| {
-            let value_type = arguments.first().map_or(
-                ogma_embedding::ValueType::Undefined,
-                |value| (*value).value_type(),
-            );
-            events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(value_type);
-            Ok(HostCallCompletion::Normal(Value::undefined()))
-        })
+        .register_host_function(
+            HostFunctionDescriptor::new(id, name),
+            move |_call, arguments| {
+                let value_type = arguments
+                    .first()
+                    .map_or(ogma_embedding::ValueType::Undefined, |value| {
+                        (*value).value_type()
+                    });
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(value_type);
+                Ok(HostCallCompletion::Normal(Value::undefined()))
+            },
+        )
         .expect("register ValueType recorder");
     make_callback(context, slot)
 }
@@ -303,7 +310,9 @@ fn async_exports_generate_promise_types_and_complete_only_during_host_pump() {
     assert_eq!(first_turn.outcome, JobPumpOutcome::PendingExternalWork);
     assert_eq!(first_turn.jobs_executed, 2);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![1.0, 3.0]
     );
 
@@ -318,13 +327,19 @@ fn async_exports_generate_promise_types_and_complete_only_during_host_pump() {
     assert_eq!(second_turn.outcome, JobPumpOutcome::Progress);
     assert_eq!(second_turn.jobs_executed, 2);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![1.0, 3.0, 2.0]
     );
     assert_eq!(context.pending_async_tasks(), 0);
 
-    context.release(async_handle).expect("release async Function");
-    context.release(mark_handle).expect("release marker Function");
+    context
+        .release(async_handle)
+        .expect("release async Function");
+    context
+        .release(mark_handle)
+        .expect("release marker Function");
     context.collect().expect("collect Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
@@ -342,8 +357,12 @@ fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
     let mut context = runtime.create_context().expect("Context");
     context.set_async_task_executor(executor.clone());
     let slots = register_async_exports(&mut context);
-    let (mark_handle, mark_callback) =
-        make_number_recorder(&mut context, 94_021, "test.budget-mark", Arc::clone(&events));
+    let (mark_handle, mark_callback) = make_number_recorder(
+        &mut context,
+        94_021,
+        "test.budget-mark",
+        Arc::clone(&events),
+    );
     context
         .load_module(compile_module(
             r#"
@@ -369,14 +388,20 @@ fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
     assert_eq!(first.outcome, JobPumpOutcome::BudgetExhausted);
     assert_eq!(first.jobs_executed, 1);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![1.0]
     );
-    let second = context.pump_promise_jobs(None).expect("second bounded turn");
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("second bounded turn");
     assert_eq!(second.outcome, JobPumpOutcome::PendingExternalWork);
     assert_eq!(second.jobs_executed, 1);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![1.0, 3.0]
     );
 
@@ -392,12 +417,16 @@ fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
     assert_eq!(fourth.outcome, JobPumpOutcome::Progress);
     assert_eq!(fourth.jobs_executed, 1);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![1.0, 3.0, 2.0]
     );
 
     context.release(handle).expect("release async Function");
-    context.release(mark_handle).expect("release marker Function");
+    context
+        .release(mark_handle)
+        .expect("release marker Function");
     context.collect().expect("collect Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
@@ -433,13 +462,19 @@ fn async_result_errors_and_future_panics_reject_promises() {
         )
         .expect("start Result::Err future");
     executor.poll_all();
-    let error_pump = context.pump_promise_jobs(None).expect("pump rejected Promise");
+    let error_pump = context
+        .pump_promise_jobs(None)
+        .expect("pump rejected Promise");
     assert_eq!(error_pump.outcome, JobPumpOutcome::Progress);
     assert_eq!(
-        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![ogma_embedding::ValueType::String]
     );
-    context.release(error_handle).expect("release error callback");
+    context
+        .release(error_handle)
+        .expect("release error callback");
     context.collect().expect("collect rejected Promise");
 
     let (panic_handle, panic_callback) = make_callback(&mut context, slots[3]);
@@ -451,18 +486,26 @@ fn async_result_errors_and_future_panics_reject_promises() {
         )
         .expect("start panicking future");
     executor.poll_all();
-    let panic_pump = context.pump_promise_jobs(None).expect("pump panicked future");
+    let panic_pump = context
+        .pump_promise_jobs(None)
+        .expect("pump panicked future");
     assert_eq!(panic_pump.outcome, JobPumpOutcome::Progress);
     assert_eq!(
-        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![
             ogma_embedding::ValueType::String,
             ogma_embedding::ValueType::String
         ]
     );
 
-    context.release(panic_handle).expect("release panic callback");
-    context.release(failure_handle).expect("release failure handler");
+    context
+        .release(panic_handle)
+        .expect("release panic callback");
+    context
+        .release(failure_handle)
+        .expect("release failure handler");
     context.collect().expect("collect Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
@@ -503,8 +546,16 @@ fn cancellation_rejects_on_owner_thread_and_discards_late_completion() {
     assert_eq!(idle.jobs_executed, 0);
 
     let task_id = executor.first_task_id();
-    assert!(context.cancel_async_task(task_id).expect("cancel async task"));
-    assert_eq!(executor.pending_count(), 0, "abort drops executor-owned future");
+    assert!(
+        context
+            .cancel_async_task(task_id)
+            .expect("cancel async task")
+    );
+    assert_eq!(
+        executor.pending_count(),
+        0,
+        "abort drops executor-owned future"
+    );
     executor.poll_all();
     assert_eq!(
         executor.wake_count.load(Ordering::Relaxed),
@@ -517,13 +568,19 @@ fn cancellation_rejects_on_owner_thread_and_discards_late_completion() {
     assert_eq!(report.outcome, JobPumpOutcome::Progress);
     assert_eq!(context.pending_async_tasks(), 0);
     assert_eq!(
-        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![ogma_embedding::ValueType::String]
     );
 
     context.release(handle).expect("release async callback");
-    context.release(failure_handle).expect("release failure handler");
-    context.collect().expect("collect cancelled Promise records");
+    context
+        .release(failure_handle)
+        .expect("release failure handler");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 
@@ -560,7 +617,8 @@ fn cancellation_wins_after_worker_completion_before_owner_pump() {
     executor.poll_all();
     assert!(executor.wake_count.load(Ordering::Acquire) > 0);
     assert!(
-        context.cancel_async_task(task_id)
+        context
+            .cancel_async_task(task_id)
             .expect("cancel completion in mailbox")
     );
     assert_eq!(context.pending_async_tasks(), 0);
@@ -570,12 +628,18 @@ fn cancellation_wins_after_worker_completion_before_owner_pump() {
         .expect("pump cancellation rejection");
     assert_eq!(report.outcome, JobPumpOutcome::Progress);
     assert_eq!(
-        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![ogma_embedding::ValueType::String]
     );
     context.release(handle).expect("release async callback");
-    context.release(failure_handle).expect("release failure callback");
-    context.collect().expect("collect cancelled Promise records");
+    context
+        .release(failure_handle)
+        .expect("release failure callback");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 
@@ -623,10 +687,15 @@ fn executor_failure_and_shutdown_release_task_accounting() {
         retained_callback_bytes
     );
     assert_eq!(
-        context.pump_promise_jobs(None).expect("pump after shutdown").outcome,
+        context
+            .pump_promise_jobs(None)
+            .expect("pump after shutdown")
+            .outcome,
         JobPumpOutcome::Shutdown
     );
-    context.release(pending_handle).expect("release pending callback");
+    context
+        .release(pending_handle)
+        .expect("release pending callback");
     context.collect().expect("collect released callback");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
@@ -640,8 +709,12 @@ fn async_host_callback_can_be_started_from_a_nested_promise_reaction() {
     let mut context = runtime.create_context().expect("Context");
     context.set_async_task_executor(executor.clone());
     let slots = register_async_exports(&mut context);
-    let (record_handle, record_callback) =
-        make_number_recorder(&mut context, 94_025, "test.nested-record", Arc::clone(&events));
+    let (record_handle, record_callback) = make_number_recorder(
+        &mut context,
+        94_025,
+        "test.nested-record",
+        Arc::clone(&events),
+    );
     context
         .load_module(compile_module(
             r#"
@@ -682,11 +755,15 @@ fn async_host_callback_can_be_started_from_a_nested_promise_reaction() {
     assert_eq!(second.outcome, JobPumpOutcome::Progress);
     assert_eq!(second.jobs_executed, 2);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![41.0]
     );
     context.release(handle).expect("release async callback");
-    context.release(record_handle).expect("release recorder callback");
+    context
+        .release(record_handle)
+        .expect("release recorder callback");
     context.collect().expect("collect nested Promise records");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
@@ -736,11 +813,17 @@ fn async_task_completion_survives_context_recreation() {
     assert_eq!(report.outcome, JobPumpOutcome::Progress);
     assert_eq!(report.jobs_executed, 2);
     assert_eq!(
-        *events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![41.0]
     );
-    resumed.release(async_handle).expect("release async Function root");
-    resumed.release(record_handle).expect("release recorder root");
+    resumed
+        .release(async_handle)
+        .expect("release async Function root");
+    resumed
+        .release(record_handle)
+        .expect("release recorder root");
     resumed.collect().expect("collect retained Promise records");
     assert_eq!(resumed.heap_stats().external_memory_bytes, 0);
 }
@@ -758,8 +841,12 @@ fn async_task_and_promise_job_capacities_are_bounded_independently() {
     let mut context = runtime.create_context().expect("Context");
     context.set_async_task_executor(executor.clone());
     let slots = register_async_exports(&mut context);
-    let (failure_handle, failure_callback) =
-        make_type_recorder(&mut context, 94_026, "test.backpressure", Arc::clone(&types));
+    let (failure_handle, failure_callback) = make_type_recorder(
+        &mut context,
+        94_026,
+        "test.backpressure",
+        Arc::clone(&types),
+    );
     context
         .load_module(compile_module(
             r#"
@@ -783,7 +870,8 @@ fn async_task_and_promise_job_capacities_are_bounded_independently() {
         .expect("invoke async callback twice");
     assert_eq!(context.pending_async_tasks(), 1);
     assert_eq!(
-        context.pending_promise_jobs(), 1,
+        context.pending_promise_jobs(),
+        1,
         "catch reaction for the rejected async Promise is still bounded and schedulable"
     );
     assert_eq!(executor.pending_count(), 1);
@@ -792,7 +880,9 @@ fn async_task_and_promise_job_capacities_are_bounded_independently() {
         .expect("pump backpressure rejection");
     assert_eq!(report.outcome, JobPumpOutcome::PendingExternalWork);
     assert_eq!(
-        *types.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![ogma_embedding::ValueType::String]
     );
 
@@ -800,13 +890,17 @@ fn async_task_and_promise_job_capacities_are_bounded_independently() {
         .cancel_pending_promise_jobs()
         .expect("cancel remaining async work");
     assert_eq!(context.pending_async_tasks(), 0);
-    context.collect().expect("collect cancelled Promise records");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
     assert_eq!(
         context.heap_stats().external_memory_bytes,
         retained_callback_bytes
     );
     context.release(handle).expect("release async callback");
-    context.release(failure_handle).expect("release failure handler");
+    context
+        .release(failure_handle)
+        .expect("release failure handler");
     context.collect().expect("collect released callback roots");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
