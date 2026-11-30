@@ -1153,10 +1153,12 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     context
         .load_module(compile_module(
             r#"
+            function attach(promise, first, second) {
+                Promise.resolve(promise).then(first);
+                Promise.resolve(promise).then(second);
+            }
             function start(callback, first, second) {
-                const promise = callback(40);
-                promise.then(first);
-                promise.then(second);
+                attach(callback(40), first, second);
             }
             "#,
         ))
