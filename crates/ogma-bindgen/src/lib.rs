@@ -13,6 +13,9 @@ use syn::{
 };
 
 const MAX_EXPORT_NAME_BYTES: usize = 128;
+// Keep this bit aligned with ogma_embedding::EFFECT_MAY_SUSPEND. This
+// proc-macro crate deliberately does not depend on the embedding crate.
+const EFFECT_MAY_SUSPEND: u32 = 1 << 3;
 const SUPPORTED_EFFECTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
 
 /// Derives a static, versioned metadata descriptor for a public Rust struct or enum.
@@ -35,8 +38,8 @@ pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
 /// Free functions and associated functions without a receiver also receive a
 /// hidden typed binding factory. Automatic adapters support primitives, checked
 /// safe-integer i64/u64, owned String, exported record types, Option<T> and
-/// Result<T, E> over supported values. Async, borrowed returns and Rust object
-/// receiver proxies remain outside this synchronous mapping profile.
+/// Result<T, E> over supported values. Async exports use the host-managed Rust
+/// task bridge; borrowed returns and Rust object receiver proxies remain unsupported.
 #[proc_macro_attribute]
 pub fn ogma_export(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attributes as ExportOptions);
@@ -1136,7 +1139,7 @@ fn export_descriptor(
     let required_capabilities = options.required_capabilities;
     let effects = options.effects
         | if info.is_async {
-            ::ogma_embedding::EFFECT_MAY_SUSPEND
+            EFFECT_MAY_SUSPEND
         } else {
             0
         };

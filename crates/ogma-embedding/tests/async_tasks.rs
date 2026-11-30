@@ -204,6 +204,11 @@ fn async_future_completion_is_settled_only_by_host_pump_and_keeps_fifo_order() {
             ],
         )
         .expect("register async exports");
+    let declarations = context
+        .generate_typescript_declarations()
+        .expect("async export metadata produces declarations");
+    assert!(declarations.contains("export function async_add(value: number): Promise<number>;"));
+    assert!(declarations.contains("export function async_error(): Promise<number>;"));
     context
         .load_module(compile_module(
             r#"
