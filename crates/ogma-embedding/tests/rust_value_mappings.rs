@@ -642,8 +642,12 @@ function invokeInteger(callback, value) { return callback(value); }
         }
     }
     assert!(
-        thrown_message(&mut context, &invoke_integer, &[values[10], Value::boolean(true)])
-            .starts_with("TypeError: ")
+        thrown_message(
+            &mut context,
+            &invoke_integer,
+            &[values[10], Value::boolean(true)]
+        )
+        .starts_with("TypeError: ")
     );
 
     for handle in callbacks {

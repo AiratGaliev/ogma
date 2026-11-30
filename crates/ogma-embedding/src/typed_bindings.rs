@@ -272,7 +272,10 @@ impl FromOgmaValue for f32 {
         let number = number_value(context, value)?;
         let converted = number as f32;
         if number.is_finite() && !converted.is_finite() {
-            return Err(conversion_range_error(context, "Number is outside the f32 range"));
+            return Err(conversion_range_error(
+                context,
+                "Number is outside the f32 range",
+            ));
         }
         Ok(converted)
     }
