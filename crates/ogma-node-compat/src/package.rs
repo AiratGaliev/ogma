@@ -363,16 +363,17 @@ impl PackageGraph {
     }
 
     pub(crate) fn package_for_referrer(&self, referrer: &Path) -> Option<&PackageEntry> {
-        self.packages.values().filter(|entry| referrer.starts_with(&entry.root)).max_by(
-            |left, right| {
+        self.packages
+            .values()
+            .filter(|entry| referrer.starts_with(&entry.root))
+            .max_by(|left, right| {
                 left.root
                     .components()
                     .count()
                     .cmp(&right.root.components().count())
                     .then_with(|| left.manifest.id.name.cmp(&right.manifest.id.name))
                     .then_with(|| left.manifest.id.version.cmp(&right.manifest.id.version))
-            },
-        )
+            })
     }
 
     pub(crate) fn canonical_referrer(&self, referrer: &Path) -> Result<PathBuf, NodeCompatError> {
@@ -567,8 +568,7 @@ impl PackageGraph {
 
     fn validate_root_links(&self) -> Result<(), NodeCompatError> {
         for link in package_link_paths(self.filesystem.as_ref(), &self.node_modules, true)? {
-            let target =
-                canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
+            let target = canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
             let package_id = self.package_by_root.get(&target).ok_or_else(|| {
                 NodeCompatError::new(
                     "ERR_OGMA_PACKAGE_GRAPH",
@@ -850,7 +850,10 @@ fn package_link_paths(
     let mut entries = filesystem.read_dir(node_modules).map_err(|error| {
         NodeCompatError::new(
             "ERR_OGMA_PACKAGE_GRAPH",
-            format!("cannot enumerate node_modules {}: {error}", node_modules.display()),
+            format!(
+                "cannot enumerate node_modules {}: {error}",
+                node_modules.display()
+            ),
         )
     })?;
     entries.sort();

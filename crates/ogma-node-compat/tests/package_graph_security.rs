@@ -136,7 +136,11 @@ fn rejects_unlisted_root_package_links_during_graph_construction() {
     )
     .expect_err("unlisted root link must fail before resolution");
     assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
-    assert!(error.message().contains("outside the host-authorized graph"));
+    assert!(
+        error
+            .message()
+            .contains("outside the host-authorized graph")
+    );
     fs::remove_dir_all(root).expect("cleanup");
 }
 
@@ -161,8 +165,7 @@ fn rejects_transitive_only_packages_exposed_as_project_root_dependencies() {
         &node_modules,
         [
             AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization"),
-            AuthorizedPackage::transitive("dependency", "2.0.0")
-                .expect("dependency authorization"),
+            AuthorizedPackage::transitive("dependency", "2.0.0").expect("dependency authorization"),
         ],
     )
     .expect_err("transitive-only package must not become project-visible");
@@ -185,8 +188,11 @@ fn package_graph_diagnostics_are_deterministic_across_allowlist_order() {
     add_root_link(&node_modules, "beta", &beta);
     let alpha_node_modules = alpha.parent().expect("alpha node_modules");
     let beta_node_modules = beta.parent().expect("beta node_modules");
-    symlink(root.join("missing-alpha"), alpha_node_modules.join("missing"))
-        .expect("alpha broken dependency");
+    symlink(
+        root.join("missing-alpha"),
+        alpha_node_modules.join("missing"),
+    )
+    .expect("alpha broken dependency");
     symlink(root.join("missing-beta"), beta_node_modules.join("missing"))
         .expect("beta broken dependency");
 
