@@ -1,3 +1,4 @@
+use crate::commonjs::CommonJsModuleCache;
 use crate::error::NodeCompatError;
 use crate::package::{OrderedJson, PackageEntry, PackageGraph, PackageId, PackageType};
 use crate::registry::BuiltinRegistry;
