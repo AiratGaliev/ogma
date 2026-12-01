@@ -90,13 +90,23 @@ The cache also stores host-created builtin values by canonical `node:`
 identity. Bare aliases such as `util` and `tty` resolve to the same canonical
 identity as `node:util` and `node:tty`.
 
-This crate supplies the wrapper source and cache/state contract; the embedding
-host still compiles and executes the wrapper and supplies the five argument
-values. It does not silently inject a global `require` into ECMAScript Core,
-and this initial change does not claim end-to-end JavaScript execution of
-CommonJS through `Context`. Hosts must keep the cache and values in the same
-Runtime/realm and honor the Runtime's existing execution budget, cancellation,
-host callback and capability paths.
+`CommonJsModuleCache::require_with` is the host-driven require state machine:
+it resolves the cache transition, invokes the host wrapper evaluator exactly
+once for a new module, returns partial exports on a recursive request, returns
+the final cached `module.exports` on later requests and evicts only a failed
+in-progress module. `BoundRequire::require_with` additionally resolves from
+the explicit parent path captured by `create_require`. The evaluator receives
+the cache and current module identity so its host implementation can construct
+the five wrapper arguments, invoke the Runtime through the existing ABI and
+recursively require dependencies without bypassing this cache.
+
+This crate supplies the wrapper source and host-driven cache/evaluation
+contract; the embedding host still compiles and executes the wrapper and
+supplies the five argument values. It does not silently inject a global
+`require` into ECMAScript Core, and this initial change does not claim
+Context-integrated JavaScript execution of CommonJS. Hosts must keep the cache
+and values in the same Runtime/realm and honor the Runtime's existing execution
+budget, cancellation, host callback and capability paths.
 
 The supported interop boundary is deliberately narrow:
 

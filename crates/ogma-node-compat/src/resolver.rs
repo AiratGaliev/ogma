@@ -837,9 +837,14 @@ mod tests {
         let mut cache = CommonJsModuleCache::new();
         cache.cache_builtin(&builtin, "cached util").expect("builtin cache");
         let exports = require
-            .require_with(&mut cache, "node:util", (), |_cache, _identity| {
-                panic!("registered builtin value should be returned from the cache");
-            })
+            .require_with(
+                &mut cache,
+                "node:util",
+                (),
+                |_cache, _identity| -> Result<(), NodeCompatError> {
+                    panic!("registered builtin value should be returned from the cache");
+                },
+            )
             .expect("require builtin");
         assert_eq!(exports, "cached util");
         fs::remove_dir_all(root).expect("cleanup");

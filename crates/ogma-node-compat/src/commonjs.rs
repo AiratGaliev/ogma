@@ -366,7 +366,7 @@ mod tests {
             })
             .expect("first require");
         let second = cache
-            .require_with(&resource, 0_u32, |_cache, _identity| {
+            .require_with(&resource, 0_u32, |_cache, _identity| -> Result<(), NodeCompatError> {
                 panic!("cached module must not be evaluated again");
             })
             .expect("cached require");
