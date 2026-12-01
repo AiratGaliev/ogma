@@ -97,6 +97,35 @@ fn rejects_nested_links_to_packages_outside_the_host_authorized_graph() {
 
 #[cfg(unix)]
 #[test]
+fn rejects_nested_symlink_names_that_do_not_match_the_authorized_target() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("nested-name-mismatch");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let parent = add_store_package(&root, "parent", "1.0.0");
+    let target = add_store_package(&root, "target", "1.0.0");
+    fs::create_dir_all(parent.join("node_modules")).expect("nested node_modules");
+    symlink(&target, parent.join("node_modules/alias"))
+        .expect("mismatched package symlink");
+    add_root_link(&node_modules, "parent", &parent);
+
+    let error = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [
+            AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization"),
+            AuthorizedPackage::transitive("target", "1.0.0")
+                .expect("target authorization"),
+        ],
+    )
+    .expect_err("package alias must be rejected unless explicitly authorized");
+    assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
 fn rejects_broken_nested_package_links() {
     use std::os::unix::fs::symlink;
 

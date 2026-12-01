@@ -1,7 +1,7 @@
 use crate::error::NodeCompatError;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -428,6 +428,16 @@ impl PackageGraph {
                 ),
             )
         })?;
+        if package_id.name != name {
+            return Err(NodeCompatError::new(
+                "ERR_OGMA_PACKAGE_GRAPH",
+                format!(
+                    "package link {} is named {name}, but its authorized target is {}",
+                    link.display(),
+                    package_id.name
+                ),
+            ));
+        }
         self.packages.get(package_id).ok_or_else(|| {
             NodeCompatError::new(
                 "ERR_OGMA_PACKAGE_GRAPH",
@@ -461,12 +471,22 @@ impl PackageGraph {
             for link in dependency_link_paths(self.filesystem.as_ref(), &dependencies)? {
                 let target =
                     canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
-                if !self.package_by_root.contains_key(&target) {
-                    return Err(NodeCompatError::new(
+                let package_id = self.package_by_root.get(&target).ok_or_else(|| {
+                    NodeCompatError::new(
                         "ERR_OGMA_PACKAGE_GRAPH",
                         format!(
                             "nested link {} targets a package outside the authorized graph",
                             link.display()
+                        ),
+                    )
+                })?;
+                if !package_link_name_matches(&link, &package_id.name) {
+                    return Err(NodeCompatError::new(
+                        "ERR_OGMA_PACKAGE_GRAPH",
+                        format!(
+                            "nested link {} does not match authorized package name {}",
+                            link.display(),
+                            package_id.name
                         ),
                     ));
                 }
@@ -610,6 +630,22 @@ fn canonical_package_link(
         ));
     }
     Ok(target)
+}
+
+fn package_link_name_matches(link: &Path, package_name: &str) -> bool {
+    let parts: Vec<_> = package_name.split('/').collect();
+    match parts.as_slice() {
+        [name] => link.file_name().and_then(|value| value.to_str()) == Some(*name),
+        [scope, name] => {
+            link.file_name().and_then(|value| value.to_str()) == Some(*name)
+                && link
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|value| value.to_str())
+                    == Some(*scope)
+        }
+        _ => false,
+    }
 }
 
 fn dependency_link_paths(
@@ -868,8 +904,14 @@ impl<'de> Visitor<'de> for OrderedJsonVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = Vec::new();
-        while let Some(entry) = map.next_entry()? {
-            entries.push(entry);
+        let mut keys = HashSet::new();
+        while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
+            if !keys.insert(key.clone()) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate JSON object key {key:?}"
+                )));
+            }
+            entries.push((key, value));
         }
         Ok(OrderedJson::Object(entries))
     }
@@ -943,5 +985,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["node", "import", "default"]
         );
+    }
+    
+    #[test]
+    fn package_json_duplicate_object_keys_are_rejected() {
+        let result = serde_json::from_str::<OrderedJson>(
+            r#"{"exports":{".":"./first.js",".":"./second.js"}}"#,
+        );
+        assert!(result.is_err());
     }
 }
