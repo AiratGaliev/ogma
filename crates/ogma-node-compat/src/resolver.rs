@@ -969,10 +969,16 @@ mod tests {
             r#"{"name":"legacy","version":"1.0.0","main":"legacy-entry"}"#,
         )
         .expect("legacy manifest");
-        fs::write(package_root.join("legacy-entry.js"), "module.exports = 'legacy';")
-            .expect("legacy entry");
-        fs::write(package_root.join("legacy-subpath.js"), "module.exports = 'subpath';")
-            .expect("legacy subpath");
+        fs::write(
+            package_root.join("legacy-entry.js"),
+            "module.exports = 'legacy';",
+        )
+        .expect("legacy entry");
+        fs::write(
+            package_root.join("legacy-subpath.js"),
+            "module.exports = 'subpath';",
+        )
+        .expect("legacy subpath");
         symlink(&package_root, node_modules.join("legacy")).expect("root link");
         let referrer = root.join("entry.cjs");
         fs::write(&referrer, "").expect("project referrer");

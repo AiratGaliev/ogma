@@ -1,7 +1,10 @@
 //! Unix-only adversarial tests for the pnpm isolated package graph boundary.
 #![cfg(unix)]
 
-use ogma_node_compat::{AuthorizedPackage, PackageGraph, StdPackageFileSystem};
+use ogma_node_compat::{
+    AuthorizedPackage, NodePackageResolver, PackageGraph, ResolutionMode, ResolverConfig,
+    StdPackageFileSystem,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +45,49 @@ fn add_root_link(node_modules: &Path, name: &str, target: &Path) {
         fs::create_dir_all(parent).expect("root link parent");
     }
     symlink(target, link).expect("root package symlink");
+}
+
+#[cfg(unix)]
+#[test]
+fn resolves_transitive_dependencies_of_scoped_packages_from_the_virtual_store_root() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("scoped-dependency");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let parent = add_store_package(&root, "@scope/parent", "1.0.0");
+    let dependency = add_store_package(&root, "dependency", "2.0.0");
+    let package_node_modules = parent
+        .parent()
+        .and_then(Path::parent)
+        .expect("scoped package node_modules");
+    symlink(&dependency, package_node_modules.join("dependency"))
+        .expect("scoped package dependency link");
+    add_root_link(&node_modules, "@scope/parent", &parent);
+
+    let referrer = parent.join("entry.cjs");
+    fs::write(&referrer, "").expect("scoped package referrer");
+    let graph = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [
+            AuthorizedPackage::root("@scope/parent", "1.0.0")
+                .expect("scoped parent authorization"),
+            AuthorizedPackage::transitive("dependency", "2.0.0")
+                .expect("dependency authorization"),
+        ],
+    )
+    .expect("scoped pnpm graph");
+    let resolver =
+        NodePackageResolver::new(graph, ResolverConfig::default()).expect("Node resolver");
+    let resolved = resolver
+        .resolve(&referrer, "dependency", ResolutionMode::Require)
+        .expect("scoped package transitive dependency");
+    assert_eq!(
+        resolved.package().map(|package| package.name.as_str()),
+        Some("dependency")
+    );
+    fs::remove_dir_all(root).expect("cleanup");
 }
 
 #[cfg(unix)]

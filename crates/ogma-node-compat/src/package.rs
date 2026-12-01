@@ -485,12 +485,14 @@ impl PackageGraph {
         name: &str,
     ) -> Result<&PackageEntry, NodeCompatError> {
         let base = match owner {
-            Some(entry) => entry.root.parent().map(Path::to_path_buf).ok_or_else(|| {
-                NodeCompatError::new(
-                    "ERR_OGMA_PACKAGE_GRAPH",
-                    "authorized pnpm package root has no containing node_modules directory",
-                )
-            })?,
+            Some(entry) => pnpm_node_modules_directory(entry)
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    NodeCompatError::new(
+                        "ERR_OGMA_PACKAGE_GRAPH",
+                        "authorized pnpm package root has no containing node_modules directory",
+                    )
+                })?,
             None => self.node_modules.clone(),
         };
         self.package_link(&base, name)
@@ -533,7 +535,7 @@ impl PackageGraph {
             // .pnpm/<package-id>/node_modules/<package>. Its dependencies are
             // sibling links in that same node_modules directory, not in
             // <package>/node_modules.
-            let dependencies = package.root.parent().ok_or_else(|| {
+            let dependencies = pnpm_node_modules_directory(package).ok_or_else(|| {
                 NodeCompatError::new(
                     "ERR_OGMA_PACKAGE_GRAPH",
                     "authorized pnpm package root has no containing node_modules directory",
@@ -591,6 +593,17 @@ impl PackageGraph {
             }
         }
         Ok(())
+    }
+}
+
+fn pnpm_node_modules_directory(package: &PackageEntry) -> Option<&Path> {
+    let parent = package.root.parent()?;
+    if package.manifest.id.name.starts_with('@') {
+        // Scoped packages live at node_modules/@scope/name; their isolated
+        // dependency links live beside @scope, one level above the package.
+        parent.parent()
+    } else {
+        Some(parent)
     }
 }
 
