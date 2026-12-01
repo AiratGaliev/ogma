@@ -3834,9 +3834,8 @@ impl Context<'_> {
     }
 
     fn refresh_promise_reaction_capacity(&self, registry: &HostFunctionRegistry) {
-        let active_batch_slots = usize::from(
-            self.runtime.jobs.active_promise_reaction_batch.is_some(),
-        );
+        let active_batch_slots =
+            usize::from(self.runtime.jobs.active_promise_reaction_batch.is_some());
         let capacity = self
             .runtime
             .config
@@ -3942,9 +3941,8 @@ impl Context<'_> {
         &mut self,
         registry: &HostFunctionRegistry,
     ) -> Result<usize, JobQueueError> {
-        let active_batch_slots = usize::from(
-            self.runtime.jobs.active_promise_reaction_batch.is_some(),
-        );
+        let active_batch_slots =
+            usize::from(self.runtime.jobs.active_promise_reaction_batch.is_some());
         let capacity = self
             .runtime
             .config
