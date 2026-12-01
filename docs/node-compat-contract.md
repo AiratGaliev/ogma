@@ -90,6 +90,15 @@ The cache also stores host-created builtin values by canonical `node:`
 identity. Bare aliases such as `util` and `tty` resolve to the same canonical
 identity as `node:util` and `node:tty`.
 
+`NodePackageResolver::create_require` accepts an absolute parent path;
+`create_require_from_file_url` accepts a local `file:` URL with UTF-8
+percent-decoding. The parent file may not exist yet, but its containing
+directory must canonicalize inside the host-authorized project root and, when
+under `node_modules`, inside an authorized package. Relative paths, non-file
+URLs, remote file authorities on non-Windows hosts, query/fragment components
+and encoded path separators are rejected. This does not add ambient filesystem
+access: subsequent resolution still uses the same graph and host capability.
+
 `CommonJsModuleCache::require_with` is the host-driven require state machine:
 it resolves the cache transition, invokes the host wrapper evaluator exactly
 once for a new module, returns partial exports on a recursive request, returns

@@ -519,7 +519,10 @@ fn file_url_to_path(value: &str) -> Result<PathBuf, NodeCompatError> {
             "createRequire parent must be an absolute path or valid file URL",
         )
     };
-    if value.len() < 5 || !value[..5].eq_ignore_ascii_case("file:") {
+    if !value
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    {
         return Err(invalid());
     }
 

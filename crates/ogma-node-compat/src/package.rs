@@ -404,12 +404,15 @@ impl PackageGraph {
         match self.filesystem.symlink_metadata(parent) {
             Ok(_) => self.canonical_referrer(parent),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let filename = parent.file_name().filter(|name| !name.is_empty()).ok_or_else(|| {
-                    NodeCompatError::new(
-                        "ERR_INVALID_ARG_VALUE",
-                        "createRequire parent must identify a file path",
-                    )
-                })?;
+                let filename = parent
+                    .file_name()
+                    .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+                    .ok_or_else(|| {
+                        NodeCompatError::new(
+                            "ERR_INVALID_ARG_VALUE",
+                            "createRequire parent must identify a file path",
+                        )
+                    })?;
                 let parent_dir = parent.parent().ok_or_else(|| {
                     NodeCompatError::new(
                         "ERR_INVALID_ARG_VALUE",
