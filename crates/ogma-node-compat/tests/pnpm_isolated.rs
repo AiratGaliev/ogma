@@ -1,3 +1,4 @@
+//! Integration checks against the pinned pnpm isolated-linker package fixture.
 use ogma_node_compat::{
     AuthorizedPackage, ModuleFormat, NodePackageResolver, PackageGraph, ResolutionMode,
     ResolverConfig, StdPackageFileSystem,
