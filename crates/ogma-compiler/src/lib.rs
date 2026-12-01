@@ -1038,7 +1038,7 @@ mod tests {
     fn preserves_direct_typescript_identity_and_original_spans_into_ogmb() {
         let allocator = Allocator::default();
         let source_text = "function run(seed: number): number {\n  return seed + 1;\n}\n";
-        let source = SourceFile::new("ts:src/main", "memory:///src/main.ts", None, source_text)
+        let source = SourceFile::new("ts_src_main", "memory:///src/main.ts", None, source_text)
             .expect("TypeScript source identity");
         let parsed = parse_typescript(
             &allocator,
@@ -1069,7 +1069,7 @@ mod tests {
             .expect("source file table")
             .first()
             .expect("one source file");
-        assert_eq!(file["id"], "ts:src/main");
+        assert_eq!(file["id"], "ts_src_main");
         assert_eq!(file["path"], "src/main.ts");
         assert_eq!(file["language"], "typescript");
         assert_eq!(file["sha256"], source.content_sha256());
@@ -1081,7 +1081,7 @@ mod tests {
             .filter_map(|item| item.get("source"))
             .find(|item| {
                 item["origin"] == "user"
-                    && item["file"] == "ts:src/main"
+                    && item["file"] == "ts_src_main"
                     && item["start"]["line"] == 2
             })
             .expect("return/expression instruction retains original TypeScript line");
