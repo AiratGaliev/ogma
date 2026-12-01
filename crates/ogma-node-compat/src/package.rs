@@ -1003,7 +1003,10 @@ mod tests {
             .as_object()
             .expect("exports object");
         assert_eq!(
-            exports.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            exports
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
             vec!["node", "import"]
         );
         assert_eq!(
