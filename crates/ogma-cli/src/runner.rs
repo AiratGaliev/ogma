@@ -440,6 +440,10 @@ fn handle_job_outcome(
 ) -> Result<(), RunFailure> {
     match report.outcome {
         JobPumpOutcome::Progress | JobPumpOutcome::Idle => Ok(()),
+        JobPumpOutcome::PendingExternalWork => Err(RunFailure::new(
+            crate::cli::EXIT_INTERRUPTED,
+            "PromiseJobs has pending host work; the CLI runner cannot drive an external executor",
+        )),
         JobPumpOutcome::BudgetExhausted => Err(RunFailure::new(
             crate::cli::EXIT_INTERRUPTED,
             "PromiseJobs work budget exhausted",

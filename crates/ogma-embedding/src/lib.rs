@@ -14,14 +14,21 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+mod async_tasks;
 mod bindings;
 mod exports;
 mod typed_bindings;
+use async_tasks::AsyncTaskRegistry;
+pub use async_tasks::{
+    AsyncHostCall, AsyncHostCompletion, AsyncHostValue, AsyncTaskAbortHandle, AsyncTaskExecutor,
+    AsyncTaskExecutorError, AsyncTaskId, HostTaskFuture,
+};
 use bindings::RegisteredExportFunction;
 pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
 pub use exports::{
@@ -412,6 +419,9 @@ impl Engine {
             abi_runtime: Rc::new(OgmaRuntime::new(id)),
             next_context_id: 1,
             jobs: JobScheduler::default(),
+            async_tasks: Rc::new(RefCell::new(AsyncTaskRegistry::new(
+                self.config.max_pending_jobs,
+            ))),
             module_graph_roots: Vec::new(),
             _thread_affinity: PhantomData,
         })
@@ -430,8 +440,19 @@ pub struct Runtime {
     abi_runtime: Rc<OgmaRuntime>,
     next_context_id: u64,
     jobs: JobScheduler,
+    async_tasks: Rc<RefCell<AsyncTaskRegistry>>,
     module_graph_roots: Vec<HostHandle>,
     _thread_affinity: PhantomData<Rc<()>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        for (root, accounting, host_functions) in self.async_tasks.borrow_mut().shutdown() {
+            let _ = host_functions.cancel_promise_reactions(&mut self.heap);
+            let _ = self.heap.release_host_handle(root);
+            let _ = self.heap.release_external_memory(accounting);
+        }
+    }
 }
 
 impl Runtime {
@@ -475,6 +496,7 @@ impl Runtime {
             self.heap.identity(),
         )
         .map_err(RuntimeError::HostRegistry)?;
+        host_functions.attach_async_tasks(Rc::downgrade(&self.async_tasks));
         host_functions.set_max_pending_jobs(self.config.max_pending_jobs);
         Ok(Context {
             runtime: self,
@@ -1468,6 +1490,40 @@ impl Context<'_> {
             + 'static,
     {
         self.host_functions.register(descriptor, callback)
+    }
+
+    /// Registers an asynchronous Rust host function that returns a Promise.
+    pub fn register_async_host_function<F>(
+        &self,
+        descriptor: HostFunctionDescriptor,
+        callback: F,
+    ) -> Result<HostFunctionSlot, HostRegistrationError>
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+            + 'static,
+    {
+        self.host_functions.register_async(descriptor, callback)
+    }
+
+    /// Installs the host-owned executor used by asynchronous Rust exports.
+    ///
+    /// The executor is shared by all Contexts created from this Runtime.
+    pub fn set_async_task_executor(&mut self, executor: Arc<dyn AsyncTaskExecutor>) {
+        self.runtime
+            .async_tasks
+            .borrow_mut()
+            .set_executor(Some(executor));
+    }
+
+    /// Removes the current host executor; existing tasks retain their executor.
+    pub fn clear_async_task_executor(&mut self) {
+        self.runtime.async_tasks.borrow_mut().set_executor(None);
+    }
+
+    /// Returns the number of unresolved Rust futures owned by this Runtime.
+    #[must_use]
+    pub fn pending_async_tasks(&self) -> usize {
+        self.runtime.async_tasks.borrow().pending_count()
     }
 
     /// Registers a fixed-signature C-compatible host function.
@@ -2847,10 +2903,13 @@ pub unsafe extern "C" fn ogma_context_sum_numbers(
 
 type RustHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
     + 'static;
+type AsyncRustHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+    + 'static;
 
 #[derive(Clone)]
 enum HostHandler {
     Rust(Rc<RustHostCallback>),
+    RustAsync(Rc<AsyncRustHostCallback>),
     C(CHostHandler),
 }
 
@@ -2895,7 +2954,7 @@ struct RegistryInner {
 
 /// Cloneable, owner-thread typed host-function registry.
 ///
-struct QueuedPromiseReaction {
+pub(crate) struct QueuedPromiseReaction {
     callback: Option<HostHandle>,
     argument: HostHandle,
     child: HostHandle,
@@ -2914,6 +2973,7 @@ pub struct HostFunctionRegistry {
     pending_promise_reactions: Rc<RefCell<VecDeque<QueuedPromiseReaction>>>,
     module_owners: Rc<RefCell<Vec<Rc<ExecutableModule>>>>,
     max_pending_jobs: Cell<usize>,
+    async_tasks: Rc<RefCell<Weak<RefCell<AsyncTaskRegistry>>>>,
 }
 
 impl HostFunctionRegistry {
@@ -2943,11 +3003,30 @@ impl HostFunctionRegistry {
             pending_promise_reactions: Rc::new(RefCell::new(VecDeque::new())),
             module_owners: Rc::new(RefCell::new(Vec::new())),
             max_pending_jobs: Cell::new(1024),
+            async_tasks: Rc::new(RefCell::new(Weak::new())),
         })
+    }
+
+    pub(crate) fn attach_async_tasks(&self, tasks: Weak<RefCell<AsyncTaskRegistry>>) {
+        *self.async_tasks.borrow_mut() = tasks;
     }
 
     pub(crate) fn set_max_pending_jobs(&self, maximum: usize) {
         self.max_pending_jobs.set(maximum);
+    }
+
+    fn async_executor_available(&self) -> bool {
+        self.async_tasks
+            .borrow()
+            .upgrade()
+            .is_some_and(|tasks| tasks.borrow().has_executor())
+    }
+
+    fn async_task_capacity_reached(&self) -> bool {
+        self.async_tasks
+            .borrow()
+            .upgrade()
+            .is_none_or(|tasks| tasks.borrow().is_at_capacity())
     }
 
     fn register_module_owner(&self, module: Rc<ExecutableModule>) -> Result<(), HeapError> {
@@ -2972,7 +3051,11 @@ impl HostFunctionRegistry {
         std::mem::take(&mut *self.pending_promise_reactions.borrow_mut())
     }
 
-    fn pending_promise_reaction_count(&self) -> usize {
+    pub(crate) fn registry_id(&self) -> u64 {
+        self.inner.id
+    }
+
+    pub(crate) fn pending_promise_reaction_count(&self) -> usize {
         self.pending_promise_reactions.borrow().len()
     }
 
@@ -2988,24 +3071,16 @@ impl HostFunctionRegistry {
         first_error.map_or(Ok(count), Err)
     }
 
-    fn queue_promise_reaction(
+    fn retain_promise_reaction(
         &self,
         heap: &mut Heap,
         reaction: PromiseReaction,
-    ) -> Result<(), HostError> {
+    ) -> Result<QueuedPromiseReaction, HostError> {
         let callback_value = if reaction.rejected {
             reaction.on_rejected
         } else {
             reaction.on_fulfilled
         };
-        let mut queue = self.pending_promise_reactions.borrow_mut();
-        let capacity = self.max_pending_jobs.get();
-        if queue.len() >= capacity {
-            return Err(HostError::CallbackFailed);
-        }
-        queue
-            .try_reserve(1)
-            .map_err(|_| HostError::Runtime(HeapError::AllocationFailed))?;
         let accounting = heap
             .charge_external_memory(std::mem::size_of::<QueuedPromiseReaction>())
             .map_err(HostError::Runtime)?;
@@ -3040,14 +3115,59 @@ impl HostFunctionRegistry {
                 return Err(HostError::Runtime(error));
             }
         };
-        queue.push_back(QueuedPromiseReaction {
+        Ok(QueuedPromiseReaction {
             callback,
             argument,
             child,
             rejected: reaction.rejected,
             accounting,
-        });
+        })
+    }
+
+    fn queue_promise_reaction(
+        &self,
+        heap: &mut Heap,
+        reaction: PromiseReaction,
+    ) -> Result<(), HostError> {
+        let mut queue = self.pending_promise_reactions.borrow_mut();
+        let capacity = self.max_pending_jobs.get();
+        if queue.len() >= capacity {
+            return Err(HostError::CallbackFailed);
+        }
+        queue
+            .try_reserve(1)
+            .map_err(|_| HostError::Runtime(HeapError::AllocationFailed))?;
+        let reaction = self.retain_promise_reaction(heap, reaction)?;
+        queue.push_back(reaction);
         Ok(())
+    }
+
+    /// Retains one Promise settlement's reactions as a single FIFO batch.
+    ///
+    /// The batch occupies one scheduler queue slot. The pump dispatches each
+    /// reaction separately, preserving registration order and its work budget.
+    /// Individual callback, argument and child roots remain memory-accounted.
+    pub(crate) fn queue_promise_reaction_batch(
+        &self,
+        heap: &mut Heap,
+        reactions: Vec<PromiseReaction>,
+    ) -> Result<VecDeque<QueuedPromiseReaction>, HostError> {
+        let mut batch = VecDeque::new();
+        batch
+            .try_reserve(reactions.len())
+            .map_err(|_| HostError::Runtime(HeapError::AllocationFailed))?;
+        for reaction in reactions {
+            match self.retain_promise_reaction(heap, reaction) {
+                Ok(reaction) => batch.push_back(reaction),
+                Err(error) => {
+                    for retained in batch {
+                        let _ = release_queued_promise_reaction(heap, retained);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(batch)
     }
 
     /// Updates the capabilities checked on every call through this registry.
@@ -3068,13 +3188,32 @@ impl HostFunctionRegistry {
         F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
             + 'static,
     {
-        self.validate_rust_descriptor(&descriptor)?;
+        self.validate_rust_descriptor(&descriptor, false)?;
         self.insert(descriptor, HostHandler::Rust(Rc::new(callback)))
+    }
+
+    /// Registers an asynchronous Rust callback that returns a JavaScript Promise.
+    ///
+    /// The Runtime must have a host-provided executor installed. The callback
+    /// creates a pending Promise and returns an owned Rust future; completion
+    /// is converted and settled only during an explicit PromiseJobs pump.
+    pub fn register_async<F>(
+        &self,
+        descriptor: HostFunctionDescriptor,
+        callback: F,
+    ) -> Result<HostFunctionSlot, HostRegistrationError>
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+            + 'static,
+    {
+        self.validate_rust_descriptor(&descriptor, true)?;
+        self.insert(descriptor, HostHandler::RustAsync(Rc::new(callback)))
     }
 
     fn validate_rust_descriptor(
         &self,
         descriptor: &HostFunctionDescriptor,
+        asynchronous: bool,
     ) -> Result<(), HostRegistrationError> {
         self.ensure_owner_thread()?;
         if descriptor.function_id == 0
@@ -3082,7 +3221,7 @@ impl HostFunctionRegistry {
             || descriptor.name.len() > MAX_HOST_NAME_BYTES
             || descriptor.name.as_bytes().contains(&0)
             || descriptor.effects & !KNOWN_EFFECTS != 0
-            || descriptor.effects & EFFECT_MAY_SUSPEND != 0
+            || (descriptor.effects & EFFECT_MAY_SUSPEND != 0) != asynchronous
         {
             return Err(HostRegistrationError::InvalidDescriptor);
         }
@@ -3379,6 +3518,40 @@ impl HostFunctionRegistry {
                     Err(_) => Err(HostError::Panicked),
                 }
             }
+            HostHandler::RustAsync(callback) => {
+                if !self.async_executor_available() {
+                    let reason = context
+                        .create_string("Error: asynchronous host task executor is not configured")
+                        .map_err(HostError::Runtime)?;
+                    let promise = context
+                        .create_rejected_promise(reason)
+                        .map_err(HostError::Runtime)?;
+                    return Ok(HostCallCompletion::Normal(promise));
+                }
+                if self.async_task_capacity_reached() {
+                    let reason = context
+                        .create_string("RangeError: asynchronous host task queue is full")
+                        .map_err(HostError::Runtime)?;
+                    let promise = context
+                        .create_rejected_promise(reason)
+                        .map_err(HostError::Runtime)?;
+                    return Ok(HostCallCompletion::Normal(promise));
+                }
+                let call = match catch_unwind(AssertUnwindSafe(|| callback(context, arguments))) {
+                    Ok(result) => result?,
+                    Err(_) => return Err(HostError::Panicked),
+                };
+                let (promise, future) = call.into_parts();
+                let tasks = self
+                    .async_tasks
+                    .borrow()
+                    .upgrade()
+                    .ok_or(HostError::CallbackFailed)?;
+                tasks
+                    .borrow_mut()
+                    .register(context, promise, future, self.clone())?;
+                Ok(HostCallCompletion::Normal(promise))
+            }
             HostHandler::C(handler) => {
                 let host_context = (context as *mut HostCallContext<'_>).cast::<c_void>();
                 let _scope = self
@@ -3621,19 +3794,85 @@ fn callback_status_to_host_error(
 
 /// Validated, loaded Rust execution facade for one Runtime.
 impl Context<'_> {
+    fn retained_host_function_registries(&self) -> Vec<HostFunctionRegistry> {
+        let mut registry_ids = Vec::new();
+        let mut registries = Vec::new();
+        let mut include = |registry: &HostFunctionRegistry| {
+            let id = registry.registry_id();
+            if !registry_ids.contains(&id) {
+                registry_ids.push(id);
+                registries.push(registry.clone());
+            }
+        };
+
+        include(&self.host_functions);
+        for job in &self.runtime.jobs.queue {
+            include(&job.host_functions);
+        }
+        for registry in self.runtime.async_tasks.borrow().host_function_registries() {
+            include(registry);
+        }
+        if let Some(batch) = &self.runtime.jobs.active_promise_reaction_batch {
+            include(&batch.host_functions);
+        }
+        registries
+    }
+
+    fn pending_promise_reactions_excluding(&self, excluded_registry_id: u64) -> usize {
+        self.retained_host_function_registries()
+            .iter()
+            .filter(|registry| registry.registry_id() != excluded_registry_id)
+            .map(HostFunctionRegistry::pending_promise_reaction_count)
+            .sum()
+    }
+
+    fn pending_promise_reactions_across_registries(&self) -> usize {
+        self.retained_host_function_registries()
+            .iter()
+            .map(HostFunctionRegistry::pending_promise_reaction_count)
+            .sum()
+    }
+
     fn refresh_promise_reaction_capacity(&self, registry: &HostFunctionRegistry) {
-        registry.set_max_pending_jobs(
-            self.runtime
-                .config
-                .max_pending_jobs
-                .saturating_sub(self.runtime.jobs.queue.len()),
-        );
+        self.refresh_promise_reaction_capacity_with_reserved_slots(registry, 0);
+    }
+
+    fn refresh_promise_reaction_capacity_with_reserved_slots(
+        &self,
+        registry: &HostFunctionRegistry,
+        reserved_slots: usize,
+    ) {
+        let active_batch_slots =
+            usize::from(self.runtime.jobs.active_promise_reaction_batch.is_some());
+        let capacity = self
+            .runtime
+            .config
+            .max_pending_jobs
+            .saturating_sub(self.runtime.jobs.queue.len())
+            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
+            .saturating_sub(active_batch_slots)
+            .saturating_sub(reserved_slots);
+        registry.set_max_pending_jobs(capacity);
     }
 
     fn flush_pending_promise_reactions(&mut self) -> Result<usize, JobQueueError> {
-        let registry = self.host_functions.clone();
-        self.refresh_promise_reaction_capacity(&registry);
-        self.flush_pending_promise_reactions_for(&registry)
+        self.flush_pending_promise_reactions_with_reserved_slots(0)
+    }
+
+    fn flush_pending_promise_reactions_with_reserved_slots(
+        &mut self,
+        reserved_slots: usize,
+    ) -> Result<usize, JobQueueError> {
+        let registries = self.retained_host_function_registries();
+        let mut enqueued = 0;
+        for registry in registries {
+            self.refresh_promise_reaction_capacity_with_reserved_slots(&registry, reserved_slots);
+            enqueued += self.flush_pending_promise_reactions_for_with_reserved_slots(
+                &registry,
+                reserved_slots,
+            )?;
+        }
+        Ok(enqueued)
     }
 
     /// Transfers reactions staged by this or an earlier Context into Runtime FIFO.
@@ -3641,10 +3880,103 @@ impl Context<'_> {
     /// The registry retains its executable-module owners, so callbacks created
     /// by a job remain resolvable after the Context that originally loaded them
     /// has been dropped.
+    pub(crate) fn promise_reaction_to_pending_job(
+        &mut self,
+        registry: &HostFunctionRegistry,
+        reaction: QueuedPromiseReaction,
+    ) -> Result<PendingJob, JobQueueError> {
+        let callback_root = reaction.callback;
+        let module_result = if let Some(callback_root) = callback_root {
+            self.runtime
+                .heap
+                .resolve_host_handle(callback_root)
+                .map_err(JobQueueError::Heap)
+                .and_then(|callback| {
+                    let owners = registry.module_owners.borrow();
+                    let is_host_function = self
+                        .runtime
+                        .heap
+                        .host_function_token(callback)
+                        .map_err(JobQueueError::Heap)?
+                        .is_some();
+                    if is_host_function {
+                        Ok(owners.last().cloned())
+                    } else {
+                        for candidate in owners.iter().rev() {
+                            if candidate
+                                .contains_callable(&self.runtime.heap, callback)
+                                .map_err(JobQueueError::Interpreter)?
+                            {
+                                return Ok(Some(Rc::clone(candidate)));
+                            }
+                        }
+                        Ok(None)
+                    }
+                })
+        } else {
+            Ok(None)
+        };
+        let module = match module_result {
+            Ok(Some(module)) => Some(module),
+            Ok(None) if callback_root.is_none() => None,
+            Ok(None) => {
+                let _ = release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+                return Err(JobQueueError::InvalidCallback);
+            }
+            Err(error) => {
+                let _ = release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+                return Err(error);
+            }
+        };
+        let mut arguments = Vec::new();
+        if arguments.try_reserve_exact(1).is_err() {
+            let _ = release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+            return Err(JobQueueError::AllocationFailed);
+        }
+        let QueuedPromiseReaction {
+            callback,
+            argument,
+            child,
+            rejected,
+            accounting,
+        } = reaction;
+        arguments.push(argument);
+        Ok(PendingJob {
+            module,
+            callback,
+            arguments,
+            promise_child: Some(child),
+            promise_rejected: rejected,
+            async_task_id: None,
+            async_promise: None,
+            async_completion: None,
+            promise_reaction_batch: None,
+            host_functions: registry.clone(),
+            accounting,
+        })
+    }
+
     fn flush_pending_promise_reactions_for(
         &mut self,
         registry: &HostFunctionRegistry,
     ) -> Result<usize, JobQueueError> {
+        self.flush_pending_promise_reactions_for_with_reserved_slots(registry, 0)
+    }
+
+    fn flush_pending_promise_reactions_for_with_reserved_slots(
+        &mut self,
+        registry: &HostFunctionRegistry,
+        reserved_slots: usize,
+    ) -> Result<usize, JobQueueError> {
+        let active_batch_slots =
+            usize::from(self.runtime.jobs.active_promise_reaction_batch.is_some());
+        let capacity = self
+            .runtime
+            .config
+            .max_pending_jobs
+            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
+            .saturating_sub(active_batch_slots)
+            .saturating_sub(reserved_slots);
         let mut pending = registry.pending_promise_reactions.borrow_mut();
         let mut enqueued = 0;
 
@@ -3664,7 +3996,6 @@ impl Context<'_> {
                 };
             }
 
-            let capacity = self.runtime.config.max_pending_jobs;
             if self.runtime.jobs.queue.len() >= capacity {
                 break;
             }
@@ -3745,6 +4076,10 @@ impl Context<'_> {
                 arguments,
                 promise_child: Some(reaction.child),
                 promise_rejected: reaction.rejected,
+                async_task_id: None,
+                async_promise: None,
+                async_completion: None,
+                promise_reaction_batch: None,
                 host_functions: registry.clone(),
                 accounting: reaction.accounting,
             });
@@ -3755,7 +4090,7 @@ impl Context<'_> {
     }
 }
 
-fn release_queued_promise_reaction(
+pub(crate) fn release_queued_promise_reaction(
     heap: &mut Heap,
     reaction: QueuedPromiseReaction,
 ) -> Result<(), HeapError> {

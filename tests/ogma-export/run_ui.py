@@ -98,6 +98,31 @@ impl Vec2 {
             None,
         ),
         (
+            "async_export_functions",
+            """
+use ogma_embedding::ogma_export;
+
+#[ogma_export]
+pub async fn async_value(value: i32) -> i32 { value + 1 }
+
+#[ogma_export]
+pub async fn async_fallible(value: String) -> Result<i32, String> {
+    value.parse().map_err(|_| "not an integer".to_owned())
+}
+""",
+            None,
+        ),
+        (
+            "sync_export_cannot_declare_suspend",
+            """
+use ogma_embedding::ogma_export;
+
+#[ogma_export(effects = 8)]
+pub fn sync_value(value: i32) -> i32 { value }
+""",
+            "unsupported or suspending effects are not exportable in ABI v1",
+        ),
+        (
             "case_distinct_function_names",
             """
 use ogma_embedding::ogma_export;

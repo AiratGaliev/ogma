@@ -5,15 +5,16 @@
 //! enum and scoped-value mappings without exposing Rust memory layout.
 
 use std::fmt::Write as _;
+use std::future::Future;
 
 use crate::exports::{validate_export_function_descriptor, validate_export_type_descriptor};
 use crate::typed_bindings::argument_count_error;
 use crate::{
-    ABI_MINOR, ABI_VERSION, EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR,
-    ExportFunctionDescriptor, ExportReceiver, ExportRegistrationError, ExportTypeDescriptor,
-    ExportValueKind, ExportValueTypeDescriptor, ExportedTypeKind, FromOgmaValue,
-    HostCallCompletion, HostCallContext, HostError, HostFunctionDescriptor, HostFunctionSlot,
-    HostRegistrationError, OgmaType, ToOgmaValue, Value,
+    ABI_MINOR, ABI_VERSION, AsyncHostCall, AsyncHostCompletion, AsyncHostValue,
+    EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFunctionDescriptor, ExportReceiver,
+    ExportRegistrationError, ExportTypeDescriptor, ExportValueKind, ExportValueTypeDescriptor,
+    ExportedTypeKind, FromOgmaValue, HostCallCompletion, HostCallContext, HostError,
+    HostFunctionDescriptor, HostFunctionSlot, HostRegistrationError, OgmaType, ToOgmaValue, Value,
 };
 
 /// Static descriptor shared by module registration and declaration generation.
@@ -41,12 +42,19 @@ pub struct ExportModuleDescriptor {
 
 type ExportHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
     + 'static;
+type ExportAsyncHostCallback = dyn for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+    + 'static;
+
+enum ExportBindingCallback {
+    Sync(Box<ExportHostCallback>),
+    Async(Box<ExportAsyncHostCallback>),
+}
 
 /// A descriptor paired with a checked adapter inferred from a Rust function pointer.
 pub struct ExportFunctionBinding {
     descriptor: &'static ExportFunctionDescriptor,
     signature: String,
-    callback: Box<ExportHostCallback>,
+    callback: ExportBindingCallback,
 }
 
 impl ExportFunctionBinding {
@@ -62,13 +70,29 @@ impl ExportFunctionBinding {
         Self {
             descriptor,
             signature,
-            callback: Box::new(callback),
+            callback: ExportBindingCallback::Sync(Box::new(callback)),
+        }
+    }
+
+    fn from_async_callback<F>(
+        descriptor: &'static ExportFunctionDescriptor,
+        signature: String,
+        callback: F,
+    ) -> Self
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+            + 'static,
+    {
+        Self {
+            descriptor,
+            signature,
+            callback: ExportBindingCallback::Async(Box::new(callback)),
         }
     }
 }
 
 macro_rules! export_function_binding_factory {
-    ($plain:ident, $fallible:ident, $arity:literal $(, $argument_type:ident => $argument_name:ident @ $index:literal)*) => {
+    ($plain:ident, $fallible:ident, $async_plain:ident, $async_fallible:ident, $arity:literal $(, $argument_type:ident => $argument_name:ident @ $index:literal)*) => {
         impl ExportFunctionBinding {
             /// Creates a checked adapter for a Rust function returning a supported value.
             #[doc(hidden)]
@@ -139,27 +163,112 @@ macro_rules! export_function_binding_factory {
                     }
                 })
             }
+
+            /// Creates an asynchronous adapter for a Rust function returning a supported value.
+            #[doc(hidden)]
+            pub fn $async_plain<R, Fut $(, $argument_type)*>(
+                descriptor: &'static ExportFunctionDescriptor,
+                function: fn($($argument_type),*) -> Fut,
+            ) -> Self
+            where
+                $($argument_type: FromOgmaValue + Send + 'static,)*
+                R: ToOgmaValue + Send + 'static,
+                Fut: Future<Output = R> + Send + 'static,
+            {
+                let argument_types: Vec<String> =
+                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*];
+                let signature = format!(
+                    "async fn({}) -> {}",
+                    argument_types.join(", "),
+                    <R as OgmaType>::rust_type_name(),
+                );
+                Self::from_async_callback(descriptor, signature, move |call, arguments| {
+                    if arguments.len() != $arity {
+                        return Err(argument_count_error(call, $arity, arguments.len()));
+                    }
+                    $(let $argument_name = <$argument_type as FromOgmaValue>::from_ogma_value(
+                        call,
+                        arguments[$index],
+                    )?;)*
+                    let promise = call.create_pending_promise().map_err(HostError::Runtime)?;
+                    let future = function($($argument_name),*);
+                    let future = async move {
+                        let result = future.await;
+                        AsyncHostCompletion::Fulfilled(AsyncHostValue::new(result))
+                    };
+                    Ok(AsyncHostCall::new(promise, future))
+                })
+            }
+
+            /// Creates an asynchronous adapter that maps Rust Err(E) to Promise rejection.
+            #[doc(hidden)]
+            pub fn $async_fallible<T, E, Fut $(, $argument_type)*>(
+                descriptor: &'static ExportFunctionDescriptor,
+                function: fn($($argument_type),*) -> Fut,
+            ) -> Self
+            where
+                $($argument_type: FromOgmaValue + Send + 'static,)*
+                T: ToOgmaValue + Send + 'static,
+                E: ToOgmaValue + Send + 'static,
+                Fut: Future<Output = Result<T, E>> + Send + 'static,
+            {
+                let argument_types: Vec<String> =
+                    vec![$(<$argument_type as OgmaType>::rust_type_name()),*];
+                let signature = format!(
+                    "async fn({}) -> {}",
+                    argument_types.join(", "),
+                    <Result<T, E> as OgmaType>::rust_type_name(),
+                );
+                Self::from_async_callback(descriptor, signature, move |call, arguments| {
+                    if arguments.len() != $arity {
+                        return Err(argument_count_error(call, $arity, arguments.len()));
+                    }
+                    $(let $argument_name = <$argument_type as FromOgmaValue>::from_ogma_value(
+                        call,
+                        arguments[$index],
+                    )?;)*
+                    let promise = call.create_pending_promise().map_err(HostError::Runtime)?;
+                    let future = function($($argument_name),*);
+                    let future = async move {
+                        match future.await {
+                            Ok(result) => AsyncHostCompletion::Fulfilled(
+                                AsyncHostValue::new(result)
+                            ),
+                            Err(error) => AsyncHostCompletion::Rejected(
+                                AsyncHostValue::new(error)
+                            ),
+                        }
+                    };
+                    Ok(AsyncHostCall::new(promise, future))
+                })
+            }
         }
     };
 }
 
-export_function_binding_factory!(from_fn0, from_fn0_result, 0);
-export_function_binding_factory!(from_fn1, from_fn1_result, 1, A0 => arg0 @ 0);
-export_function_binding_factory!(from_fn2, from_fn2_result, 2, A0 => arg0 @ 0, A1 => arg1 @ 1);
-export_function_binding_factory!(from_fn3, from_fn3_result, 3, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2);
-export_function_binding_factory!(from_fn4, from_fn4_result, 4, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3);
-export_function_binding_factory!(from_fn5, from_fn5_result, 5, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4);
-export_function_binding_factory!(from_fn6, from_fn6_result, 6, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5);
-export_function_binding_factory!(from_fn7, from_fn7_result, 7, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6);
-export_function_binding_factory!(from_fn8, from_fn8_result, 8, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7);
-export_function_binding_factory!(from_fn9, from_fn9_result, 9, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8);
-export_function_binding_factory!(from_fn10, from_fn10_result, 10, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9);
-export_function_binding_factory!(from_fn11, from_fn11_result, 11, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10);
-export_function_binding_factory!(from_fn12, from_fn12_result, 12, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11);
-export_function_binding_factory!(from_fn13, from_fn13_result, 13, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12);
-export_function_binding_factory!(from_fn14, from_fn14_result, 14, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13);
-export_function_binding_factory!(from_fn15, from_fn15_result, 15, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13, A14 => arg14 @ 14);
-export_function_binding_factory!(from_fn16, from_fn16_result, 16, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13, A14 => arg14 @ 14, A15 => arg15 @ 15);
+export_function_binding_factory!(
+    from_fn0,
+    from_fn0_result,
+    from_async_fn0,
+    from_async_fn0_result,
+    0
+);
+export_function_binding_factory!(from_fn1, from_fn1_result, from_async_fn1, from_async_fn1_result, 1, A0 => arg0 @ 0);
+export_function_binding_factory!(from_fn2, from_fn2_result, from_async_fn2, from_async_fn2_result, 2, A0 => arg0 @ 0, A1 => arg1 @ 1);
+export_function_binding_factory!(from_fn3, from_fn3_result, from_async_fn3, from_async_fn3_result, 3, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2);
+export_function_binding_factory!(from_fn4, from_fn4_result, from_async_fn4, from_async_fn4_result, 4, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3);
+export_function_binding_factory!(from_fn5, from_fn5_result, from_async_fn5, from_async_fn5_result, 5, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4);
+export_function_binding_factory!(from_fn6, from_fn6_result, from_async_fn6, from_async_fn6_result, 6, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5);
+export_function_binding_factory!(from_fn7, from_fn7_result, from_async_fn7, from_async_fn7_result, 7, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6);
+export_function_binding_factory!(from_fn8, from_fn8_result, from_async_fn8, from_async_fn8_result, 8, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7);
+export_function_binding_factory!(from_fn9, from_fn9_result, from_async_fn9, from_async_fn9_result, 9, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8);
+export_function_binding_factory!(from_fn10, from_fn10_result, from_async_fn10, from_async_fn10_result, 10, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9);
+export_function_binding_factory!(from_fn11, from_fn11_result, from_async_fn11, from_async_fn11_result, 11, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10);
+export_function_binding_factory!(from_fn12, from_fn12_result, from_async_fn12, from_async_fn12_result, 12, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11);
+export_function_binding_factory!(from_fn13, from_fn13_result, from_async_fn13, from_async_fn13_result, 13, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12);
+export_function_binding_factory!(from_fn14, from_fn14_result, from_async_fn14, from_async_fn14_result, 14, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13);
+export_function_binding_factory!(from_fn15, from_fn15_result, from_async_fn15, from_async_fn15_result, 15, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13, A14 => arg14 @ 14);
+export_function_binding_factory!(from_fn16, from_fn16_result, from_async_fn16, from_async_fn16_result, 16, A0 => arg0 @ 0, A1 => arg1 @ 1, A2 => arg2 @ 2, A3 => arg3 @ 3, A4 => arg4 @ 4, A5 => arg5 @ 5, A6 => arg6 @ 6, A7 => arg7 @ 7, A8 => arg8 @ 8, A9 => arg9 @ 9, A10 => arg10 @ 10, A11 => arg11 @ 11, A12 => arg12 @ 12, A13 => arg13 @ 13, A14 => arg14 @ 14, A15 => arg15 @ 15);
 
 /// Successfully registered descriptor/slot pair retained for declaration parity.
 pub(crate) struct RegisteredExportFunction {
@@ -356,7 +465,15 @@ impl crate::Context<'_> {
                     module.required_capabilities | descriptor.required_capabilities,
                 )
                 .with_effects(descriptor.effects);
-            match self.register_host_function(registration, callback) {
+            let result = match callback {
+                ExportBindingCallback::Sync(callback) => {
+                    self.register_host_function(registration, callback)
+                }
+                ExportBindingCallback::Async(callback) => {
+                    self.register_async_host_function(registration, callback)
+                }
+            };
+            match result {
                 Ok(slot) => {
                     slots.push(slot);
                     registered.push(RegisteredExportFunction { descriptor, slot });
@@ -836,6 +953,11 @@ fn render_function_declaration(
         ));
     }
     let (result_type, thrown_type) = typescript_return_type(descriptor.result, types)?;
+    let result_type = if descriptor.effects & crate::EFFECT_MAY_SUSPEND != 0 {
+        format!("Promise<{result_type}>")
+    } else {
+        result_type
+    };
     let declaration = format!(
         "export function {}({}): {};",
         name[0],

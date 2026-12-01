@@ -37,8 +37,9 @@ use ogma_bytecode::{
 };
 use ogma_runtime::{
     BindingDefinition, BindingId, CallActivation, CaptureDefinition, CaptureMode, CollectionReport,
-    FunctionDefinition, FunctionId, FunctionKind, Heap, HeapError, HostFunctionToken, HostHandle,
-    LexicalEnvironment, PromiseReaction, PropertyDescriptor, ScopeToken, Value, ValueType,
+    ExternalMemoryCharge, FunctionDefinition, FunctionId, FunctionKind, Heap, HeapError,
+    HostFunctionToken, HostHandle, LexicalEnvironment, PromiseReaction, PropertyDescriptor,
+    ScopeToken, Value, ValueType,
 };
 
 /// Cancellation signal shared with a host control thread.
@@ -271,6 +272,17 @@ pub struct HostCallContext<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HostCallRoot(HostHandle);
 
+impl HostCallRoot {
+    /// Converts this owner-thread root token to its opaque heap handle.
+    ///
+    /// The returned handle contains no JavaScript value bits or object address.
+    /// It must be resolved/released only by the Runtime that created it.
+    #[must_use]
+    pub fn into_host_handle(self) -> HostHandle {
+        self.0
+    }
+}
+
 /// A callback-scoped, GC-rooted JavaScript value borrow.
 ///
 /// The wrapper owns a temporary Runtime root and borrows the heap mutably.
@@ -411,6 +423,73 @@ impl Drop for ScopedHostValue<'_> {
 }
 
 impl HostCallContext<'_> {
+    /// Runs a short-lived owner-thread conversion context for an asynchronous host completion.
+    ///
+    /// This context has no active JavaScript activation and a zero nested-call
+    /// depth budget. It may allocate/convert Runtime values, but cannot re-enter
+    /// JavaScript. The caller must root any managed value returned by `operation`
+    /// before performing another allocating operation.
+    pub fn with_completion_context<R>(
+        heap: &mut Heap,
+        operation: impl FnOnce(&mut HostCallContext<'_>) -> R,
+    ) -> R {
+        let options = ExecutionOptions {
+            max_call_depth: 0,
+            ..ExecutionOptions::default()
+        };
+        let mut state = ExecutionState::new(&options)
+            .expect("default asynchronous completion execution options are valid");
+        let mut context = HostCallContext {
+            heap,
+            state: &mut state,
+            options: &options,
+            parent_depth: 0,
+            this_value: Value::undefined(),
+        };
+        operation(&mut context)
+    }
+
+    /// Allocates a pending ECMAScript Promise in the active Runtime.
+    pub fn create_pending_promise(&mut self) -> Result<Value, HeapError> {
+        self.heap.promise_pending()
+    }
+
+    /// Allocates an already rejected Promise in the active Runtime.
+    pub fn create_rejected_promise(&mut self, reason: Value) -> Result<Value, HeapError> {
+        self.heap.promise_reject(reason)
+    }
+
+    /// Charges host-owned task state against the active Runtime heap quota.
+    pub fn charge_external_memory(
+        &mut self,
+        bytes: usize,
+    ) -> Result<ExternalMemoryCharge, HeapError> {
+        self.heap.charge_external_memory(bytes)
+    }
+
+    /// Releases an external-memory charge previously acquired from this context.
+    pub fn release_external_memory(
+        &mut self,
+        charge: ExternalMemoryCharge,
+    ) -> Result<(), HeapError> {
+        self.heap.release_external_memory(charge)
+    }
+
+    /// Returns whether a value is a Promise allocated by this Runtime.
+    #[must_use]
+    pub fn is_promise(&self, value: Value) -> bool {
+        self.heap.is_promise(value)
+    }
+
+    /// Returns whether a Runtime-managed Promise is still pending.
+    #[must_use]
+    pub fn is_pending_promise(&self, value: Value) -> bool {
+        matches!(
+            self.heap.promise_state(value),
+            Ok(ogma_runtime::PromiseState::Pending)
+        )
+    }
+
     /// Creates a plain ECMAScript object in the active Runtime.
     pub fn create_object(&mut self) -> Result<Value, HeapError> {
         self.heap.allocate_object()

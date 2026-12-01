@@ -13,6 +13,9 @@ use syn::{
 };
 
 const MAX_EXPORT_NAME_BYTES: usize = 128;
+// Keep this bit aligned with ogma_embedding::EFFECT_MAY_SUSPEND. This
+// proc-macro crate deliberately does not depend on the embedding crate.
+const EFFECT_MAY_SUSPEND: u32 = 1 << 3;
 const SUPPORTED_EFFECTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);
 
 /// Derives a static, versioned metadata descriptor for a public Rust struct or enum.
@@ -35,8 +38,8 @@ pub fn derive_ogma_export(input: TokenStream) -> TokenStream {
 /// Free functions and associated functions without a receiver also receive a
 /// hidden typed binding factory. Automatic adapters support primitives, checked
 /// safe-integer i64/u64, owned String, exported record types, Option<T> and
-/// Result<T, E> over supported values. Async, borrowed returns and Rust object
-/// receiver proxies remain outside this synchronous mapping profile.
+/// Result<T, E> over supported values. Async exports use the host-managed Rust
+/// task bridge; borrowed returns and Rust object receiver proxies remain unsupported.
 #[proc_macro_attribute]
 pub fn ogma_export(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attributes as ExportOptions);
@@ -950,6 +953,7 @@ struct FunctionInfo {
     result: ValueTypeInfo,
     receiver: TokenStream2,
     signature: String,
+    is_async: bool,
 }
 
 fn describe_signature(
@@ -960,12 +964,7 @@ fn describe_signature(
         &signature.generics,
         "generic export functions and explicit lifetime parameters are not supported",
     )?;
-    if signature.asyncness.is_some() {
-        return Err(syn::Error::new(
-            signature.span(),
-            "async export functions are not supported; the Ogma async bridge is a separate feature",
-        ));
-    }
+    let is_async = signature.asyncness.is_some();
     if signature.unsafety.is_some() {
         return Err(syn::Error::new(
             signature.span(),
@@ -1060,13 +1059,19 @@ fn describe_signature(
         },
         ReturnType::Type(_, ty) => parse_value_type(ty, false, true)?,
     };
-    let signature_text = format!("fn({}) -> {}", signature_types.join(", "), result.name);
+    let signature_text = format!(
+        "{}fn({}) -> {}",
+        if is_async { "async " } else { "" },
+        signature_types.join(", "),
+        result.name
+    );
 
     Ok(FunctionInfo {
         parameters,
         result,
         receiver,
         signature: signature_text,
+        is_async,
     })
 }
 
@@ -1132,7 +1137,7 @@ fn export_descriptor(
         quote!(stringify!(#function_name))
     };
     let required_capabilities = options.required_capabilities;
-    let effects = options.effects;
+    let effects = options.effects | if info.is_async { EFFECT_MAY_SUSPEND } else { 0 };
     let receiver = info.receiver;
 
     quote! {
@@ -1313,10 +1318,11 @@ fn generated_binding_factory(
         }
     };
 
-    let factory = if fallible {
-        format_ident!("from_fn{}_result", arity)
-    } else {
-        format_ident!("from_fn{}", arity)
+    let factory = match (signature.asyncness.is_some(), fallible) {
+        (false, false) => format_ident!("from_fn{}", arity),
+        (false, true) => format_ident!("from_fn{}_result", arity),
+        (true, false) => format_ident!("from_async_fn{}", arity),
+        (true, true) => format_ident!("from_async_fn{}_result", arity),
     };
     Ok(Some(quote! {
         ::ogma_embedding::ExportFunctionBinding::#factory(#descriptor, #function)
