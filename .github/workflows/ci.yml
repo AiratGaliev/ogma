@@ -127,7 +127,7 @@ jobs:
 
       - name: Materialize pnpm isolated Node package graph
         working-directory: tests/node-compat/pnpm-fixture
-        run: pnpm install --no-frozen-lockfile --ignore-scripts --no-optional
+        run: pnpm install --frozen-lockfile --ignore-scripts --no-optional
 
       - name: Run Node scheduling reference fixtures
         run: node tests/node-scheduling/run.mjs
