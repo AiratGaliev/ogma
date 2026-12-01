@@ -579,7 +579,7 @@ mod tests {
         fs::create_dir_all(&package_root).expect("package root");
         fs::write(
             package_root.join("package.json"),
-            r#"{
+            r##"{
               "name":"fixture","version":"1.0.0","type":"module",
               "main":"./main.cjs",
               "imports":{"#internal":"./internal.mjs"},
@@ -587,7 +587,7 @@ mod tests {
                 ".":{"node":"./node.mjs","import":"./import.mjs","require":"./require.cjs","default":"./default.mjs"},
                 "./public":"./public.mjs"
               }
-            }"#,
+            }"##,
         ).expect("manifest");
         for name in ["node.mjs", "import.mjs", "default.mjs", "internal.mjs", "public.mjs"] {
             fs::write(package_root.join(name), "export default 1;").expect("ESM file");

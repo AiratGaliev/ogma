@@ -26,9 +26,7 @@ fn add_store_package(root: &Path, name: &str, version: &str) -> PathBuf {
     fs::create_dir_all(&package_root).expect("package root");
     fs::write(
         package_root.join("package.json"),
-        format!(
-            r#"{{"name":"{name}","version":"{version}"}}"#
-        ),
+        format!(r#"{{"name":"{name}","version":"{version}"}}"#),
     )
     .expect("package manifest");
     fs::write(package_root.join("index.js"), "module.exports = {};").expect("package entry");
