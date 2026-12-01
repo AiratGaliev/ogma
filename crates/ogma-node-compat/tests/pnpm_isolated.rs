@@ -33,8 +33,7 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         .expect("debug CommonJS package");
     assert_eq!(debug.format(), ModuleFormat::CommonJs);
     assert_eq!(
-        debug.package()
-            .map(|package| package.version.as_str()),
+        debug.package().map(|package| package.version.as_str()),
         Some("4.4.3")
     );
     let debug_filename = debug.filename().expect("debug entry filename");
@@ -58,8 +57,7 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         .expect("strip-ansi ESM package");
     assert_eq!(strip_ansi.format(), ModuleFormat::EcmaScript);
     assert_eq!(
-        strip_ansi.package()
-            .map(|package| package.version.as_str()),
+        strip_ansi.package().map(|package| package.version.as_str()),
         Some("7.1.0")
     );
     let strip_filename = strip_ansi.filename().expect("strip-ansi filename");
@@ -69,8 +67,7 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         .expect("strip-ansi transitive dependency");
     assert_eq!(ansi_regex.format(), ModuleFormat::EcmaScript);
     assert_eq!(
-        ansi_regex.package()
-            .map(|package| package.version.as_str()),
+        ansi_regex.package().map(|package| package.version.as_str()),
         Some("6.2.2")
     );
 }
