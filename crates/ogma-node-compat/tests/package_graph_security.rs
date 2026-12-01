@@ -1,3 +1,4 @@
+//! Unix-only adversarial tests for the pnpm isolated package graph boundary.
 #![cfg(unix)]
 
 use ogma_node_compat::{AuthorizedPackage, PackageGraph, StdPackageFileSystem};
