@@ -980,10 +980,16 @@ mod tests {
         let require = resolver.create_require(&parent).expect("createRequire");
         assert_eq!(
             require.parent(),
-            directory.canonicalize().expect("canonical directory").join("not-created-yet.cjs")
+            directory
+                .canonicalize()
+                .expect("canonical directory")
+                .join("not-created-yet.cjs")
         );
         assert_eq!(
-            require.resolve("./dependency.cjs").expect("relative sibling").identity,
+            require
+                .resolve("./dependency.cjs")
+                .expect("relative sibling")
+                .identity,
             ModuleIdentity::File(sibling.canonicalize().expect("canonical sibling"))
         );
         fs::remove_dir_all(root).expect("cleanup");
@@ -997,15 +1003,15 @@ mod tests {
         fs::create_dir_all(&directory).expect("URL parent directory");
         let parent = directory.join("entry.cjs");
         fs::write(&parent, "").expect("parent file");
-        let file_url = format!(
-            "file://{}",
-            parent.to_string_lossy().replace(' ', "%20")
-        );
+        let file_url = format!("file://{}", parent.to_string_lossy().replace(' ', "%20"));
 
         let require = resolver
             .create_require_from_file_url(&file_url)
             .expect("file URL createRequire");
-        assert_eq!(require.parent(), parent.canonicalize().expect("canonical parent"));
+        assert_eq!(
+            require.parent(),
+            parent.canonicalize().expect("canonical parent")
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
