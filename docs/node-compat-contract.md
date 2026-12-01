@@ -147,8 +147,13 @@ The CI fixture materializes exact `debug@4.4.3`, `ms@2.1.3`,
 the isolated linker and disabled optional dependencies.
 
 The package resolver does not consume a pnpm lockfile; the host owns that
-allowlist input. The CI fixture currently installs exact package and override
-versions to exercise the materialized graph. The frozen lockfile contract and
-public Node Base API package execution remain follow-on work tracked outside
-this issue. Full browser/runtime acceptance is performed only on the
-integrated promotion candidate, not on a feature PR.
+allowlist input. The CI fixture pins the pnpm 12.18.0 boot document and the
+project lockfile (schema 9.0), then installs with
+`--frozen-lockfile --ignore-scripts`. pnpm 12 reads resolution and node-linker
+settings from `pnpm-workspace.yaml`; the legacy `package.json#pnpm` field is
+intentionally absent. The adjacent `.npmrc` retains the originally selected
+`node-linker=isolated` fixture declaration for earlier consumers, while the
+workspace file is the effective pnpm 12 configuration. The public Node Base
+API package execution remains follow-on work tracked in OGM-101. Full
+browser/runtime acceptance is performed only on the integrated promotion
+candidate, not on a feature PR.
