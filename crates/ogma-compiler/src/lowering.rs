@@ -59,12 +59,12 @@ pub fn lower(
 ///
 /// Direct TypeScript input uses the original Oxc spans. Source Map v3 is only
 /// applied when the JavaScript input was transformed by an external tool.
-pub fn lower_with_source_metadata<'a, 'm>(
+pub fn lower_with_source_metadata<'a>(
     source: &'a SourceFile,
     semantic: &'a SemanticModule,
     syntax: &'a ResolvedSyntaxProgram,
     source_language: FrontendSourceLanguage,
-    external_source_map: Option<&'m ExternalSourceMap>,
+    external_source_map: Option<&ExternalSourceMap>,
 ) -> Result<Vec<FunctionDocument>, Vec<LoweringDiagnostic>> {
     if semantic.source_id != source.id().as_str()
         || semantic.source_sha256 != source.content_sha256()
@@ -219,6 +219,7 @@ fn valid_core_id(id: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-'))
 }
 
+#[cfg(test)]
 fn core_source_file(source: &SourceFile) -> Result<CoreSourceFile, LoweringDiagnostic> {
     core_source_file_with_language(source, FrontendSourceLanguage::Javascript)
 }

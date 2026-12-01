@@ -417,7 +417,8 @@ mod tests {
     use super::*;
     use ogma_frontend::{
         DiagnosticLabel, DiagnosticPhase, DiagnosticSeverity, ResolvedBinding, ResolvedBindingKind,
-        ResolvedFunction, ResolvedReference, ResolvedScope, SemanticSnapshot, SourcePosition,
+        ResolvedFunction, ResolvedReference, ResolvedScope, SemanticSnapshot, SourceLanguage,
+        SourcePosition, SourceReference,
     };
     use std::sync::Arc;
 
@@ -430,6 +431,13 @@ mod tests {
             message: "Runtime enums are unsupported".to_owned(),
             labels: vec![DiagnosticLabel {
                 span: span(4, 9),
+                source: SourceReference {
+                    id: "semantic-test".to_owned(),
+                    path: "src/semantic-test.ts".to_owned(),
+                    language: SourceLanguage::Typescript,
+                    sha256: Some("a".repeat(64)),
+                },
+                mapped_span: None,
                 message: Some("enum declaration".to_owned()),
                 primary: true,
             }],
