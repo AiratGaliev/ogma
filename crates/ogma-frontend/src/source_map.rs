@@ -341,6 +341,74 @@ impl ExternalSourceMap {
         {
             return None;
         }
+        if span.is_empty() {
+            return Some(MappedSourceSpan {
+                source: self.files.get(start_index)?.reference(),
+                start,
+                end,
+            });
+        }
+
+        // Source maps are sparse point mappings. Checking only the two
+        // endpoints can incorrectly accept a span that crosses an unmapped
+        // segment or another source and later returns to the first file.
+        // Verify every mapping boundary covered by the half-open interval.
+        let first_line = span.start.line;
+        let last_line = span.end.line;
+        let mut previous_original = start.clone();
+        for line in first_line..=last_line {
+            let segments = self.lines.get(line.checked_sub(1)? as usize)?;
+            let lower_column = if line == first_line {
+                span.start.column_utf16
+            } else {
+                0
+            };
+            let upper_column = if line == last_line {
+                span.end.column_utf16
+            } else {
+                u32::MAX
+            };
+            let active = segments
+                .iter()
+                .rev()
+                .find(|segment| segment.generated_column <= lower_column)?;
+            if active.source_index != Some(start_index) {
+                return None;
+            }
+            if line > first_line {
+                if active.generated_column != 0 {
+                    // The source map does not cover the beginning of this
+                    // generated line, so the crossing portion is not resolvable.
+                    return None;
+                }
+                let original = SourcePosition {
+                    line: active.original_line.checked_add(1)?,
+                    column_utf16: active.original_column,
+                };
+                if !position_after(&previous_original, &original) {
+                    return None;
+                }
+                previous_original = original;
+            }
+
+            for segment in segments.iter().filter(|segment| {
+                segment.generated_column > lower_column
+                    && segment.generated_column <= upper_column
+            }) {
+                if segment.source_index != Some(start_index) {
+                    return None;
+                }
+                let original = SourcePosition {
+                    line: segment.original_line.checked_add(1)?,
+                    column_utf16: segment.original_column,
+                };
+                if !position_after(&previous_original, &original) {
+                    return None;
+                }
+                previous_original = original;
+            }
+        }
+
         Some(MappedSourceSpan {
             source: self.files.get(start_index)?.reference(),
             start,
@@ -631,6 +699,36 @@ mod tests {
         let json = r#"{"version":3,"sources":["../src/first.ts","../src/second.ts"],"names":[],"mappings":"AAAA,ECAA"}"#;
         let map = ExternalSourceMap::parse(&generated, json)
             .expect("valid map with two original sources");
+        let span = SourceSpan {
+            start_byte: 0,
+            end_byte: 2,
+            start: SourcePosition { line: 1, column_utf16: 0 },
+            end: SourcePosition { line: 1, column_utf16: 2 },
+        };
+        assert!(map.map_span(span).is_none());
+    }
+
+    #[test]
+    fn refuses_spans_with_an_unmapped_internal_segment_even_when_endpoints_map() {
+        let map = ExternalSourceMap::parse(
+            &generated(),
+            &map("AAAA,C,CAAC", "source"),
+        )
+        .expect("valid map with an unmapped middle segment");
+        let span = SourceSpan {
+            start_byte: 0,
+            end_byte: 2,
+            start: SourcePosition { line: 1, column_utf16: 0 },
+            end: SourcePosition { line: 1, column_utf16: 2 },
+        };
+        assert!(map.map_span(span).is_none());
+    }
+
+    #[test]
+    fn refuses_spans_that_switch_sources_and_switch_back() {
+        let json = r#"{"version":3,"sources":["../src/first.ts","../src/second.ts"],"names":[],"mappings":"AAAA,CCAC,CDAC"}"#;
+        let map = ExternalSourceMap::parse(&generated(), json)
+            .expect("valid map that switches sources internally");
         let span = SourceSpan {
             start_byte: 0,
             end_byte: 2,
