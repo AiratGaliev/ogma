@@ -3863,44 +3863,34 @@ impl Context<'_> {
         registry: &HostFunctionRegistry,
         reaction: QueuedPromiseReaction,
     ) -> Result<PendingJob, JobQueueError> {
-        let callback_root = reaction.callback.as_ref().copied();
+        let callback_root = reaction.callback;
         let module_result = if let Some(callback_root) = callback_root {
-            match self.runtime.heap.resolve_host_handle(callback_root) {
-                Ok(callback) => {
+            self.runtime
+                .heap
+                .resolve_host_handle(callback_root)
+                .map_err(JobQueueError::Heap)
+                .and_then(|callback| {
                     let owners = registry.module_owners.borrow();
-                    let result = if self
+                    let is_host_function = self
                         .runtime
                         .heap
                         .host_function_token(callback)
                         .map_err(JobQueueError::Heap)?
-                        .is_some()
-                    {
+                        .is_some();
+                    if is_host_function {
                         Ok(owners.last().cloned())
                     } else {
-                        let mut owner = None;
                         for candidate in owners.iter().rev() {
-                            match candidate.contains_callable(&self.runtime.heap, callback) {
-                                Ok(true) => {
-                                    owner = Some(Rc::clone(candidate));
-                                    break;
-                                }
-                                Ok(false) => {}
-                                Err(error) => {
-                                    drop(owners);
-                                    let _ = release_queued_promise_reaction(
-                                        &mut self.runtime.heap,
-                                        reaction,
-                                    );
-                                    return Err(JobQueueError::Interpreter(error));
-                                }
+                            if candidate
+                                .contains_callable(&self.runtime.heap, callback)
+                                .map_err(JobQueueError::Interpreter)?
+                            {
+                                return Ok(Some(Rc::clone(candidate)));
                             }
                         }
-                        Ok(owner)
-                    };
-                    result
-                }
-                Err(error) => Err(JobQueueError::Heap(error)),
-            }
+                        Ok(None)
+                    }
+                })
         } else {
             Ok(None)
         };

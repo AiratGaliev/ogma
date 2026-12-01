@@ -1,1665 +1,1456 @@
-//! Runtime-owned, host-driven ECMAScript job queue.
-//!
-//! This is the scheduling substrate for PromiseJobs. It deliberately does not
-//! implement Promise objects or Node-specific queues; those remain separate
-//! language/compatibility layers.
+//! Integration coverage for the host-driven Rust Future -> Promise bridge.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context as TaskContext, Waker};
 
-use ogma_runtime::{ExternalMemoryCharge, HeapError, HostHandle};
+use ogma_compiler::compile_to_bytecode;
+use ogma_embedding::{
+    AsyncTaskAbortHandle, AsyncTaskExecutor, AsyncTaskExecutorError, AsyncTaskId, Engine,
+    EngineConfig, ExecutionRequest, ExportFunctionDescriptor, ExportModuleDescriptor,
+    HostCallCompletion, HostFunctionDescriptor, HostTaskFuture, JobPumpOutcome, JobQueueError,
+    Value, ogma_export,
+};
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use oxc_allocator::Allocator;
 
-use crate::{
-    AsyncHostCompletion, AsyncHostValue, AsyncTaskId, ConfigurationError, Context,
-    ExecutableModule, ExecutionCompletion, ExecutionInterruption, ExecutionRequest,
-    HostCallContext, HostError, HostFunctionRegistry, InterpreterError, PersistentCompletion,
-    PersistentHandle, Value,
+/// Resolves a number after the host executor polls the returned future.
+#[ogma_export(id = 94_001)]
+pub async fn async_add(value: i32) -> i32 {
+    value + 1
+}
+
+/// Rejects with an owned String when the host executor polls the future.
+#[ogma_export(id = 94_002)]
+pub async fn async_error() -> Result<i32, String> {
+    Err("async error".to_owned())
+}
+
+/// Remains pending until explicitly cancelled by the host.
+#[ogma_export(id = 94_003)]
+pub async fn async_pending() -> i32 {
+    std::future::pending::<i32>().await
+}
+
+/// Panics while polled to verify panic-to-rejection conversion.
+#[ogma_export(id = 94_004)]
+pub async fn async_panic() -> i32 {
+    panic!("async future panic");
+}
+
+static ASYNC_FUNCTIONS: &[&ExportFunctionDescriptor] = &[
+    &__OGMA_EXPORT_async_add,
+    &__OGMA_EXPORT_async_error,
+    &__OGMA_EXPORT_async_pending,
+    &__OGMA_EXPORT_async_panic,
+];
+
+static ASYNC_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
+    metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+    metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+    runtime_abi_major: ogma_embedding::ABI_VERSION,
+    runtime_abi_minor: ogma_embedding::ABI_MINOR,
+    specifier: "ogma:test-async",
+    version: "1.0.0",
+    required_capabilities: 0,
+    functions: ASYNC_FUNCTIONS,
+    types: &[],
 };
 
+struct ManualTask {
+    id: AsyncTaskId,
+    future: HostTaskFuture,
+}
+
 #[derive(Default)]
-pub(super) struct JobScheduler {
-    pub(super) queue: VecDeque<PendingJob>,
-    pub(super) active_promise_reaction_batch: Option<ActivePromiseReactionBatch>,
-    pub(super) state: JobQueueState,
-    pub(super) pumping: bool,
+struct ManualExecutor {
+    tasks: Arc<Mutex<VecDeque<ManualTask>>>,
+    wake_count: AtomicUsize,
+    fail_next: AtomicBool,
 }
 
-pub(super) struct ActivePromiseReactionBatch {
-    pub(super) reactions: VecDeque<super::QueuedPromiseReaction>,
-    pub(super) host_functions: HostFunctionRegistry,
-    pub(super) accounting: ExternalMemoryCharge,
+struct ManualAbortHandle {
+    tasks: Weak<Mutex<VecDeque<ManualTask>>>,
+    id: AsyncTaskId,
 }
 
-pub(super) struct PendingJob {
-    pub(super) module: Option<Rc<ExecutableModule>>,
-    pub(super) callback: Option<HostHandle>,
-    pub(super) arguments: Vec<HostHandle>,
-    pub(super) promise_child: Option<HostHandle>,
-    pub(super) promise_rejected: bool,
-    pub(super) async_task_id: Option<AsyncTaskId>,
-    pub(super) async_promise: Option<HostHandle>,
-    pub(super) async_completion: Option<AsyncHostCompletion>,
-    pub(super) promise_reaction_batch: Option<VecDeque<super::QueuedPromiseReaction>>,
-    pub(super) host_functions: HostFunctionRegistry,
-    pub(super) accounting: ExternalMemoryCharge,
-}
-
-/// Lifecycle state of the Runtime's ECMAScript job queue.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum JobQueueState {
-    /// New jobs are accepted and the host may pump queued jobs.
-    #[default]
-    Running,
-    /// Jobs are retained, but no queued callback is dispatched.
-    Paused,
-    /// The queue is terminal; pending roots have been released.
-    Shutdown,
-}
-
-/// Observable outcome of one bounded job-pump call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobPumpOutcome {
-    /// At least one callback ran and the queue is now empty.
-    Progress,
-    /// No callback was runnable.
-    Idle,
-    /// The per-pump work budget was consumed while jobs remain.
-    BudgetExhausted,
-    /// The queue is paused.
-    Paused,
-    /// The queue has been shut down.
-    Shutdown,
-    /// A callback completed with a JavaScript Throw completion.
-    JobThrew,
-    /// A callback reached an execution cancellation/deadline/fuel boundary.
-    Interrupted,
-    /// No PromiseJob is runnable, but Rust futures are still awaiting host executor completion.
-    PendingExternalWork,
-}
-
-/// Result of one host-driven bounded job-pump call.
-#[derive(Clone, Debug)]
-pub struct JobPumpReport {
-    /// Observable pump outcome.
-    pub outcome: JobPumpOutcome,
-    /// Number of PromiseJob callbacks dispatched during this pump call.
-    pub jobs_executed: usize,
-    /// A thrown completion, promoted to a persistent Runtime root.
-    ///
-    /// The caller owns this handle and must release it through Context::release.
-    pub completion: Option<PersistentCompletion>,
-    /// Execution interruption, when a callback did not complete normally.
-    pub interruption: Option<ExecutionInterruption>,
-}
-
-/// Failure to enqueue, pump or manage the Runtime job queue.
-#[derive(Debug)]
-pub enum JobQueueError {
-    /// The configured pending-job capacity has been reached.
-    QueueFull {
-        /// Configured maximum pending jobs.
-        capacity: usize,
-    },
-    /// The queue has entered terminal shutdown.
-    ShuttingDown,
-    /// A Context must load a verified module before it can enqueue callbacks.
-    ModuleNotLoaded,
-    /// The callback is neither a module function nor a live function in this Context's host registry.
-    InvalidCallback,
-    /// A queue/root allocation could not be reserved.
-    AllocationFailed,
-    /// A callback exceeds the supported argument limit.
-    TooManyArguments {
-        /// Actual callback argument count.
-        count: usize,
-        /// Maximum accepted arguments.
-        maximum: usize,
-    },
-    /// A pump budget must be positive.
-    InvalidPumpBudget,
-    /// The relative time budget cannot be represented as a monotonic deadline.
-    TimeBudgetOutOfRange,
-    /// A pump call was re-entered for the same Runtime.
-    ReentrantPump,
-    /// A heap/root operation failed.
-    Heap(HeapError),
-    /// The interpreter rejected a callback execution.
-    Interpreter(InterpreterError),
-    /// Runtime execution options were invalid.
-    Configuration(ConfigurationError),
-}
-
-impl std::fmt::Display for JobQueueError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl std::error::Error for JobQueueError {}
-
-impl From<HeapError> for JobQueueError {
-    fn from(error: HeapError) -> Self {
-        Self::Heap(error)
-    }
-}
-
-impl From<InterpreterError> for JobQueueError {
-    fn from(error: InterpreterError) -> Self {
-        Self::Interpreter(error)
-    }
-}
-
-impl Context<'_> {
-    /// Enqueues a callable Function value as a FIFO Runtime job.
-    ///
-    /// The callback and arguments are promoted to persistent roots before the
-    /// job becomes visible in the queue. A verified module dispatcher or the
-    /// callback's generation-checked host token remains available to the job,
-    /// so dropping this Context does not invalidate accepted callbacks while
-    /// the parent Runtime remains alive.
-    pub fn enqueue_promise_job(
-        &mut self,
-        callback: crate::Value,
-        arguments: &[crate::Value],
-    ) -> Result<(), JobQueueError> {
-        if self.runtime.jobs.state == JobQueueState::Shutdown {
-            return Err(JobQueueError::ShuttingDown);
+impl AsyncTaskAbortHandle for ManualAbortHandle {
+    fn abort(&self) {
+        if let Some(tasks) = self.tasks.upgrade() {
+            tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|task| task.id != self.id);
         }
-        let capacity = self.runtime.config.max_pending_jobs;
-        if self.pending_promise_jobs() >= capacity {
-            return Err(JobQueueError::QueueFull { capacity });
+    }
+}
+
+impl AsyncTaskExecutor for ManualExecutor {
+    fn spawn(
+        &self,
+        task_id: AsyncTaskId,
+        future: HostTaskFuture,
+    ) -> Result<Box<dyn AsyncTaskAbortHandle>, AsyncTaskExecutorError> {
+        if self.fail_next.swap(false, Ordering::AcqRel) {
+            return Err(AsyncTaskExecutorError::new("test executor rejected task"));
         }
-        if arguments.len() > crate::MAX_HOST_ARGUMENTS {
-            return Err(JobQueueError::TooManyArguments {
-                count: arguments.len(),
-                maximum: crate::MAX_HOST_ARGUMENTS,
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(ManualTask {
+                id: task_id,
+                future,
             });
-        }
-
-        if self.loaded_modules.is_empty() {
-            return Err(JobQueueError::ModuleNotLoaded);
-        }
-        let module = if let Some(token) = self.runtime.heap.host_function_token(callback)? {
-            self.host_functions
-                .snapshot_token(token)
-                .map_err(|_| JobQueueError::InvalidCallback)?;
-            self.loaded_modules
-                .last()
-                .map(|entry| Rc::clone(&entry.executable))
-                .ok_or(JobQueueError::ModuleNotLoaded)?
-        } else {
-            let mut owner = None;
-            for candidate in self.loaded_modules.iter().rev() {
-                if candidate
-                    .executable
-                    .contains_callable(&self.runtime.heap, callback)?
-                {
-                    owner = Some(Rc::clone(&candidate.executable));
-                    break;
-                }
-            }
-            owner.ok_or(JobQueueError::InvalidCallback)?
-        };
-
-        self.runtime
-            .jobs
-            .queue
-            .try_reserve(1)
-            .map_err(|_| JobQueueError::AllocationFailed)?;
-        let mut argument_roots = Vec::new();
-        argument_roots
-            .try_reserve_exact(arguments.len())
-            .map_err(|_| JobQueueError::AllocationFailed)?;
-
-        let accounted_bytes = std::mem::size_of::<PendingJob>()
-            .checked_add(
-                argument_roots
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<HostHandle>())
-                    .ok_or(JobQueueError::AllocationFailed)?,
-            )
-            .ok_or(JobQueueError::AllocationFailed)?;
-        let accounting = self.runtime.heap.charge_external_memory(accounted_bytes)?;
-        let callback_root = match self.runtime.heap.retain_host_value(callback) {
-            Ok(root) => root,
-            Err(error) => {
-                let _ = self.runtime.heap.release_external_memory(accounting);
-                return Err(JobQueueError::Heap(error));
-            }
-        };
-        for argument in arguments {
-            match self.runtime.heap.retain_host_value(*argument) {
-                Ok(root) => argument_roots.push(root),
-                Err(error) => {
-                    for root in argument_roots.drain(..) {
-                        let _ = self.runtime.heap.release_host_handle(root);
-                    }
-                    let _ = self.runtime.heap.release_host_handle(callback_root);
-                    let _ = self.runtime.heap.release_external_memory(accounting);
-                    return Err(JobQueueError::Heap(error));
-                }
-            }
-        }
-
-        self.runtime.jobs.queue.push_back(PendingJob {
-            module: Some(module),
-            callback: Some(callback_root),
-            arguments: argument_roots,
-            promise_child: None,
-            promise_rejected: false,
-            async_task_id: None,
-            async_promise: None,
-            async_completion: None,
-            promise_reaction_batch: None,
-            host_functions: self.host_functions.clone(),
-            accounting,
-        });
-        Ok(())
+        Ok(Box::new(ManualAbortHandle {
+            tasks: Arc::downgrade(&self.tasks),
+            id: task_id,
+        }))
     }
 
-    /// Dispatches up to max_jobs callbacks on the Runtime owner thread.
-    ///
-    /// None uses EngineConfig.max_jobs_per_pump. Budget exhaustion is reported
-    /// distinctly from Idle, and remaining jobs retain FIFO order.
-    pub fn pump_promise_jobs(
-        &mut self,
-        max_jobs: Option<usize>,
-    ) -> Result<JobPumpReport, JobQueueError> {
-        self.pump_promise_jobs_with_request(max_jobs, ExecutionRequest::default())
+    fn wake(&self) {
+        self.wake_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl ManualExecutor {
+    fn poll_all(&self) {
+        let mut task_context = TaskContext::from_waker(Waker::noop());
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = VecDeque::new();
+        while let Some(mut task) = tasks.pop_front() {
+            if task.future.as_mut().poll(&mut task_context).is_pending() {
+                pending.push_back(task);
+            }
+        }
+        *tasks = pending;
     }
 
-    /// Dispatches queued callbacks with host-supplied cancellation and time limits.
-    ///
-    /// Cancellation is observed by the existing interpreter at its normal
-    /// safepoints. A job that completes as Interrupted is removed and its
-    /// retained roots are released; later FIFO jobs remain queued.
-    pub fn pump_promise_jobs_with_request(
-        &mut self,
-        max_jobs: Option<usize>,
-        request: ExecutionRequest,
-    ) -> Result<JobPumpReport, JobQueueError> {
-        let configured_budget = self.runtime.config.max_jobs_per_pump;
-        let budget = max_jobs.unwrap_or(configured_budget);
-        if budget == 0 || budget > configured_budget {
-            return Err(JobQueueError::InvalidPumpBudget);
-        }
-        match self.runtime.jobs.state {
-            JobQueueState::Paused => {
-                return Ok(JobPumpReport::new(JobPumpOutcome::Paused, 0));
-            }
-            JobQueueState::Shutdown => {
-                return Ok(JobPumpReport::new(JobPumpOutcome::Shutdown, 0));
-            }
-            JobQueueState::Running => {}
-        }
-        if self.runtime.jobs.pumping {
-            return Err(JobQueueError::ReentrantPump);
-        }
-        let request = normalize_execution_request(request)?;
-        request
-            .options(&self.runtime.config)
-            .map_err(JobQueueError::Configuration)?;
-
-        self.runtime.jobs.pumping = true;
-        let result = self.pump_promise_jobs_inner(budget, &request);
-        self.runtime.jobs.pumping = false;
-        result
-    }
-
-    /// Repeatedly pumps bounded turns until the queue is idle or total work is exhausted.
-    ///
-    /// Each turn is capped by EngineConfig.max_jobs_per_pump. None uses the
-    /// configured pending-job capacity as the total-work budget.
-    pub fn run_promise_jobs_until_idle(
-        &mut self,
-        total_budget: Option<usize>,
-    ) -> Result<JobPumpReport, JobQueueError> {
-        self.run_promise_jobs_until_idle_with_request(total_budget, ExecutionRequest::default())
-    }
-
-    /// Drains bounded turns while applying the same cancellation/deadline policy to each job.
-    pub fn run_promise_jobs_until_idle_with_request(
-        &mut self,
-        total_budget: Option<usize>,
-        request: ExecutionRequest,
-    ) -> Result<JobPumpReport, JobQueueError> {
-        let total_budget = match total_budget {
-            Some(0) => return Err(JobQueueError::InvalidPumpBudget),
-            Some(budget) => budget,
-            None => self.runtime.config.max_pending_jobs.max(1),
-        };
-        let request = normalize_execution_request(request)?;
-        request
-            .options(&self.runtime.config)
-            .map_err(JobQueueError::Configuration)?;
-
-        let mut jobs_executed = 0;
-        while jobs_executed < total_budget {
-            let turn_budget =
-                (total_budget - jobs_executed).min(self.runtime.config.max_jobs_per_pump);
-            let mut turn =
-                self.pump_promise_jobs_with_request(Some(turn_budget), request.clone())?;
-            jobs_executed += turn.jobs_executed;
-            turn.jobs_executed = jobs_executed;
-            if turn.outcome != JobPumpOutcome::BudgetExhausted {
-                return Ok(turn);
-            }
-        }
-
-        // A Future may complete while the final callback of this bounded
-        // turn is executing. Transfer such completions before deciding whether
-        // the host has runnable work or is genuinely waiting on external work.
-        self.flush_async_task_completions()?;
-        let outcome = if self.pending_promise_jobs() == 0 {
-            if self.pending_async_tasks() > 0 {
-                JobPumpOutcome::PendingExternalWork
-            } else {
-                JobPumpOutcome::Progress
-            }
-        } else {
-            JobPumpOutcome::BudgetExhausted
-        };
-        Ok(JobPumpReport::new(outcome, jobs_executed))
-    }
-
-    fn flush_async_task_completions(&mut self) -> Result<usize, JobQueueError> {
-        let remaining = self
-            .runtime
-            .config
-            .max_pending_jobs
-            .saturating_sub(self.runtime.jobs.queue.len())
-            .saturating_sub(self.pending_promise_reactions_across_registries());
-        if remaining == 0 {
-            return Ok(0);
-        }
-        self.runtime
-            .jobs
-            .queue
-            .try_reserve(remaining)
-            .map_err(|_| JobQueueError::AllocationFailed)?;
-        let completed = self
-            .runtime
-            .async_tasks
-            .borrow_mut()
-            .take_completed(remaining)
-            .map_err(JobQueueError::Heap)?;
-        if completed.is_empty() {
-            return Ok(0);
-        }
-        let count = completed.len();
-        for task in completed {
-            self.runtime.jobs.queue.push_back(PendingJob {
-                module: None,
-                callback: None,
-                arguments: Vec::new(),
-                promise_child: None,
-                promise_rejected: false,
-                async_task_id: Some(task.task_id),
-                async_promise: Some(task.promise),
-                async_completion: Some(task.completion),
-                promise_reaction_batch: None,
-                host_functions: task.host_functions,
-                accounting: task.accounting,
-            });
-        }
-        Ok(count)
-    }
-
-    /// Cancels one Rust future. Its Promise rejection is delivered by the next explicit pump.
-    ///
-    /// Returns `QueueFull` without cancelling the task when the bounded PromiseJobs
-    /// queue (including staged reactions) has no capacity for the rejection job.
-    pub fn cancel_async_task(&mut self, task_id: AsyncTaskId) -> Result<bool, JobQueueError> {
-        if let Some(job) = self
-            .runtime
-            .jobs
-            .queue
-            .iter_mut()
-            .find(|job| job.async_task_id == Some(task_id))
-        {
-            job.async_completion = Some(AsyncHostCompletion::Rejected(AsyncHostValue::error(
-                "AbortError: asynchronous host task was cancelled",
-            )));
-            job.async_task_id = None;
-            return Ok(true);
-        }
-        if !self.runtime.async_tasks.borrow().contains(task_id) {
-            return Ok(false);
-        }
-        let capacity = self.runtime.config.max_pending_jobs;
-        if self.pending_promise_jobs() >= capacity {
-            return Err(JobQueueError::QueueFull { capacity });
-        }
-        self.runtime
-            .jobs
-            .queue
-            .try_reserve(1)
-            .map_err(|_| JobQueueError::AllocationFailed)?;
-        let Some(task) = self.runtime.async_tasks.borrow_mut().cancel(task_id) else {
-            return Ok(false);
-        };
-        self.runtime.jobs.queue.push_back(PendingJob {
-            module: None,
-            callback: None,
-            arguments: Vec::new(),
-            promise_child: None,
-            promise_rejected: false,
-            async_task_id: Some(task.task_id),
-            async_promise: Some(task.promise),
-            async_completion: Some(task.completion),
-            promise_reaction_batch: None,
-            host_functions: task.host_functions,
-            accounting: task.accounting,
-        });
-        Ok(true)
-    }
-
-    fn take_active_promise_reaction_job(
-        &mut self,
-    ) -> Result<Option<PendingJob>, JobQueueError> {
-        let Some(mut batch) = self.runtime.jobs.active_promise_reaction_batch.take() else {
-            return Ok(None);
-        };
-        let Some(reaction) = batch.reactions.pop_front() else {
-            self.runtime
-                .heap
-                .release_external_memory(batch.accounting)
-                .map_err(JobQueueError::Heap)?;
-            return Ok(None);
-        };
-        let host_functions = batch.host_functions.clone();
-        if batch.reactions.is_empty() {
-            if let Err(error) = self.runtime.heap.release_external_memory(batch.accounting) {
-                let _ = super::release_queued_promise_reaction(&mut self.runtime.heap, reaction);
-                return Err(JobQueueError::Heap(error));
-            }
-        } else {
-            self.runtime.jobs.active_promise_reaction_batch = Some(batch);
-        }
-        self.promise_reaction_to_pending_job(&host_functions, reaction)
-            .map(Some)
-    }
-
-    fn pump_promise_jobs_inner(
-        &mut self,
-        budget: usize,
-        request: &ExecutionRequest,
-    ) -> Result<JobPumpReport, JobQueueError> {
-        let mut jobs_executed = 0;
-        while jobs_executed < budget {
-            let mut job = if self.runtime.jobs.active_promise_reaction_batch.is_some() {
-                // Finish the remaining reactions of the current settlement
-                // before dispatching any later FIFO entries.
-                self.take_active_promise_reaction_job()?
-                    .expect("active Promise reaction batch contains work")
-            } else {
-                // Older staged reactions enter the FIFO before newly observed
-                // executor completions and before the next queued job.
-                self.flush_pending_promise_reactions()?;
-                self.flush_async_task_completions()?;
-                let Some(mut queued) = self.runtime.jobs.queue.pop_front() else {
-                    let outcome = if self.pending_async_tasks() > 0 {
-                        JobPumpOutcome::PendingExternalWork
-                    } else if jobs_executed == 0 {
-                        JobPumpOutcome::Idle
-                    } else {
-                        JobPumpOutcome::Progress
-                    };
-                    return Ok(JobPumpReport::new(outcome, jobs_executed));
-                };
-                if let Some(reactions) = queued.promise_reaction_batch.take() {
-                    if reactions.is_empty() {
-                        release_job_roots(&mut self.runtime.heap, queued)?;
-                        continue;
-                    }
-                    self.runtime.jobs.active_promise_reaction_batch =
-                        Some(ActivePromiseReactionBatch {
-                            reactions,
-                            host_functions: queued.host_functions.clone(),
-                            accounting: queued.accounting,
-                        });
-                    self.take_active_promise_reaction_job()?
-                        .expect("new Promise reaction batch contains work")
-                } else {
-                    queued
-                }
-            };
-            let job_host_functions = job.host_functions.clone();
-
-            if let Some(completion) = job.async_completion.take() {
-                let host = job.host_functions.clone();
-                // The completion job has already been removed from the FIFO.
-                // Recompute capacity now, otherwise its own queue slot would
-                // incorrectly consume the last PromiseJobs slot while settling
-                // reactions attached to the pending Promise.
-                self.refresh_promise_reaction_capacity(&host);
-                let Some(promise_root) = job.async_promise else {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Interpreter(
-                        InterpreterError::InvalidMetadata(
-                            "asynchronous Promise completion is missing its Promise root"
-                                .to_owned(),
-                        ),
-                    ));
-                };
-                let promise = match self.runtime.heap.resolve_host_handle(promise_root) {
-                    Ok(promise) => promise,
-                    Err(error) => {
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(JobQueueError::Heap(error));
-                    }
-                };
-                let (value_root, rejected) =
-                    match materialize_async_completion(&mut self.runtime.heap, completion) {
-                        Ok(result) => result,
-                        Err(error) => {
-                            let _ = release_job_roots(&mut self.runtime.heap, job);
-                            return Err(error);
-                        }
-                    };
-                let value = match self.runtime.heap.resolve_host_handle(value_root) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let _ = self.runtime.heap.release_host_handle(value_root);
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(JobQueueError::Heap(error));
-                    }
-                };
-                let state = if rejected {
-                    ogma_runtime::PromiseState::Rejected(value)
-                } else {
-                    ogma_runtime::PromiseState::Fulfilled(value)
-                };
-                let reactions = match self.runtime.heap.settle_promise(promise, state) {
-                    Ok(reactions) => reactions,
-                    Err(error) => {
-                        let _ = self.runtime.heap.release_host_handle(value_root);
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(JobQueueError::Heap(error));
-                    }
-                };
-                if let Err(error) = self.runtime.heap.release_host_handle(value_root) {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Heap(error));
-                }
-                let batch = match host
-                    .queue_promise_reaction_batch(&mut self.runtime.heap, reactions)
-                {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(map_promise_reaction_error(error));
-                    }
-                };
-                if batch.is_empty() {
-                    release_job_roots(&mut self.runtime.heap, job)?;
-                    jobs_executed += 1;
-                    self.flush_pending_promise_reactions_for(&host)?;
-                    continue;
-                }
-                job.promise_reaction_batch = Some(batch);
-                if let Err(error) = self.flush_pending_promise_reactions() {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(error);
-                }
-                let Some(promise_root) = job.async_promise.take() else {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Interpreter(
-                        InterpreterError::InvalidMetadata(
-                            "asynchronous Promise completion lost its Promise root".to_owned(),
-                        ),
-                    ));
-                };
-                if let Err(error) = self.runtime.heap.release_host_handle(promise_root) {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Heap(error));
-                }
-                job.async_task_id = None;
-                if self.runtime.jobs.queue.try_reserve(1).is_err() {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::AllocationFailed);
-                }
-                self.runtime.jobs.queue.push_back(job);
-                jobs_executed += 1;
-                continue;
-            }
-
-            let arguments = match job
-                .arguments
-                .iter()
-                .map(|root| self.runtime.heap.resolve_host_handle(*root))
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(arguments) => arguments,
-                Err(error) => {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Heap(error));
-                }
-            };
-
-            let options = request
-                .options(&self.runtime.config)
-                .map_err(JobQueueError::Configuration)?;
-            self.refresh_promise_reaction_capacity(&job_host_functions);
-            let mut host = job_host_functions.clone();
-
-            let (completion, instructions_executed) = if let Some(callback_root) = job.callback {
-                let callback = match self.runtime.heap.resolve_host_handle(callback_root) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(JobQueueError::Heap(error));
-                    }
-                };
-                let Some(module) = job.module.as_ref() else {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Interpreter(
-                        InterpreterError::InvalidMetadata(
-                            "callable PromiseJob is missing its executable module".to_owned(),
-                        ),
-                    ));
-                };
-                let execution = match module.execute_callable(
-                    &mut self.runtime.heap,
-                    callback,
-                    &arguments,
-                    &mut host,
-                    options,
-                ) {
-                    Ok(report) => report,
-                    Err(error) => {
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        self.flush_pending_promise_reactions_for(&job_host_functions)?;
-                        return Err(JobQueueError::Interpreter(error));
-                    }
-                };
-                (execution.completion, execution.instructions_executed)
-            } else {
-                if job.promise_child.is_none() || arguments.len() != 1 {
-                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                    return Err(JobQueueError::Interpreter(
-                        InterpreterError::InvalidMetadata(
-                            "Promise reaction job must have one argument and a child Promise"
-                                .to_owned(),
-                        ),
-                    ));
-                }
-                let value = arguments[0];
-                let completion = if job.promise_rejected {
-                    ExecutionCompletion::Throw(value)
-                } else {
-                    ExecutionCompletion::Return(value)
-                };
-                (completion, 0)
-            };
-
-            if let Some(child_root) = job.promise_child {
-                let child = match self.runtime.heap.resolve_host_handle(child_root) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(JobQueueError::Heap(error));
-                    }
-                };
-                match completion {
-                    ExecutionCompletion::Return(value) => {
-                        if self.runtime.heap.is_promise(value) {
-                            let reactions = match self.runtime.heap.promise_forward_to(value, child)
-                            {
-                                Ok(reactions) => reactions,
-                                Err(error) => {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                                    return Err(JobQueueError::Heap(error));
-                                }
-                            };
-                            for reaction in reactions {
-                                if let Err(error) =
-                                    host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                                {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                                    return Err(map_promise_reaction_error(error));
-                                }
-                            }
-                        } else {
-                            let reactions = match self
-                                .runtime
-                                .heap
-                                .settle_promise(child, ogma_runtime::PromiseState::Fulfilled(value))
-                            {
-                                Ok(reactions) => reactions,
-                                Err(error) => {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                                    return Err(JobQueueError::Heap(error));
-                                }
-                            };
-                            for reaction in reactions {
-                                if let Err(error) =
-                                    host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                                {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-
-                                    return Err(map_promise_reaction_error(error));
-                                }
-                            }
-                        }
-                    }
-                    ExecutionCompletion::Throw(reason) => {
-                        let reactions = match self
-                            .runtime
-                            .heap
-                            .settle_promise(child, ogma_runtime::PromiseState::Rejected(reason))
-                        {
-                            Ok(reactions) => reactions,
-                            Err(error) => {
-                                let _ = release_job_roots(&mut self.runtime.heap, job);
-                                return Err(JobQueueError::Heap(error));
-                            }
-                        };
-                        for reaction in reactions {
-                            if let Err(error) =
-                                host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                            {
-                                let _ = release_job_roots(&mut self.runtime.heap, job);
-
-                                return Err(map_promise_reaction_error(error));
-                            }
-                        }
-                    }
-                    ExecutionCompletion::Interrupted(reason) => {
-                        if instructions_executed == 0 && job.callback.is_some() {
-                            self.runtime.jobs.queue.push_front(job);
-                            return Ok(JobPumpReport {
-                                outcome: JobPumpOutcome::Interrupted,
-                                jobs_executed,
-                                completion: None,
-                                interruption: Some(reason),
-                            });
-                        }
-                        let reactions = self.runtime.heap.settle_promise(
-                            child,
-                            ogma_runtime::PromiseState::Rejected(Value::undefined()),
-                        )?;
-                        for reaction in reactions {
-                            if let Err(error) =
-                                host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                            {
-                                let _ = release_job_roots(&mut self.runtime.heap, job);
-                                return Err(map_promise_reaction_error(error));
-                            }
-                        }
-                        release_job_roots(&mut self.runtime.heap, job)?;
-                        jobs_executed += 1;
-                        self.flush_pending_promise_reactions_for(&job_host_functions)?;
-                        return Ok(JobPumpReport {
-                            outcome: JobPumpOutcome::Interrupted,
-                            jobs_executed,
-                            completion: None,
-                            interruption: Some(reason),
-                        });
-                    }
-                }
-
-                release_job_roots(&mut self.runtime.heap, job)?;
-                jobs_executed += 1;
-                self.flush_pending_promise_reactions_for(&job_host_functions)?;
-                continue;
-            }
-
-            match completion {
-                ExecutionCompletion::Return(_) => {
-                    release_job_roots(&mut self.runtime.heap, job)?;
-                    jobs_executed += 1;
-                }
-                ExecutionCompletion::Throw(value) => {
-                    let persistent = match self.runtime.heap.retain_host_value(value) {
-                        Ok(handle) => PersistentHandle(handle),
-                        Err(error) => {
-                            let _ = release_job_roots(&mut self.runtime.heap, job);
-                            return Err(JobQueueError::Heap(error));
-                        }
-                    };
-                    release_job_roots(&mut self.runtime.heap, job)?;
-                    jobs_executed += 1;
-                    self.flush_pending_promise_reactions_for(&job_host_functions)?;
-                    return Ok(JobPumpReport {
-                        outcome: JobPumpOutcome::JobThrew,
-                        jobs_executed,
-                        completion: Some(PersistentCompletion::Throw(persistent)),
-                        interruption: None,
-                    });
-                }
-                ExecutionCompletion::Interrupted(reason) => {
-                    if instructions_executed == 0 {
-                        self.runtime.jobs.queue.push_front(job);
-                        return Ok(JobPumpReport {
-                            outcome: JobPumpOutcome::Interrupted,
-                            jobs_executed,
-                            completion: None,
-                            interruption: Some(reason),
-                        });
-                    }
-                    release_job_roots(&mut self.runtime.heap, job)?;
-                    jobs_executed += 1;
-                    self.flush_pending_promise_reactions_for(&job_host_functions)?;
-                    return Ok(JobPumpReport {
-                        outcome: JobPumpOutcome::Interrupted,
-                        jobs_executed,
-                        completion: None,
-                        interruption: Some(reason),
-                    });
-                }
-            }
-            self.flush_pending_promise_reactions_for(&job_host_functions)?;
-        }
-
-        // A Future may complete during the last callback of this bounded turn.
-        // Transfer it now so the host is told to pump again instead of waiting
-        // for a wake that has already been delivered.
-        if self.runtime.jobs.active_promise_reaction_batch.is_none() {
-            self.flush_async_task_completions()?;
-        }
-        let outcome = if self.pending_promise_jobs() == 0 {
-            if self.pending_async_tasks() > 0 {
-                JobPumpOutcome::PendingExternalWork
-            } else {
-                JobPumpOutcome::Progress
-            }
-        } else {
-            JobPumpOutcome::BudgetExhausted
-        };
-        Ok(JobPumpReport::new(outcome, jobs_executed))
-    }
-
-    /// Pauses dispatch while retaining pending jobs and their Runtime roots.
-    pub fn pause_promise_jobs(&mut self) {
-        if self.runtime.jobs.state == JobQueueState::Running {
-            self.runtime.jobs.state = JobQueueState::Paused;
-        }
-    }
-
-    /// Resumes a paused queue; a shut-down queue cannot be restarted.
-    pub fn resume_promise_jobs(&mut self) {
-        if self.runtime.jobs.state == JobQueueState::Paused {
-            self.runtime.jobs.state = JobQueueState::Running;
-        }
-    }
-
-    /// Cancels all pending jobs and releases their callback/argument/task roots.
-    pub fn cancel_pending_promise_jobs(&mut self) -> Result<usize, JobQueueError> {
-        let mut cancelled = 0;
-        let mut first_error = None;
-        for (root, accounting, host_functions) in self.runtime.async_tasks.borrow_mut().cancel_all()
-        {
-            match host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
-                Ok(reactions) => cancelled += reactions,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-            if let Err(error) = self.runtime.heap.release_host_handle(root) {
-                first_error.get_or_insert(error);
-            }
-            if let Err(error) = self.runtime.heap.release_external_memory(accounting) {
-                first_error.get_or_insert(error);
-            }
-            cancelled += 1;
-        }
-        if let Some(batch) = self.runtime.jobs.active_promise_reaction_batch.take() {
-            match batch.host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
-                Ok(reactions) => cancelled += reactions,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-            for reaction in batch.reactions {
-                if let Err(error) =
-                    super::release_queued_promise_reaction(&mut self.runtime.heap, reaction)
-                {
-                    first_error.get_or_insert(error);
-                }
-            }
-            if let Err(error) = self
-                .runtime
-                .heap
-                .release_external_memory(batch.accounting)
-            {
-                first_error.get_or_insert(error);
-            }
-            cancelled += 1;
-        }
-        while let Some(job) = self.runtime.jobs.queue.pop_front() {
-            match job
-                .host_functions
-                .cancel_promise_reactions(&mut self.runtime.heap)
-            {
-                Ok(reactions) => cancelled += reactions,
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-            if let Err(error) = release_job_roots(&mut self.runtime.heap, job) {
-                first_error.get_or_insert(error);
-            }
-            cancelled += 1;
-        }
-        match self
-            .host_functions
-            .cancel_promise_reactions(&mut self.runtime.heap)
-        {
-            Ok(reactions) => cancelled += reactions,
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(cancelled), |error| Err(JobQueueError::Heap(error)))
-    }
-
-    /// Irreversibly shuts down the queue and releases every pending job root.
-    pub fn shutdown_promise_jobs(&mut self) -> Result<(), JobQueueError> {
-        if self.runtime.jobs.pumping {
-            return Err(JobQueueError::ReentrantPump);
-        }
-        self.runtime.jobs.state = JobQueueState::Shutdown;
-        let mut first_error = None;
-        for (root, accounting, host_functions) in self.runtime.async_tasks.borrow_mut().shutdown() {
-            if let Err(error) = host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
-                first_error.get_or_insert(JobQueueError::Heap(error));
-            }
-            if let Err(error) = self.runtime.heap.release_host_handle(root) {
-                first_error.get_or_insert(JobQueueError::Heap(error));
-            }
-            if let Err(error) = self.runtime.heap.release_external_memory(accounting) {
-                first_error.get_or_insert(JobQueueError::Heap(error));
-            }
-        }
-        if let Err(error) = self.cancel_pending_promise_jobs() {
-            first_error.get_or_insert(error);
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    /// Returns queued jobs, staged reactions and any active settlement continuation.
-    #[must_use]
-    pub fn pending_promise_jobs(&self) -> usize {
-        self.runtime
-            .jobs
-            .queue
+    fn pending_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
-            .saturating_add(if self.runtime.jobs.active_promise_reaction_batch.is_some() {
-                1
-            } else {
-                0
-            })
-            .saturating_add(self.pending_promise_reactions_across_registries())
     }
 
-    /// Returns the current job-queue lifecycle state.
-    #[must_use]
-    pub const fn promise_job_state(&self) -> JobQueueState {
-        self.runtime.jobs.state
+    fn first_task_id(&self) -> AsyncTaskId {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .front()
+            .expect("executor has a pending task")
+            .id
     }
 }
 
-impl JobPumpReport {
-    fn new(outcome: JobPumpOutcome, jobs_executed: usize) -> Self {
-        Self {
-            outcome,
-            jobs_executed,
-            completion: None,
-            interruption: None,
-        }
-    }
+fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "async-task-test",
+        "memory:///async-task-test.js",
+        None,
+        source_text,
+    )
+    .expect("valid source");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+    compile_to_bytecode(&parsed)
+        .expect("source compiles to verified OGMB")
+        .functions
+        .into_iter()
+        .map(|function| function.artifact.bytes)
+        .collect()
 }
 
-fn normalize_execution_request(
-    mut request: ExecutionRequest,
-) -> Result<ExecutionRequest, JobQueueError> {
-    if let Some(time_budget) = request.time_budget.take() {
-        let budget_deadline = Instant::now()
-            .checked_add(time_budget)
-            .ok_or(JobQueueError::TimeBudgetOutOfRange)?;
-        request.deadline = Some(
-            request
-                .deadline
-                .map_or(budget_deadline, |deadline| deadline.min(budget_deadline)),
-        );
-    }
-    Ok(request)
+fn function_id(context: &ogma_embedding::Context<'_>, name: &str) -> String {
+    context
+        .functions()
+        .expect("module functions")
+        .into_iter()
+        .find(|function| function.name == name)
+        .expect("function exists")
+        .id
 }
 
-fn map_promise_reaction_error(error: crate::HostError) -> JobQueueError {
-    match error {
-        crate::HostError::Runtime(error) => JobQueueError::Heap(error),
-        crate::HostError::Denied => JobQueueError::Interpreter(
-            InterpreterError::HostCapabilityDenied("PromiseJob enqueue".to_owned()),
-        ),
-        crate::HostError::WrongRuntime => {
-            JobQueueError::Interpreter(InterpreterError::HostRuntimeMismatch)
-        }
-        crate::HostError::Throw(_) | crate::HostError::InvalidCompletion => {
-            JobQueueError::Interpreter(InterpreterError::InvalidHostCompletion)
-        }
-        crate::HostError::Panicked => {
-            JobQueueError::Interpreter(InterpreterError::HostCallbackPanicked)
-        }
-        crate::HostError::CallbackFailed => {
-            JobQueueError::Interpreter(InterpreterError::HostCallbackFailed)
-        }
-    }
+fn make_callback(
+    context: &mut ogma_embedding::Context<'_>,
+    slot: ogma_embedding::HostFunctionSlot,
+) -> (ogma_embedding::PersistentHandle, ogma_embedding::Value) {
+    let handle = context.create_host_function(slot).expect("host Function");
+    let value = context.resolve(handle).expect("resolve host Function");
+    (handle, value)
 }
 
-fn materialize_async_completion(
-    heap: &mut crate::Heap,
-    completion: AsyncHostCompletion,
-) -> Result<(HostHandle, bool), JobQueueError> {
-    let (payload, initially_rejected) = match completion {
-        AsyncHostCompletion::Fulfilled(payload) => (payload, false),
-        AsyncHostCompletion::Rejected(payload) => (payload, true),
-    };
-    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        HostCallContext::with_completion_context(heap, |context| {
-            let (value, rejected) = match payload.into_value(context) {
-                Ok(value) => (value, initially_rejected),
-                Err(HostError::Throw(value)) => (value, true),
-                Err(error) => (
-                    context
-                        .create_string(&format!(
-                            "Error: asynchronous result conversion failed: {error:?}"
-                        ))
-                        .map_err(HostError::Runtime)?,
-                    true,
-                ),
-            };
-            let root = context.retain_value(value).map_err(HostError::Runtime)?;
-            Ok::<_, HostError>((root.into_host_handle(), rejected))
-        })
-    }));
-    match converted {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(error)) => materialize_async_rejection(
-            heap,
-            format!("Error: asynchronous result conversion failed: {error:?}"),
-        ),
-        Err(_) => materialize_async_rejection(
-            heap,
-            "Error: asynchronous host completion conversion panicked".to_owned(),
-        ),
-    }
+fn register_async_exports(
+    context: &mut ogma_embedding::Context<'_>,
+) -> Vec<ogma_embedding::HostFunctionSlot> {
+    context
+        .register_export_module(
+            &ASYNC_MODULE,
+            vec![
+                __OGMA_BINDING_async_add(),
+                __OGMA_BINDING_async_error(),
+                __OGMA_BINDING_async_pending(),
+                __OGMA_BINDING_async_panic(),
+            ],
+        )
+        .expect("register async Rust exports")
 }
 
-fn materialize_async_rejection(
-    heap: &mut crate::Heap,
-    message: String,
-) -> Result<(HostHandle, bool), JobQueueError> {
-    HostCallContext::with_completion_context(heap, |context| {
-        let value = context
-            .create_string(&message)
-            .map_err(JobQueueError::Heap)?;
-        let root = context.retain_value(value).map_err(JobQueueError::Heap)?;
-        Ok((root.into_host_handle(), true))
+fn make_number_recorder(
+    context: &mut ogma_embedding::Context<'_>,
+    id: u64,
+    name: &str,
+    events: Arc<Mutex<Vec<f64>>>,
+) -> (ogma_embedding::PersistentHandle, Value) {
+    let slot = context
+        .register_host_function(
+            HostFunctionDescriptor::new(id, name),
+            move |_call, arguments| {
+                let value = arguments
+                    .first()
+                    .and_then(|value| (*value).as_number())
+                    .unwrap_or(f64::NAN);
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(value);
+                Ok(HostCallCompletion::Normal(Value::undefined()))
+            },
+        )
+        .expect("register Number recorder");
+    make_callback(context, slot)
+}
+
+fn make_type_recorder(
+    context: &mut ogma_embedding::Context<'_>,
+    id: u64,
+    name: &str,
+    events: Arc<Mutex<Vec<ogma_embedding::ValueType>>>,
+) -> (ogma_embedding::PersistentHandle, Value) {
+    let slot = context
+        .register_host_function(
+            HostFunctionDescriptor::new(id, name),
+            move |_call, arguments| {
+                let value_type = arguments
+                    .first()
+                    .map_or(ogma_embedding::ValueType::Undefined, |value| {
+                        (*value).value_type()
+                    });
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(value_type);
+                Ok(HostCallCompletion::Normal(Value::undefined()))
+            },
+        )
+        .expect("register ValueType recorder");
+    make_callback(context, slot)
+}
+
+#[test]
+fn async_exports_generate_promise_types_and_complete_only_during_host_pump() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+
+    let async_add = context
+        .exported_functions()
+        .into_iter()
+        .find(|descriptor| descriptor.name == "async_add")
+        .expect("async export metadata");
+    assert!(async_add.signature.starts_with("async fn("));
+    assert_ne!(async_add.effects & ogma_embedding::EFFECT_MAY_SUSPEND, 0);
+    let declarations = context
+        .generate_typescript_declarations()
+        .expect("async exports generate TypeScript declarations");
+    assert!(
+        declarations.contains("Promise<"),
+        "async declarations must expose Promise<T>:\n{declarations}"
+    );
+    assert!(
+        declarations.contains("async_add"),
+        "async function must appear in declarations:\n{declarations}"
+    );
+
+    let (mark_handle, mark_callback) =
+        make_number_recorder(&mut context, 94_020, "test.mark", Arc::clone(&events));
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, mark) {
+                Promise.resolve(1).then(function() { mark(1); });
+                Promise.resolve(callback(41)).then(function() { mark(2); });
+                Promise.resolve(3).then(function() { mark(3); });
+            }
+            "#,
+        ))
+        .expect("load JS module");
+    let (async_handle, callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[callback, mark_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start async operation");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 2);
+
+    let first_turn = context
+        .pump_promise_jobs(None)
+        .expect("pump current PromiseJobs");
+    assert_eq!(first_turn.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(first_turn.jobs_executed, 2);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![1.0, 3.0]
+    );
+
+    let worker_executor = Arc::clone(&executor);
+    std::thread::spawn(move || worker_executor.poll_all())
+        .join()
+        .expect("executor worker thread");
+    assert_eq!(context.pending_async_tasks(), 1);
+    let second_turn = context
+        .pump_promise_jobs(None)
+        .expect("settle async completion on owner thread");
+    assert_eq!(second_turn.outcome, JobPumpOutcome::Progress);
+    assert_eq!(second_turn.jobs_executed, 2);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![1.0, 3.0, 2.0]
+    );
+    assert_eq!(context.pending_async_tasks(), 0);
+
+    context
+        .release(async_handle)
+        .expect("release async Function");
+    context
+        .release(mark_handle)
+        .expect("release marker Function");
+    context.collect().expect("collect Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn async_completion_and_reaction_jobs_obey_the_existing_pump_budget() {
+    let engine = Engine::new(EngineConfig {
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
     })
-}
-
-fn release_job_roots(heap: &mut crate::Heap, job: PendingJob) -> Result<(), HeapError> {
-    let mut first_error = None;
-    for root in job.arguments {
-        if let Err(error) = heap.release_host_handle(root) {
-            first_error.get_or_insert(error);
-        }
-    }
-    if let Some(root) = job.callback
-        && let Err(error) = heap.release_host_handle(root)
-    {
-        first_error.get_or_insert(error);
-    }
-    if let Some(root) = job.promise_child
-        && let Err(error) = heap.release_host_handle(root)
-    {
-        first_error.get_or_insert(error);
-    }
-    if let Some(root) = job.async_promise
-        && let Err(error) = heap.release_host_handle(root)
-    {
-        first_error.get_or_insert(error);
-    }
-    if let Some(batch) = job.promise_reaction_batch {
-        for reaction in batch {
-            if let Err(error) = super::release_queued_promise_reaction(heap, reaction) {
-                first_error.get_or_insert(error);
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (mark_handle, mark_callback) = make_number_recorder(
+        &mut context,
+        94_021,
+        "test.budget-mark",
+        Arc::clone(&events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, mark) {
+                Promise.resolve(1).then(function() { mark(1); });
+                Promise.resolve(callback(40)).then(function() { mark(2); });
+                Promise.resolve(3).then(function() { mark(3); });
             }
-        }
-    }
-    if let Err(error) = heap.release_external_memory(job.accounting) {
-        first_error.get_or_insert(error);
-    }
-    first_error.map_or(Ok(()), Err)
+            "#,
+        ))
+        .expect("load budget fixture");
+    let (handle, callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[callback, mark_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("queue PromiseJobs and async Future");
+
+    let first = context.pump_promise_jobs(None).expect("first bounded turn");
+    assert_eq!(first.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(first.jobs_executed, 1);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![1.0]
+    );
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("second bounded turn");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(executor.pending_count(), 1);
+    assert_eq!(second.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(second.jobs_executed, 1);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![1.0, 3.0]
+    );
+
+    executor.poll_all();
+    let third = context
+        .pump_promise_jobs(None)
+        .expect("settle completion within one budget unit");
+    assert_eq!(third.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(third.jobs_executed, 1);
+    let fourth = context
+        .pump_promise_jobs(None)
+        .expect("run queued reaction on the next turn");
+    assert_eq!(fourth.outcome, JobPumpOutcome::Progress);
+    assert_eq!(fourth.jobs_executed, 1);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![1.0, 3.0, 2.0]
+    );
+
+    context.release(handle).expect("release async Function");
+    context
+        .release(mark_handle)
+        .expect("release marker Function");
+    context.collect().expect("collect Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Engine, EngineConfig, ExecutionCompletion};
-    use ogma_compiler::compile_to_bytecode;
-    use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
-    use oxc_allocator::Allocator;
+#[test]
+fn async_result_errors_and_future_panics_reject_promises() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let types = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (failure_handle, failure_callback) =
+        make_type_recorder(&mut context, 94_022, "test.failure", Arc::clone(&types));
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, onFailure) {
+                Promise.resolve(callback()).catch(onFailure);
+            }
+            "#,
+        ))
+        .expect("load rejection fixture");
 
-    fn compile_source(source_text: &str) -> Vec<Vec<u8>> {
-        let allocator = Allocator::default();
-        let source = SourceFile::new("job-test", "memory:///job-test.js", None, source_text)
-            .expect("valid source");
-        let parsed =
-            parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
-        compile_to_bytecode(&parsed)
-            .expect("source compiles")
-            .functions
-            .into_iter()
-            .map(|function| function.artifact.bytes)
-            .collect()
-    }
+    let (error_handle, error_callback) = make_callback(&mut context, slots[1]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[error_callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start Result::Err future");
+    executor.poll_all();
+    let error_pump = context
+        .pump_promise_jobs(None)
+        .expect("pump rejected Promise");
+    assert_eq!(error_pump.outcome, JobPumpOutcome::Progress);
+    assert_eq!(
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+    context
+        .release(error_handle)
+        .expect("release error callback");
+    context.collect().expect("collect rejected Promise");
 
-    fn load_callback(context: &mut crate::Context<'_>, source: &str) -> crate::Value {
+    let (panic_handle, panic_callback) = make_callback(&mut context, slots[3]);
+    context
+        .execute(
+            &start,
+            &[panic_callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start panicking future");
+    executor.poll_all();
+    let panic_pump = context
+        .pump_promise_jobs(None)
+        .expect("pump panicked future");
+    assert_eq!(panic_pump.outcome, JobPumpOutcome::Progress);
+    assert_eq!(
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![
+            ogma_embedding::ValueType::String,
+            ogma_embedding::ValueType::String
+        ]
+    );
+
+    context
+        .release(panic_handle)
+        .expect("release panic callback");
+    context
+        .release(failure_handle)
+        .expect("release failure handler");
+    context.collect().expect("collect Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn cancellation_rejects_on_owner_thread_and_discards_late_completion() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let types = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (failure_handle, failure_callback) =
+        make_type_recorder(&mut context, 94_023, "test.cancelled", Arc::clone(&types));
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, onFailure) {
+                Promise.resolve(callback()).catch(onFailure);
+            }
+            "#,
+        ))
+        .expect("load cancellation fixture");
+    let (handle, callback) = make_callback(&mut context, slots[2]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start pending future");
+    let idle = context
+        .run_promise_jobs_until_idle(None)
+        .expect("run-until-idle does not wait for a Rust Future");
+    assert_eq!(idle.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(idle.jobs_executed, 0);
+
+    let task_id = executor.first_task_id();
+    assert!(
         context
-            .load_module(compile_source(source))
-            .expect("load OGMB");
-        let factory = context
-            .functions()
-            .expect("function metadata")
-            .into_iter()
-            .find(|function| function.name == "factory")
-            .expect("factory entry");
-        let report = context
-            .execute(&factory.id, &[], ExecutionRequest::default())
-            .expect("execute factory");
-        match report.completion {
-            ExecutionCompletion::Return(value)
-                if value.value_type() == ogma_runtime::ValueType::Function =>
-            {
-                value
+            .cancel_async_task(task_id)
+            .expect("cancel async task")
+    );
+    assert_eq!(
+        executor.pending_count(),
+        0,
+        "abort drops executor-owned future"
+    );
+    executor.poll_all();
+    assert_eq!(
+        executor.wake_count.load(Ordering::Relaxed),
+        0,
+        "cancelled task cannot publish a late completion"
+    );
+    let report = context
+        .pump_promise_jobs(None)
+        .expect("pump cancellation rejection");
+    assert_eq!(report.outcome, JobPumpOutcome::Progress);
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+
+    context.release(handle).expect("release async callback");
+    context
+        .release(failure_handle)
+        .expect("release failure handler");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn cancellation_wins_after_worker_completion_before_owner_pump() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let types = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (failure_handle, failure_callback) =
+        make_type_recorder(&mut context, 94_024, "test.cancel-race", Arc::clone(&types));
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, onFailure) {
+                Promise.resolve(callback(10)).catch(onFailure);
             }
-            completion => panic!("expected callback function, got {completion:?}"),
-        }
-    }
+            "#,
+        ))
+        .expect("load cancellation race fixture");
+    let (handle, callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start async operation");
+    let task_id = executor.first_task_id();
+    executor.poll_all();
+    assert!(executor.wake_count.load(Ordering::Acquire) > 0);
+    assert!(
+        context
+            .cancel_async_task(task_id)
+            .expect("cancel completion in mailbox")
+    );
+    assert_eq!(context.pending_async_tasks(), 0);
 
-    #[test]
-    fn reentrant_job_pump_is_rejected_without_consuming_work() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
+    let report = context
+        .pump_promise_jobs(None)
+        .expect("pump cancellation rejection");
+    assert_eq!(report.outcome, JobPumpOutcome::Progress);
+    assert_eq!(
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+    context.release(handle).expect("release async callback");
+    context
+        .release(failure_handle)
+        .expect("release failure callback");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
 
-        context.runtime.jobs.pumping = true;
-        assert!(matches!(
-            context.pump_promise_jobs(None),
-            Err(JobQueueError::ReentrantPump)
-        ));
-        assert_eq!(context.pending_promise_jobs(), 0);
-        context.runtime.jobs.pumping = false;
+#[test]
+fn executor_failure_and_shutdown_release_task_accounting() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    context
+        .load_module(compile_module(
+            "function start(callback) { Promise.resolve(callback()).catch(function() {}); }",
+        ))
+        .expect("load executor failure fixture");
+    let (error_handle, error_callback) = make_callback(&mut context, slots[1]);
+    executor.fail_next.store(true, Ordering::Release);
+    let start = function_id(&context, "start");
+    context
+        .execute(&start, &[error_callback], ExecutionRequest::default())
+        .expect("start rejected executor task");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert!(executor.wake_count.load(Ordering::Relaxed) > 0);
+    context
+        .pump_promise_jobs(None)
+        .expect("pump executor rejection");
+    assert_eq!(context.pending_async_tasks(), 0);
+    context.release(error_handle).expect("release callback");
+    context.collect().expect("collect rejected Promise");
 
-        assert_eq!(
-            context
-                .pump_promise_jobs(None)
-                .expect("pump after re-entry")
-                .outcome,
-            JobPumpOutcome::Idle
-        );
-    }
+    let (pending_handle, pending_callback) = make_callback(&mut context, slots[2]);
+    let retained_callback_bytes = context.heap_stats().external_memory_bytes;
+    context
+        .execute(&start, &[pending_callback], ExecutionRequest::default())
+        .expect("start pending task");
+    assert_eq!(context.pending_async_tasks(), 1);
+    context
+        .shutdown_promise_jobs()
+        .expect("shutdown closes async bridge");
+    assert_eq!(context.pending_async_tasks(), 0);
+    context.collect().expect("collect shutdown Promise");
+    assert_eq!(
+        context.heap_stats().external_memory_bytes,
+        retained_callback_bytes
+    );
+    assert_eq!(
+        context
+            .pump_promise_jobs(None)
+            .expect("pump after shutdown")
+            .outcome,
+        JobPumpOutcome::Shutdown
+    );
+    context
+        .release(pending_handle)
+        .expect("release pending callback");
+    context.collect().expect("collect released callback");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
 
-    #[test]
-    fn queue_is_bounded_and_releases_roots_on_cancellation() {
-        let engine = Engine::new(EngineConfig {
-            max_pending_jobs: 1,
-            ..EngineConfig::default()
-        })
-        .expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
+#[test]
+fn async_host_callback_can_be_started_from_a_nested_promise_reaction() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (record_handle, record_callback) = make_number_recorder(
+        &mut context,
+        94_025,
+        "test.nested-record",
+        Arc::clone(&events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, record) {
+                Promise.resolve(1).then(function() {
+                    Promise.resolve(callback(40)).then(record);
+                });
+            }
+            "#,
+        ))
+        .expect("load nested callback fixture");
+    let (handle, callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[callback, record_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("queue outer Promise reaction");
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("dispatch outer Promise reaction");
+    assert_eq!(first.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(first.jobs_executed, 1);
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert!(
+        events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    executor.poll_all();
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("settle nested async call");
+    assert_eq!(second.outcome, JobPumpOutcome::Progress);
+    assert_eq!(second.jobs_executed, 2);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    context.release(handle).expect("release async callback");
+    context
+        .release(record_handle)
+        .expect("release recorder callback");
+    context.collect().expect("collect nested Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn cancellation_after_context_recreation_releases_old_staged_reactions() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let (async_handle, marker_handle) = {
+        let mut context = runtime.create_context().expect("initial Context");
+        context.set_async_task_executor(executor.clone());
+        let slots = register_async_exports(&mut context);
+        let (marker_handle, marker_callback) = make_number_recorder(
             &mut context,
-            "function factory() { return function() { return 1; }; }",
+            94_030,
+            "test.old-context-marker",
+            Arc::new(Mutex::new(Vec::new())),
         );
-
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
-        assert!(matches!(
-            context.enqueue_promise_job(callback, &[]),
-            Err(JobQueueError::QueueFull { capacity: 1 })
-        ));
-        assert!(context.heap_stats().external_memory_bytes > 0);
-        let live_before_cancel = context.heap_stats().live_objects;
-        assert_eq!(context.cancel_pending_promise_jobs().expect("cancel"), 1);
-        assert_eq!(context.pending_promise_jobs(), 0);
-        assert_eq!(context.heap_stats().external_memory_bytes, 0);
-        context.collect().expect("collect after releasing roots");
-        assert!(context.heap_stats().live_objects < live_before_cancel);
-    }
-
-    #[test]
-    fn runtime_pending_job_capacity_includes_staged_promise_reactions() {
-        let engine = Engine::new(EngineConfig {
-            max_pending_jobs: 2,
-            ..EngineConfig::default()
-        })
-        .expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
+        let (async_handle, async_callback) = make_callback(&mut context, slots[2]);
         context
-            .load_module(compile_source(
-                "function factory() { return function() { return 1; }; } \
-                 function schedule() { \
-                     Promise.resolve(0).then(function() {}); \
-                     Promise.resolve(0).then(function() {}); \
-                 }",
+            .load_module(compile_module(
+                "function start(callback, mark) { Promise.resolve(1).then(mark); callback(); }",
             ))
-            .expect("load producer module");
-        let functions = context.functions().expect("function metadata");
-        let factory = functions
-            .iter()
-            .find(|function| function.name == "factory")
-            .expect("factory");
-        let schedule = functions
-            .iter()
-            .find(|function| function.name == "schedule")
-            .expect("schedule");
-        let callback = match context
-            .execute(&factory.id, &[], ExecutionRequest::default())
-            .expect("create generic callback")
-            .completion
+            .expect("load old-context cleanup fixture");
+        let start = function_id(&context, "start");
+        context
+            .execute(
+                &start,
+                &[async_callback, marker_callback],
+                ExecutionRequest::default(),
+            )
+            .expect("stage a Promise reaction and start an async task");
+        assert_eq!(context.pending_async_tasks(), 1);
+        assert_eq!(context.pending_promise_jobs(), 1);
+        assert_eq!(executor.pending_count(), 1);
+        (async_handle, marker_handle)
+    };
+
+    let mut resumed = runtime.create_context().expect("replacement Context");
+    assert_eq!(
+        resumed.pending_promise_jobs(),
+        1,
+        "staged reactions retained by an earlier Context count against the Runtime-wide bound"
+    );
+    let task_id = executor.first_task_id();
+    assert!(matches!(
+        resumed.cancel_async_task(task_id),
+        Err(JobQueueError::QueueFull { capacity: 1 })
+    ));
+    assert_eq!(
+        resumed.pending_async_tasks(),
+        1,
+        "backpressure does not cancel the task"
+    );
+    assert_eq!(
+        executor.pending_count(),
+        1,
+        "the executor still owns the Future"
+    );
+
+    let cancelled = resumed
+        .cancel_pending_promise_jobs()
+        .expect("cancel task and old-context PromiseJobs");
+    assert_eq!(
+        cancelled, 2,
+        "one task and one staged Promise reaction are released"
+    );
+    assert_eq!(resumed.pending_async_tasks(), 0);
+    assert_eq!(resumed.pending_promise_jobs(), 0);
+    assert_eq!(executor.pending_count(), 0, "old Future is aborted");
+    resumed
+        .release(async_handle)
+        .expect("release old async Function root");
+    resumed
+        .release(marker_handle)
+        .expect("release old marker Function root");
+    resumed
+        .collect()
+        .expect("collect old-context Promise records");
+    assert_eq!(
+        resumed.heap_stats().external_memory_bytes,
+        0,
+        "staged reactions from a retained old registry must release their heap charges"
+    );
+}
+
+#[test]
+fn async_task_completion_survives_context_recreation() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (async_handle, record_handle) = {
+        let mut context = runtime.create_context().expect("initial Context");
+        context.set_async_task_executor(executor.clone());
+        let slots = register_async_exports(&mut context);
+        let (record_handle, record_callback) =
+            make_number_recorder(&mut context, 94_010, "test.record", Arc::clone(&events));
+        let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+        context
+            .load_module(compile_module(
+                "function start(callback, record) { Promise.resolve(callback(40)).then(record); }",
+            ))
+            .expect("load first module");
+        let start = function_id(&context, "start");
+        context
+            .execute(
+                &start,
+                &[async_callback, record_callback],
+                ExecutionRequest::default(),
+            )
+            .expect("start async task before Context drop");
+        assert_eq!(context.pending_async_tasks(), 1);
+        (async_handle, record_handle)
+    };
+
+    executor.poll_all();
+    assert!(
+        events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "worker completion does not execute JS"
+    );
+    let mut resumed = runtime.create_context().expect("replacement Context");
+    let report = resumed
+        .pump_promise_jobs(None)
+        .expect("pump completion after Context recreation");
+    assert_eq!(report.outcome, JobPumpOutcome::Progress);
+    assert_eq!(report.jobs_executed, 2);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    resumed
+        .release(async_handle)
+        .expect("release async Function root");
+    resumed
+        .release(record_handle)
+        .expect("release recorder root");
+    resumed.collect().expect("collect retained Promise records");
+    assert_eq!(resumed.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn pump_reports_budget_exhausted_when_future_completes_inside_final_callback() {
+    let engine = Engine::new(EngineConfig {
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (record_handle, record_callback) = make_number_recorder(
+        &mut context,
+        94_031,
+        "test.final-callback-record",
+        Arc::clone(&events),
+    );
+    let poller_executor = Arc::clone(&executor);
+    let poller_slot = context
+        .register_host_function(
+            HostFunctionDescriptor::new(94_027, "test.poll-executor"),
+            move |_call, _arguments| {
+                poller_executor.poll_all();
+                Ok(HostCallCompletion::Normal(Value::undefined()))
+            },
+        )
+        .expect("register executor poll callback");
+    let (poller_handle, poller_callback) = make_callback(&mut context, poller_slot);
+    context
+        .load_module(compile_module(
+            "function start(callback, poll, record) { Promise.resolve(callback(41)).then(record); Promise.resolve(1).then(poll); }",
+        ))
+        .expect("load final-callback race fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, poller_callback, record_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start async task and queue executor poll callback");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("run final callback which completes the Future");
+    assert_eq!(first.jobs_executed, 1);
+    assert_eq!(
+        first.outcome,
+        JobPumpOutcome::BudgetExhausted,
+        "the completion is already runnable and must not be reported as external work"
+    );
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("settle completion on the next bounded turn");
+    assert_eq!(second.jobs_executed, 1);
+    assert_eq!(second.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let third = context
+        .pump_promise_jobs(None)
+        .expect("dispatch the Promise reaction on its own bounded turn");
+    assert_eq!(third.jobs_executed, 1);
+    assert_eq!(third.outcome, JobPumpOutcome::Progress);
+    assert_eq!(context.pending_promise_jobs(), 0);
+    assert_eq!(
+        *events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![42.0]
+    );
+
+    context
+        .release(async_handle)
+        .expect("release async Function");
+    context
+        .release(poller_handle)
+        .expect("release executor poller");
+    context
+        .release(record_handle)
+        .expect("release Promise reaction recorder");
+    context.collect().expect("collect settled Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let types = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (failure_handle, failure_callback) = make_type_recorder(
+        &mut context,
+        94_028,
+        "test.cancel-backpressure",
+        Arc::clone(&types),
+    );
+    let (mark_handle, mark_callback) = make_number_recorder(
+        &mut context,
+        94_029,
+        "test.cancel-backpressure-mark",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, mark, onFailure) {
+                Promise.resolve(1).then(function() { mark(1); });
+                Promise.resolve(callback()).catch(onFailure);
+            }
+            "#,
+        ))
+        .expect("load cancellation backpressure fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[2]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, mark_callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("queue one Promise reaction and start one async task");
+
+    let task_id = executor.first_task_id();
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 1);
+    assert!(matches!(
+        context.cancel_async_task(task_id),
+        Err(JobQueueError::QueueFull { capacity: 1 })
+    ));
+    assert_eq!(
+        context.pending_async_tasks(),
+        1,
+        "failed cancellation is non-mutating"
+    );
+    assert_eq!(
+        executor.pending_count(),
+        1,
+        "the Future remains owned by the executor"
+    );
+    assert_eq!(
+        context.pending_promise_jobs(),
+        1,
+        "the PromiseJobs bound is preserved"
+    );
+
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("drain the existing PromiseJob");
+    assert_eq!(first.jobs_executed, 1);
+    assert_eq!(first.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    assert!(
+        context
+            .cancel_async_task(task_id)
+            .expect("retry cancellation after capacity frees")
+    );
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(
+        executor.pending_count(),
+        0,
+        "cancellation aborts the executor-owned Future"
+    );
+    assert_eq!(context.pending_promise_jobs(), 1);
+    let cancelled = context
+        .pump_promise_jobs(None)
+        .expect("settle the cancellation rejection");
+    assert_eq!(cancelled.outcome, JobPumpOutcome::Progress);
+    assert_eq!(context.pending_promise_jobs(), 0);
+    assert_eq!(
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(mark_handle)
+        .expect("release marker callback");
+    context
+        .release(failure_handle)
+        .expect("release rejection handler");
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let first_events = Arc::new(Mutex::new(Vec::new()));
+    let second_events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (first_handle, first_callback) = make_number_recorder(
+        &mut context,
+        94_040,
+        "test.multiple-reaction-first",
+        Arc::clone(&first_events),
+    );
+    let (second_handle, second_callback) = make_number_recorder(
+        &mut context,
+        94_041,
+        "test.multiple-reaction-second",
+        Arc::clone(&second_events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback) {
+                return callback(40);
+            }
+            function subscribe(promise, first, second) {
+                Promise.resolve(promise).then(first);
+                Promise.resolve(promise).then(second);
+            }
+            "#,
+        ))
+        .expect("load multiple reaction fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    let started = context
+        .execute(&start, &[async_callback], ExecutionRequest::default())
+        .expect("start one async operation");
+    let promise = match started.completion {
+        ogma_embedding::ExecutionCompletion::Return(value)
+            if value.value_type() == ogma_embedding::ValueType::Object =>
         {
-            ExecutionCompletion::Return(value)
-                if value.value_type() == ogma_runtime::ValueType::Function =>
-            {
-                value
+            value
+        }
+        completion => panic!("expected async export to return a Promise, got {completion:?}"),
+    };
+    let promise_handle = context.persist(promise).expect("persist async Promise");
+    let subscribe = function_id(&context, "subscribe");
+    let promise = context
+        .resolve(promise_handle)
+        .expect("resolve async Promise");
+    context
+        .execute(
+            &subscribe,
+            &[promise, first_callback, second_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("attach two reactions to the same pending async Promise");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    executor.poll_all();
+    let settlement = context
+        .pump_promise_jobs(None)
+        .expect("settle Promise and retain all registered reactions");
+    assert_eq!(settlement.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(settlement.jobs_executed, 1);
+    assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 1);
+    assert!(
+        first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let first_reaction = context
+        .pump_promise_jobs(None)
+        .expect("dispatch first registered reaction");
+    assert_eq!(first_reaction.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(first_reaction.jobs_executed, 1);
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let second_reaction = context
+        .pump_promise_jobs(None)
+        .expect("dispatch second registered reaction");
+    assert_eq!(second_reaction.outcome, JobPumpOutcome::Progress);
+    assert_eq!(second_reaction.jobs_executed, 1);
+    assert_eq!(
+        *second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    context
+        .release(promise_handle)
+        .expect("release async Promise");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(first_handle)
+        .expect("release first reaction callback");
+    context
+        .release(second_handle)
+        .expect("release second reaction callback");
+    context.collect().expect("collect all Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn shutdown_releases_active_async_promise_reaction_batch() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let first_events = Arc::new(Mutex::new(Vec::new()));
+    let second_events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (first_handle, first_callback) = make_number_recorder(
+        &mut context,
+        94_042,
+        "test.shutdown-batch-first",
+        Arc::clone(&first_events),
+    );
+    let (second_handle, second_callback) = make_number_recorder(
+        &mut context,
+        94_043,
+        "test.shutdown-batch-second",
+        Arc::clone(&second_events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback) {
+                return callback(40);
             }
-            completion => panic!("expected callback function, got {completion:?}"),
-        };
+            function subscribe(promise, first, second) {
+                Promise.resolve(promise).then(first);
+                Promise.resolve(promise).then(second);
+            }
+            "#,
+        ))
+        .expect("load shutdown batch fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    let started = context
+        .execute(&start, &[async_callback], ExecutionRequest::default())
+        .expect("start async operation");
+    let promise = match started.completion {
+        ogma_embedding::ExecutionCompletion::Return(value)
+            if value.value_type() == ogma_embedding::ValueType::Object =>
+        {
+            value
+        }
+        completion => panic!("expected async Promise, got {completion:?}"),
+    };
+    let promise_handle = context.persist(promise).expect("persist async Promise");
+    let subscribe = function_id(&context, "subscribe");
+    let promise = context
+        .resolve(promise_handle)
+        .expect("resolve async Promise");
+    context
+        .execute(
+            &subscribe,
+            &[promise, first_callback, second_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("subscribe two reactions");
 
+    executor.poll_all();
+    assert_eq!(
         context
-            .enqueue_promise_job(callback, &[])
-            .expect("occupy one Runtime queue slot");
-        let result = context.execute(&schedule.id, &[], ExecutionRequest::default());
-        assert!(matches!(
-            result,
-            Err(crate::ContextError::Interpreter(
-                InterpreterError::HostCallbackFailed
-            ))
-        ));
-        assert_eq!(
-            context.pending_promise_jobs(),
-            2,
-            "Runtime FIFO and staged reactions must share the configured capacity"
-        );
-        assert!(matches!(
-            context.enqueue_promise_job(callback, &[]),
-            Err(JobQueueError::QueueFull { capacity: 2 })
-        ));
-    }
-
-    #[test]
-    fn enqueue_rejects_oversized_argument_vectors_before_rooting() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        let arguments = vec![crate::Value::undefined(); crate::MAX_HOST_ARGUMENTS + 1];
-
-        assert!(matches!(
-            context.enqueue_promise_job(callback, &arguments),
-            Err(JobQueueError::TooManyArguments {
-                count,
-                maximum
-            }) if count == crate::MAX_HOST_ARGUMENTS + 1
-                && maximum == crate::MAX_HOST_ARGUMENTS
-        ));
-        assert_eq!(context.pending_promise_jobs(), 0);
-        assert_eq!(context.heap_stats().external_memory_bytes, 0);
-    }
-
-    #[test]
-    fn pump_preserves_fifo_budget_and_roots_callbacks_across_collection() {
-        let engine = Engine::new(EngineConfig {
-            max_jobs_per_pump: 1,
-            ..EngineConfig::default()
-        })
-        .expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("first");
-        context.enqueue_promise_job(callback, &[]).expect("second");
-        assert!(matches!(
-            context.pump_promise_jobs(Some(2)),
-            Err(JobQueueError::InvalidPumpBudget)
-        ));
-        assert_eq!(context.pending_promise_jobs(), 2);
-        context.collect().expect("queued callback roots survive GC");
-
-        let first = context.pump_promise_jobs(None).expect("first pump");
-        assert_eq!(first.outcome, JobPumpOutcome::BudgetExhausted);
-        assert_eq!(first.jobs_executed, 1);
-        assert_eq!(context.pending_promise_jobs(), 1);
-
-        let second = context.pump_promise_jobs(None).expect("second pump");
-        assert_eq!(second.outcome, JobPumpOutcome::Progress);
-        assert_eq!(second.jobs_executed, 1);
-        assert_eq!(context.pending_promise_jobs(), 0);
-
-        assert_eq!(
-            context.pump_promise_jobs(None).expect("idle pump").outcome,
-            JobPumpOutcome::Idle
-        );
-    }
-
-    #[test]
-    fn run_until_idle_respects_total_budget_across_bounded_turns() {
-        let engine = Engine::new(EngineConfig {
-            max_jobs_per_pump: 1,
-            ..EngineConfig::default()
-        })
-        .expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("first");
-        context.enqueue_promise_job(callback, &[]).expect("second");
-
-        let report = context
-            .run_promise_jobs_until_idle(Some(2))
-            .expect("drain queue");
-        assert_eq!(report.outcome, JobPumpOutcome::Progress);
-        assert_eq!(report.jobs_executed, 2);
-        assert_eq!(context.pending_promise_jobs(), 0);
-    }
-
-    #[test]
-    fn pause_resume_and_shutdown_have_distinct_terminal_behavior() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
-
-        context.pause_promise_jobs();
-        assert_eq!(
-            context.pump_promise_jobs(None).unwrap().outcome,
-            JobPumpOutcome::Paused
-        );
-        assert_eq!(context.pending_promise_jobs(), 1);
-        context.resume_promise_jobs();
-        assert_eq!(
-            context.pump_promise_jobs(None).unwrap().outcome,
-            JobPumpOutcome::Progress
-        );
-
-        context
-            .enqueue_promise_job(callback, &[])
-            .expect("enqueue again");
-        context.shutdown_promise_jobs().expect("shutdown");
-        assert_eq!(context.promise_job_state(), JobQueueState::Shutdown);
-        assert_eq!(context.pending_promise_jobs(), 0);
-        assert_eq!(context.heap_stats().external_memory_bytes, 0);
-        assert!(matches!(
-            context.enqueue_promise_job(callback, &[]),
-            Err(JobQueueError::ShuttingDown)
-        ));
-        assert_eq!(
-            context.pump_promise_jobs(None).unwrap().outcome,
-            JobPumpOutcome::Shutdown
-        );
-    }
-
-    #[test]
-    fn queued_job_keeps_its_module_and_registry_after_context_recreation() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut first = runtime.create_context().expect("first Context");
-        let callback = load_callback(
-            &mut first,
-            "function factory() { return function() { return 7; }; }",
-        );
-        first.enqueue_promise_job(callback, &[]).expect("enqueue");
-        drop(first);
-
-        let mut second = runtime.create_context().expect("second Context");
-        let report = second
             .pump_promise_jobs(None)
-            .expect("job uses its originating module");
-        assert_eq!(report.outcome, JobPumpOutcome::Progress);
-        assert_eq!(report.jobs_executed, 1);
-        assert!(report.completion.is_none());
-        assert_eq!(second.pending_promise_jobs(), 0);
-        assert_eq!(second.heap_stats().external_memory_bytes, 0);
-    }
-
-    #[test]
-    fn callbacks_from_earlier_loaded_modules_remain_schedulable() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 7; }; }",
-        );
-        assert_eq!(context.loaded_module_count(), 1);
-
+            .expect("settle async Promise")
+            .outcome,
+        JobPumpOutcome::BudgetExhausted
+    );
+    assert_eq!(
         context
-            .load_module(compile_source("function unrelated() { return 9; }"))
-            .expect("load a second verified module");
-        assert_eq!(context.loaded_module_count(), 2);
-
-        context
-            .enqueue_promise_job(callback, &[])
-            .expect("callback owner is the first loaded module");
-        let report = context
             .pump_promise_jobs(None)
-            .expect("dispatch callback from first module");
-        assert_eq!(report.outcome, JobPumpOutcome::Progress);
-        assert_eq!(report.jobs_executed, 1);
-        assert_eq!(context.pending_promise_jobs(), 0);
-        assert_eq!(context.heap_stats().external_memory_bytes, 0);
-    }
+            .expect("dispatch first reaction")
+            .outcome,
+        JobPumpOutcome::BudgetExhausted
+    );
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert_eq!(context.pending_promise_jobs(), 1);
 
-    #[test]
-    fn module_registry_limit_rejects_extra_modules_without_replacing_active_module() {
-        let engine = Engine::new(EngineConfig {
-            max_loaded_modules: 1,
-            ..EngineConfig::default()
-        })
-        .expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let _callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 7; }; }",
-        );
-        assert_eq!(context.loaded_module_count(), 1);
-        let error = context
-            .load_module(compile_source("function unrelated() { return 9; }"))
-            .expect_err("module capacity is enforced");
-        assert!(matches!(
-            error,
-            crate::InterpreterError::ModuleLimitExceeded { limit: 1 }
-        ));
-        assert_eq!(context.loaded_module_count(), 1);
-        assert!(
-            context
-                .functions()
-                .expect("active module remains available")
-                .iter()
-                .any(|function| function.name == "factory")
-        );
-    }
+    context
+        .shutdown_promise_jobs()
+        .expect("shutdown releases active reaction batch");
+    assert_eq!(context.pending_promise_jobs(), 0);
+    assert_eq!(
+        context.promise_job_state(),
+        ogma_embedding::JobQueueState::Shutdown
+    );
+    context.release(promise_handle).expect("release Promise");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(first_handle)
+        .expect("release first callback");
+    context
+        .release(second_handle)
+        .expect("release second callback");
+    context.collect().expect("collect shutdown batch roots");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
 
-    #[test]
-    fn pump_observes_cancellation_at_interpreter_entry_and_releases_the_job() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
+#[test]
+fn async_task_and_promise_job_capacities_are_bounded_independently() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let types = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (failure_handle, failure_callback) = make_type_recorder(
+        &mut context,
+        94_026,
+        "test.backpressure",
+        Arc::clone(&types),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, onFailure) {
+                callback(1);
+                Promise.resolve(callback(2)).catch(onFailure);
+            }
+            "#,
+        ))
+        .expect("load backpressure fixture");
+    let (handle, callback) = make_callback(&mut context, slots[0]);
+    context.collect().expect("clear setup garbage");
+    let retained_callback_bytes = context.heap_stats().external_memory_bytes;
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[callback, failure_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("invoke async callback twice");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(
+        context.pending_promise_jobs(),
+        1,
+        "catch reaction for the rejected async Promise is still bounded and schedulable"
+    );
+    assert_eq!(executor.pending_count(), 1);
+    let report = context
+        .pump_promise_jobs(None)
+        .expect("pump backpressure rejection");
+    assert_eq!(report.outcome, JobPumpOutcome::PendingExternalWork);
+    assert_eq!(
+        *types
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
 
-        let cancellation = crate::CancellationToken::new();
-        cancellation.cancel();
-        let report = context
-            .pump_promise_jobs_with_request(
-                None,
-                ExecutionRequest {
-                    cancellation: Some(cancellation),
-                    ..ExecutionRequest::default()
-                },
-            )
-            .expect("cancellation is an execution completion");
-        assert_eq!(report.outcome, JobPumpOutcome::Interrupted);
-        assert_eq!(
-            report.interruption,
-            Some(crate::ExecutionInterruption::Cancelled)
-        );
-        assert_eq!(report.jobs_executed, 0);
-        assert_eq!(context.pending_promise_jobs(), 1);
-        assert!(context.heap_stats().external_memory_bytes > 0);
-
-        let resumed = context.pump_promise_jobs(None).expect("resume pending job");
-        assert_eq!(resumed.outcome, JobPumpOutcome::Progress);
-        assert_eq!(resumed.jobs_executed, 1);
-        assert_eq!(context.pending_promise_jobs(), 0);
-        assert_eq!(context.heap_stats().external_memory_bytes, 0);
-    }
-
-    #[test]
-    fn invalid_execution_request_does_not_consume_a_queued_job() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
-
-        let error = context
-            .pump_promise_jobs_with_request(
-                None,
-                ExecutionRequest {
-                    instruction_budget: Some(0),
-                    ..ExecutionRequest::default()
-                },
-            )
-            .expect_err("zero fuel must be rejected before queue mutation");
-        assert!(matches!(
-            error,
-            JobQueueError::Configuration(crate::ConfigurationError::InvalidExecutionFuel)
-        ));
-        assert_eq!(context.pending_promise_jobs(), 1);
-        assert!(context.heap_stats().external_memory_bytes > 0);
-    }
-
-    #[test]
-    fn unrepresentable_time_budget_does_not_consume_a_queued_job() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
-
-        assert!(matches!(
-            context.pump_promise_jobs_with_request(
-                None,
-                ExecutionRequest {
-                    time_budget: Some(std::time::Duration::MAX),
-                    ..ExecutionRequest::default()
-                },
-            ),
-            Err(JobQueueError::TimeBudgetOutOfRange)
-        ));
-        assert_eq!(context.pending_promise_jobs(), 1);
-        assert!(context.heap_stats().external_memory_bytes > 0);
-    }
-
-    #[test]
-    fn zero_time_budget_keeps_the_unstarted_job_for_a_later_pump() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { return 1; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
-
-        let report = context
-            .run_promise_jobs_until_idle_with_request(
-                Some(1),
-                ExecutionRequest {
-                    time_budget: Some(std::time::Duration::ZERO),
-                    ..ExecutionRequest::default()
-                },
-            )
-            .expect("deadline is a normal interruption");
-        assert_eq!(report.outcome, JobPumpOutcome::Interrupted);
-        assert_eq!(report.jobs_executed, 0);
-        assert_eq!(context.pending_promise_jobs(), 1);
-
-        let resumed = context.pump_promise_jobs(None).expect("resume pending job");
-        assert_eq!(resumed.outcome, JobPumpOutcome::Progress);
-        assert_eq!(resumed.jobs_executed, 1);
-    }
-
-    #[test]
-    fn queued_callable_from_another_module_is_rejected_even_when_ids_overlap() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut first = runtime.create_context().expect("first Context");
-        let foreign_callback = load_callback(
-            &mut first,
-            "function factory() { return function() { return 1; }; }",
-        );
-        let mut second = runtime.create_context().expect("second Context");
-        second
-            .load_module(compile_source(
-                "function factory() { return function() { return 2; }; }",
-            ))
-            .expect("load a distinct module");
-
-        assert!(matches!(
-            second.enqueue_promise_job(foreign_callback, &[]),
-            Err(JobQueueError::InvalidCallback)
-        ));
-        assert_eq!(second.pending_promise_jobs(), 0);
-    }
-
-    #[test]
-    fn thrown_job_completion_is_persisted_for_host_observation() {
-        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
-        let mut runtime = engine.create_runtime().expect("Runtime");
-        let mut context = runtime.create_context().expect("Context");
-        let callback = load_callback(
-            &mut context,
-            "function factory() { return function() { throw 99; }; }",
-        );
-        context.enqueue_promise_job(callback, &[]).expect("enqueue");
-
-        let report = context.pump_promise_jobs(None).expect("pump");
-        assert_eq!(report.outcome, JobPumpOutcome::JobThrew);
-        let Some(PersistentCompletion::Throw(handle)) = report.completion else {
-            panic!("thrown job must expose a persistent Throw completion");
-        };
-        assert_eq!(context.resolve(handle).unwrap().as_number(), Some(99.0));
-        context.release(handle).expect("release exception root");
-    }
+    context
+        .cancel_pending_promise_jobs()
+        .expect("cancel remaining async work");
+    assert_eq!(context.pending_async_tasks(), 0);
+    context
+        .collect()
+        .expect("collect cancelled Promise records");
+    assert_eq!(
+        context.heap_stats().external_memory_bytes,
+        retained_callback_bytes
+    );
+    context.release(handle).expect("release async callback");
+    context
+        .release(failure_handle)
+        .expect("release failure handler");
+    context.collect().expect("collect released callback roots");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
