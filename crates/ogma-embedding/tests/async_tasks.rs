@@ -1364,9 +1364,7 @@ fn shutdown_releases_active_async_promise_reaction_batch() {
         context.promise_job_state(),
         ogma_embedding::JobQueueState::Shutdown
     );
-    context
-        .release(promise_handle)
-        .expect("release Promise");
+    context.release(promise_handle).expect("release Promise");
     context
         .release(async_handle)
         .expect("release async callback");
