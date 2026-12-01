@@ -71,10 +71,8 @@ fn resolves_transitive_dependencies_of_scoped_packages_from_the_virtual_store_ro
         Box::new(StdPackageFileSystem),
         &node_modules,
         [
-            AuthorizedPackage::root("@scope/parent", "1.0.0")
-                .expect("scoped parent authorization"),
-            AuthorizedPackage::transitive("dependency", "2.0.0")
-                .expect("dependency authorization"),
+            AuthorizedPackage::root("@scope/parent", "1.0.0").expect("scoped parent authorization"),
+            AuthorizedPackage::transitive("dependency", "2.0.0").expect("dependency authorization"),
         ],
     )
     .expect("scoped pnpm graph");
