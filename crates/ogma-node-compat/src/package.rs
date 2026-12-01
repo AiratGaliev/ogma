@@ -882,9 +882,7 @@ fn package_link_paths(
             }
             continue;
         }
-        if is_project_root
-            && matches!(name, ".modules.yaml" | ".pnpm-workspace-state-v1.json")
-        {
+        if is_project_root && matches!(name, ".modules.yaml" | ".pnpm-workspace-state-v1.json") {
             if metadata.is_file && !metadata.is_symlink {
                 continue;
             }

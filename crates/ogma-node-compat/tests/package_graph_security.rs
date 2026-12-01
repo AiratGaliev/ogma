@@ -116,8 +116,7 @@ fn accepts_regular_pnpm_state_files_but_rejects_metadata_symlinks() {
     fs::remove_file(node_modules.join(".modules.yaml")).expect("remove regular metadata file");
     let outside_metadata = root.join("outside-modules.yaml");
     fs::write(&outside_metadata, "not a package").expect("outside metadata");
-    symlink(&outside_metadata, node_modules.join(".modules.yaml"))
-        .expect("metadata symlink");
+    symlink(&outside_metadata, node_modules.join(".modules.yaml")).expect("metadata symlink");
 
     let error = PackageGraph::from_pnpm(
         Box::new(StdPackageFileSystem),
