@@ -31,10 +31,11 @@ The graph validates the pnpm isolated-linker layout:
 - Package aliases (a symlink name that differs from the target package's manifest name) are outside this initial profile and are rejected; workspace symlinks and non-store links are also not accepted.
 - Each authorized package must exist beneath the canonical `.pnpm` root and
   its `package.json` name/version must exactly match the host allowlist.
-- Direct dependencies must have a root symlink to the exact authorized store
-  package. In pnpm's isolated layout, transitive dependency symlinks are
-  siblings of the package directory inside
-  `.pnpm/<package-id>/node_modules/`, not under
+- Every project-root package link must match an explicitly authorized
+  direct dependency and its exact store target; unlisted, hoisted and
+  transitive-only root links are rejected.
+- In pnpm's isolated layout, transitive dependency symlinks are siblings of
+  the package directory inside `.pnpm/<package-id>/node_modules/`, not under
   `<package>/node_modules/`.
 - Broken, cyclic, non-symlink, out-of-store and non-authorized package links
   are rejected while the graph is built.

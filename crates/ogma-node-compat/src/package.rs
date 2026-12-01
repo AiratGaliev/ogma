@@ -1,7 +1,7 @@
 use crate::error::NodeCompatError;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -175,6 +175,7 @@ pub struct PackageGraph {
     store_root: PathBuf,
     packages: HashMap<PackageId, PackageEntry>,
     package_by_root: HashMap<PathBuf, PackageId>,
+    root_dependencies: HashSet<PackageId>,
 }
 
 impl fmt::Debug for PackageGraph {
@@ -259,8 +260,24 @@ impl PackageGraph {
             ));
         }
 
+        let mut authorized: Vec<_> = authorized.into_iter().collect();
+        for item in &authorized {
+            // Public identity fields are convenient for read-only inspection,
+            // but graph construction must revalidate values that may have
+            // originated in an untrusted manifest or lockfile parser.
+            PackageId::new(item.package.name.clone(), item.package.version.clone())?;
+        }
+        authorized.sort_by(|left, right| {
+            left.package
+                .name
+                .cmp(&right.package.name)
+                .then_with(|| left.package.version.cmp(&right.package.version))
+                .then_with(|| right.root_dependency.cmp(&left.root_dependency))
+        });
+
         let mut packages = HashMap::new();
         let mut package_by_root = HashMap::new();
+        let mut root_dependencies = HashSet::new();
         for item in authorized {
             let root = locate_store_package(filesystem.as_ref(), &store_root, &item.package)?;
             let manifest = read_manifest(filesystem.as_ref(), &root)?;
@@ -288,6 +305,7 @@ impl PackageGraph {
                         ),
                     ));
                 }
+                root_dependencies.insert(item.package.clone());
             }
             if package_by_root
                 .insert(root.clone(), item.package.clone())
@@ -319,7 +337,9 @@ impl PackageGraph {
             store_root,
             packages,
             package_by_root,
+            root_dependencies,
         };
+        graph.validate_root_links()?;
         graph.validate_nested_links()?;
         Ok(graph)
     }
@@ -343,10 +363,16 @@ impl PackageGraph {
     }
 
     pub(crate) fn package_for_referrer(&self, referrer: &Path) -> Option<&PackageEntry> {
-        self.packages
-            .values()
-            .filter(|entry| referrer.starts_with(&entry.root))
-            .max_by_key(|entry| entry.root.components().count())
+        self.packages.values().filter(|entry| referrer.starts_with(&entry.root)).max_by(
+            |left, right| {
+                left.root
+                    .components()
+                    .count()
+                    .cmp(&right.root.components().count())
+                    .then_with(|| left.manifest.id.name.cmp(&right.manifest.id.name))
+                    .then_with(|| left.manifest.id.version.cmp(&right.manifest.id.version))
+            },
+        )
     }
 
     pub(crate) fn canonical_referrer(&self, referrer: &Path) -> Result<PathBuf, NodeCompatError> {
@@ -495,7 +521,17 @@ impl PackageGraph {
                 })?,
             None => self.node_modules.clone(),
         };
-        self.package_link(&base, name)
+        let package = self.package_link(&base, name)?;
+        if owner.is_none() && !self.root_dependencies.contains(&package.manifest.id) {
+            return Err(NodeCompatError::new(
+                "ERR_OGMA_PACKAGE_GRAPH",
+                format!(
+                    "package {} is authorized only as a transitive dependency, not a project root dependency",
+                    package.manifest.id.name
+                ),
+            ));
+        }
+        Ok(package)
     }
 
     fn package_link(&self, base: &Path, name: &str) -> Result<&PackageEntry, NodeCompatError> {
@@ -529,8 +565,53 @@ impl PackageGraph {
         })
     }
 
+    fn validate_root_links(&self) -> Result<(), NodeCompatError> {
+        for link in package_link_paths(self.filesystem.as_ref(), &self.node_modules, true)? {
+            let target =
+                canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
+            let package_id = self.package_by_root.get(&target).ok_or_else(|| {
+                NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    format!(
+                        "root package link {} targets a package outside the host-authorized graph",
+                        link.display()
+                    ),
+                )
+            })?;
+            if !self.root_dependencies.contains(package_id) {
+                return Err(NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    format!(
+                        "root package link {} exposes transitive-only package {}",
+                        link.display(),
+                        package_id.name
+                    ),
+                ));
+            }
+            if !package_link_name_matches(&link, &package_id.name) {
+                return Err(NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    format!(
+                        "root package link {} does not match authorized package name {}",
+                        link.display(),
+                        package_id.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_nested_links(&self) -> Result<(), NodeCompatError> {
-        for package in self.packages.values() {
+        let mut packages: Vec<_> = self.packages.values().collect();
+        packages.sort_by(|left, right| {
+            left.manifest
+                .id
+                .name
+                .cmp(&right.manifest.id.name)
+                .then_with(|| left.manifest.id.version.cmp(&right.manifest.id.version))
+        });
+        for package in packages {
             // pnpm's isolated layout puts an instance at
             // .pnpm/<package-id>/node_modules/<package>. Its dependencies are
             // sibling links in that same node_modules directory, not in
@@ -562,7 +643,7 @@ impl PackageGraph {
                     ),
                 ));
             }
-            for link in dependency_link_paths(self.filesystem.as_ref(), dependencies)? {
+            for link in package_link_paths(self.filesystem.as_ref(), dependencies, false)? {
                 // Package instances themselves are real directories in the
                 // virtual-store node_modules folder; only dependency entries
                 // are symlinks that need graph validation.
@@ -614,12 +695,13 @@ fn locate_store_package(
 ) -> Result<PathBuf, NodeCompatError> {
     let encoded = package.name.replace('/', "+");
     let prefix = format!("{encoded}@{}", package.version);
-    let entries = filesystem.read_dir(store_root).map_err(|error| {
+    let mut entries = filesystem.read_dir(store_root).map_err(|error| {
         NodeCompatError::new(
             "ERR_OGMA_PACKAGE_GRAPH",
             format!("cannot enumerate pnpm virtual store: {error}"),
         )
     })?;
+    entries.sort();
     let mut matches = Vec::new();
     for entry in entries {
         let name = entry
@@ -759,23 +841,25 @@ fn package_link_name_matches(link: &Path, package_name: &str) -> bool {
     }
 }
 
-fn dependency_link_paths(
+fn package_link_paths(
     filesystem: &dyn PackageFileSystem,
     node_modules: &Path,
+    is_project_root: bool,
 ) -> Result<Vec<PathBuf>, NodeCompatError> {
     let mut result = Vec::new();
-    let entries = filesystem.read_dir(node_modules).map_err(|error| {
+    let mut entries = filesystem.read_dir(node_modules).map_err(|error| {
         NodeCompatError::new(
             "ERR_OGMA_PACKAGE_GRAPH",
-            format!("cannot enumerate nested node_modules: {error}"),
+            format!("cannot enumerate node_modules {}: {error}", node_modules.display()),
         )
     })?;
+    entries.sort();
     for path in entries {
         let name = path
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        if name == ".bin" {
+        if name == ".bin" || (is_project_root && name == ".pnpm") {
             continue;
         }
         let metadata = filesystem.symlink_metadata(&path).map_err(|error| {
@@ -785,18 +869,19 @@ fn dependency_link_paths(
             )
         })?;
         if name.starts_with('@') && metadata.is_dir && !metadata.is_symlink {
-            for scoped in filesystem.read_dir(&path).map_err(|error| {
+            let mut scoped_entries = filesystem.read_dir(&path).map_err(|error| {
                 NodeCompatError::new(
                     "ERR_OGMA_PACKAGE_GRAPH",
                     format!("cannot inspect scope {}: {error}", path.display()),
                 )
-            })? {
-                result.push(scoped);
-            }
+            })?;
+            scoped_entries.sort();
+            result.extend(scoped_entries);
         } else {
             result.push(path);
         }
     }
+    result.sort();
     Ok(result)
 }
 

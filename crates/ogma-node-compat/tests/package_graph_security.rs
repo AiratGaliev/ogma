@@ -118,6 +118,103 @@ fn rejects_root_package_symlinks_that_escape_the_virtual_store() {
 
 #[cfg(unix)]
 #[test]
+fn rejects_unlisted_root_package_links_during_graph_construction() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("root-unlisted");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let parent = add_store_package(&root, "parent", "1.0.0");
+    let unknown = add_store_package(&root, "unknown", "1.0.0");
+    add_root_link(&node_modules, "parent", &parent);
+    symlink(&unknown, node_modules.join("unknown")).expect("unlisted root symlink");
+
+    let error = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization")],
+    )
+    .expect_err("unlisted root link must fail before resolution");
+    assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+    assert!(error.message().contains("outside the host-authorized graph"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_transitive_only_packages_exposed_as_project_root_dependencies() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("root-transitive-only");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let parent = add_store_package(&root, "parent", "1.0.0");
+    let dependency = add_store_package(&root, "dependency", "2.0.0");
+    let parent_node_modules = parent.parent().expect("pnpm parent node_modules");
+    symlink(&dependency, parent_node_modules.join("dependency"))
+        .expect("transitive dependency link");
+    add_root_link(&node_modules, "parent", &parent);
+    add_root_link(&node_modules, "dependency", &dependency);
+
+    let error = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [
+            AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization"),
+            AuthorizedPackage::transitive("dependency", "2.0.0")
+                .expect("dependency authorization"),
+        ],
+    )
+    .expect_err("transitive-only package must not become project-visible");
+    assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+    assert!(error.message().contains("transitive-only package"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn package_graph_diagnostics_are_deterministic_across_allowlist_order() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("deterministic-diagnostics");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let alpha = add_store_package(&root, "alpha", "1.0.0");
+    let beta = add_store_package(&root, "beta", "1.0.0");
+    add_root_link(&node_modules, "alpha", &alpha);
+    add_root_link(&node_modules, "beta", &beta);
+    let alpha_node_modules = alpha.parent().expect("alpha node_modules");
+    let beta_node_modules = beta.parent().expect("beta node_modules");
+    symlink(root.join("missing-alpha"), alpha_node_modules.join("missing"))
+        .expect("alpha broken dependency");
+    symlink(root.join("missing-beta"), beta_node_modules.join("missing"))
+        .expect("beta broken dependency");
+
+    let alpha_first = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [
+            AuthorizedPackage::root("alpha", "1.0.0").expect("alpha authorization"),
+            AuthorizedPackage::root("beta", "1.0.0").expect("beta authorization"),
+        ],
+    )
+    .expect_err("invalid graph");
+    let beta_first = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [
+            AuthorizedPackage::root("beta", "1.0.0").expect("beta authorization"),
+            AuthorizedPackage::root("alpha", "1.0.0").expect("alpha authorization"),
+        ],
+    )
+    .expect_err("invalid graph");
+    assert_eq!(alpha_first.message(), beta_first.message());
+    assert!(alpha_first.message().contains("alpha"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
 fn rejects_nested_links_to_packages_outside_the_host_authorized_graph() {
     use std::os::unix::fs::symlink;
 
