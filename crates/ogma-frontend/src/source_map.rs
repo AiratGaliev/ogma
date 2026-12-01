@@ -758,8 +758,14 @@ mod tests {
         let span = SourceSpan {
             start_byte: 0,
             end_byte: 2,
-            start: SourcePosition { line: 1, column_utf16: 0 },
-            end: SourcePosition { line: 1, column_utf16: 2 },
+            start: SourcePosition {
+                line: 1,
+                column_utf16: 0,
+            },
+            end: SourcePosition {
+                line: 1,
+                column_utf16: 2,
+            },
         };
         assert!(map.map_span(span).is_none());
     }
