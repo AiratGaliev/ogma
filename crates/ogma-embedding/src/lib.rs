@@ -3839,7 +3839,10 @@ impl Context<'_> {
             .config
             .max_pending_jobs
             .saturating_sub(self.runtime.jobs.queue.len())
-            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()));
+            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
+            .saturating_sub(usize::from(
+                self.runtime.jobs.active_promise_reaction_batch.is_some(),
+            ));
         registry.set_max_pending_jobs(capacity);
     }
 
@@ -3942,7 +3945,10 @@ impl Context<'_> {
             .runtime
             .config
             .max_pending_jobs
-            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()));
+            .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
+            .saturating_sub(usize::from(
+                self.runtime.jobs.active_promise_reaction_batch.is_some(),
+            ));
         let mut pending = registry.pending_promise_reactions.borrow_mut();
         let mut enqueued = 0;
 

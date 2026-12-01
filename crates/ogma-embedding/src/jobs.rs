@@ -369,7 +369,10 @@ impl Context<'_> {
             .config
             .max_pending_jobs
             .saturating_sub(self.runtime.jobs.queue.len())
-            .saturating_sub(self.pending_promise_reactions_across_registries());
+            .saturating_sub(self.pending_promise_reactions_across_registries())
+            .saturating_sub(usize::from(
+                self.runtime.jobs.active_promise_reaction_batch.is_some(),
+            ));
         if remaining == 0 {
             return Ok(0);
         }
@@ -455,9 +458,7 @@ impl Context<'_> {
         Ok(true)
     }
 
-    fn take_active_promise_reaction_job(
-        &mut self,
-    ) -> Result<Option<PendingJob>, JobQueueError> {
+    fn take_active_promise_reaction_job(&mut self) -> Result<Option<PendingJob>, JobQueueError> {
         let Some(mut batch) = self.runtime.jobs.active_promise_reaction_batch.take() else {
             return Ok(None);
         };
@@ -583,15 +584,14 @@ impl Context<'_> {
                     let _ = release_job_roots(&mut self.runtime.heap, job);
                     return Err(JobQueueError::Heap(error));
                 }
-                let batch = match host
-                    .queue_promise_reaction_batch(&mut self.runtime.heap, reactions)
-                {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        let _ = release_job_roots(&mut self.runtime.heap, job);
-                        return Err(map_promise_reaction_error(error));
-                    }
-                };
+                let batch =
+                    match host.queue_promise_reaction_batch(&mut self.runtime.heap, reactions) {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            let _ = release_job_roots(&mut self.runtime.heap, job);
+                            return Err(map_promise_reaction_error(error));
+                        }
+                    };
                 if batch.is_empty() {
                     release_job_roots(&mut self.runtime.heap, job)?;
                     jobs_executed += 1;
@@ -906,7 +906,10 @@ impl Context<'_> {
             cancelled += 1;
         }
         if let Some(batch) = self.runtime.jobs.active_promise_reaction_batch.take() {
-            match batch.host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
+            match batch
+                .host_functions
+                .cancel_promise_reactions(&mut self.runtime.heap)
+            {
                 Ok(reactions) => cancelled += reactions,
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -919,11 +922,7 @@ impl Context<'_> {
                     first_error.get_or_insert(error);
                 }
             }
-            if let Err(error) = self
-                .runtime
-                .heap
-                .release_external_memory(batch.accounting)
-            {
+            if let Err(error) = self.runtime.heap.release_external_memory(batch.accounting) {
                 first_error.get_or_insert(error);
             }
             cancelled += 1;
@@ -986,11 +985,13 @@ impl Context<'_> {
             .jobs
             .queue
             .len()
-            .saturating_add(if self.runtime.jobs.active_promise_reaction_batch.is_some() {
-                1
-            } else {
-                0
-            })
+            .saturating_add(
+                if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+                    1
+                } else {
+                    0
+                },
+            )
             .saturating_add(self.pending_promise_reactions_across_registries())
     }
 
