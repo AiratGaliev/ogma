@@ -381,8 +381,8 @@ impl BuiltinRegistry {
         let mut bare_aliases = Vec::new();
         for alias in aliases {
             if alias.is_empty()
-                || alias == &"."
-                || alias == &".."
+                || *alias == "."
+                || *alias == ".."
                 || alias.starts_with("node:")
                 || alias.contains('/')
                 || alias.contains('\\')
@@ -592,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registration_rejects_stale_or_inconsistent_export_metadata() {
+    fn builtin_registration_rejects_stale_profile_metadata() {
         let mut stale = BuiltinExportMetadata::new(
             "readFile",
             BuiltinOwner::NodeHost,
@@ -608,8 +608,11 @@ mod tests {
             .register("node:stale-profile", &[], vec![stale])
             .expect_err("stale profile metadata");
         assert_eq!(error.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
+    }
 
-        let mut invalid_owner = BuiltinExportMetadata::new(
+    #[test]
+    fn native_requirements_are_only_allowed_on_node_host_exports() {
+        let invalid_owner = BuiltinExportMetadata::new(
             "execute",
             BuiltinOwner::NodeBase,
             None,
@@ -621,11 +624,10 @@ mod tests {
             AdapterAvailability::Deferred,
         )
         .expect("metadata");
-        invalid_owner.node_reference_version = "0.0.0";
         let mut registry = BuiltinRegistry::initial();
         let error = registry
-            .register("node:stale-reference", &[], vec![invalid_owner])
-            .expect_err("stale reference and invalid owner");
+            .register("node:invalid-native-owner", &[], vec![invalid_owner])
+            .expect_err("native requirement on a non-host export");
         assert_eq!(error.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
     }
 
