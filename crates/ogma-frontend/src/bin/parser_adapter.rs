@@ -64,7 +64,19 @@ fn diagnostic_json(diagnostic: &ParseDiagnostic) -> Value {
                 "endLine": label.span.end.line,
                 "endColumnUtf16": label.span.end.column_utf16,
                 "message": label.message.as_deref(),
-                "primary": label.primary
+                "primary": label.primary,
+                "source": {
+                    "id": label.source.id,
+                    "path": label.source.path,
+                    "language": label.source.as_str(),
+                    "sha256": label.source.sha256
+                },
+                "mappedSpan": label.mapped_span.as_ref().map(|span| json!({
+                    "startLine": span.start.line,
+                    "startColumnUtf16": span.start.column_utf16,
+                    "endLine": span.end.line,
+                    "endColumnUtf16": span.end.column_utf16
+                }))
             })
         }).collect::<Vec<_>>(),
         "help": diagnostic.help.as_deref(),
@@ -240,8 +252,8 @@ mod tests {
 
     use super::{diagnostics_json, process_request};
     use ogma_frontend::{
-        DiagnosticLabel, DiagnosticPhase, DiagnosticSeverity, ParseDiagnostic, SourcePosition,
-        SourceSpan,
+        DiagnosticLabel, DiagnosticPhase, DiagnosticSeverity, MappedSourceSpan, ParseDiagnostic,
+        SourceLanguage, SourcePosition, SourceReference, SourceSpan,
     };
 
     fn request(test_id: &str, source: &str, source_type: &str) -> serde_json::Value {
@@ -306,6 +318,22 @@ mod tests {
                         column_utf16: 3,
                     },
                 },
+                source: SourceReference {
+                    id: "source_parser_adapter_test".to_owned(),
+                    path: "src/parser-adapter-test.ts".to_owned(),
+                    language: SourceLanguage::Typescript,
+                    sha256: Some("0".repeat(64)),
+                },
+                mapped_span: Some(MappedSourceSpan {
+                    source: SourceReference {
+                        id: "source_parser_adapter_test".to_owned(),
+                        path: "src/parser-adapter-test.ts".to_owned(),
+                        language: SourceLanguage::Typescript,
+                        sha256: Some("0".repeat(64)),
+                    },
+                    start: SourcePosition { line: 1, column_utf16: 2 },
+                    end: SourcePosition { line: 1, column_utf16: 3 },
+                }),
                 message: Some("token".to_owned()),
                 primary: true,
             }],
@@ -322,6 +350,10 @@ mod tests {
         assert_eq!(values[0]["code"], "E0001");
         assert_eq!(values[0]["labels"][0]["message"], "token");
         assert_eq!(values[0]["labels"][0]["startColumnUtf16"], 2);
+        assert_eq!(values[0]["labels"][0]["source"]["path"], "src/parser-adapter-test.ts");
+        assert_eq!(values[0]["labels"][0]["source"]["language"], "typescript");
+        assert_eq!(values[0]["labels"][0]["mappedSpan"]["startColumnUtf16"], 2);
+        assert_eq!(values[0]["labels"][0]["mappedSpan"]["endColumnUtf16"], 3);
         assert_eq!(values[0]["help"], "remove the token");
         assert_eq!(values[0]["note"], "parser note");
     }

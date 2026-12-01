@@ -148,6 +148,8 @@ pub struct InstructionLocation {
     pub code_generation_version: Option<String>,
     /// Source provenance record, when available.
     pub source: Option<JsonValue>,
+    /// Source-file descriptor corresponding to the source provenance, when available.
+    pub source_file: Option<JsonValue>,
     /// Lexical scopes covering this byte offset.
     pub lexical_scopes: Vec<JsonValue>,
     /// Variable storage locations covering this byte offset.
@@ -263,6 +265,7 @@ pub struct HostCallContext<'a> {
     options: &'a ExecutionOptions,
     parent_depth: u32,
     this_value: Value,
+    call_site: Option<InstructionLocation>,
 }
 
 /// Opaque temporary Runtime root created by a synchronous host callback.
@@ -423,6 +426,15 @@ impl Drop for ScopedHostValue<'_> {
 }
 
 impl HostCallContext<'_> {
+    /// Returns the verified source/debug metadata of the VM instruction that entered this callback.
+    ///
+    /// The value is absent for callbacks created outside active JavaScript
+    /// execution, including asynchronous completion contexts.
+    #[must_use]
+    pub fn call_site(&self) -> Option<&InstructionLocation> {
+        self.call_site.as_ref()
+    }
+
     /// Runs a short-lived owner-thread conversion context for an asynchronous host completion.
     ///
     /// This context has no active JavaScript activation and a zero nested-call
@@ -445,6 +457,7 @@ impl HostCallContext<'_> {
             options: &options,
             parent_depth: 0,
             this_value: Value::undefined(),
+            call_site: None,
         };
         operation(&mut context)
     }
@@ -1288,6 +1301,7 @@ impl ExecutableModule {
                 options: &options,
                 parent_depth: 1,
                 this_value: Value::undefined(),
+                call_site: None,
             };
             match host.call_registered_with_context(&mut call_context, token, arguments) {
                 Ok(HostCallCompletion::Normal(value)) => {
@@ -2093,6 +2107,7 @@ impl ExecutableModule {
                         options,
                         parent_depth: frame.depth,
                         this_value: this_arg,
+                        call_site: frame.image.location(offset),
                     };
                     match host.call_registered_with_context(&mut call_context, token, &arguments) {
                         Ok(HostCallCompletion::Normal(value)) => {
@@ -2188,6 +2203,7 @@ impl ExecutableModule {
                     options,
                     parent_depth: frame.depth,
                     this_value: Value::undefined(),
+                    call_site: frame.image.location(offset),
                 };
                 match host.call_with_context(&mut call_context, &capability, &arguments) {
                     Ok(HostCallCompletion::Normal(value)) => {
@@ -2898,6 +2914,21 @@ impl FunctionImage {
             })
             .and_then(|item| item.get("source"))
             .cloned();
+        let source_file = source
+            .as_ref()
+            .and_then(|item| item.get("file"))
+            .and_then(JsonValue::as_str)
+            .and_then(|file_id| {
+                source_map
+                    .and_then(|map| map.get("files"))
+                    .and_then(JsonValue::as_array)
+                    .and_then(|files| {
+                        files.iter().find(|file| {
+                            file.get("id").and_then(JsonValue::as_str) == Some(file_id)
+                        })
+                    })
+            })
+            .cloned();
         let lexical_scopes = source_map
             .and_then(|map| map.get("lexical_scopes"))
             .and_then(JsonValue::as_array)
@@ -2933,6 +2964,7 @@ impl FunctionImage {
                 .and_then(JsonValue::as_str)
                 .map(str::to_owned),
             source,
+            source_file,
             lexical_scopes,
             variable_locations,
         })

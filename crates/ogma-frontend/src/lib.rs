@@ -13,6 +13,10 @@
 
 use std::{fmt, path::Path, sync::Arc};
 
+/// Validated Source Map v3 ingestion for externally transformed JavaScript.
+pub mod source_map;
+pub use source_map::{ExternalSourceFile, ExternalSourceMap, MappedSourceSpan, SourceMapError};
+
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{self, Program};
 use oxc_ast_visit::{Visit, walk};
@@ -45,6 +49,59 @@ impl SourceId {
     /// Returns the stable identifier.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+
+/// Source language associated with one immutable source identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLanguage {
+    /// ECMAScript JavaScript source.
+    Javascript,
+    /// TypeScript source before or after type erasure.
+    Typescript,
+    /// JSON source.
+    Json,
+    /// Synthetic compiler-generated source.
+    Synthetic,
+}
+
+/// Stable source-file reference attached to diagnostics and debugger metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceReference {
+    /// Stable source identity.
+    pub id: String,
+    /// Descriptive workspace-relative path or source URI.
+    pub path: String,
+    /// Source language.
+    pub language: SourceLanguage,
+    /// SHA-256 of the exact source bytes, when known.
+    pub sha256: Option<String>,
+}
+
+impl SourceReference {
+    /// Creates a source reference for an input file and its selected parser language.
+    pub fn from_source(source: &SourceFile, language: SourceLanguage) -> Self {
+        let uri = source.uri();
+        let path = uri.strip_prefix("memory://")
+            .map(|path| path.trim_start_matches('/').to_owned())
+            .unwrap_or_else(|| uri.to_owned());
+        Self {
+            id: source.id().as_str().to_owned(),
+            path,
+            language,
+            sha256: Some(source.content_sha256().to_owned()),
+        }
+    }
+
+    /// Returns the language spelling used by Core IR and OGMB contracts.
+    pub const fn as_str(&self) -> &'static str {
+        match self.language {
+            SourceLanguage::Javascript => "javascript",
+            SourceLanguage::Typescript => "typescript",
+            SourceLanguage::Json => "json",
+            SourceLanguage::Synthetic => "synthetic",
+        }
     }
 }
 
@@ -253,8 +310,12 @@ pub enum DiagnosticSeverity {
 /// One labeled span associated with a diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagnosticLabel {
-    /// Source location of the label.
+    /// Source location in the parsed input (byte offsets always refer to that input).
     pub span: SourceSpan,
+    /// Stable source identity; the original TypeScript source when externally mapped.
+    pub source: SourceReference,
+    /// Original source coordinates when the parsed JavaScript came from an external transform.
+    pub mapped_span: Option<MappedSourceSpan>,
     /// Optional human-readable label message.
     pub message: Option<String>,
     /// Whether this is the primary label.
@@ -299,6 +360,10 @@ pub struct ParsedProgram<'a> {
     pub program: Program<'a>,
     /// Source metadata that owns the text referenced by the AST.
     pub source: &'a SourceFile,
+    /// Source language selected by the parser frontend.
+    pub source_language: SourceLanguage,
+    /// External transform map, when this JavaScript was generated from other sources.
+    pub external_source_map: Option<ExternalSourceMap>,
     /// Original grammar goal selected for this source.
     pub goal: ParseGoal,
     /// Effective strictness after applying the parse mode and source directives.
@@ -408,6 +473,7 @@ pub fn parse<'a>(
         DiagnosticPhase::Parse,
         source,
         OffsetMapping::Identity,
+        SourceLanguage::Javascript,
     );
     if has_errors(&parser_diagnostics) {
         return Err(ParseFailure {
@@ -431,6 +497,7 @@ pub fn parse<'a>(
             DiagnosticPhase::Early,
             source,
             mapping,
+            SourceLanguage::Javascript,
         );
         if has_errors(&strict_parser_diagnostics) {
             return Err(ParseFailure {
@@ -446,6 +513,7 @@ pub fn parse<'a>(
             DiagnosticPhase::Early,
             source,
             mapping,
+            SourceLanguage::Javascript,
         );
         if has_errors(&strict_diagnostics) {
             return Err(ParseFailure {
@@ -461,6 +529,7 @@ pub fn parse<'a>(
             DiagnosticPhase::Early,
             source,
             OffsetMapping::Identity,
+            SourceLanguage::Javascript,
         );
         if has_errors(&semantic_diagnostics) {
             return Err(ParseFailure {
@@ -477,6 +546,7 @@ pub fn parse<'a>(
             DiagnosticPhase::Early,
             source,
             OffsetMapping::Identity,
+            SourceLanguage::Javascript,
         );
         if has_errors(&semantic_diagnostics) {
             return Err(ParseFailure {
@@ -508,7 +578,65 @@ pub fn parse<'a>(
         diagnostics,
         semantic,
         syntax,
+        source_language: SourceLanguage::Javascript,
+        external_source_map: None,
     })
+}
+
+
+/**
+ * Parses externally transformed JavaScript and ingests its standard Source Map v3.
+ *
+ * Direct TypeScript input uses parse_typescript and retains its original Oxc
+ * spans. This entry point is only for JavaScript emitted by an external
+ * transform. Parser-input spans and byte offsets stay attached to the generated
+ * JavaScript; mapped_span carries original source coordinates.
+ */
+pub fn parse_with_source_map<'a>(
+    allocator: &'a Allocator,
+    source: &'a SourceFile,
+    options: ParseRequestOptions,
+    source_map_json: &str,
+) -> Result<ParsedProgram<'a>, ParseFailure> {
+    let source_map = ExternalSourceMap::parse(source, source_map_json).map_err(|error| {
+        ParseFailure {
+            phase: DiagnosticPhase::Transform,
+            diagnostics: vec![ParseDiagnostic {
+                phase: DiagnosticPhase::Transform,
+                code: Some("source_map.invalid".to_owned()),
+                severity: DiagnosticSeverity::Error,
+                message: error.to_string(),
+                labels: Vec::new(),
+                help: Some(
+                    "provide a valid Source Map v3 document with workspace-relative source paths"
+                        .to_owned(),
+                ),
+                note: None,
+            }],
+        }
+    })?;
+    match parse(allocator, source, options) {
+        Ok(mut parsed) => {
+            map_diagnostic_labels(&mut parsed.diagnostics, &source_map);
+            parsed.external_source_map = Some(source_map);
+            Ok(parsed)
+        }
+        Err(mut failure) => {
+            map_diagnostic_labels(&mut failure.diagnostics, &source_map);
+            Err(failure)
+        }
+    }
+}
+
+fn map_diagnostic_labels(diagnostics: &mut [ParseDiagnostic], source_map: &ExternalSourceMap) {
+    for diagnostic in diagnostics {
+        for label in &mut diagnostic.labels {
+            if let Some(mapped) = source_map.map_span(label.span) {
+                label.source = mapped.source.clone();
+                label.mapped_span = Some(mapped);
+            }
+        }
+    }
 }
 
 /// Parses TypeScript with the pinned Ogma profile and erases compile-time-only syntax.
@@ -546,6 +674,7 @@ pub fn parse_typescript<'a>(
         DiagnosticPhase::Parse,
         source,
         OffsetMapping::Identity,
+        SourceLanguage::Typescript,
     );
     if has_errors(&parser_diagnostics) {
         return Err(ParseFailure {
@@ -567,6 +696,7 @@ pub fn parse_typescript<'a>(
             DiagnosticPhase::Early,
             source,
             mapping,
+            SourceLanguage::Typescript,
         );
         if has_errors(&strict_parser_diagnostics) {
             return Err(ParseFailure {
@@ -582,6 +712,7 @@ pub fn parse_typescript<'a>(
             DiagnosticPhase::Early,
             source,
             mapping,
+            SourceLanguage::Typescript,
         );
         if has_errors(&strict_diagnostics) {
             return Err(ParseFailure {
@@ -612,6 +743,7 @@ pub fn parse_typescript<'a>(
         DiagnosticPhase::Early,
         source,
         OffsetMapping::Identity,
+        SourceLanguage::Typescript,
     );
     if has_errors(&semantic_diagnostics) {
         return Err(ParseFailure {
@@ -637,6 +769,7 @@ pub fn parse_typescript<'a>(
         DiagnosticPhase::Transform,
         source,
         OffsetMapping::Identity,
+        SourceLanguage::Typescript,
     );
     // The pinned profile is fail-closed: Oxc warnings indicate syntax for which
     // this profile cannot prove a semantics-preserving transform.
@@ -657,6 +790,7 @@ pub fn parse_typescript<'a>(
         DiagnosticPhase::Early,
         source,
         OffsetMapping::Identity,
+        SourceLanguage::Typescript,
     );
     if has_errors(&lowered_semantic_diagnostics) {
         return Err(ParseFailure {
@@ -688,6 +822,8 @@ pub fn parse_typescript<'a>(
         diagnostics,
         semantic,
         syntax,
+        source_language: SourceLanguage::Typescript,
+        external_source_map: None,
     })
 }
 
@@ -705,6 +841,8 @@ impl TypeScriptProfileVisitor<'_> {
             message: message.to_owned(),
             labels: vec![DiagnosticLabel {
                 span: self.source.span(span.start as usize, span.end as usize),
+                source: SourceReference::from_source(self.source, SourceLanguage::Typescript),
+                mapped_span: None,
                 message: None,
                 primary: true,
             }],
@@ -963,6 +1101,7 @@ fn convert_diagnostics(
     phase: DiagnosticPhase,
     source: &SourceFile,
     mapping: OffsetMapping,
+    source_language: SourceLanguage,
 ) -> Vec<ParseDiagnostic> {
     diagnostics
         .into_iter()
@@ -983,6 +1122,8 @@ fn convert_diagnostics(
                         span: source.span(start, end),
                         message: label.label().map(str::to_owned),
                         primary: label.primary(),
+                        source: SourceReference::from_source(source, source_language),
+                        mapped_span: None,
                     }
                 })
                 .collect();
@@ -2390,5 +2531,57 @@ mod typescript_profile_tests {
         assert!(failure.diagnostics.iter().any(|item| {
             item.code.as_deref() == Some("typescript.jsx_requires_external_transform")
         }));
+    }
+}
+
+#[cfg(test)]
+mod external_source_map_diagnostic_tests {
+    use super::{
+        DiagnosticSeverity, ParseRequestOptions, SourceFile, SourceLanguage,
+        parse_with_source_map,
+    };
+    use oxc_allocator::Allocator;
+
+    #[test]
+    fn parser_diagnostics_keep_generated_offsets_and_expose_original_typescript_span() {
+        let generated = SourceFile::new(
+            "bundle:diagnostic",
+            "memory:///dist/bundle.js",
+            None,
+            "const = 1;",
+        )
+        .expect("generated JavaScript source is valid");
+        // The parser reports the unexpected '=' at generated columns 6..7.
+        // These mappings anchor those positions to the same original TS range.
+        let source_map = r#"{"version":3,"sources":["../src/main.ts"],"names":[],"mappings":"AAAA,MAAM,CAAC","sourcesContent":["const value: number = 1;"]}"#;
+        let allocator = Allocator::default();
+        let failure = parse_with_source_map(
+            &allocator,
+            &generated,
+            ParseRequestOptions::default(),
+            source_map,
+        )
+        .expect_err("invalid generated JavaScript reports a parser diagnostic");
+        let label = failure
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.labels)
+            .find(|label| label.primary)
+            .expect("primary parser label");
+        assert_eq!(label.source.path, "src/main.ts");
+        assert_eq!(label.source.language, SourceLanguage::Typescript);
+        assert!(label.source.sha256.is_some());
+        assert!(label.span.start_byte <= label.span.end_byte);
+        assert_eq!(label.span.start.column_utf16, 6);
+        let mapped = label
+            .mapped_span
+            .as_ref()
+            .expect("original TypeScript span is kept separately from generated offsets");
+        assert_eq!(mapped.start.line, 1);
+        assert_eq!(mapped.start.column_utf16, 6);
+        assert_eq!(mapped.end.column_utf16, 7);
+        assert_eq!(label.source.id, mapped.source.id);
+        assert_eq!(label.source.language, SourceLanguage::Typescript);
+        assert_eq!(failure.diagnostics[0].severity, DiagnosticSeverity::Error);
     }
 }

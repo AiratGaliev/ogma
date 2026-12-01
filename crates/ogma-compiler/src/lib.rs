@@ -76,8 +76,14 @@ pub fn compile(parsed: &ParsedProgram<'_>) -> Result<CompiledModule, CompileFail
     }
     let semantic =
         semantic::analyze(parsed.source, &parsed.semantic).map_err(CompileFailure::Semantic)?;
-    let functions = lowering::lower(parsed.source, &semantic, &parsed.syntax)
-        .map_err(CompileFailure::Lowering)?;
+    let functions = lowering::lower_with_source_metadata(
+        parsed.source,
+        &semantic,
+        &parsed.syntax,
+        parsed.source_language,
+        parsed.external_source_map.as_ref(),
+    )
+    .map_err(CompileFailure::Lowering)?;
     let module = if parsed.goal == ParseGoal::Module {
         let mut requests_with_offsets = parsed
             .syntax
@@ -201,7 +207,10 @@ pub fn compile_to_bytecode(
 mod tests {
     use super::*;
     use ogma_core_ir::{Source, verify_document};
-    use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+    use ogma_frontend::{
+        ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse, parse_typescript,
+        parse_with_source_map,
+    };
     use oxc_allocator::Allocator;
 
     #[test]
@@ -1025,4 +1034,164 @@ mod tests {
             .emit_bytecode()
             .expect("OGMB emitter preserves read-only live import captures");
     }
+    #[test]
+    fn preserves_direct_typescript_identity_and_original_spans_into_ogmb() {
+        let allocator = Allocator::default();
+        let source_text = "function run(seed: number): number {\n  return seed + 1;\n}\n";
+        let source = SourceFile::new(
+            "ts:src/main",
+            "memory:///src/main.ts",
+            None,
+            source_text,
+        )
+        .expect("TypeScript source identity");
+        let parsed = parse_typescript(
+            &allocator,
+            &source,
+            ParseRequestOptions {
+                goal: ParseGoal::Script,
+                mode: ParseMode::Sloppy,
+            },
+            false,
+        )
+        .expect("direct TypeScript parses without an external source map");
+        assert_eq!(parsed.source_language, ogma_frontend::SourceLanguage::Typescript);
+        assert!(parsed.external_source_map.is_none());
+
+        let compiled = compile_to_bytecode(&parsed)
+            .expect("direct TypeScript lowers to verified OGMB bytecode");
+        let run = compiled
+            .functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function bytecode");
+        let source_map = run.artifact.source_map.as_ref().expect("debug metadata");
+        let file = source_map["files"]
+            .as_array()
+            .expect("source file table")
+            .first()
+            .expect("one source file");
+        assert_eq!(file["id"], "ts:src/main");
+        assert_eq!(file["path"], "src/main.ts");
+        assert_eq!(file["language"], "typescript");
+        assert_eq!(file["sha256"], source.content_sha256());
+
+        let mapped = source_map["locations"]
+            .as_array()
+            .expect("instruction location table")
+            .iter()
+            .filter_map(|item| item.get("source"))
+            .find(|item| {
+                item["origin"] == "user"
+                    && item["file"] == "ts:src/main"
+                    && item["start"]["line"] == 2
+            })
+            .expect("return/expression instruction retains original TypeScript line");
+        assert!(
+            mapped["start"]["column"].as_u64().unwrap_or_default() >= 2,
+            "indentation must remain in original source coordinates"
+        );
+    }
+
+    #[test]
+    fn maps_external_javascript_transform_back_to_original_typescript() {
+        let allocator = Allocator::default();
+        let generated_text = "function run() { return 42; }";
+        let original_text = "\n\nfunction run(): number { return 42; }\n";
+        let generated = SourceFile::new(
+            "bundle:main",
+            "memory:///dist/bundle.js",
+            None,
+            generated_text,
+        )
+        .expect("generated JavaScript source");
+        let source_map_json = format!(
+            r#"{{"version":3,"sources":["../src/main.ts"],"names":[],"mappings":"AAEA,wBAAgC,EAAE","sourcesContent":[{}]}}"#,
+            serde_json::to_string(original_text).expect("source content JSON")
+        );
+        let parsed = parse_with_source_map(
+            &allocator,
+            &generated,
+            ParseRequestOptions::default(),
+            &source_map_json,
+        )
+        .expect("external Source Map v3 is ingested");
+        assert_eq!(parsed.source_language, ogma_frontend::SourceLanguage::Javascript);
+        assert!(parsed.external_source_map.is_some());
+
+        let compiled = compile_to_bytecode(&parsed)
+            .expect("mapped generated JavaScript compiles to verified OGMB");
+        let run = compiled
+            .functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function bytecode");
+        let source_map = run.artifact.source_map.as_ref().expect("debug metadata");
+        let file = source_map["files"]
+            .as_array()
+            .expect("source file table")
+            .first()
+            .expect("one original source file");
+        assert_eq!(file["path"], "src/main.ts");
+        assert_eq!(file["language"], "typescript");
+        assert_eq!(
+            file["sha256"],
+            ogma_frontend::sha256_hex(original_text.as_bytes())
+        );
+        let user_location = source_map["locations"]
+            .as_array()
+            .expect("instruction location table")
+            .iter()
+            .filter_map(|item| item.get("source"))
+            .find(|item| {
+                item["origin"] == "user"
+                    && item["file"] == file["id"]
+                    && item["start"]["line"] == 3
+                    && item["start"]["column"] == 32
+                    && item["end"]["column"] == 34
+            })
+            .expect("literal instruction retains its mapped TypeScript span");
+        assert_eq!(user_location["file"], file["id"]);
+    }
+
+    #[test]
+    fn leaves_unmapped_external_transform_operations_explicitly_generated() {
+        let allocator = Allocator::default();
+        let generated = SourceFile::new(
+            "bundle:unmapped",
+            "memory:///dist/unmapped.js",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("generated JavaScript source");
+        let source_map_json =
+            r#"{"version":3,"sources":["../src/main.ts"],"names":[],"mappings":"A"}"#;
+        let parsed = parse_with_source_map(
+            &allocator,
+            &generated,
+            ParseRequestOptions::default(),
+            source_map_json,
+        )
+        .expect("valid source map with one explicit unmapped segment");
+        let compiled = compile_to_bytecode(&parsed)
+            .expect("unmapped generated code remains executable");
+        let run = compiled
+            .functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function bytecode");
+        let source_map = run.artifact.source_map.as_ref().expect("debug metadata");
+        let origins = source_map["locations"]
+            .as_array()
+            .expect("instruction location table")
+            .iter()
+            .filter_map(|item| item.get("source"))
+            .filter_map(|item| item.get("origin"))
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(!origins.is_empty());
+        assert!(origins.iter().all(|origin| *origin == "generated"));
+    }
+
+
 }

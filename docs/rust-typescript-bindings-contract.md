@@ -46,7 +46,7 @@ Record conversion reads **own data properties only**. It does not consult protot
 
 `Option<T>` uses `undefined` for None and preserves `null` as a distinct, invalid value unless the mapped inner type explicitly supports it. Nested Option is rejected because it would collapse Rust states. For record fields and input arguments, `Result<T, E>` is an ordinary discriminated object. For a function's outermost return type, it retains host-call semantics: Ok becomes a normal completion and Err becomes a JavaScript throw. Checked argument conversion failures and wrong argument counts also throw.
 
-The generated macro rejects unsupported signatures at compile time. Runtime registration independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback cannot claim a descriptor for a different Rust signature.
+The generated macro rejects unsupported signatures at compile time. Runtime registration independently compares the adapter's canonical Rust signature to the generated descriptor. An arbitrary callback cannot claim a descriptor for a different Rust signature. Compile-time failures use syn::Error with the original Rust token spans, so rustc attributes binding diagnostics to their Rust declarations rather than to an unrelated JavaScript call site.
 
 ## Opaque handles and lifetime rules
 
@@ -61,6 +61,8 @@ The Runtime's existing `HostHandle` is the sole identity token for a managed Jav
 `HostCallContext::with_scoped_value` creates a temporary root and lends a `ScopedHostValue` only to a synchronous closure. The wrapper offers checked primitive reads, a UTF-16 callback and nested own-property borrows, but no Runtime/Context reference, allocation, GC, nested execution or callback invocation. Child property borrows receive their own nested root. All scoped roots are released on normal return, error or Rust unwind. The wrapper cannot be returned from the closure because its borrow lifetime is scoped to that call. This is the supported path for reading a managed value while a Rust slice/reference is live; JavaScript reentrancy is unavailable through that borrow.
 
 No mutex is held across a JavaScript call. Runtime/Context and all persistent handles remain owner-thread-only. The separate async Rust task bridge, cross-thread scheduler payloads and transferable command queues are not introduced here; those belong to OGM-58 and its scheduler contract.
+
+A synchronous host callback entered by a VM instruction can read HostCallContext::call_site() to obtain an immutable InstructionLocation, including original source provenance and its source-file descriptor (SourceId, normalized path, language and optional digest). A completion context or callback outside active JavaScript execution returns None. This does not expose VM frames or heap internals and does not change the Runtime ABI.
 
 ## Errors, exceptions and panics
 

@@ -23,6 +23,9 @@ A source file has a stable SourceId, normalized repository-relative POSIX path, 
 - Source spans are half-open: start is included and end is excluded.
 - Source offsets in .ogmb are byte offsets into the encoded bytecode section, not source columns.
 - User and generated locations are distinct. Generated operations carry a bounded reason and must not invent a user file/line.
+- Debugger SourceLocation exposes source ID, optional digest, normalized source path and source language. Scope snapshots carry the active source location when the backend can resolve it.
+
+For a non-indexed external Source Map v3, the frontend derives a deterministic source ID from the normalized workspace-relative source path because the map format does not carry Ogma SourceIds. When sourcesContent is present, its exact UTF-8 bytes supply the source SHA-256. When it is absent, the digest remains unknown; the Debugger API does not infer cross-function identity from path equality and applies the existing function-qualified ID rule instead.
 
 A code-generation identity is the pair (id, version) from the function manifest. Breakpoints/frames are associated with that generation and with the source digest when supplied. A stale generation or digest must be reported as an unverified breakpoint, never silently rebound.
 
@@ -34,7 +37,7 @@ The frontend owns stable source identity, source spans and semantic binding IDs.
 
 The portable bytecode side reuses the existing optional .ogmb v1 source_map section:
 
-- source files and content hashes;
+- source files, languages and content hashes;
 - per-instruction user/generated locations and inline provenance;
 - function-local lexical scopes;
 - optional variable storage ranges;
@@ -55,13 +58,15 @@ The stable facade is DebuggerPort. The production Rust interpreter implements th
 | DTO | Responsibility |
 |---|---|
 | CodeGeneration | Stable code-generation identity/version. |
-| SourceLocation | User/generated provenance, source digest, span, scope, binding IDs and inline chain. |
+| SourceLocation | User/generated provenance, source ID/path/language/digest, span, scope, binding IDs and inline chain. |
 | Breakpoint | Requested source position, generation/digest binding, verified state and diagnostic. |
 | StackFrameSnapshot | Opaque frame ID, function identity, generation, source location, scope IDs and backend label. |
-| ScopeSnapshot, VariableSnapshot | Lexical scope and immutable variable values/availability. |
+| ScopeSnapshot, VariableSnapshot | Lexical scope with its active source location and immutable variable values/availability. |
 | DebugValue | Bounded preview, optional opaque object ID and explicit availability. |
 | StoppedEvent, ExceptionEvent | Pause reason and structured exception data. |
 | InspectedObject, InspectedProperty | Bounded descriptor-level object view. |
+
+The synchronous Rust host callback boundary exposes its calling VM instruction through `HostCallContext::call_site()`: the immutable location includes source provenance and the matching source-file descriptor. Completion contexts or callbacks outside active JavaScript execution return no call site. Rust macro/binding diagnostics remain Rust compiler diagnostics carrying original `syn` token spans; they are not relabeled as JavaScript source locations.
 
 The host/transport integration owns launch and attach orchestration and supplies an already-created execution session to the backend-neutral DebuggerPort. The port then exposes source breakpoints, pause/resume, step into/over/out, call stack, scopes, variables, explicit identifier evaluation, object inspection and detach. The M0 DAP translator does not launch processes or attach to remote targets. Each backend reports real capabilities; an adapter must not advertise operations unsupported by the active backend/profile.
 
@@ -107,13 +112,13 @@ Stripping debug metadata must not change executable bytecode, Core IR semantics,
 
 | Capability | Implementation status | Limitation |
 |---|---|---|
-| Source digest/generation-bound line breakpoints | M0 fixture and M1 production interpreter adapter | No TypeScript-specific mapping or conditional/log breakpoints. |
+| Source digest/generation-bound line breakpoints | M0 fixture and M1 production interpreter adapter; direct TypeScript spans and external Source Map v3 locations feed the same metadata path | No conditional/log breakpoints; external indexed source maps are not accepted. |
 | Pause/resume at safe points | M0 fixture and M1 production interpreter dispatch boundaries | Pause latency is bounded by the next interpreter instruction boundary. |
 | Step into/over/out | M0 fixture and M1 production interpreter, based on source locations and frame depth | No async/generator continuation or native AOT stepping. |
 | Call stack and lexical locals/captures | M1 real VM frames, register storage and capture aliases | Unavailable storage is explicit; no optimized native variables or async stacks. |
 | Exception event | M0 fixture and M1 propagated interpreter throw events | No complete caught/uncaught ECMAScript exception policy. |
 | Safe object inspection | M1 managed Runtime heap, own data descriptors, bounded preview and temporary roots | Current M1 Runtime has no Proxy/accessor representation; accessors are never executed. |
-| Core IR → .ogmb source metadata projection | M1 consumes the verified source map, lexical scopes and storage ranges emitted by the compiler | Frontend/TypeScript mapping remains owned by its source-metadata workstream. |
+| Frontend/Core IR → .ogmb source metadata projection | Compiler preserves direct TypeScript identity/spans and maps external transforms before OGMB emission | Unmapped or ambiguous external spans are explicitly generated; no guessed source location. |
 | DAP boundary | M0 in-process adapter proof | Not a DAP server or client compatibility claim; production transport remains later work. |
 | Release stripping | M1 interpreter hooks and public debugger API are gated by `debug_assertions` | Production packaging/profile composition beyond the Rust interpreter crate remains a separate build concern. |
 
