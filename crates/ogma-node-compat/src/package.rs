@@ -558,6 +558,12 @@ impl PackageGraph {
                 ));
             }
             for link in dependency_link_paths(self.filesystem.as_ref(), dependencies)? {
+                // Package instances themselves are real directories in the
+                // virtual-store node_modules folder; only dependency entries
+                // are symlinks that need graph validation.
+                if self.package_by_root.contains_key(&link) {
+                    continue;
+                }
                 let target =
                     canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
                 let package_id = self.package_by_root.get(&target).ok_or_else(|| {
