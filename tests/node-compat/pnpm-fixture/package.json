@@ -1,0 +1,10 @@
+{
+  "name": "ogma-node-compat-pnpm-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@12.18.0",
+  "dependencies": {
+    "debug": "4.4.3",
+    "strip-ansi": "7.1.0"
+  }
+}

@@ -412,6 +412,7 @@ dependencies = [
  "ogma-core-ir",
  "ogma-frontend",
  "ogma-interpreter",
+ "ogma-node-compat",
  "ogma-runtime",
  "oxc_allocator",
  "serde_json",
@@ -443,6 +444,14 @@ dependencies = [
  "ogma-frontend",
  "ogma-runtime",
  "oxc_allocator",
+ "serde_json",
+]
+
+[[package]]
+name = "ogma-node-compat"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
 ]
 
