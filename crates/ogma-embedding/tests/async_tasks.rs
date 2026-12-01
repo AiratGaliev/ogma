@@ -1128,6 +1128,7 @@ fn individual_cancellation_respects_the_bounded_promise_job_capacity() {
 fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     let engine = Engine::new(EngineConfig {
         max_pending_jobs: 1,
+        max_jobs_per_pump: 1,
         ..EngineConfig::default()
     })
     .expect("Engine");
@@ -1192,17 +1193,50 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     assert_eq!(context.pending_promise_jobs(), 0);
 
     executor.poll_all();
-    let report = context
+    let settlement = context
         .pump_promise_jobs(None)
-        .expect("settle Promise and preserve all registered reactions");
-    assert_eq!(report.outcome, JobPumpOutcome::Progress);
+        .expect("settle Promise and retain all registered reactions");
+    assert_eq!(settlement.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(settlement.jobs_executed, 1);
     assert_eq!(context.pending_async_tasks(), 0);
+    assert_eq!(context.pending_promise_jobs(), 1);
+    assert!(
+        first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let first_reaction = context
+        .pump_promise_jobs(None)
+        .expect("dispatch first registered reaction");
+    assert_eq!(first_reaction.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(first_reaction.jobs_executed, 1);
     assert_eq!(
         *first_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         vec![41.0]
     );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let second_reaction = context
+        .pump_promise_jobs(None)
+        .expect("dispatch second registered reaction");
+    assert_eq!(second_reaction.outcome, JobPumpOutcome::Progress);
+    assert_eq!(second_reaction.jobs_executed, 1);
     assert_eq!(
         *second_events
             .lock()
@@ -1224,6 +1258,125 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
         .release(second_handle)
         .expect("release second reaction callback");
     context.collect().expect("collect all Promise records");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn shutdown_releases_active_async_promise_reaction_batch() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let first_events = Arc::new(Mutex::new(Vec::new()));
+    let second_events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (first_handle, first_callback) = make_number_recorder(
+        &mut context,
+        94_042,
+        "test.shutdown-batch-first",
+        Arc::clone(&first_events),
+    );
+    let (second_handle, second_callback) = make_number_recorder(
+        &mut context,
+        94_043,
+        "test.shutdown-batch-second",
+        Arc::clone(&second_events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback) {
+                return callback(40);
+            }
+            function subscribe(promise, first, second) {
+                Promise.resolve(promise).then(first);
+                Promise.resolve(promise).then(second);
+            }
+            "#,
+        ))
+        .expect("load shutdown batch fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    let started = context
+        .execute(&start, &[async_callback], ExecutionRequest::default())
+        .expect("start async operation");
+    let promise = match started.completion {
+        ogma_embedding::ExecutionCompletion::Return(value)
+            if value.value_type() == ogma_embedding::ValueType::Object =>
+        {
+            value
+        }
+        completion => panic!("expected async Promise, got {completion:?}"),
+    };
+    let promise_handle = context.persist(promise).expect("persist async Promise");
+    let subscribe = function_id(&context, "subscribe");
+    let promise = context
+        .resolve(promise_handle)
+        .expect("resolve async Promise");
+    context
+        .execute(
+            &subscribe,
+            &[promise, first_callback, second_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("subscribe two reactions");
+
+    executor.poll_all();
+    assert_eq!(
+        context
+            .pump_promise_jobs(None)
+            .expect("settle async Promise")
+            .outcome,
+        JobPumpOutcome::BudgetExhausted
+    );
+    assert_eq!(
+        context
+            .pump_promise_jobs(None)
+            .expect("dispatch first reaction")
+            .outcome,
+        JobPumpOutcome::BudgetExhausted
+    );
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    context
+        .shutdown_promise_jobs()
+        .expect("shutdown releases active reaction batch");
+    assert_eq!(context.pending_promise_jobs(), 0);
+    assert_eq!(
+        context.promise_job_state(),
+        ogma_embedding::JobQueueState::Shutdown
+    );
+    context
+        .release(promise_handle)
+        .expect("release Promise");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(first_handle)
+        .expect("release first callback");
+    context
+        .release(second_handle)
+        .expect("release second callback");
+    context.collect().expect("collect shutdown batch roots");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 

@@ -20,8 +20,15 @@ use crate::{
 #[derive(Default)]
 pub(super) struct JobScheduler {
     pub(super) queue: VecDeque<PendingJob>,
+    pub(super) active_promise_reaction_batch: Option<ActivePromiseReactionBatch>,
     pub(super) state: JobQueueState,
     pub(super) pumping: bool,
+}
+
+pub(super) struct ActivePromiseReactionBatch {
+    pub(super) reactions: VecDeque<super::QueuedPromiseReaction>,
+    pub(super) host_functions: HostFunctionRegistry,
+    pub(super) accounting: ExternalMemoryCharge,
 }
 
 pub(super) struct PendingJob {
@@ -33,6 +40,7 @@ pub(super) struct PendingJob {
     pub(super) async_task_id: Option<AsyncTaskId>,
     pub(super) async_promise: Option<HostHandle>,
     pub(super) async_completion: Option<AsyncHostCompletion>,
+    pub(super) promise_reaction_batch: Option<VecDeque<super::QueuedPromiseReaction>>,
     pub(super) host_functions: HostFunctionRegistry,
     pub(super) accounting: ExternalMemoryCharge,
 }
@@ -75,7 +83,7 @@ pub enum JobPumpOutcome {
 pub struct JobPumpReport {
     /// Observable pump outcome.
     pub outcome: JobPumpOutcome,
-    /// Number of callbacks removed from the queue and dispatched.
+    /// Number of PromiseJob callbacks dispatched during this pump call.
     pub jobs_executed: usize,
     /// A thrown completion, promoted to a persistent Runtime root.
     ///
@@ -243,6 +251,7 @@ impl Context<'_> {
             async_task_id: None,
             async_promise: None,
             async_completion: None,
+            promise_reaction_batch: None,
             host_functions: self.host_functions.clone(),
             accounting,
         });
@@ -359,7 +368,8 @@ impl Context<'_> {
             .runtime
             .config
             .max_pending_jobs
-            .saturating_sub(self.runtime.jobs.queue.len());
+            .saturating_sub(self.runtime.jobs.queue.len())
+            .saturating_sub(self.pending_promise_reactions_across_registries());
         if remaining == 0 {
             return Ok(0);
         }
@@ -388,6 +398,7 @@ impl Context<'_> {
                 async_task_id: Some(task.task_id),
                 async_promise: Some(task.promise),
                 async_completion: Some(task.completion),
+                promise_reaction_batch: None,
                 host_functions: task.host_functions,
                 accounting: task.accounting,
             });
@@ -437,10 +448,37 @@ impl Context<'_> {
             async_task_id: Some(task.task_id),
             async_promise: Some(task.promise),
             async_completion: Some(task.completion),
+            promise_reaction_batch: None,
             host_functions: task.host_functions,
             accounting: task.accounting,
         });
         Ok(true)
+    }
+
+    fn take_active_promise_reaction_job(
+        &mut self,
+    ) -> Result<Option<PendingJob>, JobQueueError> {
+        let Some(mut batch) = self.runtime.jobs.active_promise_reaction_batch.take() else {
+            return Ok(None);
+        };
+        let Some(reaction) = batch.reactions.pop_front() else {
+            self.runtime
+                .heap
+                .release_external_memory(batch.accounting)
+                .map_err(JobQueueError::Heap)?;
+            return Ok(None);
+        };
+        let host_functions = batch.host_functions.clone();
+        if batch.reactions.is_empty() {
+            if let Err(error) = self.runtime.heap.release_external_memory(batch.accounting) {
+                let _ = super::release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+                return Err(JobQueueError::Heap(error));
+            }
+        } else {
+            self.runtime.jobs.active_promise_reaction_batch = Some(batch);
+        }
+        self.promise_reaction_to_pending_job(&host_functions, reaction)
+            .map(Some)
     }
 
     fn pump_promise_jobs_inner(
@@ -450,21 +488,44 @@ impl Context<'_> {
     ) -> Result<JobPumpReport, JobQueueError> {
         let mut jobs_executed = 0;
         while jobs_executed < budget {
-            // Promise reactions produced by synchronous Context/module
-            // evaluation are staged by the shared Host registry. Transfer
-            // them before observing Idle or dispatching the next FIFO entry.
-            self.flush_pending_promise_reactions()?;
-            self.flush_async_task_completions()?;
-            let Some(mut job) = self.runtime.jobs.queue.pop_front() else {
-                let outcome = if self.pending_async_tasks() > 0 {
-                    JobPumpOutcome::PendingExternalWork
-                } else if jobs_executed == 0 {
-                    JobPumpOutcome::Idle
-                } else {
-                    JobPumpOutcome::Progress
+            let mut job = if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+                // Finish the remaining reactions of the current settlement
+                // before dispatching any later FIFO entries.
+                self.take_active_promise_reaction_job()?
+                    .expect("active Promise reaction batch contains work")
+            } else {
+                // Older staged reactions enter the FIFO before newly observed
+                // executor completions and before the next queued job.
+                self.flush_pending_promise_reactions()?;
+                self.flush_async_task_completions()?;
+                let Some(mut queued) = self.runtime.jobs.queue.pop_front() else {
+                    let outcome = if self.pending_async_tasks() > 0 {
+                        JobPumpOutcome::PendingExternalWork
+                    } else if jobs_executed == 0 {
+                        JobPumpOutcome::Idle
+                    } else {
+                        JobPumpOutcome::Progress
+                    };
+                    return Ok(JobPumpReport::new(outcome, jobs_executed));
                 };
-                return Ok(JobPumpReport::new(outcome, jobs_executed));
+                if let Some(reactions) = queued.promise_reaction_batch.take() {
+                    if reactions.is_empty() {
+                        release_job_roots(&mut self.runtime.heap, queued)?;
+                        continue;
+                    }
+                    self.runtime.jobs.active_promise_reaction_batch =
+                        Some(ActivePromiseReactionBatch {
+                            reactions,
+                            host_functions: queued.host_functions.clone(),
+                            accounting: queued.accounting,
+                        });
+                    self.take_active_promise_reaction_job()?
+                        .expect("new Promise reaction batch contains work")
+                } else {
+                    queued
+                }
             };
+            let job_host_functions = job.host_functions.clone();
 
             if let Some(completion) = job.async_completion.take() {
                 let host = job.host_functions.clone();
@@ -522,17 +583,45 @@ impl Context<'_> {
                     let _ = release_job_roots(&mut self.runtime.heap, job);
                     return Err(JobQueueError::Heap(error));
                 }
-                for reaction in reactions {
-                    if let Err(error) =
-                        host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                    {
+                let batch = match host
+                    .queue_promise_reaction_batch(&mut self.runtime.heap, reactions)
+                {
+                    Ok(batch) => batch,
+                    Err(error) => {
                         let _ = release_job_roots(&mut self.runtime.heap, job);
                         return Err(map_promise_reaction_error(error));
                     }
+                };
+                if batch.is_empty() {
+                    release_job_roots(&mut self.runtime.heap, job)?;
+                    jobs_executed += 1;
+                    self.flush_pending_promise_reactions_for(&host)?;
+                    continue;
                 }
-                release_job_roots(&mut self.runtime.heap, job)?;
+                job.promise_reaction_batch = Some(batch);
+                if let Err(error) = self.flush_pending_promise_reactions() {
+                    let _ = release_job_roots(&mut self.runtime.heap, job);
+                    return Err(error);
+                }
+                let Some(promise_root) = job.async_promise.take() else {
+                    let _ = release_job_roots(&mut self.runtime.heap, job);
+                    return Err(JobQueueError::Interpreter(
+                        InterpreterError::InvalidMetadata(
+                            "asynchronous Promise completion lost its Promise root".to_owned(),
+                        ),
+                    ));
+                };
+                if let Err(error) = self.runtime.heap.release_host_handle(promise_root) {
+                    let _ = release_job_roots(&mut self.runtime.heap, job);
+                    return Err(JobQueueError::Heap(error));
+                }
+                job.async_task_id = None;
+                if self.runtime.jobs.queue.try_reserve(1).is_err() {
+                    let _ = release_job_roots(&mut self.runtime.heap, job);
+                    return Err(JobQueueError::AllocationFailed);
+                }
+                self.runtime.jobs.queue.push_back(job);
                 jobs_executed += 1;
-                self.flush_pending_promise_reactions_for(&host)?;
                 continue;
             }
 
@@ -552,7 +641,6 @@ impl Context<'_> {
             let options = request
                 .options(&self.runtime.config)
                 .map_err(JobQueueError::Configuration)?;
-            let job_host_functions = job.host_functions.clone();
             self.refresh_promise_reaction_capacity(&job_host_functions);
             let mut host = job_host_functions.clone();
 
@@ -768,7 +856,9 @@ impl Context<'_> {
         // A Future may complete during the last callback of this bounded turn.
         // Transfer it now so the host is told to pump again instead of waiting
         // for a wake that has already been delivered.
-        self.flush_async_task_completions()?;
+        if self.runtime.jobs.active_promise_reaction_batch.is_none() {
+            self.flush_async_task_completions()?;
+        }
         let outcome = if self.pending_promise_jobs() == 0 {
             if self.pending_async_tasks() > 0 {
                 JobPumpOutcome::PendingExternalWork
@@ -811,6 +901,29 @@ impl Context<'_> {
                 first_error.get_or_insert(error);
             }
             if let Err(error) = self.runtime.heap.release_external_memory(accounting) {
+                first_error.get_or_insert(error);
+            }
+            cancelled += 1;
+        }
+        if let Some(batch) = self.runtime.jobs.active_promise_reaction_batch.take() {
+            match batch.host_functions.cancel_promise_reactions(&mut self.runtime.heap) {
+                Ok(reactions) => cancelled += reactions,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+            for reaction in batch.reactions {
+                if let Err(error) =
+                    super::release_queued_promise_reaction(&mut self.runtime.heap, reaction)
+                {
+                    first_error.get_or_insert(error);
+                }
+            }
+            if let Err(error) = self
+                .runtime
+                .heap
+                .release_external_memory(batch.accounting)
+            {
                 first_error.get_or_insert(error);
             }
             cancelled += 1;
@@ -866,13 +979,18 @@ impl Context<'_> {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Returns the number of callbacks currently waiting in the FIFO queue.
+    /// Returns queued jobs, staged reactions and any active settlement continuation.
     #[must_use]
     pub fn pending_promise_jobs(&self) -> usize {
         self.runtime
             .jobs
             .queue
             .len()
+            .saturating_add(if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+                1
+            } else {
+                0
+            })
             .saturating_add(self.pending_promise_reactions_across_registries())
     }
 
@@ -1004,6 +1122,13 @@ fn release_job_roots(heap: &mut crate::Heap, job: PendingJob) -> Result<(), Heap
         && let Err(error) = heap.release_host_handle(root)
     {
         first_error.get_or_insert(error);
+    }
+    if let Some(batch) = job.promise_reaction_batch {
+        for reaction in batch {
+            if let Err(error) = super::release_queued_promise_reaction(heap, reaction) {
+                first_error.get_or_insert(error);
+            }
+        }
     }
     if let Err(error) = heap.release_external_memory(job.accounting) {
         first_error.get_or_insert(error);

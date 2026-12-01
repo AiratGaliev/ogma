@@ -2954,7 +2954,7 @@ struct RegistryInner {
 
 /// Cloneable, owner-thread typed host-function registry.
 ///
-struct QueuedPromiseReaction {
+pub(super) struct QueuedPromiseReaction {
     callback: Option<HostHandle>,
     argument: HostHandle,
     child: HostHandle,
@@ -3071,24 +3071,16 @@ impl HostFunctionRegistry {
         first_error.map_or(Ok(count), Err)
     }
 
-    fn queue_promise_reaction(
+    fn retain_promise_reaction(
         &self,
         heap: &mut Heap,
         reaction: PromiseReaction,
-    ) -> Result<(), HostError> {
+    ) -> Result<QueuedPromiseReaction, HostError> {
         let callback_value = if reaction.rejected {
             reaction.on_rejected
         } else {
             reaction.on_fulfilled
         };
-        let mut queue = self.pending_promise_reactions.borrow_mut();
-        let capacity = self.max_pending_jobs.get();
-        if queue.len() >= capacity {
-            return Err(HostError::CallbackFailed);
-        }
-        queue
-            .try_reserve(1)
-            .map_err(|_| HostError::Runtime(HeapError::AllocationFailed))?;
         let accounting = heap
             .charge_external_memory(std::mem::size_of::<QueuedPromiseReaction>())
             .map_err(HostError::Runtime)?;
@@ -3123,14 +3115,59 @@ impl HostFunctionRegistry {
                 return Err(HostError::Runtime(error));
             }
         };
-        queue.push_back(QueuedPromiseReaction {
+        Ok(QueuedPromiseReaction {
             callback,
             argument,
             child,
             rejected: reaction.rejected,
             accounting,
-        });
+        })
+    }
+
+    fn queue_promise_reaction(
+        &self,
+        heap: &mut Heap,
+        reaction: PromiseReaction,
+    ) -> Result<(), HostError> {
+        let mut queue = self.pending_promise_reactions.borrow_mut();
+        let capacity = self.max_pending_jobs.get();
+        if queue.len() >= capacity {
+            return Err(HostError::CallbackFailed);
+        }
+        queue
+            .try_reserve(1)
+            .map_err(|_| HostError::Runtime(HeapError::AllocationFailed))?;
+        let reaction = self.retain_promise_reaction(heap, reaction)?;
+        queue.push_back(reaction);
         Ok(())
+    }
+
+    /// Retains one Promise settlement's reactions as a single FIFO batch.
+    ///
+    /// The batch occupies one scheduler queue slot. The pump dispatches each
+    /// reaction separately, preserving registration order and its work budget.
+    /// Individual callback, argument and child roots remain memory-accounted.
+    pub(super) fn queue_promise_reaction_batch(
+        &self,
+        heap: &mut Heap,
+        reactions: Vec<PromiseReaction>,
+    ) -> Result<VecDeque<QueuedPromiseReaction>, HostError> {
+        let mut batch = VecDeque::new();
+        batch
+            .try_reserve(reactions.len())
+            .map_err(|_| HostError::Runtime(HeapError::AllocationFailed))?;
+        for reaction in reactions {
+            match self.retain_promise_reaction(heap, reaction) {
+                Ok(reaction) => batch.push_back(reaction),
+                Err(error) => {
+                    for retained in batch {
+                        let _ = release_queued_promise_reaction(heap, retained);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(batch)
     }
 
     /// Updates the capabilities checked on every call through this registry.
@@ -3775,6 +3812,9 @@ impl Context<'_> {
         for registry in self.runtime.async_tasks.borrow().host_function_registries() {
             include(registry);
         }
+        if let Some(batch) = &self.runtime.jobs.active_promise_reaction_batch {
+            include(&batch.host_functions);
+        }
         registries
     }
 
@@ -3818,6 +3858,92 @@ impl Context<'_> {
     /// The registry retains its executable-module owners, so callbacks created
     /// by a job remain resolvable after the Context that originally loaded them
     /// has been dropped.
+    pub(super) fn promise_reaction_to_pending_job(
+        &mut self,
+        registry: &HostFunctionRegistry,
+        reaction: QueuedPromiseReaction,
+    ) -> Result<PendingJob, JobQueueError> {
+        let callback_root = reaction.callback.as_ref().copied();
+        let module_result = if let Some(callback_root) = callback_root {
+            match self.runtime.heap.resolve_host_handle(callback_root) {
+                Ok(callback) => {
+                    let owners = registry.module_owners.borrow();
+                    let result = if self
+                        .runtime
+                        .heap
+                        .host_function_token(callback)
+                        .map_err(JobQueueError::Heap)?
+                        .is_some()
+                    {
+                        Ok(owners.last().cloned())
+                    } else {
+                        let mut owner = None;
+                        for candidate in owners.iter().rev() {
+                            match candidate.contains_callable(&self.runtime.heap, callback) {
+                                Ok(true) => {
+                                    owner = Some(Rc::clone(candidate));
+                                    break;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    drop(owners);
+                                    let _ = release_queued_promise_reaction(
+                                        &mut self.runtime.heap,
+                                        reaction,
+                                    );
+                                    return Err(JobQueueError::Interpreter(error));
+                                }
+                            }
+                        }
+                        Ok(owner)
+                    };
+                    result
+                }
+                Err(error) => Err(JobQueueError::Heap(error)),
+            }
+        } else {
+            Ok(None)
+        };
+        let module = match module_result {
+            Ok(Some(module)) => Some(module),
+            Ok(None) if callback_root.is_none() => None,
+            Ok(None) => {
+                let _ = release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+                return Err(JobQueueError::InvalidCallback);
+            }
+            Err(error) => {
+                let _ = release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+                return Err(error);
+            }
+        };
+        let mut arguments = Vec::new();
+        if arguments.try_reserve_exact(1).is_err() {
+            let _ = release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+            return Err(JobQueueError::AllocationFailed);
+        }
+        let QueuedPromiseReaction {
+            callback,
+            argument,
+            child,
+            rejected,
+            accounting,
+        } = reaction;
+        arguments.push(argument);
+        Ok(PendingJob {
+            module,
+            callback,
+            arguments,
+            promise_child: Some(child),
+            promise_rejected: rejected,
+            async_task_id: None,
+            async_promise: None,
+            async_completion: None,
+            promise_reaction_batch: None,
+            host_functions: registry.clone(),
+            accounting,
+        })
+    }
+
     fn flush_pending_promise_reactions_for(
         &mut self,
         registry: &HostFunctionRegistry,
@@ -3929,6 +4055,7 @@ impl Context<'_> {
                 async_task_id: None,
                 async_promise: None,
                 async_completion: None,
+                promise_reaction_batch: None,
                 host_functions: registry.clone(),
                 accounting: reaction.accounting,
             });
@@ -3939,7 +4066,7 @@ impl Context<'_> {
     }
 }
 
-fn release_queued_promise_reaction(
+pub(super) fn release_queued_promise_reaction(
     heap: &mut Heap,
     reaction: QueuedPromiseReaction,
 ) -> Result<(), HeapError> {
