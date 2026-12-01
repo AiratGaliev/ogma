@@ -82,8 +82,8 @@ fn rejects_nested_links_to_packages_outside_the_host_authorized_graph() {
     fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
     let parent = add_store_package(&root, "parent", "1.0.0");
     let unknown = add_store_package(&root, "unknown", "1.0.0");
-    fs::create_dir_all(parent.join("node_modules")).expect("nested node_modules");
-    symlink(&unknown, parent.join("node_modules/unknown")).expect("nested symlink");
+    let package_node_modules = parent.parent().expect("pnpm package node_modules");
+    symlink(&unknown, package_node_modules.join("unknown")).expect("nested symlink");
     add_root_link(&node_modules, "parent", &parent);
 
     let error = PackageGraph::from_pnpm(
@@ -106,8 +106,8 @@ fn rejects_nested_symlink_names_that_do_not_match_the_authorized_target() {
     fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
     let parent = add_store_package(&root, "parent", "1.0.0");
     let target = add_store_package(&root, "target", "1.0.0");
-    fs::create_dir_all(parent.join("node_modules")).expect("nested node_modules");
-    symlink(&target, parent.join("node_modules/alias")).expect("mismatched package symlink");
+    let package_node_modules = parent.parent().expect("pnpm package node_modules");
+    symlink(&target, package_node_modules.join("alias")).expect("mismatched package symlink");
     add_root_link(&node_modules, "parent", &parent);
 
     let error = PackageGraph::from_pnpm(
@@ -132,12 +132,9 @@ fn rejects_broken_nested_package_links() {
     let node_modules = root.join("node_modules");
     fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
     let parent = add_store_package(&root, "parent", "1.0.0");
-    fs::create_dir_all(parent.join("node_modules")).expect("nested node_modules");
-    symlink(
-        root.join("does-not-exist"),
-        parent.join("node_modules/broken"),
-    )
-    .expect("broken symlink");
+    let package_node_modules = parent.parent().expect("pnpm package node_modules");
+    symlink(root.join("does-not-exist"), package_node_modules.join("broken"))
+        .expect("broken symlink");
     add_root_link(&node_modules, "parent", &parent);
 
     let error = PackageGraph::from_pnpm(
@@ -159,8 +156,7 @@ fn rejects_cyclic_nested_package_links() {
     let node_modules = root.join("node_modules");
     fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
     let parent = add_store_package(&root, "parent", "1.0.0");
-    let nested = parent.join("node_modules");
-    fs::create_dir_all(&nested).expect("nested node_modules");
+    let nested = parent.parent().expect("pnpm package node_modules");
     symlink("cycle", nested.join("cycle")).expect("self-referential symlink");
     add_root_link(&node_modules, "parent", &parent);
 

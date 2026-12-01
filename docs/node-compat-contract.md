@@ -32,8 +32,10 @@ The graph validates the pnpm isolated-linker layout:
 - Each authorized package must exist beneath the canonical `.pnpm` root and
   its `package.json` name/version must exactly match the host allowlist.
 - Direct dependencies must have a root symlink to the exact authorized store
-  package. Transitive dependencies are reachable only through nested
-  `node_modules` symlinks inside an authorized package.
+  package. In pnpm's isolated layout, transitive dependency symlinks are
+  siblings of the package directory inside
+  `.pnpm/<package-id>/node_modules/`, not under
+  `<package>/node_modules/`.
 - Broken, cyclic, non-symlink, out-of-store and non-authorized package links
   are rejected while the graph is built.
 - Project-relative imports cannot enter `node_modules`, including an

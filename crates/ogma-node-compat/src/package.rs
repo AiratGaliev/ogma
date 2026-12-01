@@ -484,9 +484,15 @@ impl PackageGraph {
         owner: Option<&PackageEntry>,
         name: &str,
     ) -> Result<&PackageEntry, NodeCompatError> {
-        let base = owner
-            .map(|entry| entry.root.join("node_modules"))
-            .unwrap_or_else(|| self.node_modules.clone());
+        let base = match owner {
+            Some(entry) => entry.root.parent().map(Path::to_path_buf).ok_or_else(|| {
+                NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    "authorized pnpm package root has no containing node_modules directory",
+                )
+            })?,
+            None => self.node_modules.clone(),
+        };
         self.package_link(&base, name)
     }
 
@@ -523,27 +529,35 @@ impl PackageGraph {
 
     fn validate_nested_links(&self) -> Result<(), NodeCompatError> {
         for package in self.packages.values() {
-            let dependencies = package.root.join("node_modules");
-            let metadata = match self.filesystem.symlink_metadata(&dependencies) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(NodeCompatError::new(
-                        "ERR_OGMA_PACKAGE_GRAPH",
-                        format!("cannot inspect nested dependencies: {error}"),
-                    ));
-                }
-            };
+            // pnpm's isolated layout puts an instance at
+            // .pnpm/<package-id>/node_modules/<package>. Its dependencies are
+            // sibling links in that same node_modules directory, not in
+            // <package>/node_modules.
+            let dependencies = package.root.parent().ok_or_else(|| {
+                NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    "authorized pnpm package root has no containing node_modules directory",
+                )
+            })?;
+            let metadata = self.filesystem.symlink_metadata(dependencies).map_err(|error| {
+                NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    format!(
+                        "cannot inspect pnpm package node_modules {}: {error}",
+                        dependencies.display()
+                    ),
+                )
+            })?;
             if metadata.is_symlink || !metadata.is_dir {
                 return Err(NodeCompatError::new(
                     "ERR_OGMA_PACKAGE_GRAPH",
                     format!(
-                        "{} is not a real nested node_modules directory",
+                        "{} is not a real pnpm package node_modules directory",
                         dependencies.display()
                     ),
                 ));
             }
-            for link in dependency_link_paths(self.filesystem.as_ref(), &dependencies)? {
+            for link in dependency_link_paths(self.filesystem.as_ref(), dependencies)? {
                 let target =
                     canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
                 let package_id = self.package_by_root.get(&target).ok_or_else(|| {
