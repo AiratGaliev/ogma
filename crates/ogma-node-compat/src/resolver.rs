@@ -467,6 +467,26 @@ impl BoundRequire<'_> {
             .resolve(&self.parent, specifier, ResolutionMode::Require)
     }
 
+    /// Resolves and loads one CommonJS specifier through a host-supplied evaluator.
+    ///
+    /// The parent binding is fixed when this require function is created.
+    /// The evaluator can recursively invoke another bound require using the
+    /// same cache to preserve CommonJS cycle semantics.
+    pub fn require_with<T, E>(
+        &self,
+        cache: &mut CommonJsModuleCache<T>,
+        specifier: &str,
+        initial_exports: T,
+        evaluate: impl FnOnce(&mut CommonJsModuleCache<T>, &ModuleIdentity) -> Result<(), E>,
+    ) -> Result<T, E>
+    where
+        T: Clone,
+        E: From<NodeCompatError>,
+    {
+        let resolved = self.resolve(specifier).map_err(E::from)?;
+        cache.require_with(&resolved, initial_exports, evaluate)
+    }
+
     /// Returns the canonical parent filename used by this bound require function.
     #[must_use]
     pub fn parent(&self) -> &Path {
@@ -802,6 +822,26 @@ mod tests {
             .resolve(&entry, "node:not-a-builtin", ResolutionMode::Require)
             .expect_err("unknown builtin");
         assert_eq!(error.code(), "ERR_UNKNOWN_BUILTIN_MODULE");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_require_driver_uses_the_bound_parent_and_builtin_cache() {
+        use crate::commonjs::CommonJsModuleCache;
+
+        let (root, resolver) = fixture();
+        let entry = root.join("entry.cjs");
+        let require = resolver.create_require(&entry).expect("createRequire");
+        let builtin = require.resolve("util").expect("builtin alias");
+        let mut cache = CommonJsModuleCache::new();
+        cache.cache_builtin(&builtin, "cached util").expect("builtin cache");
+        let exports = require
+            .require_with(&mut cache, "node:util", (), |_cache, _identity| {
+                panic!("registered builtin value should be returned from the cache");
+            })
+            .expect("require builtin");
+        assert_eq!(exports, "cached util");
         fs::remove_dir_all(root).expect("cleanup");
     }
 

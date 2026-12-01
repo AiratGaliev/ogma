@@ -172,6 +172,39 @@ impl<T: Clone> CommonJsModuleCache<T> {
         }
     }
 
+    /// Executes one CommonJS require operation using a host-supplied wrapper evaluator.
+    ///
+    /// The cache record is inserted before the callback runs. Recursive calls
+    /// made by the callback therefore observe partial exports for an in-progress
+    /// cycle, while completed modules return their cached module.exports value.
+    /// The callback compiles/executes the wrapper through the host's existing
+    /// Runtime and ABI; this method owns only loader/cache ordering.
+    ///
+    /// A failed evaluation evicts the in-progress record so a later require can
+    /// retry it. Successfully evaluated dependencies remain cached.
+    pub fn require_with<E>(
+        &mut self,
+        resolved: &ResolvedNodeModule,
+        initial_exports: T,
+        evaluate: impl FnOnce(&mut Self, &ModuleIdentity) -> Result<(), E>,
+    ) -> Result<T, E>
+    where
+        E: From<NodeCompatError>,
+    {
+        match self.begin(resolved, initial_exports).map_err(E::from)? {
+            BeginCommonJsLoad::InProgress(exports) | BeginCommonJsLoad::Cached(exports) => {
+                Ok(exports)
+            }
+            BeginCommonJsLoad::Evaluate(identity) => {
+                if let Err(error) = evaluate(self, &identity) {
+                    self.fail(&identity);
+                    return Err(error);
+                }
+                self.complete(&identity).map_err(E::from)
+            }
+        }
+    }
+
     /// Returns a mutable in-progress module scope for wrapper argument construction.
     pub fn evaluating_module_mut(
         &mut self,
@@ -315,6 +348,90 @@ mod tests {
         assert_eq!(module.exports_alias(), 1);
         assert_eq!(module.module_exports(), 2);
         assert_eq!(cache.complete(&identity).expect("complete"), 2);
+    }
+
+    #[test]
+    fn require_with_evaluates_once_and_returns_final_exports_on_cache_hit() {
+        let resource = resolved("/virtual/require.cjs", ModuleFormat::CommonJs);
+        let mut cache = CommonJsModuleCache::new();
+        let mut evaluations = 0_u32;
+        let first = cache
+            .require_with(&resource, 1_u32, |cache, identity| {
+                evaluations += 1;
+                cache
+                    .evaluating_module_mut(identity)
+                    .expect("module is evaluating")
+                    .set_module_exports(2);
+                Ok::<(), NodeCompatError>(())
+            })
+            .expect("first require");
+        let second = cache
+            .require_with(&resource, 0_u32, |_cache, _identity| {
+                panic!("cached module must not be evaluated again");
+            })
+            .expect("cached require");
+        assert_eq!(first, 2);
+        assert_eq!(second, 2);
+        assert_eq!(evaluations, 1);
+    }
+
+    #[test]
+    fn require_with_returns_partial_exports_for_recursive_cycle() {
+        let first = resolved("/virtual/first.cjs", ModuleFormat::CommonJs);
+        let second = resolved("/virtual/second.cjs", ModuleFormat::CommonJs);
+        let mut cache = CommonJsModuleCache::new();
+
+        let exports = cache
+            .require_with(&first, "first initial", |cache, first_id| {
+                cache
+                    .evaluating_module_mut(first_id)
+                    .expect("first module")
+                    .set_module_exports("first partial");
+                let second_exports =
+                    cache.require_with(&second, "second initial", |cache, second_id| {
+                        let cycle_exports =
+                            cache.require_with(&first, "ignored initial", |_cache, _identity| {
+                                panic!("cycle must observe the in-progress first module");
+                            })?;
+                        assert_eq!(cycle_exports, "first partial");
+                        cache
+                            .evaluating_module_mut(second_id)
+                            .expect("second module")
+                            .set_module_exports("second final");
+                        Ok::<(), NodeCompatError>(())
+                    })?;
+                assert_eq!(second_exports, "second final");
+                cache
+                    .evaluating_module_mut(first_id)
+                    .expect("first module")
+                    .set_module_exports("first final");
+                Ok::<(), NodeCompatError>(())
+            })
+            .expect("first module completes");
+        assert_eq!(exports, "first final");
+    }
+
+    #[test]
+    fn require_with_evaluation_failure_evicts_module_for_retry() {
+        let resource = resolved("/virtual/retry.cjs", ModuleFormat::CommonJs);
+        let mut cache = CommonJsModuleCache::new();
+        let failure = cache.require_with(&resource, 1_u32, |_cache, _identity| {
+            Err::<(), _>(NodeCompatError::new("ERR_TEST_EVALUATION", "test failure"))
+        });
+        assert_eq!(
+            failure.expect_err("evaluation fails").code(),
+            "ERR_TEST_EVALUATION"
+        );
+        let retried = cache
+            .require_with(&resource, 2_u32, |cache, identity| {
+                cache
+                    .evaluating_module_mut(identity)
+                    .expect("retry module")
+                    .set_module_exports(3);
+                Ok::<(), NodeCompatError>(())
+            })
+            .expect("retry succeeds");
+        assert_eq!(retried, 3);
     }
 
     #[test]
