@@ -862,7 +862,9 @@ fn package_link_paths(
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        if name == ".bin" || (is_project_root && name == ".pnpm") {
+        if is_project_root && name == ".pnpm" {
+            // The project virtual store was already checked as a real directory
+            // before package discovery.
             continue;
         }
         let metadata = filesystem.symlink_metadata(&path).map_err(|error| {
@@ -871,6 +873,29 @@ fn package_link_paths(
                 format!("cannot inspect {}: {error}", path.display()),
             )
         })?;
+        if name == ".bin" {
+            if !metadata.is_dir || metadata.is_symlink {
+                return Err(NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    format!("{} must be a real pnpm bin directory", path.display()),
+                ));
+            }
+            continue;
+        }
+        if is_project_root
+            && matches!(name, ".modules.yaml" | ".pnpm-workspace-state-v1.json")
+        {
+            if metadata.is_file && !metadata.is_symlink {
+                continue;
+            }
+            return Err(NodeCompatError::new(
+                "ERR_OGMA_PACKAGE_GRAPH",
+                format!(
+                    "pnpm metadata entry {} must be a regular file, not a symlink or directory",
+                    path.display()
+                ),
+            ));
+        }
         if name.starts_with('@') && metadata.is_dir && !metadata.is_symlink {
             let mut scoped_entries = filesystem.read_dir(&path).map_err(|error| {
                 NodeCompatError::new(

@@ -28,6 +28,10 @@ JavaScript code receives no filesystem handle from this crate.
 The graph validates the pnpm isolated-linker layout:
 
 - `node_modules` and `node_modules/.pnpm` must be real directories.
+  The project-root `.bin` entry must also be a real directory. The two
+  regular pnpm 12 state files `.modules.yaml` and
+  `.pnpm-workspace-state-v1.json` are allowed as metadata; symlinks or
+  directories with those names are rejected.
 - Package aliases (a symlink name that differs from the target package's manifest name) are outside this initial profile and are rejected; workspace symlinks and non-store links are also not accepted.
 - Each authorized package must exist beneath the canonical `.pnpm` root and
   its `package.json` name/version must exactly match the host allowlist.

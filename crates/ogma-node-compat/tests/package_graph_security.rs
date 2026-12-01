@@ -90,6 +90,72 @@ fn resolves_transitive_dependencies_of_scoped_packages_from_the_virtual_store_ro
 
 #[cfg(unix)]
 #[test]
+fn accepts_regular_pnpm_state_files_but_rejects_metadata_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("pnpm-state-files");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let parent = add_store_package(&root, "parent", "1.0.0");
+    add_root_link(&node_modules, "parent", &parent);
+    fs::create_dir_all(node_modules.join(".bin")).expect("pnpm bin directory");
+    fs::write(node_modules.join(".modules.yaml"), "layoutVersion: 9").expect("modules state");
+    fs::write(
+        node_modules.join(".pnpm-workspace-state-v1.json"),
+        r#"{"version":1}"#,
+    )
+    .expect("workspace state");
+
+    PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization")],
+    )
+    .expect("regular pnpm state files are not package links");
+
+    fs::remove_file(node_modules.join(".modules.yaml")).expect("remove regular metadata file");
+    let outside_metadata = root.join("outside-modules.yaml");
+    fs::write(&outside_metadata, "not a package").expect("outside metadata");
+    symlink(&outside_metadata, node_modules.join(".modules.yaml"))
+        .expect("metadata symlink");
+
+    let error = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization")],
+    )
+    .expect_err("metadata symlink must not be ignored");
+    assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+    assert!(error.message().contains("pnpm metadata entry"));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_a_symlink_used_as_the_pnpm_bin_directory() {
+    use std::os::unix::fs::symlink;
+
+    let root = fixture_root("pnpm-bin-link");
+    let node_modules = root.join("node_modules");
+    fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
+    let parent = add_store_package(&root, "parent", "1.0.0");
+    add_root_link(&node_modules, "parent", &parent);
+    let outside = root.join("outside-bin");
+    fs::create_dir_all(&outside).expect("outside bin");
+    symlink(&outside, node_modules.join(".bin")).expect("bin symlink");
+
+    let error = PackageGraph::from_pnpm(
+        Box::new(StdPackageFileSystem),
+        &node_modules,
+        [AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization")],
+    )
+    .expect_err("bin symlink must not be accepted as a linker directory");
+    assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
 fn rejects_root_package_symlinks_that_escape_the_virtual_store() {
     use std::os::unix::fs::symlink;
 
