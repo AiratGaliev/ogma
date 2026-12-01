@@ -2954,7 +2954,7 @@ struct RegistryInner {
 
 /// Cloneable, owner-thread typed host-function registry.
 ///
-pub(super) struct QueuedPromiseReaction {
+pub(crate) struct QueuedPromiseReaction {
     callback: Option<HostHandle>,
     argument: HostHandle,
     child: HostHandle,
@@ -3147,7 +3147,7 @@ impl HostFunctionRegistry {
     /// The batch occupies one scheduler queue slot. The pump dispatches each
     /// reaction separately, preserving registration order and its work budget.
     /// Individual callback, argument and child roots remain memory-accounted.
-    pub(super) fn queue_promise_reaction_batch(
+    pub(crate) fn queue_promise_reaction_batch(
         &self,
         heap: &mut Heap,
         reactions: Vec<PromiseReaction>,
@@ -3864,7 +3864,7 @@ impl Context<'_> {
     /// The registry retains its executable-module owners, so callbacks created
     /// by a job remain resolvable after the Context that originally loaded them
     /// has been dropped.
-    pub(super) fn promise_reaction_to_pending_job(
+    pub(crate) fn promise_reaction_to_pending_job(
         &mut self,
         registry: &HostFunctionRegistry,
         reaction: QueuedPromiseReaction,
@@ -4068,7 +4068,7 @@ impl Context<'_> {
     }
 }
 
-pub(super) fn release_queued_promise_reaction(
+pub(crate) fn release_queued_promise_reaction(
     heap: &mut Heap,
     reaction: QueuedPromiseReaction,
 ) -> Result<(), HeapError> {
