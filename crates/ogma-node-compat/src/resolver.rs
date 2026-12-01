@@ -37,13 +37,39 @@ pub enum ModuleIdentity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedNodeModule {
     /// Stable canonical identity for graph/cache reuse.
-    pub identity: ModuleIdentity,
+    pub(crate) identity: ModuleIdentity,
     /// Selected module format.
-    pub format: ModuleFormat,
+    pub(crate) format: ModuleFormat,
     /// Canonical filename for filesystem-backed modules.
-    pub filename: Option<PathBuf>,
+    pub(crate) filename: Option<PathBuf>,
     /// Authorized package identity, absent for project entry files and builtins.
-    pub package: Option<PackageId>,
+    pub(crate) package: Option<PackageId>,
+}
+
+impl ResolvedNodeModule {
+    /// Returns the resolver-produced canonical identity for cache reuse.
+    #[must_use]
+    pub fn identity(&self) -> &ModuleIdentity {
+        &self.identity
+    }
+
+    /// Returns the selected module format.
+    #[must_use]
+    pub const fn format(&self) -> ModuleFormat {
+        self.format
+    }
+
+    /// Returns the canonical filename for filesystem-backed modules.
+    #[must_use]
+    pub fn filename(&self) -> Option<&Path> {
+        self.filename.as_deref()
+    }
+
+    /// Returns the authorized package identity, if this is a package module.
+    #[must_use]
+    pub fn package(&self) -> Option<&PackageId> {
+        self.package.as_ref()
+    }
 }
 
 /// Explicit conditions and Node-profile selection for one resolver.

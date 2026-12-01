@@ -315,9 +315,21 @@ impl BuiltinRegistry {
         aliases: &[&str],
         exports: Vec<BuiltinExportMetadata>,
     ) -> Result<(), NodeCompatError> {
-        if !canonical_specifier.starts_with("node:")
-            || canonical_specifier.len() <= "node:".len()
+        let Some(builtin_name) = canonical_specifier.strip_prefix("node:") else {
+            return Err(NodeCompatError::new(
+                "ERR_OGMA_INVALID_BUILTIN_METADATA",
+                format!("invalid builtin identity {canonical_specifier:?}"),
+            ));
+        };
+        if builtin_name.is_empty()
+            || builtin_name.split('/').any(|part| {
+                part.is_empty() || part == "." || part == ".."
+            })
             || canonical_specifier.contains('\0')
+            || canonical_specifier.contains('\\')
+            || canonical_specifier.contains('?')
+            || canonical_specifier.contains('#')
+            || canonical_specifier.chars().any(char::is_whitespace)
             || self.modules.contains_key(canonical_specifier)
         {
             return Err(NodeCompatError::new(
@@ -327,6 +339,34 @@ impl BuiltinRegistry {
         }
         let mut unique_exports = HashMap::new();
         for export in &exports {
+            if export.export.is_empty()
+                || export.export.contains('/')
+                || export.export.contains('\0')
+                || export.export.chars().any(char::is_whitespace)
+                || export.profile_version != NODE_PROFILE_VERSION
+                || export.node_reference_version != NODE_REFERENCE_VERSION
+                || (matches!(
+                    export.status,
+                    ImplementationStatus::Supported | ImplementationStatus::Partial
+                ) && export.availability != AdapterAvailability::Available)
+            {
+                return Err(NodeCompatError::new(
+                    "ERR_OGMA_INVALID_BUILTIN_METADATA",
+                    format!(
+                        "invalid, stale or unavailable export metadata for {} in {canonical_specifier}",
+                        export.export
+                    ),
+                ));
+            }
+            if export.native_requirement.is_some() && export.owner != BuiltinOwner::NodeHost {
+                return Err(NodeCompatError::new(
+                    "ERR_OGMA_INVALID_BUILTIN_METADATA",
+                    format!(
+                        "native service requirement on non-host export {} in {canonical_specifier}",
+                        export.export
+                    ),
+                ));
+            }
             if unique_exports.insert(export.export.as_str(), ()).is_some() {
                 return Err(NodeCompatError::new(
                     "ERR_OGMA_INVALID_BUILTIN_METADATA",
@@ -337,13 +377,21 @@ impl BuiltinRegistry {
                 ));
             }
         }
+        let mut unique_aliases = HashMap::new();
         let mut bare_aliases = Vec::new();
         for alias in aliases {
             if alias.is_empty()
+                || alias == &"."
+                || alias == &".."
                 || alias.starts_with("node:")
                 || alias.contains('/')
+                || alias.contains('\\')
+                || alias.contains(':')
+                || alias.contains('#')
                 || alias.contains('\0')
+                || alias.chars().any(char::is_whitespace)
                 || self.aliases.contains_key(*alias)
+                || unique_aliases.insert(*alias, ()).is_some()
             {
                 return Err(NodeCompatError::new(
                     "ERR_OGMA_INVALID_BUILTIN_METADATA",
@@ -502,6 +550,83 @@ mod tests {
             export.status == ImplementationStatus::Deferred
                 && export.availability == AdapterAvailability::Deferred
         }));
+    }
+
+    #[test]
+    fn builtin_registration_rejects_ambiguous_identities_and_aliases() {
+        for identity in [
+            "node:",
+            "node:/module",
+            "node:module/",
+            "node:module/../fs",
+            "node:module\\loader",
+            "node:bad name",
+        ] {
+            let mut registry = BuiltinRegistry::initial();
+            let error = registry
+                .register(identity, &[], vec![])
+                .expect_err("invalid builtin identity");
+            assert_eq!(error.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
+        }
+
+        for (index, alias) in ["", ".", "..", "bad alias", "module/loader", "node:module"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut registry = BuiltinRegistry::initial();
+            let identity = format!("node:custom{index}");
+            let error = registry
+                .register(&identity, &[alias], vec![])
+                .expect_err("invalid bare alias");
+            assert_eq!(error.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
+        }
+
+        let mut registry = BuiltinRegistry::initial();
+        let duplicate_alias = registry
+            .register("node:two-aliases", &["first", "first"], vec![])
+            .expect_err("duplicate aliases within one descriptor");
+        assert_eq!(
+            duplicate_alias.code(),
+            "ERR_OGMA_INVALID_BUILTIN_METADATA"
+        );
+    }
+
+    #[test]
+    fn builtin_registration_rejects_stale_or_inconsistent_export_metadata() {
+        let mut stale = BuiltinExportMetadata::new(
+            "readFile",
+            BuiltinOwner::NodeHost,
+            None,
+            None,
+            ImplementationStatus::Deferred,
+            AdapterAvailability::Deferred,
+        )
+        .expect("metadata");
+        stale.profile_version = "0.0.0";
+        let mut registry = BuiltinRegistry::initial();
+        let error = registry
+            .register("node:stale-profile", &[], vec![stale])
+            .expect_err("stale profile metadata");
+        assert_eq!(error.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
+
+        let mut invalid_owner = BuiltinExportMetadata::new(
+            "execute",
+            BuiltinOwner::NodeBase,
+            None,
+            Some(
+                NativeRequirementId::new("native.process.execute")
+                    .expect("native requirement"),
+            ),
+            ImplementationStatus::Deferred,
+            AdapterAvailability::Deferred,
+        )
+        .expect("metadata");
+        invalid_owner.node_reference_version = "0.0.0";
+        let mut registry = BuiltinRegistry::initial();
+        let error = registry
+            .register("node:stale-reference", &[], vec![invalid_owner])
+            .expect_err("stale reference and invalid owner");
+        assert_eq!(error.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
     }
 
     #[test]
