@@ -1,7 +1,7 @@
 use crate::error::NodeCompatError;
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -903,15 +903,15 @@ impl<'de> Visitor<'de> for OrderedJsonVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::new();
-        let mut keys = HashSet::new();
+        let mut entries: Vec<(String, OrderedJson)> = Vec::new();
         while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
-            if !keys.insert(key.clone()) {
-                return Err(serde::de::Error::custom(format!(
-                    "duplicate JSON object key {key:?}"
-                )));
+            if let Some((_, existing)) = entries.iter_mut().find(|(existing, _)| existing == &key) {
+                // Match JSON.parse: a duplicate key replaces its value without
+                // changing the key's original insertion position.
+                *existing = value;
+            } else {
+                entries.push((key, value));
             }
-            entries.push((key, value));
         }
         Ok(OrderedJson::Object(entries))
     }
@@ -988,10 +988,28 @@ mod tests {
     }
 
     #[test]
-    fn package_json_duplicate_object_keys_are_rejected() {
-        let result = serde_json::from_str::<OrderedJson>(
-            r#"{"exports":{".":"./first.js",".":"./second.js"}}"#,
+    fn package_json_duplicate_keys_keep_first_position_and_last_value() {
+        let value: OrderedJson = serde_json::from_str(
+            r#"{"exports":{"node":"./first.js","import":"./import.js","node":"./last.js"}}"#,
+        )
+        .expect("duplicate object keys follow JSON.parse semantics");
+        let exports = value
+            .as_object()
+            .expect("root object")
+            .iter()
+            .find(|(key, _)| key == "exports")
+            .expect("exports field")
+            .1
+            .as_object()
+            .expect("exports object");
+        assert_eq!(
+            exports.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            vec!["node", "import"]
         );
-        assert!(result.is_err());
+        assert_eq!(
+            exports[0].1.as_str(),
+            Some("./last.js"),
+            "last duplicate value wins without moving the key"
+        );
     }
 }
