@@ -188,10 +188,10 @@ impl NodePackageResolver {
 
         if is_bare_specifier(specifier) {
             let (package_name, subpath) = split_package_specifier(specifier)?;
-            if let Some(owner) = owner {
-                if owner.manifest.id.name == package_name {
-                    return self.resolve_package_entry(owner, &subpath, mode);
-                }
+            if let Some(owner) = owner
+                && owner.manifest.id.name == package_name
+            {
+                return self.resolve_package_entry(owner, &subpath, mode);
             }
             let package = self.graph.package_dependency(owner, &package_name)?;
             return self.resolve_package_entry(package, &subpath, mode);
@@ -340,10 +340,10 @@ impl NodePackageResolver {
             OrderedJson::String(target) => Ok(Some(target.clone())),
             OrderedJson::Object(entries) => {
                 for (condition, target) in entries {
-                    if self.condition_enabled(condition, mode) {
-                        if let Some(selected) = self.select_conditional_target(target, mode)? {
-                            return Ok(Some(selected));
-                        }
+                    if self.condition_enabled(condition, mode)
+                        && let Some(selected) = self.select_conditional_target(target, mode)?
+                    {
+                        return Ok(Some(selected));
                     }
                 }
                 Ok(None)
