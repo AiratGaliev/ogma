@@ -539,15 +539,18 @@ impl PackageGraph {
                     "authorized pnpm package root has no containing node_modules directory",
                 )
             })?;
-            let metadata = self.filesystem.symlink_metadata(dependencies).map_err(|error| {
-                NodeCompatError::new(
-                    "ERR_OGMA_PACKAGE_GRAPH",
-                    format!(
-                        "cannot inspect pnpm package node_modules {}: {error}",
-                        dependencies.display()
-                    ),
-                )
-            })?;
+            let metadata = self
+                .filesystem
+                .symlink_metadata(dependencies)
+                .map_err(|error| {
+                    NodeCompatError::new(
+                        "ERR_OGMA_PACKAGE_GRAPH",
+                        format!(
+                            "cannot inspect pnpm package node_modules {}: {error}",
+                            dependencies.display()
+                        ),
+                    )
+                })?;
             if metadata.is_symlink || !metadata.is_dir {
                 return Err(NodeCompatError::new(
                     "ERR_OGMA_PACKAGE_GRAPH",

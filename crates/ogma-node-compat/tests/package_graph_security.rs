@@ -133,8 +133,11 @@ fn rejects_broken_nested_package_links() {
     fs::create_dir_all(node_modules.join(".pnpm")).expect("virtual store");
     let parent = add_store_package(&root, "parent", "1.0.0");
     let package_node_modules = parent.parent().expect("pnpm package node_modules");
-    symlink(root.join("does-not-exist"), package_node_modules.join("broken"))
-        .expect("broken symlink");
+    symlink(
+        root.join("does-not-exist"),
+        package_node_modules.join("broken"),
+    )
+    .expect("broken symlink");
     add_root_link(&node_modules, "parent", &parent);
 
     let error = PackageGraph::from_pnpm(
