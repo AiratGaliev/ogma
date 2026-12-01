@@ -117,11 +117,23 @@ impl NodePackageResolver {
         &'a self,
         parent: impl AsRef<Path>,
     ) -> Result<BoundRequire<'a>, NodeCompatError> {
-        let parent = self.graph.canonical_referrer(parent.as_ref())?;
+        let parent = self.graph.canonical_require_parent(parent.as_ref())?;
         Ok(BoundRequire {
             resolver: self,
             parent,
         })
+    }
+
+    /// Creates a require resolver from an explicit absolute file URL.
+    ///
+    /// The URL is converted to a local path without granting filesystem access;
+    /// the resulting parent is still checked against the host-authorized project
+    /// root and package graph.
+    pub fn create_require_from_file_url<'a>(
+        &'a self,
+        parent_url: &str,
+    ) -> Result<BoundRequire<'a>, NodeCompatError> {
+        self.create_require(file_url_to_path(parent_url)?)
     }
 
     /// Reports whether a specifier is a registered builtin in this selected profile.
@@ -464,8 +476,13 @@ pub struct BoundRequire<'a> {
 impl BoundRequire<'_> {
     /// Resolves a require() specifier relative to the original parent file.
     pub fn resolve(&self, specifier: &str) -> Result<ResolvedNodeModule, NodeCompatError> {
-        self.resolver
-            .resolve(&self.parent, specifier, ResolutionMode::Require)
+        validate_specifier(specifier)?;
+        self.resolver.resolve_from_canonical_referrer(
+            &self.parent,
+            specifier,
+            ResolutionMode::Require,
+            0,
+        )
     }
 
     /// Resolves and loads one CommonJS specifier through a host-supplied evaluator.
@@ -492,6 +509,100 @@ impl BoundRequire<'_> {
     #[must_use]
     pub fn parent(&self) -> &Path {
         &self.parent
+    }
+}
+
+fn file_url_to_path(value: &str) -> Result<PathBuf, NodeCompatError> {
+    let invalid = || {
+        NodeCompatError::new(
+            "ERR_INVALID_ARG_VALUE",
+            "createRequire parent must be an absolute path or valid file URL",
+        )
+    };
+    if value.len() < 5 || !value[..5].eq_ignore_ascii_case("file:") {
+        return Err(invalid());
+    }
+
+    let mut remainder = &value[5..];
+    let mut authority = "";
+    if let Some(after_slashes) = remainder.strip_prefix("//") {
+        let separator = after_slashes.find('/').ok_or_else(invalid)?;
+        authority = &after_slashes[..separator];
+        remainder = &after_slashes[separator..];
+        if authority.contains('@') || authority.contains(':') {
+            return Err(invalid());
+        }
+    }
+    if !remainder.starts_with('/') || remainder.contains('?') || remainder.contains('#') {
+        return Err(invalid());
+    }
+
+    let bytes = remainder.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(invalid());
+            }
+            let high = hex_value(bytes[index + 1]).ok_or_else(invalid)?;
+            let low = hex_value(bytes[index + 2]).ok_or_else(invalid)?;
+            let value = (high << 4) | low;
+            if matches!(value, b'/' | b'\\' | 0) {
+                return Err(invalid());
+            }
+            index += 3;
+            value
+        } else {
+            let value = bytes[index];
+            index += 1;
+            value
+        };
+        decoded.push(byte);
+    }
+    let mut path = String::from_utf8(decoded).map_err(|_| invalid())?;
+    if path.contains('\0') {
+        return Err(invalid());
+    }
+
+    #[cfg(windows)]
+    {
+        if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+            if path.len() >= 3
+                && path.as_bytes()[0] == b'/'
+                && path.as_bytes()[1].is_ascii_alphabetic()
+                && path.as_bytes()[2] == b':'
+            {
+                path.remove(0);
+            }
+            path = path.replace('/', "\\");
+        } else {
+            path = format!(
+                "\\\\{}\\{}",
+                authority,
+                path.trim_start_matches('/').replace('/', "\\")
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return Err(invalid());
+    }
+
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
+fn hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -850,6 +961,69 @@ mod tests {
             )
             .expect("require builtin");
         assert_eq!(exports, "cached util");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_require_accepts_a_nonexistent_absolute_parent_in_an_authorized_directory() {
+        let (root, resolver) = fixture();
+        let directory = root.join("generated");
+        fs::create_dir_all(&directory).expect("generated directory");
+        let sibling = directory.join("dependency.cjs");
+        fs::write(&sibling, "module.exports = 1;").expect("sibling module");
+        let parent = directory.join("not-created-yet.cjs");
+
+        let require = resolver.create_require(&parent).expect("createRequire");
+        assert_eq!(
+            require.parent(),
+            directory.canonicalize().expect("canonical directory").join("not-created-yet.cjs")
+        );
+        assert_eq!(
+            require.resolve("./dependency.cjs").expect("relative sibling").identity,
+            ModuleIdentity::File(sibling.canonicalize().expect("canonical sibling"))
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_require_accepts_percent_encoded_file_urls() {
+        let (root, resolver) = fixture();
+        let directory = root.join("url parent");
+        fs::create_dir_all(&directory).expect("URL parent directory");
+        let parent = directory.join("entry.cjs");
+        fs::write(&parent, "").expect("parent file");
+        let file_url = format!(
+            "file://{}",
+            parent.to_string_lossy().replace(' ', "%20")
+        );
+
+        let require = resolver
+            .create_require_from_file_url(&file_url)
+            .expect("file URL createRequire");
+        assert_eq!(require.parent(), parent.canonicalize().expect("canonical parent"));
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_require_rejects_relative_paths_and_non_file_urls() {
+        let (root, resolver) = fixture();
+        assert_eq!(
+            resolver
+                .create_require("entry.cjs")
+                .expect_err("relative path rejected")
+                .code(),
+            "ERR_INVALID_ARG_VALUE"
+        );
+        assert_eq!(
+            resolver
+                .create_require_from_file_url("https://example.test/entry.cjs")
+                .expect_err("non-file URL rejected")
+                .code(),
+            "ERR_INVALID_ARG_VALUE"
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 

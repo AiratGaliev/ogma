@@ -385,6 +385,81 @@ impl PackageGraph {
         Ok(canonical)
     }
 
+    /// Canonicalizes an absolute createRequire parent path, allowing a not-yet-created file.
+    ///
+    /// Existing files follow the normal referrer checks. For a missing filename,
+    /// the existing parent directory is canonicalized and must remain within the
+    /// project root and, when under node_modules, inside an authorized package.
+    pub(crate) fn canonical_require_parent(
+        &self,
+        parent: &Path,
+    ) -> Result<PathBuf, NodeCompatError> {
+        if !parent.is_absolute() {
+            return Err(NodeCompatError::new(
+                "ERR_INVALID_ARG_VALUE",
+                "createRequire parent must be an absolute path or file URL",
+            ));
+        }
+
+        match self.filesystem.symlink_metadata(parent) {
+            Ok(_) => self.canonical_referrer(parent),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let filename = parent.file_name().filter(|name| !name.is_empty()).ok_or_else(|| {
+                    NodeCompatError::new(
+                        "ERR_INVALID_ARG_VALUE",
+                        "createRequire parent must identify a file path",
+                    )
+                })?;
+                let parent_dir = parent.parent().ok_or_else(|| {
+                    NodeCompatError::new(
+                        "ERR_INVALID_ARG_VALUE",
+                        "createRequire parent path has no containing directory",
+                    )
+                })?;
+                let canonical_dir = self.filesystem.canonicalize(parent_dir).map_err(|error| {
+                    NodeCompatError::new(
+                        "ERR_MODULE_NOT_FOUND",
+                        format!(
+                            "cannot resolve createRequire parent directory {}: {error}",
+                            parent_dir.display()
+                        ),
+                    )
+                })?;
+                let metadata = self.filesystem.metadata(&canonical_dir).map_err(|error| {
+                    NodeCompatError::new(
+                        "ERR_MODULE_NOT_FOUND",
+                        format!(
+                            "cannot inspect createRequire parent directory {}: {error}",
+                            canonical_dir.display()
+                        ),
+                    )
+                })?;
+                if !metadata.is_dir || !canonical_dir.starts_with(&self.project_root) {
+                    return Err(NodeCompatError::new(
+                        "ERR_OGMA_PACKAGE_GRAPH",
+                        "createRequire parent directory is outside the host-authorized project root",
+                    ));
+                }
+                if canonical_dir.starts_with(&self.node_modules)
+                    && self.package_for_referrer(&canonical_dir).is_none()
+                {
+                    return Err(NodeCompatError::new(
+                        "ERR_OGMA_PACKAGE_GRAPH",
+                        "createRequire parent directory is inside an unauthorized node_modules package",
+                    ));
+                }
+                Ok(canonical_dir.join(filename))
+            }
+            Err(error) => Err(NodeCompatError::new(
+                "ERR_MODULE_NOT_FOUND",
+                format!(
+                    "cannot inspect createRequire parent {}: {error}",
+                    parent.display()
+                ),
+            )),
+        }
+    }
+
     pub(crate) fn canonical_module_file(
         &self,
         path: PathBuf,

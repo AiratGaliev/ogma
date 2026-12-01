@@ -437,6 +437,37 @@ mod tests {
     }
 
     #[test]
+    fn node_module_exports_and_builtin_list_match_the_initial_profile_subset() {
+        let registry = BuiltinRegistry::initial();
+        let module = registry.module("node:module").expect("module descriptor");
+        assert_eq!(module.profile_version, NODE_PROFILE_VERSION);
+        assert_eq!(module.node_reference_version, NODE_REFERENCE_VERSION);
+        assert_eq!(module.bare_aliases, vec!["module"]);
+        assert_eq!(
+            module
+                .exports
+                .iter()
+                .map(|item| item.export.as_str())
+                .collect::<Vec<_>>(),
+            vec!["createRequire", "isBuiltin", "builtinModules"]
+        );
+        assert!(module.exports.iter().all(|item| {
+            item.owner == BuiltinOwner::Resolver
+                && item.required_capability.is_none()
+                && item.native_requirement.is_none()
+                && item.status == ImplementationStatus::Partial
+                && item.availability == AdapterAvailability::Available
+        }));
+        assert!(registry.is_builtin("module"));
+        assert!(registry.is_builtin("node:module"));
+        assert!(!registry.is_builtin("node:fs"));
+        assert_eq!(
+            registry.builtin_modules(),
+            &["crypto", "module", "tty", "util"]
+        );
+    }
+
+    #[test]
     fn native_requirements_and_capabilities_use_distinct_namespaces() {
         let registry = BuiltinRegistry::initial();
         let crypto = registry.module("node:crypto").expect("crypto descriptor");
