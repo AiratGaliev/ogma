@@ -1262,6 +1262,211 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
 }
 
 #[test]
+fn child_promise_fulfillment_fanout_uses_one_bounded_batch() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let first_events = Arc::new(Mutex::new(Vec::new()));
+    let second_events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (first_handle, first_callback) = make_number_recorder(
+        &mut context,
+        94_044,
+        "test.child-fulfillment-first",
+        Arc::clone(&first_events),
+    );
+    let (second_handle, second_callback) = make_number_recorder(
+        &mut context,
+        94_045,
+        "test.child-fulfillment-second",
+        Arc::clone(&second_events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, first, second) {
+                const child = Promise.resolve(callback(40)).then(function(value) {
+                    return value + 1;
+                });
+                child.then(first);
+                child.then(second);
+            }
+            "#,
+        ))
+        .expect("load child fulfillment fanout fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[0]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, first_callback, second_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start async Promise chain");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    executor.poll_all();
+    let settlement = context
+        .pump_promise_jobs(None)
+        .expect("settle async source Promise");
+    assert_eq!(settlement.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let child_settlement = context
+        .pump_promise_jobs(None)
+        .expect("settle child Promise and batch its two reactions");
+    assert_eq!(child_settlement.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(child_settlement.jobs_executed, 1);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("dispatch first child-Promise reaction");
+    assert_eq!(first.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("dispatch second child-Promise reaction");
+    assert_eq!(second.outcome, JobPumpOutcome::Progress);
+    assert_eq!(
+        *second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![41.0]
+    );
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    context.release(async_handle).expect("release async callback");
+    context.release(first_handle).expect("release first reaction callback");
+    context.release(second_handle).expect("release second reaction callback");
+    context.collect().expect("collect child Promise chain");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
+fn child_promise_rejection_fanout_uses_one_bounded_batch() {
+    let engine = Engine::new(EngineConfig {
+        max_pending_jobs: 1,
+        max_jobs_per_pump: 1,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let executor = Arc::new(ManualExecutor::default());
+    let first_events = Arc::new(Mutex::new(Vec::new()));
+    let second_events = Arc::new(Mutex::new(Vec::new()));
+    let mut context = runtime.create_context().expect("Context");
+    context.set_async_task_executor(executor.clone());
+    let slots = register_async_exports(&mut context);
+    let (first_handle, first_callback) = make_type_recorder(
+        &mut context,
+        94_046,
+        "test.child-rejection-first",
+        Arc::clone(&first_events),
+    );
+    let (second_handle, second_callback) = make_type_recorder(
+        &mut context,
+        94_047,
+        "test.child-rejection-second",
+        Arc::clone(&second_events),
+    );
+    context
+        .load_module(compile_module(
+            r#"
+            function start(callback, first, second) {
+                const child = Promise.resolve(callback()).then(
+                    function(value) { return value; },
+                    function(reason) { throw reason; }
+                );
+                child.catch(first);
+                child.catch(second);
+            }
+            "#,
+        ))
+        .expect("load child rejection fanout fixture");
+    let (async_handle, async_callback) = make_callback(&mut context, slots[1]);
+    let start = function_id(&context, "start");
+    context
+        .execute(
+            &start,
+            &[async_callback, first_callback, second_callback],
+            ExecutionRequest::default(),
+        )
+        .expect("start rejecting async Promise chain");
+    assert_eq!(context.pending_async_tasks(), 1);
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    executor.poll_all();
+    let settlement = context
+        .pump_promise_jobs(None)
+        .expect("reject async source Promise");
+    assert_eq!(settlement.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let child_settlement = context
+        .pump_promise_jobs(None)
+        .expect("reject child Promise and batch its two catch reactions");
+    assert_eq!(child_settlement.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(child_settlement.jobs_executed, 1);
+    assert_eq!(context.pending_promise_jobs(), 1);
+
+    let first = context
+        .pump_promise_jobs(None)
+        .expect("dispatch first child-Promise catch");
+    assert_eq!(first.outcome, JobPumpOutcome::BudgetExhausted);
+    assert_eq!(
+        *first_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+    assert!(
+        second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    );
+
+    let second = context
+        .pump_promise_jobs(None)
+        .expect("dispatch second child-Promise catch");
+    assert_eq!(second.outcome, JobPumpOutcome::Progress);
+    assert_eq!(
+        *second_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![ogma_embedding::ValueType::String]
+    );
+    assert_eq!(context.pending_promise_jobs(), 0);
+
+    context.release(async_handle).expect("release async callback");
+    context.release(first_handle).expect("release first rejection callback");
+    context.release(second_handle).expect("release second rejection callback");
+    context.collect().expect("collect rejected child Promise chain");
+    assert_eq!(context.heap_stats().external_memory_bytes, 0);
+}
+
+#[test]
 fn shutdown_releases_active_async_promise_reaction_batch() {
     let engine = Engine::new(EngineConfig {
         max_pending_jobs: 1,

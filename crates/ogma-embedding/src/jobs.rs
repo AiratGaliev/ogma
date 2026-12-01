@@ -409,6 +409,86 @@ impl Context<'_> {
         Ok(count)
     }
 
+    /// Retains a Promise settlement's reactions as one bounded FIFO continuation.
+    ///
+    /// The executing job's queue slot is reused for the continuation. Older
+    /// staged reactions are flushed first while that slot remains reserved.
+    /// An active batch is extended only when no older FIFO entry or staged
+    /// reaction could be overtaken.
+    fn enqueue_settled_promise_reaction_batch(
+        &mut self,
+        mut job: PendingJob,
+        registry: &HostFunctionRegistry,
+        reactions: Vec<ogma_runtime::PromiseReaction>,
+    ) -> Result<(), JobQueueError> {
+        let batch = match registry.queue_promise_reaction_batch(&mut self.runtime.heap, reactions) {
+            Ok(batch) => batch,
+            Err(error) => {
+                let _ = release_job_roots(&mut self.runtime.heap, job);
+                return Err(map_promise_reaction_error(error));
+            }
+        };
+        if batch.is_empty() {
+            return release_job_roots(&mut self.runtime.heap, job)
+                .map_err(JobQueueError::Heap);
+        }
+
+        let can_extend_active_batch = self
+            .runtime
+            .jobs
+            .active_promise_reaction_batch
+            .as_ref()
+            .is_some_and(|active| {
+                active.host_functions.registry_id() == registry.registry_id()
+            })
+            && self.runtime.jobs.queue.is_empty()
+            && self.pending_promise_reactions_across_registries() == 0;
+        if can_extend_active_batch {
+            let active = self
+                .runtime
+                .jobs
+                .active_promise_reaction_batch
+                .as_mut()
+                .expect("active batch was checked above");
+            active.reactions.extend(batch);
+            return release_job_roots(&mut self.runtime.heap, job)
+                .map_err(JobQueueError::Heap);
+        }
+
+        if let Err(error) = self.flush_pending_promise_reactions_with_reserved_slots(1) {
+            for reaction in batch {
+                let _ = super::release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+            }
+            let _ = release_job_roots(&mut self.runtime.heap, job);
+            return Err(error);
+        }
+        let capacity = self.runtime.config.max_pending_jobs;
+        if self.pending_promise_jobs() >= capacity {
+            for reaction in batch {
+                let _ = super::release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+            }
+            release_job_roots(&mut self.runtime.heap, job).map_err(JobQueueError::Heap)?;
+            return Err(JobQueueError::QueueFull { capacity });
+        }
+
+        if let Err(error) =
+            release_job_roots_preserving_accounting(&mut self.runtime.heap, &mut job)
+        {
+            for reaction in batch {
+                let _ = super::release_queued_promise_reaction(&mut self.runtime.heap, reaction);
+            }
+            let _ = self.runtime.heap.release_external_memory(job.accounting);
+            return Err(JobQueueError::Heap(error));
+        }
+        job.module = None;
+        job.async_task_id = None;
+        job.async_completion = None;
+        job.promise_reaction_batch = Some(batch);
+        job.host_functions = registry.clone();
+        self.runtime.jobs.queue.push_back(job);
+        Ok(())
+    }
+
     /// Cancels one Rust future. Its Promise rejection is delivered by the next explicit pump.
     ///
     /// Returns `QueueFull` without cancelling the task when the bounded PromiseJobs
@@ -599,7 +679,7 @@ impl Context<'_> {
                     continue;
                 }
                 job.promise_reaction_batch = Some(batch);
-                if let Err(error) = self.flush_pending_promise_reactions() {
+                if let Err(error) = self.flush_pending_promise_reactions_with_reserved_slots(1) {
                     let _ = release_job_roots(&mut self.runtime.heap, job);
                     return Err(error);
                 }
@@ -702,70 +782,22 @@ impl Context<'_> {
                         return Err(JobQueueError::Heap(error));
                     }
                 };
-                match completion {
+                let mut interrupted = None;
+                let reactions = match completion {
                     ExecutionCompletion::Return(value) => {
                         if self.runtime.heap.is_promise(value) {
-                            let reactions = match self.runtime.heap.promise_forward_to(value, child)
-                            {
-                                Ok(reactions) => reactions,
-                                Err(error) => {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                                    return Err(JobQueueError::Heap(error));
-                                }
-                            };
-                            for reaction in reactions {
-                                if let Err(error) =
-                                    host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                                {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                                    return Err(map_promise_reaction_error(error));
-                                }
-                            }
+                            self.runtime.heap.promise_forward_to(value, child)
                         } else {
-                            let reactions = match self
-                                .runtime
-                                .heap
-                                .settle_promise(child, ogma_runtime::PromiseState::Fulfilled(value))
-                            {
-                                Ok(reactions) => reactions,
-                                Err(error) => {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-                                    return Err(JobQueueError::Heap(error));
-                                }
-                            };
-                            for reaction in reactions {
-                                if let Err(error) =
-                                    host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                                {
-                                    let _ = release_job_roots(&mut self.runtime.heap, job);
-
-                                    return Err(map_promise_reaction_error(error));
-                                }
-                            }
+                            self.runtime.heap.settle_promise(
+                                child,
+                                ogma_runtime::PromiseState::Fulfilled(value),
+                            )
                         }
                     }
-                    ExecutionCompletion::Throw(reason) => {
-                        let reactions = match self
-                            .runtime
-                            .heap
-                            .settle_promise(child, ogma_runtime::PromiseState::Rejected(reason))
-                        {
-                            Ok(reactions) => reactions,
-                            Err(error) => {
-                                let _ = release_job_roots(&mut self.runtime.heap, job);
-                                return Err(JobQueueError::Heap(error));
-                            }
-                        };
-                        for reaction in reactions {
-                            if let Err(error) =
-                                host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                            {
-                                let _ = release_job_roots(&mut self.runtime.heap, job);
-
-                                return Err(map_promise_reaction_error(error));
-                            }
-                        }
-                    }
+                    ExecutionCompletion::Throw(reason) => self.runtime.heap.settle_promise(
+                        child,
+                        ogma_runtime::PromiseState::Rejected(reason),
+                    ),
                     ExecutionCompletion::Interrupted(reason) => {
                         if instructions_executed == 0 && job.callback.is_some() {
                             self.runtime.jobs.queue.push_front(job);
@@ -776,33 +808,35 @@ impl Context<'_> {
                                 interruption: Some(reason),
                             });
                         }
-                        let reactions = self.runtime.heap.settle_promise(
+                        interrupted = Some(reason);
+                        self.runtime.heap.settle_promise(
                             child,
                             ogma_runtime::PromiseState::Rejected(Value::undefined()),
-                        )?;
-                        for reaction in reactions {
-                            if let Err(error) =
-                                host.queue_promise_reaction(&mut self.runtime.heap, reaction)
-                            {
-                                let _ = release_job_roots(&mut self.runtime.heap, job);
-                                return Err(map_promise_reaction_error(error));
-                            }
-                        }
-                        release_job_roots(&mut self.runtime.heap, job)?;
-                        jobs_executed += 1;
-                        self.flush_pending_promise_reactions_for(&job_host_functions)?;
-                        return Ok(JobPumpReport {
-                            outcome: JobPumpOutcome::Interrupted,
-                            jobs_executed,
-                            completion: None,
-                            interruption: Some(reason),
-                        });
+                        )
                     }
-                }
-
-                release_job_roots(&mut self.runtime.heap, job)?;
+                };
+                let reactions = match reactions {
+                    Ok(reactions) => reactions,
+                    Err(error) => {
+                        let _ = release_job_roots(&mut self.runtime.heap, job);
+                        return Err(JobQueueError::Heap(error));
+                    }
+                };
+                self.enqueue_settled_promise_reaction_batch(
+                    job,
+                    &job_host_functions,
+                    reactions,
+                )?;
                 jobs_executed += 1;
                 self.flush_pending_promise_reactions_for(&job_host_functions)?;
+                if let Some(reason) = interrupted {
+                    return Ok(JobPumpReport {
+                        outcome: JobPumpOutcome::Interrupted,
+                        jobs_executed,
+                        completion: None,
+                        interruption: Some(reason),
+                    });
+                }
                 continue;
             }
 
@@ -1102,7 +1136,54 @@ fn materialize_async_rejection(
     })
 }
 
-fn release_job_roots(heap: &mut crate::Heap, job: PendingJob) -> Result<(), HeapError> {
+fn release_job_roots_preserving_accounting(
+    heap: &mut crate::Heap,
+    job: &mut PendingJob,
+) -> Result<(), HeapError> {
+    let mut first_error = None;
+    for root in std::mem::take(&mut job.arguments) {
+        if let Err(error) = heap.release_host_handle(root) {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(root) = job.callback.take()
+        && let Err(error) = heap.release_host_handle(root)
+    {
+        first_error.get_or_insert(error);
+    }
+    if let Some(root) = job.promise_child.take()
+        && let Err(error) = heap.release_host_handle(root)
+    {
+        first_error.get_or_insert(error);
+    }
+    if let Some(root) = job.async_promise.take()
+        && let Err(error) = heap.release_host_handle(root)
+    {
+        first_error.get_or_insert(error);
+    }
+    if let Some(batch) = job.promise_reaction_batch.take() {
+        for reaction in batch {
+            if let Err(error) = super::release_queued_promise_reaction(heap, reaction) {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    job.module = None;
+    job.async_task_id = None;
+    job.async_completion = None;
+    first_error.map_or(Ok(()), Err)
+}
+
+fn release_job_roots(heap: &mut crate::Heap, mut job: PendingJob) -> Result<(), HeapError> {
+    let roots = release_job_roots_preserving_accounting(heap, &mut job);
+    let accounting = heap.release_external_memory(job.accounting);
+    match (roots, accounting) {
+        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+
     let mut first_error = None;
     for root in job.arguments {
         if let Err(error) = heap.release_host_handle(root) {

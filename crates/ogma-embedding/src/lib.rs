@@ -3834,6 +3834,14 @@ impl Context<'_> {
     }
 
     fn refresh_promise_reaction_capacity(&self, registry: &HostFunctionRegistry) {
+        self.refresh_promise_reaction_capacity_with_reserved_slots(registry, 0);
+    }
+
+    fn refresh_promise_reaction_capacity_with_reserved_slots(
+        &self,
+        registry: &HostFunctionRegistry,
+        reserved_slots: usize,
+    ) {
         let active_batch_slots =
             usize::from(self.runtime.jobs.active_promise_reaction_batch.is_some());
         let capacity = self
@@ -3842,16 +3850,27 @@ impl Context<'_> {
             .max_pending_jobs
             .saturating_sub(self.runtime.jobs.queue.len())
             .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
-            .saturating_sub(active_batch_slots);
+            .saturating_sub(active_batch_slots)
+            .saturating_sub(reserved_slots);
         registry.set_max_pending_jobs(capacity);
     }
 
     fn flush_pending_promise_reactions(&mut self) -> Result<usize, JobQueueError> {
+        self.flush_pending_promise_reactions_with_reserved_slots(0)
+    }
+
+    fn flush_pending_promise_reactions_with_reserved_slots(
+        &mut self,
+        reserved_slots: usize,
+    ) -> Result<usize, JobQueueError> {
         let registries = self.retained_host_function_registries();
         let mut enqueued = 0;
         for registry in registries {
-            self.refresh_promise_reaction_capacity(&registry);
-            enqueued += self.flush_pending_promise_reactions_for(&registry)?;
+            self.refresh_promise_reaction_capacity_with_reserved_slots(&registry, reserved_slots);
+            enqueued += self.flush_pending_promise_reactions_for_with_reserved_slots(
+                &registry,
+                reserved_slots,
+            )?;
         }
         Ok(enqueued)
     }
@@ -3941,6 +3960,14 @@ impl Context<'_> {
         &mut self,
         registry: &HostFunctionRegistry,
     ) -> Result<usize, JobQueueError> {
+        self.flush_pending_promise_reactions_for_with_reserved_slots(registry, 0)
+    }
+
+    fn flush_pending_promise_reactions_for_with_reserved_slots(
+        &mut self,
+        registry: &HostFunctionRegistry,
+        reserved_slots: usize,
+    ) -> Result<usize, JobQueueError> {
         let active_batch_slots =
             usize::from(self.runtime.jobs.active_promise_reaction_batch.is_some());
         let capacity = self
@@ -3948,7 +3975,8 @@ impl Context<'_> {
             .config
             .max_pending_jobs
             .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
-            .saturating_sub(active_batch_slots);
+            .saturating_sub(active_batch_slots)
+            .saturating_sub(reserved_slots);
         let mut pending = registry.pending_promise_reactions.borrow_mut();
         let mut enqueued = 0;
 
