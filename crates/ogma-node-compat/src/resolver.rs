@@ -977,7 +977,7 @@ mod tests {
             .require_with(
                 &mut cache,
                 "node:util",
-                (),
+                "initial",
                 |_cache, _identity| -> Result<(), NodeCompatError> {
                     panic!("registered builtin value should be returned from the cache");
                 },
