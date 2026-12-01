@@ -331,8 +331,14 @@ mod tests {
                         language: SourceLanguage::Typescript,
                         sha256: Some("0".repeat(64)),
                     },
-                    start: SourcePosition { line: 1, column_utf16: 2 },
-                    end: SourcePosition { line: 1, column_utf16: 3 },
+                    start: SourcePosition {
+                        line: 1,
+                        column_utf16: 2,
+                    },
+                    end: SourcePosition {
+                        line: 1,
+                        column_utf16: 3,
+                    },
                 }),
                 message: Some("token".to_owned()),
                 primary: true,
@@ -350,7 +356,10 @@ mod tests {
         assert_eq!(values[0]["code"], "E0001");
         assert_eq!(values[0]["labels"][0]["message"], "token");
         assert_eq!(values[0]["labels"][0]["startColumnUtf16"], 2);
-        assert_eq!(values[0]["labels"][0]["source"]["path"], "src/parser-adapter-test.ts");
+        assert_eq!(
+            values[0]["labels"][0]["source"]["path"],
+            "src/parser-adapter-test.ts"
+        );
         assert_eq!(values[0]["labels"][0]["source"]["language"], "typescript");
         assert_eq!(values[0]["labels"][0]["mappedSpan"]["startColumnUtf16"], 2);
         assert_eq!(values[0]["labels"][0]["mappedSpan"]["endColumnUtf16"], 3);

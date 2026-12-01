@@ -102,8 +102,10 @@ pub fn lower_with_source_metadata<'a, 'm>(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|diagnostic| vec![diagnostic])?
     } else {
-        vec![core_source_file_with_language(source, source_language)
-            .map_err(|diagnostic| vec![diagnostic])?]
+        vec![
+            core_source_file_with_language(source, source_language)
+                .map_err(|diagnostic| vec![diagnostic])?,
+        ]
     };
     let syntax_by_id: HashMap<_, _> = syntax
         .functions
@@ -291,7 +293,6 @@ fn core_source_file_with_language(
         sha256: Some(digest.to_owned()),
     })
 }
-
 
 fn core_source_file_from_external(
     source: &ExternalSourceFile,
@@ -781,8 +782,9 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
         if let Some(source_map) = self.external_source_map {
             let Some(mapped) = source_map.map_span(span) else {
                 return Source::Generated {
-                    reason: "external source-map span is missing, ambiguous or crosses source files"
-                        .to_owned(),
+                    reason:
+                        "external source-map span is missing, ambiguous or crosses source files"
+                            .to_owned(),
                     scope: Some(self.semantic.environment.id.clone()),
                     bindings,
                     suspension: None,

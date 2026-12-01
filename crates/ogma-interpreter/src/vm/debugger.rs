@@ -1771,8 +1771,7 @@ impl DebuggerSession {
         let Some(location) = location else {
             return Ok(Vec::new());
         };
-        let source_location =
-            self.parse_source_location(&frame.image.id, location.source.as_ref());
+        let source_location = self.parse_source_location(&frame.image.id, location.source.as_ref());
         let mut result = Vec::new();
         for scope in &location.lexical_scopes {
             let Some(id) = scope.get("id").and_then(JsonValue::as_str) else {

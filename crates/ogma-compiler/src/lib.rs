@@ -1038,13 +1038,8 @@ mod tests {
     fn preserves_direct_typescript_identity_and_original_spans_into_ogmb() {
         let allocator = Allocator::default();
         let source_text = "function run(seed: number): number {\n  return seed + 1;\n}\n";
-        let source = SourceFile::new(
-            "ts:src/main",
-            "memory:///src/main.ts",
-            None,
-            source_text,
-        )
-        .expect("TypeScript source identity");
+        let source = SourceFile::new("ts:src/main", "memory:///src/main.ts", None, source_text)
+            .expect("TypeScript source identity");
         let parsed = parse_typescript(
             &allocator,
             &source,
@@ -1055,7 +1050,10 @@ mod tests {
             false,
         )
         .expect("direct TypeScript parses without an external source map");
-        assert_eq!(parsed.source_language, ogma_frontend::SourceLanguage::Typescript);
+        assert_eq!(
+            parsed.source_language,
+            ogma_frontend::SourceLanguage::Typescript
+        );
         assert!(parsed.external_source_map.is_none());
 
         let compiled = compile_to_bytecode(&parsed)
@@ -1116,7 +1114,10 @@ mod tests {
             &source_map_json,
         )
         .expect("external Source Map v3 is ingested");
-        assert_eq!(parsed.source_language, ogma_frontend::SourceLanguage::Javascript);
+        assert_eq!(
+            parsed.source_language,
+            ogma_frontend::SourceLanguage::Javascript
+        );
         assert!(parsed.external_source_map.is_some());
 
         let compiled = compile_to_bytecode(&parsed)
@@ -1173,8 +1174,8 @@ mod tests {
             source_map_json,
         )
         .expect("valid source map with one explicit unmapped segment");
-        let compiled = compile_to_bytecode(&parsed)
-            .expect("unmapped generated code remains executable");
+        let compiled =
+            compile_to_bytecode(&parsed).expect("unmapped generated code remains executable");
         let run = compiled
             .functions
             .iter()
@@ -1192,6 +1193,4 @@ mod tests {
         assert!(!origins.is_empty());
         assert!(origins.iter().all(|origin| *origin == "generated"));
     }
-
-
 }

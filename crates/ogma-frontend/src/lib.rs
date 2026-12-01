@@ -52,7 +52,6 @@ impl SourceId {
     }
 }
 
-
 /// Source language associated with one immutable source identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceLanguage {
@@ -83,7 +82,8 @@ impl SourceReference {
     /// Creates a source reference for an input file and its selected parser language.
     pub fn from_source(source: &SourceFile, language: SourceLanguage) -> Self {
         let uri = source.uri();
-        let path = uri.strip_prefix("memory://")
+        let path = uri
+            .strip_prefix("memory://")
             .map(|path| path.trim_start_matches('/').to_owned())
             .unwrap_or_else(|| uri.to_owned());
         Self {
@@ -583,7 +583,6 @@ pub fn parse<'a>(
     })
 }
 
-
 /**
  * Parses externally transformed JavaScript and ingests its standard Source Map v3.
  *
@@ -598,8 +597,8 @@ pub fn parse_with_source_map<'a>(
     options: ParseRequestOptions,
     source_map_json: &str,
 ) -> Result<ParsedProgram<'a>, ParseFailure> {
-    let source_map = ExternalSourceMap::parse(source, source_map_json).map_err(|error| {
-        ParseFailure {
+    let source_map =
+        ExternalSourceMap::parse(source, source_map_json).map_err(|error| ParseFailure {
             phase: DiagnosticPhase::Transform,
             diagnostics: vec![ParseDiagnostic {
                 phase: DiagnosticPhase::Transform,
@@ -613,8 +612,7 @@ pub fn parse_with_source_map<'a>(
                 ),
                 note: None,
             }],
-        }
-    })?;
+        })?;
     match parse(allocator, source, options) {
         Ok(mut parsed) => {
             map_diagnostic_labels(&mut parsed.diagnostics, &source_map);
@@ -2537,8 +2535,7 @@ mod typescript_profile_tests {
 #[cfg(test)]
 mod external_source_map_diagnostic_tests {
     use super::{
-        DiagnosticSeverity, ParseRequestOptions, SourceFile, SourceLanguage,
-        parse_with_source_map,
+        DiagnosticSeverity, ParseRequestOptions, SourceFile, SourceLanguage, parse_with_source_map,
     };
     use oxc_allocator::Allocator;
 

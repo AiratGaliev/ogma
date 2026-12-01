@@ -4,9 +4,7 @@
 //! TypeScript spans in the same arena. This mapper is only for JavaScript
 //! produced by an external transform and its accompanying source map.
 
-use crate::{
-    sha256_hex, SourceFile, SourceLanguage, SourcePosition, SourceReference, SourceSpan,
-};
+use crate::{SourceFile, SourceLanguage, SourcePosition, SourceReference, SourceSpan, sha256_hex};
 use serde_json::Value;
 use std::fmt;
 
@@ -99,13 +97,16 @@ impl ExternalSourceMap {
         if json.len() > MAX_MAP_BYTES {
             return Err(SourceMapError::new("source map exceeds the 16 MiB limit"));
         }
-        let value: Value = serde_json::from_str(json)
-            .map_err(|error| SourceMapError::new(format!("source map is not valid JSON: {error}")))?;
+        let value: Value = serde_json::from_str(json).map_err(|error| {
+            SourceMapError::new(format!("source map is not valid JSON: {error}"))
+        })?;
         let object = value
             .as_object()
             .ok_or_else(|| SourceMapError::new("source map must be a JSON object"))?;
         if object.get("version").and_then(Value::as_u64) != Some(3) {
-            return Err(SourceMapError::new("only Source Map version 3 is supported"));
+            return Err(SourceMapError::new(
+                "only Source Map version 3 is supported",
+            ));
         }
         if object.contains_key("sections") {
             return Err(SourceMapError::new(
@@ -118,12 +119,18 @@ impl ExternalSourceMap {
             .and_then(Value::as_array)
             .ok_or_else(|| SourceMapError::new("source map sources must be an array"))?;
         if sources.is_empty() || sources.len() > MAX_SOURCES {
-            return Err(SourceMapError::new("source map source count is outside 1..=4096"));
+            return Err(SourceMapError::new(
+                "source map source count is outside 1..=4096",
+            ));
         }
         let source_root = match object.get("sourceRoot") {
             Some(Value::String(value)) => value.as_str(),
             None => "",
-            _ => return Err(SourceMapError::new("sourceRoot must be a string when present")),
+            _ => {
+                return Err(SourceMapError::new(
+                    "sourceRoot must be a string when present",
+                ));
+            }
         };
         if source_root.len() > MAX_PATH_BYTES {
             return Err(SourceMapError::new("sourceRoot exceeds the path limit"));
@@ -151,7 +158,9 @@ impl ExternalSourceMap {
         let names = match object.get("names") {
             Some(Value::Array(items)) if items.iter().all(Value::is_string) => items.len(),
             Some(Value::Array(_)) => {
-                return Err(SourceMapError::new("source map names must contain only strings"));
+                return Err(SourceMapError::new(
+                    "source map names must contain only strings",
+                ));
             }
             Some(Value::Null) | None => 0,
             Some(_) => return Err(SourceMapError::new("source map names must be an array")),
@@ -161,7 +170,9 @@ impl ExternalSourceMap {
             .and_then(Value::as_str)
             .ok_or_else(|| SourceMapError::new("source map mappings must be a string"))?;
         if mappings.len() > MAX_MAP_BYTES {
-            return Err(SourceMapError::new("source map mappings exceed the size limit"));
+            return Err(SourceMapError::new(
+                "source map mappings exceed the size limit",
+            ));
         }
 
         let generated_path = generated_path(generated.uri())?;
@@ -172,9 +183,9 @@ impl ExternalSourceMap {
         let mut files: Vec<ExternalSourceFile> = Vec::with_capacity(sources.len());
         let mut source_file_indices = Vec::with_capacity(sources.len());
         for (index, value) in sources.iter().enumerate() {
-            let source = value.as_str().ok_or_else(|| {
-                SourceMapError::new(format!("sources[{index}] must be a string"))
-            })?;
+            let source = value
+                .as_str()
+                .ok_or_else(|| SourceMapError::new(format!("sources[{index}] must be a string")))?;
             let path = normalize_source_path(generated_directory, source_root, source)?;
             let language = language_for_path(&path);
             let sha256 = source_contents
@@ -209,7 +220,9 @@ impl ExternalSourceMap {
         let mut name_index = 0_i64;
         for (line_number, encoded_line) in mappings.split(';').enumerate() {
             if line_number >= MAX_MAPPED_LINES {
-                return Err(SourceMapError::new("source map has too many generated lines"));
+                return Err(SourceMapError::new(
+                    "source map has too many generated lines",
+                ));
             }
             let mut generated_column = 0_i64;
             let mut previous_column = None;
@@ -426,9 +439,8 @@ fn decode_vlq(encoded: &str) -> Result<Vec<i64>, SourceMapError> {
     let mut value = 0_u128;
     let mut shift = 0_u32;
     for byte in encoded.bytes() {
-        let digit = decode_base64(byte).ok_or_else(|| {
-            SourceMapError::new("source map contains a non-base64 VLQ character")
-        })?;
+        let digit = decode_base64(byte)
+            .ok_or_else(|| SourceMapError::new("source map contains a non-base64 VLQ character"))?;
         let payload = u128::from(digit & 31);
         value |= payload
             .checked_shl(shift)
@@ -443,7 +455,9 @@ fn decode_vlq(encoded: &str) -> Result<Vec<i64>, SourceMapError> {
 
         let magnitude = value >> 1;
         if magnitude > i64::MAX as u128 {
-            return Err(SourceMapError::new("source map VLQ value is outside the signed range"));
+            return Err(SourceMapError::new(
+                "source map VLQ value is outside the signed range",
+            ));
         }
         let signed = if value & 1 == 1 {
             -(magnitude as i64)
@@ -531,7 +545,9 @@ fn normalize_path(base: &str, value: &str) -> Result<String, SourceMapError> {
         || value.contains(':')
         || value.as_bytes().contains(&0)
     {
-        return Err(SourceMapError::new("source map path is invalid or exceeds the path limit"));
+        return Err(SourceMapError::new(
+            "source map path is invalid or exceeds the path limit",
+        ));
     }
     let mut parts = Vec::<&str>::new();
     for part in base.split('/') {
@@ -562,11 +578,15 @@ fn normalize_path(base: &str, value: &str) -> Result<String, SourceMapError> {
         }
     }
     if parts.is_empty() {
-        return Err(SourceMapError::new("source map path resolves to an empty path"));
+        return Err(SourceMapError::new(
+            "source map path resolves to an empty path",
+        ));
     }
     let path = parts.join("/");
     if path.len() > MAX_PATH_BYTES {
-        return Err(SourceMapError::new("normalized source map path exceeds the path limit"));
+        return Err(SourceMapError::new(
+            "normalized source map path exceeds the path limit",
+        ));
     }
     Ok(path)
 }
@@ -592,8 +612,13 @@ mod tests {
     use super::*;
 
     fn generated() -> SourceFile {
-        SourceFile::new("bundle", "memory:///dist/bundle.js", None, "const value = 1;\n")
-            .expect("generated source")
+        SourceFile::new(
+            "bundle",
+            "memory:///dist/bundle.js",
+            None,
+            "const value = 1;\n",
+        )
+        .expect("generated source")
     }
 
     fn map(mappings: &str, original: &str) -> String {
@@ -620,10 +645,12 @@ mod tests {
 
     #[test]
     fn source_identity_is_path_stable_while_digest_tracks_content_revisions() {
-        let first = ExternalSourceMap::parse(&generated(), &map("AAAA", "const value: number = 1;"))
-            .expect("first map");
-        let second = ExternalSourceMap::parse(&generated(), &map("AAAA", "const value: number = 2;"))
-            .expect("second map");
+        let first =
+            ExternalSourceMap::parse(&generated(), &map("AAAA", "const value: number = 1;"))
+                .expect("first map");
+        let second =
+            ExternalSourceMap::parse(&generated(), &map("AAAA", "const value: number = 2;"))
+                .expect("second map");
         assert_eq!(first.files()[0].id, second.files()[0].id);
         assert_ne!(first.files()[0].sha256, second.files()[0].sha256);
     }
@@ -650,7 +677,12 @@ mod tests {
             &generated(),
             r#"{"version":3,"sources":["../../../secret.ts"],"names":[],"mappings":"AAAA"}"#,
         );
-        assert!(traversal.unwrap_err().to_string().contains("above the workspace root"));
+        assert!(
+            traversal
+                .unwrap_err()
+                .to_string()
+                .contains("above the workspace root")
+        );
         let indexed = ExternalSourceMap::parse(&generated(), r#"{"version":3,"sections":[]}"#);
         assert!(indexed.unwrap_err().to_string().contains("indexed"));
     }
@@ -659,31 +691,50 @@ mod tests {
     fn rejects_source_content_shape_mismatches_and_unknown_name_indices() {
         let bad_content = r#"{"version":3,"sources":["../src/main.ts"],"sourcesContent":[4],"names":[],"mappings":"AAAA"}"#;
         assert!(ExternalSourceMap::parse(&generated(), bad_content).is_err());
-        let bad_name = r#"{"version":3,"sources":["../src/main.ts"],"names":[],"mappings":"AAAAA"}"#;
+        let bad_name =
+            r#"{"version":3,"sources":["../src/main.ts"],"names":[],"mappings":"AAAAA"}"#;
         assert!(ExternalSourceMap::parse(&generated(), bad_name).is_err());
     }
 
     #[test]
     fn maps_spans_only_when_both_endpoints_resolve_to_one_source() {
-        let map = ExternalSourceMap::parse(&generated(), &map("AAAA,EAAE", "source"))
-            .expect("valid map");
+        let map =
+            ExternalSourceMap::parse(&generated(), &map("AAAA,EAAE", "source")).expect("valid map");
         let mapped = map
             .map_span(SourceSpan {
                 start_byte: 2,
                 end_byte: 4,
-                start: SourcePosition { line: 1, column_utf16: 0 },
-                end: SourcePosition { line: 1, column_utf16: 2 },
+                start: SourcePosition {
+                    line: 1,
+                    column_utf16: 0,
+                },
+                end: SourcePosition {
+                    line: 1,
+                    column_utf16: 2,
+                },
             })
             .expect("both endpoints resolve to one source file");
         assert_eq!(mapped.source.path, "src/main.ts");
-        assert_eq!(mapped.start, SourcePosition { line: 1, column_utf16: 0 });
-        assert_eq!(mapped.end, SourcePosition { line: 1, column_utf16: 2 });
+        assert_eq!(
+            mapped.start,
+            SourcePosition {
+                line: 1,
+                column_utf16: 0
+            }
+        );
+        assert_eq!(
+            mapped.end,
+            SourcePosition {
+                line: 1,
+                column_utf16: 2
+            }
+        );
     }
 
     #[test]
     fn refuses_to_invent_a_non_empty_span_from_a_single_mapping_anchor() {
-        let map = ExternalSourceMap::parse(&generated(), &map("AAAA", "source"))
-            .expect("valid map");
+        let map =
+            ExternalSourceMap::parse(&generated(), &map("AAAA", "source")).expect("valid map");
         let span = SourceSpan {
             start_byte: 0,
             end_byte: 2,
@@ -718,8 +769,14 @@ mod tests {
         let span = SourceSpan {
             start_byte: 0,
             end_byte: 2,
-            start: SourcePosition { line: 1, column_utf16: 0 },
-            end: SourcePosition { line: 1, column_utf16: 2 },
+            start: SourcePosition {
+                line: 1,
+                column_utf16: 0,
+            },
+            end: SourcePosition {
+                line: 1,
+                column_utf16: 2,
+            },
         };
         assert!(map.map_span(span).is_none());
     }
@@ -732,8 +789,14 @@ mod tests {
         let span = SourceSpan {
             start_byte: 0,
             end_byte: 2,
-            start: SourcePosition { line: 1, column_utf16: 0 },
-            end: SourcePosition { line: 1, column_utf16: 2 },
+            start: SourcePosition {
+                line: 1,
+                column_utf16: 0,
+            },
+            end: SourcePosition {
+                line: 1,
+                column_utf16: 2,
+            },
         };
         assert!(map.map_span(span).is_none());
     }
