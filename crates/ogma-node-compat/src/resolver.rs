@@ -112,7 +112,7 @@ impl NodePackageResolver {
         self.resolve_from_canonical_referrer(&referrer, specifier, mode, 0)
     }
 
-    /// Creates a require resolver permanently bound to an explicit parent file.
+    /// Creates a require resolver permanently bound to an explicit absolute parent path.
     pub fn create_require<'a>(
         &'a self,
         parent: impl AsRef<Path>,
@@ -1019,20 +1019,17 @@ mod tests {
     #[test]
     fn create_require_rejects_relative_paths_and_non_file_urls() {
         let (root, resolver) = fixture();
-        assert_eq!(
-            resolver
-                .create_require("entry.cjs")
-                .expect_err("relative path rejected")
-                .code(),
-            "ERR_INVALID_ARG_VALUE"
-        );
-        assert_eq!(
-            resolver
-                .create_require_from_file_url("https://example.test/entry.cjs")
-                .expect_err("non-file URL rejected")
-                .code(),
-            "ERR_INVALID_ARG_VALUE"
-        );
+        let relative = resolver
+            .create_require("entry.cjs")
+            .err()
+            .expect("relative path rejected");
+        assert_eq!(relative.code(), "ERR_INVALID_ARG_VALUE");
+
+        let remote_url = resolver
+            .create_require_from_file_url("https://example.test/entry.cjs")
+            .err()
+            .expect("non-file URL rejected");
+        assert_eq!(remote_url.code(), "ERR_INVALID_ARG_VALUE");
         fs::remove_dir_all(root).expect("cleanup");
     }
 
