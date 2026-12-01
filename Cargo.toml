@@ -9,6 +9,7 @@ members = [
     "crates/ogma-embedding",
     "crates/ogma-frontend",
     "crates/ogma-interpreter",
+    "crates/ogma-node-compat",
     "crates/ogma-runtime",
 ]
 # Keep all M0 evidence projects independent, with their own manifests and lockfiles.
@@ -34,6 +35,7 @@ ogma-core-ir = { path = "crates/ogma-core-ir" }
 ogma-embedding = { path = "crates/ogma-embedding" }
 ogma-frontend = { path = "crates/ogma-frontend" }
 ogma-interpreter = { path = "crates/ogma-interpreter" }
+ogma-node-compat = { path = "crates/ogma-node-compat" }
 ogma-runtime = { path = "crates/ogma-runtime" }
 oxc_allocator = "=0.158.0"
 

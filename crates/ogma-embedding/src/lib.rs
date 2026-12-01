@@ -9,6 +9,10 @@
 
 extern crate self as ogma_embedding;
 
+/// Feature-gated Node package resolution, builtin registry and CommonJS cache primitives.
+#[cfg(feature = "node-compat")]
+pub use ogma_node_compat as node_compat;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;

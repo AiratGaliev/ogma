@@ -6,9 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+node-compat = ["dep:ogma-node-compat"]
+
 [dependencies]
 ogma-bindgen.workspace = true
 ogma-interpreter.workspace = true
+ogma-node-compat = { workspace = true, optional = true }
 ogma-runtime.workspace = true
 
 [lints]

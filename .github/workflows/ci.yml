@@ -120,6 +120,15 @@ jobs:
       - name: Run Node package-resolution reference fixtures
         run: node tests/node-resolution/run.mjs
 
+      - name: Set up pinned pnpm package manager for Node compatibility fixture
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.18.0
+
+      - name: Materialize pnpm isolated Node package graph
+        working-directory: tests/node-compat/pnpm-fixture
+        run: pnpm install --no-frozen-lockfile --ignore-scripts --no-optional
+
       - name: Run Node scheduling reference fixtures
         run: node tests/node-scheduling/run.mjs
 
@@ -191,10 +200,14 @@ jobs:
 
       - name: Check Rust formatting, lint and tests
         if: hashFiles('Cargo.toml') != ''
+        env:
+          OGMA_PNPM_FIXTURE_NODE_MODULES: ${{ github.workspace }}/tests/node-compat/pnpm-fixture/node_modules
         shell: bash
         run: |
           set -euo pipefail
           cargo fmt --all -- --check
+          cargo check -p ogma-embedding --no-default-features --locked
+          cargo check -p ogma-embedding --no-default-features --features node-compat --locked
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --all-features --locked
 

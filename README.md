@@ -101,6 +101,7 @@ The promotion infrastructure is implemented, but a configured gate is not a pass
 - [Developer Tooling & Verification evidence (OGM-10)](docs/developer-tooling-verification-evidence.md) — integrated debugger/source metadata, conformance runner, CI/promotion gates, delivery traceability and explicit M0 limits.
 - [Development Workflow](docs/development-workflow.md) — branches, PR rules, CI/testing, Linear statuses and definitions of done.
 - [Compatibility Profile](docs/compatibility-profile.md) — versioned ECMAScript, TypeScript, Node.js API, module-resolution and consumer compatibility contract.
+- [Initial Node compatibility host contract](docs/node-compat-contract.md) — OGM-59's feature-gated pnpm package resolver, CommonJS wrapper/cache boundary, builtin metadata and explicit host filesystem capability.
 - [Runtime feature profiles and production stripping (OGM-28)](docs/runtime-feature-profiles.md) — dependency-aware build profiles, language-semantic invariants, tooling/metadata lifecycle and M0 footprint evidence.
 - [Test runner and corpus architecture](docs/test-runner-and-corpus.md) — pinned conformance sources, adapter protocol, feature profile, result classes and deterministic shard aggregation.
 - [AGENTS.md](AGENTS.md) — repository-wide instructions for coding agents.
