@@ -213,91 +213,97 @@ impl BuiltinRegistry {
                 .expect("static builtin metadata is valid"),
             );
         }
-        registry.register("node:module", &["module"], module_exports)
+        registry
+            .register("node:module", &["module"], module_exports)
             .expect("static builtin metadata is valid");
 
-        registry.register(
-            "node:util",
-            &["util"],
-            ["formatWithOptions", "inspect", "deprecate"]
-                .into_iter()
-                .map(|export| {
+        registry
+            .register(
+                "node:util",
+                &["util"],
+                ["formatWithOptions", "inspect", "deprecate"]
+                    .into_iter()
+                    .map(|export| {
+                        BuiltinExportMetadata::new(
+                            export,
+                            BuiltinOwner::NodeBase,
+                            if export == "deprecate" {
+                                Some(
+                                    CapabilityRequirement::new("process.stderr.write")
+                                        .expect("static capability is valid"),
+                                )
+                            } else {
+                                None
+                            },
+                            None,
+                            ImplementationStatus::Deferred,
+                            AdapterAvailability::Deferred,
+                        )
+                        .expect("static builtin metadata is valid")
+                    })
+                    .collect(),
+            )
+            .expect("static builtin metadata is valid");
+
+        registry
+            .register(
+                "node:tty",
+                &["tty"],
+                vec![
                     BuiltinExportMetadata::new(
-                        export,
+                        "isatty",
                         BuiltinOwner::NodeBase,
-                        if export == "deprecate" {
-                            Some(CapabilityRequirement::new("process.stderr.write")
-                                .expect("static capability is valid"))
-                        } else {
-                            None
-                        },
+                        Some(
+                            CapabilityRequirement::new("terminal.isatty")
+                                .expect("static capability is valid"),
+                        ),
                         None,
                         ImplementationStatus::Deferred,
                         AdapterAvailability::Deferred,
                     )
-                    .expect("static builtin metadata is valid")
-                })
-                .collect(),
-        )
-        .expect("static builtin metadata is valid");
+                    .expect("static builtin metadata is valid"),
+                ],
+            )
+            .expect("static builtin metadata is valid");
 
-        registry.register(
-            "node:tty",
-            &["tty"],
-            vec![
-                BuiltinExportMetadata::new(
-                    "isatty",
-                    BuiltinOwner::NodeBase,
-                    Some(
-                        CapabilityRequirement::new("terminal.isatty")
-                            .expect("static capability is valid"),
-                    ),
-                    None,
-                    ImplementationStatus::Deferred,
-                    AdapterAvailability::Deferred,
-                )
-                .expect("static builtin metadata is valid"),
-            ],
-        )
-        .expect("static builtin metadata is valid");
-
-        registry.register(
-            "node:crypto",
-            &["crypto"],
-            vec![
-                BuiltinExportMetadata::new(
-                    "createHash",
-                    BuiltinOwner::NodeHost,
-                    Some(
-                        CapabilityRequirement::new("crypto.digest")
-                            .expect("static capability is valid"),
-                    ),
-                    Some(
-                        NativeRequirementId::new("native.crypto.digest")
-                            .expect("static native requirement is valid"),
-                    ),
-                    ImplementationStatus::Deferred,
-                    AdapterAvailability::Deferred,
-                )
-                .expect("static builtin metadata is valid"),
-                BuiltinExportMetadata::new(
-                    "randomBytes",
-                    BuiltinOwner::NodeHost,
-                    Some(
-                        CapabilityRequirement::new("crypto.random")
-                            .expect("static capability is valid"),
-                    ),
-                    Some(
-                        NativeRequirementId::new("native.crypto.random")
-                            .expect("static native requirement is valid"),
-                    ),
-                    ImplementationStatus::Deferred,
-                    AdapterAvailability::Deferred,
-                )
-                .expect("static builtin metadata is valid"),
-            ],
-        )
-        .expect("static builtin metadata is valid");
+        registry
+            .register(
+                "node:crypto",
+                &["crypto"],
+                vec![
+                    BuiltinExportMetadata::new(
+                        "createHash",
+                        BuiltinOwner::NodeHost,
+                        Some(
+                            CapabilityRequirement::new("crypto.digest")
+                                .expect("static capability is valid"),
+                        ),
+                        Some(
+                            NativeRequirementId::new("native.crypto.digest")
+                                .expect("static native requirement is valid"),
+                        ),
+                        ImplementationStatus::Deferred,
+                        AdapterAvailability::Deferred,
+                    )
+                    .expect("static builtin metadata is valid"),
+                    BuiltinExportMetadata::new(
+                        "randomBytes",
+                        BuiltinOwner::NodeHost,
+                        Some(
+                            CapabilityRequirement::new("crypto.random")
+                                .expect("static capability is valid"),
+                        ),
+                        Some(
+                            NativeRequirementId::new("native.crypto.random")
+                                .expect("static native requirement is valid"),
+                        ),
+                        ImplementationStatus::Deferred,
+                        AdapterAvailability::Deferred,
+                    )
+                    .expect("static builtin metadata is valid"),
+                ],
+            )
+            .expect("static builtin metadata is valid");
 
         registry
     }
@@ -324,7 +330,10 @@ impl BuiltinRegistry {
             if unique_exports.insert(export.export.as_str(), ()).is_some() {
                 return Err(NodeCompatError::new(
                     "ERR_OGMA_INVALID_BUILTIN_METADATA",
-                    format!("duplicate export {} in {canonical_specifier}", export.export),
+                    format!(
+                        "duplicate export {} in {canonical_specifier}",
+                        export.export
+                    ),
                 ));
             }
         }
@@ -403,9 +412,7 @@ impl BuiltinRegistry {
     /// Iterates over builtin modules in deterministic canonical order.
     pub fn modules(&self) -> impl Iterator<Item = &BuiltinModuleDescriptor> {
         let mut modules: Vec<_> = self.modules.values().collect();
-        modules.sort_by(|left, right| {
-            left.canonical_specifier.cmp(&right.canonical_specifier)
-        });
+        modules.sort_by(|left, right| left.canonical_specifier.cmp(&right.canonical_specifier));
         modules.into_iter()
     }
 }
@@ -441,11 +448,17 @@ mod tests {
         assert_eq!(digest.profile_version, NODE_PROFILE_VERSION);
         assert_eq!(digest.node_reference_version, NODE_REFERENCE_VERSION);
         assert_eq!(
-            digest.required_capability.as_ref().map(CapabilityRequirement::as_str),
+            digest
+                .required_capability
+                .as_ref()
+                .map(CapabilityRequirement::as_str),
             Some("crypto.digest")
         );
         assert_eq!(
-            digest.native_requirement.as_ref().map(NativeRequirementId::as_str),
+            digest
+                .native_requirement
+                .as_ref()
+                .map(NativeRequirementId::as_str),
             Some("native.crypto.digest")
         );
     }
@@ -471,7 +484,9 @@ mod tests {
             AdapterAvailability::Deferred,
         );
         assert_eq!(
-            result.expect_err("deferred adapter cannot be called supported").code(),
+            result
+                .expect_err("deferred adapter cannot be called supported")
+                .code(),
             "ERR_OGMA_INVALID_BUILTIN_METADATA"
         );
     }

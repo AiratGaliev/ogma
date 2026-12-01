@@ -389,7 +389,7 @@ node tests/node-resolution/run.mjs
 
 The fixtures cover package `type` and legacy `main`, ESM/CJS package entry points, `node`/mode/default/selected Ogma conditions, insertion-order precedence, `imports`, self-reference, explicit subpaths, exports encapsulation, `node:` built-ins, unsupported branches, ESM/CJS cycles and cache identity. The selected upstream Node test selectors are recorded for later expansion; this focused M0 corpus does not claim to run the full upstream Node test suite or the complete package-resolution surface (for example wildcard/pattern exports, array targets, directory probing, custom loaders, native addons or `require(esm)`).
 
-The profile's runtime compatibility states remain **deferred** until an Ogma Node resolver/adapter exists and passes its own differential and regression tests.
+The profile's Node package-resolution state is **partial** only for the OGM-59 host-authorized pnpm isolated-linker subset and the exact package.json rules documented in [Initial Node compatibility host contract](node-compat-contract.md). Full Node package/runtime conformance and the M2 Base API execution slice remain **deferred** until their owning work and evidence are complete.
 
 ## 6. Scheduling and async semantics
 

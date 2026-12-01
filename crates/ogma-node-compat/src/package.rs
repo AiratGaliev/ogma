@@ -202,17 +202,15 @@ impl PackageGraph {
         authorized: impl IntoIterator<Item = AuthorizedPackage>,
     ) -> Result<Self, NodeCompatError> {
         let node_modules = node_modules.as_ref();
-        let node_modules_metadata = filesystem
-            .symlink_metadata(node_modules)
-            .map_err(|error| {
-                NodeCompatError::new(
-                    "ERR_OGMA_PACKAGE_GRAPH",
-                    format!(
-                        "cannot inspect node_modules {}: {error}",
-                        node_modules.display()
-                    ),
-                )
-            })?;
+        let node_modules_metadata = filesystem.symlink_metadata(node_modules).map_err(|error| {
+            NodeCompatError::new(
+                "ERR_OGMA_PACKAGE_GRAPH",
+                format!(
+                    "cannot inspect node_modules {}: {error}",
+                    node_modules.display()
+                ),
+            )
+        })?;
         if node_modules_metadata.is_symlink || !node_modules_metadata.is_dir {
             return Err(NodeCompatError::new(
                 "ERR_OGMA_PACKAGE_GRAPH",
@@ -225,12 +223,15 @@ impl PackageGraph {
                 format!("cannot canonicalize node_modules: {error}"),
             )
         })?;
-        let project_root = node_modules.parent().ok_or_else(|| {
-            NodeCompatError::new(
-                "ERR_OGMA_PACKAGE_GRAPH",
-                "node_modules must have an explicit project parent",
-            )
-        })?.to_path_buf();
+        let project_root = node_modules
+            .parent()
+            .ok_or_else(|| {
+                NodeCompatError::new(
+                    "ERR_OGMA_PACKAGE_GRAPH",
+                    "node_modules must have an explicit project parent",
+                )
+            })?
+            .to_path_buf();
 
         let store_path = node_modules.join(".pnpm");
         let store_metadata = filesystem.symlink_metadata(&store_path).map_err(|error| {
@@ -298,10 +299,7 @@ impl PackageGraph {
                 ));
             }
             if packages
-                .insert(
-                    item.package.clone(),
-                    PackageEntry { root, manifest },
-                )
+                .insert(item.package.clone(), PackageEntry { root, manifest })
                 .is_some()
             {
                 return Err(NodeCompatError::new(
@@ -351,17 +349,11 @@ impl PackageGraph {
             .max_by_key(|entry| entry.root.components().count())
     }
 
-    pub(crate) fn canonical_referrer(
-        &self,
-        referrer: &Path,
-    ) -> Result<PathBuf, NodeCompatError> {
+    pub(crate) fn canonical_referrer(&self, referrer: &Path) -> Result<PathBuf, NodeCompatError> {
         let canonical = self.filesystem.canonicalize(referrer).map_err(|error| {
             NodeCompatError::new(
                 "ERR_MODULE_NOT_FOUND",
-                format!(
-                    "cannot resolve referrer {}: {error}",
-                    referrer.display()
-                ),
+                format!("cannot resolve referrer {}: {error}", referrer.display()),
             )
         })?;
         if !canonical.starts_with(&self.project_root) {
@@ -399,12 +391,7 @@ impl PackageGraph {
         allowed_root: &Path,
         missing_code: &'static str,
     ) -> Result<PathBuf, NodeCompatError> {
-        let canonical = canonical_file(
-            self.filesystem.as_ref(),
-            path,
-            allowed_root,
-            missing_code,
-        )?;
+        let canonical = canonical_file(self.filesystem.as_ref(), path, allowed_root, missing_code)?;
         if allowed_root == self.project_root
             && canonical.starts_with(&self.node_modules)
             && self.package_for_referrer(&canonical).is_none()
@@ -428,11 +415,7 @@ impl PackageGraph {
         self.package_link(&base, name)
     }
 
-    fn package_link(
-        &self,
-        base: &Path,
-        name: &str,
-    ) -> Result<&PackageEntry, NodeCompatError> {
+    fn package_link(&self, base: &Path, name: &str) -> Result<&PackageEntry, NodeCompatError> {
         validate_package_name(name)?;
         let link = base.join(name);
         let target = canonical_package_link(self.filesystem.as_ref(), &link, &self.store_root)?;
@@ -535,10 +518,7 @@ fn locate_store_package(
         let root = filesystem.canonicalize(&store_package).map_err(|error| {
             NodeCompatError::new(
                 "ERR_OGMA_PACKAGE_GRAPH",
-                format!(
-                    "cannot canonicalize package {}: {error}",
-                    package.name
-                ),
+                format!("cannot canonicalize package {}: {error}", package.name),
             )
         })?;
         if !root.starts_with(store_root) {
@@ -599,10 +579,7 @@ fn canonical_package_link(
     let target = filesystem.canonicalize(link).map_err(|error| {
         NodeCompatError::new(
             "ERR_OGMA_PACKAGE_GRAPH",
-            format!(
-                "broken or cyclic package link {}: {error}",
-                link.display()
-            ),
+            format!("broken or cyclic package link {}: {error}", link.display()),
         )
     })?;
     if !target.starts_with(store_root) {
@@ -617,13 +594,19 @@ fn canonical_package_link(
     let target_metadata = filesystem.metadata(&target).map_err(|error| {
         NodeCompatError::new(
             "ERR_OGMA_PACKAGE_GRAPH",
-            format!("cannot inspect package link target {}: {error}", target.display()),
+            format!(
+                "cannot inspect package link target {}: {error}",
+                target.display()
+            ),
         )
     })?;
     if !target_metadata.is_dir {
         return Err(NodeCompatError::new(
             "ERR_OGMA_PACKAGE_GRAPH",
-            format!("package link {} does not target a directory", link.display()),
+            format!(
+                "package link {} does not target a directory",
+                link.display()
+            ),
         ));
     }
     Ok(target)
@@ -678,10 +661,7 @@ fn read_manifest(
     let canonical_manifest = filesystem.canonicalize(&manifest_path).map_err(|error| {
         NodeCompatError::new(
             "ERR_INVALID_PACKAGE_CONFIG",
-            format!(
-                "cannot resolve {}: {error}",
-                manifest_path.display()
-            ),
+            format!("cannot resolve {}: {error}", manifest_path.display()),
         )
     })?;
     if !canonical_manifest.starts_with(root) {
@@ -690,22 +670,18 @@ fn read_manifest(
             "package.json resolves outside its package root",
         ));
     }
-    let source = filesystem.read_to_string(&canonical_manifest).map_err(|error| {
-        NodeCompatError::new(
-            "ERR_INVALID_PACKAGE_CONFIG",
-            format!(
-                "cannot read {}: {error}",
-                manifest_path.display()
-            ),
-        )
-    })?;
+    let source = filesystem
+        .read_to_string(&canonical_manifest)
+        .map_err(|error| {
+            NodeCompatError::new(
+                "ERR_INVALID_PACKAGE_CONFIG",
+                format!("cannot read {}: {error}", manifest_path.display()),
+            )
+        })?;
     let value: OrderedJson = serde_json::from_str(&source).map_err(|error| {
         NodeCompatError::new(
             "ERR_INVALID_PACKAGE_CONFIG",
-            format!(
-                "invalid package.json {}: {error}",
-                manifest_path.display()
-            ),
+            format!("invalid package.json {}: {error}", manifest_path.display()),
         )
     })?;
     let object = value.as_object().ok_or_else(|| {
@@ -961,7 +937,10 @@ mod tests {
             .as_object()
             .expect("exports object");
         assert_eq!(
-            exports.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            exports
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
             vec!["node", "import", "default"]
         );
     }

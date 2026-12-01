@@ -24,8 +24,8 @@ pub use package::{
 };
 pub use registry::{
     AdapterAvailability, BuiltinExportMetadata, BuiltinModuleDescriptor, BuiltinOwner,
-    BuiltinRegistry, CapabilityRequirement, ImplementationStatus, NativeRequirementId,
-    NODE_PROFILE_VERSION, NODE_REFERENCE_VERSION,
+    BuiltinRegistry, CapabilityRequirement, ImplementationStatus, NODE_PROFILE_VERSION,
+    NODE_REFERENCE_VERSION, NativeRequirementId,
 };
 pub use resolver::{
     BoundRequire, ModuleFormat, ModuleIdentity, NodePackageResolver, ResolutionMode,

@@ -65,10 +65,7 @@ pub struct NodePackageResolver {
 
 impl NodePackageResolver {
     /// Creates a resolver after validating the selected conditions.
-    pub fn new(
-        graph: PackageGraph,
-        config: ResolverConfig,
-    ) -> Result<Self, NodeCompatError> {
+    pub fn new(graph: PackageGraph, config: ResolverConfig) -> Result<Self, NodeCompatError> {
         Self::with_registry(graph, config, BuiltinRegistry::initial())
     }
 
@@ -233,12 +230,14 @@ impl NodePackageResolver {
                     format!("package import {specifier:?} is not defined"),
                 )
             })?;
-        let selected = self.select_conditional_target(target, mode)?.ok_or_else(|| {
-            NodeCompatError::new(
-                "ERR_PACKAGE_IMPORT_NOT_DEFINED",
-                format!("no configured condition matches package import {specifier:?}"),
-            )
-        })?;
+        let selected = self
+            .select_conditional_target(target, mode)?
+            .ok_or_else(|| {
+                NodeCompatError::new(
+                    "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+                    format!("no configured condition matches package import {specifier:?}"),
+                )
+            })?;
         if selected.starts_with("./") {
             self.resolve_package_target(owner, &selected)
         } else if selected.starts_with("node:") || is_bare_specifier(&selected) {
@@ -368,9 +367,11 @@ impl NodePackageResolver {
             "require" => mode == ResolutionMode::Require,
             "node" => self.config.node_profile && self.config.node_adapters_registered,
             "browser" | "node-addons" => false,
-            "ogma" | "development" | "production" => {
-                self.config.conditions.iter().any(|enabled| enabled == condition)
-            }
+            "ogma" | "development" | "production" => self
+                .config
+                .conditions
+                .iter()
+                .any(|enabled| enabled == condition),
             _ => false,
         }
     }
@@ -589,7 +590,13 @@ mod tests {
               }
             }"##,
         ).expect("manifest");
-        for name in ["node.mjs", "import.mjs", "default.mjs", "internal.mjs", "public.mjs"] {
+        for name in [
+            "node.mjs",
+            "import.mjs",
+            "default.mjs",
+            "internal.mjs",
+            "public.mjs",
+        ] {
             fs::write(package_root.join(name), "export default 1;").expect("ESM file");
         }
         fs::write(package_root.join("require.cjs"), "module.exports = 1;").expect("CJS file");
@@ -600,7 +607,8 @@ mod tests {
             Box::new(StdPackageFileSystem),
             &node_modules,
             [AuthorizedPackage::root("fixture", "1.0.0").expect("authorized package")],
-        ).expect("authorized graph");
+        )
+        .expect("authorized graph");
         let resolver = NodePackageResolver::new(
             graph,
             ResolverConfig {
@@ -608,7 +616,8 @@ mod tests {
                 node_adapters_registered: true,
                 conditions: vec![],
             },
-        ).expect("resolver");
+        )
+        .expect("resolver");
         (root, resolver)
     }
 
@@ -617,10 +626,14 @@ mod tests {
     fn conditional_exports_preserve_package_order_and_active_mode() {
         let (root, resolver) = fixture();
         let entry = root.join("entry.cjs");
-        let result = resolver.resolve(&entry, "fixture", ResolutionMode::Import).expect("import resolution");
+        let result = resolver
+            .resolve(&entry, "fixture", ResolutionMode::Import)
+            .expect("import resolution");
         assert_eq!(result.format, ModuleFormat::EcmaScript);
         assert!(result.filename.expect("filename").ends_with("node.mjs"));
-        let result = resolver.resolve(&entry, "fixture", ResolutionMode::Require).expect("require resolution");
+        let result = resolver
+            .resolve(&entry, "fixture", ResolutionMode::Require)
+            .expect("require resolution");
         assert_eq!(result.format, ModuleFormat::EcmaScript);
         assert!(result.filename.expect("filename").ends_with("node.mjs"));
         fs::remove_dir_all(root).expect("cleanup");
@@ -631,15 +644,23 @@ mod tests {
     fn explicit_node_condition_requires_node_profile() {
         let (root, resolver) = fixture();
         let graph = resolver.graph;
-        let resolver = NodePackageResolver::new(graph, ResolverConfig::default()).expect("resolver without Node profile");
+        let resolver = NodePackageResolver::new(graph, ResolverConfig::default())
+            .expect("resolver without Node profile");
         let entry = root.join("entry.cjs");
-        let result = resolver.resolve(&entry, "fixture", ResolutionMode::Import).expect("resolution");
+        let result = resolver
+            .resolve(&entry, "fixture", ResolutionMode::Import)
+            .expect("resolution");
         assert!(result.filename.expect("filename").ends_with("import.mjs"));
         let required = resolver
             .resolve(&entry, "fixture", ResolutionMode::Require)
             .expect("require conditional branch");
         assert_eq!(required.format, ModuleFormat::CommonJs);
-        assert!(required.filename.expect("require filename").ends_with("require.cjs"));
+        assert!(
+            required
+                .filename
+                .expect("require filename")
+                .ends_with("require.cjs")
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -648,7 +669,8 @@ mod tests {
     fn exports_encapsulation_does_not_fall_back_to_private_files_or_main() {
         let (root, resolver) = fixture();
         let entry = root.join("entry.cjs");
-        let error = resolver.resolve(&entry, "fixture/private", ResolutionMode::Require)
+        let error = resolver
+            .resolve(&entry, "fixture/private", ResolutionMode::Require)
             .expect_err("private path denied");
         assert_eq!(error.code(), "ERR_PACKAGE_PATH_NOT_EXPORTED");
         fs::remove_dir_all(root).expect("cleanup");
@@ -660,7 +682,8 @@ mod tests {
         let (root, resolver) = fixture();
         let package_entry = root.join("node_modules/fixture/importer.mjs");
         fs::write(&package_entry, "").expect("package entry");
-        let result = resolver.resolve(&package_entry, "#internal", ResolutionMode::Import)
+        let result = resolver
+            .resolve(&package_entry, "#internal", ResolutionMode::Import)
             .expect("imports resolution");
         assert_eq!(result.format, ModuleFormat::EcmaScript);
         assert!(result.filename.expect("filename").ends_with("internal.mjs"));
@@ -672,8 +695,8 @@ mod tests {
     fn invalid_package_manifest_fails_before_resolution() {
         let (root, resolver) = fixture();
         drop(resolver);
-        let package_manifest = root
-            .join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture/package.json");
+        let package_manifest =
+            root.join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture/package.json");
         fs::write(
             &package_manifest,
             r#"{"name":"fixture","version":"1.0.0","type":17}"#,
@@ -695,21 +718,21 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (root, resolver) = fixture();
-        let unknown_store_package = root
-            .join("node_modules/.pnpm/unknown@1.0.0/node_modules/unknown");
+        let unknown_store_package =
+            root.join("node_modules/.pnpm/unknown@1.0.0/node_modules/unknown");
         fs::create_dir_all(&unknown_store_package).expect("unknown package root");
         fs::write(
             unknown_store_package.join("package.json"),
             r#"{"name":"unknown","version":"1.0.0"}"#,
         )
         .expect("unknown manifest");
-        fs::write(unknown_store_package.join("index.js"), "module.exports = 1;")
-            .expect("unknown entry");
-        symlink(
-            &unknown_store_package,
-            root.join("node_modules/unknown"),
+        fs::write(
+            unknown_store_package.join("index.js"),
+            "module.exports = 1;",
         )
-        .expect("unknown package symlink");
+        .expect("unknown entry");
+        symlink(&unknown_store_package, root.join("node_modules/unknown"))
+            .expect("unknown package symlink");
 
         let error = resolver
             .resolve(
@@ -732,7 +755,13 @@ mod tests {
         let public = resolver
             .resolve(&package_entry, "fixture/public", ResolutionMode::Import)
             .expect("self-reference public export");
-        assert!(public.filename.as_ref().expect("public filename").ends_with("public.mjs"));
+        assert!(
+            public
+                .filename
+                .as_ref()
+                .expect("public filename")
+                .ends_with("public.mjs")
+        );
         let relative = resolver
             .resolve(&package_entry, "./public.mjs", ResolutionMode::Import)
             .expect("relative module resolution");
@@ -750,10 +779,17 @@ mod tests {
     fn bare_builtin_alias_and_node_prefix_resolve_to_the_same_identity() {
         let (root, resolver) = fixture();
         let entry = root.join("entry.cjs");
-        let bare = resolver.resolve(&entry, "util", ResolutionMode::Require).expect("bare builtin");
-        let prefixed = resolver.resolve(&entry, "node:util", ResolutionMode::Require).expect("prefixed builtin");
+        let bare = resolver
+            .resolve(&entry, "util", ResolutionMode::Require)
+            .expect("bare builtin");
+        let prefixed = resolver
+            .resolve(&entry, "node:util", ResolutionMode::Require)
+            .expect("prefixed builtin");
         assert_eq!(bare.identity, prefixed.identity);
-        assert_eq!(bare.identity, ModuleIdentity::Builtin("node:util".to_owned()));
+        assert_eq!(
+            bare.identity,
+            ModuleIdentity::Builtin("node:util".to_owned())
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -762,7 +798,8 @@ mod tests {
     fn unknown_node_builtin_fails_without_package_fallback() {
         let (root, resolver) = fixture();
         let entry = root.join("entry.cjs");
-        let error = resolver.resolve(&entry, "node:not-a-builtin", ResolutionMode::Require)
+        let error = resolver
+            .resolve(&entry, "node:not-a-builtin", ResolutionMode::Require)
             .expect_err("unknown builtin");
         assert_eq!(error.code(), "ERR_UNKNOWN_BUILTIN_MODULE");
         fs::remove_dir_all(root).expect("cleanup");
@@ -774,8 +811,14 @@ mod tests {
         let (root, resolver) = fixture();
         let entry = root.join("entry.cjs");
         let require = resolver.create_require(&entry).expect("createRequire");
-        assert_eq!(require.parent(), entry.canonicalize().expect("canonical parent"));
-        assert_eq!(require.resolve("node:util").expect("builtin").format, ModuleFormat::Builtin);
+        assert_eq!(
+            require.parent(),
+            entry.canonicalize().expect("canonical parent")
+        );
+        assert_eq!(
+            require.resolve("node:util").expect("builtin").format,
+            ModuleFormat::Builtin
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 }

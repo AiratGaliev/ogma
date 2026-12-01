@@ -16,8 +16,7 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         AuthorizedPackage::root("debug", "4.4.3").expect("debug authorization"),
         AuthorizedPackage::transitive("ms", "2.1.3").expect("ms authorization"),
         AuthorizedPackage::root("strip-ansi", "7.1.0").expect("strip-ansi authorization"),
-        AuthorizedPackage::transitive("ansi-regex", "6.2.2")
-            .expect("ansi-regex authorization"),
+        AuthorizedPackage::transitive("ansi-regex", "6.2.2").expect("ansi-regex authorization"),
     ];
     let graph = PackageGraph::from_pnpm(Box::new(StdPackageFileSystem), &node_modules, authorized)
         .expect("pnpm virtual store and symlink graph");
@@ -32,14 +31,23 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         .resolve(&entry, "debug", ResolutionMode::Require)
         .expect("debug CommonJS package");
     assert_eq!(debug.format, ModuleFormat::CommonJs);
-    assert_eq!(debug.package.as_ref().map(|package| package.version.as_str()), Some("4.4.3"));
+    assert_eq!(
+        debug
+            .package
+            .as_ref()
+            .map(|package| package.version.as_str()),
+        Some("4.4.3")
+    );
     let debug_filename = debug.filename.as_ref().expect("debug entry filename");
 
     let ms = resolver
         .resolve(debug_filename, "ms", ResolutionMode::Require)
         .expect("debug transitive dependency");
     assert_eq!(ms.format, ModuleFormat::CommonJs);
-    assert_eq!(ms.package.as_ref().map(|package| package.version.as_str()), Some("2.1.3"));
+    assert_eq!(
+        ms.package.as_ref().map(|package| package.version.as_str()),
+        Some("2.1.3")
+    );
 
     let optional = resolver
         .resolve(debug_filename, "supports-color", ResolutionMode::Require)
@@ -51,7 +59,10 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         .expect("strip-ansi ESM package");
     assert_eq!(strip_ansi.format, ModuleFormat::EcmaScript);
     assert_eq!(
-        strip_ansi.package.as_ref().map(|package| package.version.as_str()),
+        strip_ansi
+            .package
+            .as_ref()
+            .map(|package| package.version.as_str()),
         Some("7.1.0")
     );
     let strip_filename = strip_ansi.filename.as_ref().expect("strip-ansi filename");
@@ -61,7 +72,10 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         .expect("strip-ansi transitive dependency");
     assert_eq!(ansi_regex.format, ModuleFormat::EcmaScript);
     assert_eq!(
-        ansi_regex.package.as_ref().map(|package| package.version.as_str()),
+        ansi_regex
+            .package
+            .as_ref()
+            .map(|package| package.version.as_str()),
         Some("6.2.2")
     );
 }

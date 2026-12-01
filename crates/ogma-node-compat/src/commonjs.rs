@@ -202,9 +202,11 @@ impl<T: Clone> CommonJsModuleCache<T> {
 
     /// Removes a failed in-progress module so a later require can retry it.
     pub fn fail(&mut self, identity: &ModuleIdentity) -> bool {
-        if self.modules.get(identity).is_some_and(|module| {
-            module.state == CommonJsModuleState::Evaluating
-        }) {
+        if self
+            .modules
+            .get(identity)
+            .is_some_and(|module| module.state == CommonJsModuleState::Evaluating)
+        {
             self.modules.remove(identity);
             true
         } else {
@@ -291,7 +293,9 @@ mod tests {
     #[test]
     fn wrapper_uses_the_node_five_parameter_scope() {
         let wrapped = wrap_commonjs_source("module.exports = exports;");
-        assert!(wrapped.starts_with("(function (exports, require, module, __filename, __dirname) {"));
+        assert!(
+            wrapped.starts_with("(function (exports, require, module, __filename, __dirname) {")
+        );
         assert!(wrapped.ends_with("\n})"));
         assert!(wrapped.contains("module.exports = exports;"));
     }
@@ -300,12 +304,13 @@ mod tests {
     fn module_exports_reassignment_does_not_reassign_exports_alias() {
         let resource = resolved("/virtual/fixture.cjs", ModuleFormat::CommonJs);
         let mut cache = CommonJsModuleCache::new();
-        let BeginCommonJsLoad::Evaluate(identity) =
-            cache.begin(&resource, 1_u32).expect("begin")
+        let BeginCommonJsLoad::Evaluate(identity) = cache.begin(&resource, 1_u32).expect("begin")
         else {
             panic!("first request must start evaluation");
         };
-        let module = cache.evaluating_module_mut(&identity).expect("module scope");
+        let module = cache
+            .evaluating_module_mut(&identity)
+            .expect("module scope");
         module.set_module_exports(2);
         assert_eq!(module.exports_alias(), 1);
         assert_eq!(module.module_exports(), 2);
@@ -356,7 +361,10 @@ mod tests {
         let resource = resolved("/virtual/esm.mjs", ModuleFormat::EcmaScript);
         let mut cache = CommonJsModuleCache::new();
         assert_eq!(
-            cache.begin(&resource, ()).expect_err("require esm rejected").code(),
+            cache
+                .begin(&resource, ())
+                .expect_err("require esm rejected")
+                .code(),
             "ERR_REQUIRE_ESM"
         );
     }
@@ -371,9 +379,7 @@ mod tests {
         };
         let prefixed = bare.clone();
         let mut cache = CommonJsModuleCache::new();
-        cache
-            .cache_builtin(&bare, "shared")
-            .expect("builtin cache");
+        cache.cache_builtin(&bare, "shared").expect("builtin cache");
         assert_eq!(cache.builtin(&prefixed.identity), Some("shared"));
         assert_eq!(bare.identity, prefixed.identity);
     }
