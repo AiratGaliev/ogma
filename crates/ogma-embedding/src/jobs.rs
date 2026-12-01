@@ -1184,40 +1184,6 @@ fn release_job_roots(heap: &mut crate::Heap, mut job: PendingJob) -> Result<(), 
 }
 
 
-    let mut first_error = None;
-    for root in job.arguments {
-        if let Err(error) = heap.release_host_handle(root) {
-            first_error.get_or_insert(error);
-        }
-    }
-    if let Some(root) = job.callback
-        && let Err(error) = heap.release_host_handle(root)
-    {
-        first_error.get_or_insert(error);
-    }
-    if let Some(root) = job.promise_child
-        && let Err(error) = heap.release_host_handle(root)
-    {
-        first_error.get_or_insert(error);
-    }
-    if let Some(root) = job.async_promise
-        && let Err(error) = heap.release_host_handle(root)
-    {
-        first_error.get_or_insert(error);
-    }
-    if let Some(batch) = job.promise_reaction_batch {
-        for reaction in batch {
-            if let Err(error) = super::release_queued_promise_reaction(heap, reaction) {
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-    if let Err(error) = heap.release_external_memory(job.accounting) {
-        first_error.get_or_insert(error);
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

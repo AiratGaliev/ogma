@@ -1356,9 +1356,15 @@ fn child_promise_fulfillment_fanout_uses_one_bounded_batch() {
     );
     assert_eq!(context.pending_promise_jobs(), 0);
 
-    context.release(async_handle).expect("release async callback");
-    context.release(first_handle).expect("release first reaction callback");
-    context.release(second_handle).expect("release second reaction callback");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(first_handle)
+        .expect("release first reaction callback");
+    context
+        .release(second_handle)
+        .expect("release second reaction callback");
     context.collect().expect("collect child Promise chain");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
@@ -1459,10 +1465,18 @@ fn child_promise_rejection_fanout_uses_one_bounded_batch() {
     );
     assert_eq!(context.pending_promise_jobs(), 0);
 
-    context.release(async_handle).expect("release async callback");
-    context.release(first_handle).expect("release first rejection callback");
-    context.release(second_handle).expect("release second rejection callback");
-    context.collect().expect("collect rejected child Promise chain");
+    context
+        .release(async_handle)
+        .expect("release async callback");
+    context
+        .release(first_handle)
+        .expect("release first rejection callback");
+    context
+        .release(second_handle)
+        .expect("release second rejection callback");
+    context
+        .collect()
+        .expect("collect rejected child Promise chain");
     assert_eq!(context.heap_stats().external_memory_bytes, 0);
 }
 
