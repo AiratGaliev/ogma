@@ -3834,15 +3834,19 @@ impl Context<'_> {
     }
 
     fn refresh_promise_reaction_capacity(&self, registry: &HostFunctionRegistry) {
+        let active_batch_slots =
+            if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+                1
+            } else {
+                0
+            };
         let capacity = self
             .runtime
             .config
             .max_pending_jobs
             .saturating_sub(self.runtime.jobs.queue.len())
             .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
-            .saturating_sub(usize::from(
-                self.runtime.jobs.active_promise_reaction_batch.is_some(),
-            ));
+            .saturating_sub(active_batch_slots);
         registry.set_max_pending_jobs(capacity);
     }
 
@@ -3941,14 +3945,18 @@ impl Context<'_> {
         &mut self,
         registry: &HostFunctionRegistry,
     ) -> Result<usize, JobQueueError> {
+        let active_batch_slots =
+            if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+                1
+            } else {
+                0
+            };
         let capacity = self
             .runtime
             .config
             .max_pending_jobs
             .saturating_sub(self.pending_promise_reactions_excluding(registry.registry_id()))
-            .saturating_sub(usize::from(
-                self.runtime.jobs.active_promise_reaction_batch.is_some(),
-            ));
+            .saturating_sub(active_batch_slots);
         let mut pending = registry.pending_promise_reactions.borrow_mut();
         let mut enqueued = 0;
 

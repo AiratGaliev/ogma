@@ -364,15 +364,19 @@ impl Context<'_> {
     }
 
     fn flush_async_task_completions(&mut self) -> Result<usize, JobQueueError> {
+        let active_batch_slots =
+            if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+                1
+            } else {
+                0
+            };
         let remaining = self
             .runtime
             .config
             .max_pending_jobs
             .saturating_sub(self.runtime.jobs.queue.len())
             .saturating_sub(self.pending_promise_reactions_across_registries())
-            .saturating_sub(usize::from(
-                self.runtime.jobs.active_promise_reaction_batch.is_some(),
-            ));
+            .saturating_sub(active_batch_slots);
         if remaining == 0 {
             return Ok(0);
         }
