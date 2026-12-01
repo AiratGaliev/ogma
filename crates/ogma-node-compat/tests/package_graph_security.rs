@@ -106,8 +106,7 @@ fn rejects_nested_symlink_names_that_do_not_match_the_authorized_target() {
     let parent = add_store_package(&root, "parent", "1.0.0");
     let target = add_store_package(&root, "target", "1.0.0");
     fs::create_dir_all(parent.join("node_modules")).expect("nested node_modules");
-    symlink(&target, parent.join("node_modules/alias"))
-        .expect("mismatched package symlink");
+    symlink(&target, parent.join("node_modules/alias")).expect("mismatched package symlink");
     add_root_link(&node_modules, "parent", &parent);
 
     let error = PackageGraph::from_pnpm(
@@ -115,8 +114,7 @@ fn rejects_nested_symlink_names_that_do_not_match_the_authorized_target() {
         &node_modules,
         [
             AuthorizedPackage::root("parent", "1.0.0").expect("parent authorization"),
-            AuthorizedPackage::transitive("target", "1.0.0")
-                .expect("target authorization"),
+            AuthorizedPackage::transitive("target", "1.0.0").expect("target authorization"),
         ],
     )
     .expect_err("package alias must be rejected unless explicitly authorized");

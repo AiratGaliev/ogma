@@ -986,7 +986,7 @@ mod tests {
             vec!["node", "import", "default"]
         );
     }
-    
+
     #[test]
     fn package_json_duplicate_object_keys_are_rejected() {
         let result = serde_json::from_str::<OrderedJson>(
