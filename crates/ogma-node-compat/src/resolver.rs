@@ -107,7 +107,7 @@ impl NodePackageResolver {
         mode: ResolutionMode,
     ) -> Result<ResolvedNodeModule, NodeCompatError> {
         validate_specifier(specifier)?;
-        let referrer = self.graph.canonical_referrer(referrer)?;
+        let referrer = self.graph.canonical_referrer(referrer.as_ref())?;
         self.resolve_from_canonical_referrer(&referrer, specifier, mode, 0)
     }
 
@@ -116,7 +116,7 @@ impl NodePackageResolver {
         &'a self,
         parent: impl AsRef<Path>,
     ) -> Result<BoundRequire<'a>, NodeCompatError> {
-        let parent = self.graph.canonical_referrer(parent)?;
+        let parent = self.graph.canonical_referrer(parent.as_ref())?;
         Ok(BoundRequire {
             resolver: self,
             parent,
