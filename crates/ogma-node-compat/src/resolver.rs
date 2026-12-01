@@ -318,7 +318,30 @@ impl NodePackageResolver {
         } else {
             format!("./{subpath}")
         };
-        self.resolve_package_target(package, &target)
+        self.resolve_legacy_package_target(package, &target, mode)
+    }
+
+    fn resolve_legacy_package_target(
+        &self,
+        package: &PackageEntry,
+        target: &str,
+        mode: ResolutionMode,
+    ) -> Result<ResolvedNodeModule, NodeCompatError> {
+        match self.resolve_package_target(package, target) {
+            Ok(resolved) => Ok(resolved),
+            Err(error)
+                if mode == ResolutionMode::Require
+                    && error.code() == "ERR_MODULE_NOT_FOUND"
+                    && Path::new(target).extension().is_none()
+                    && !target.ends_with('/') =>
+            {
+                // The initial host profile does not implement Node's full
+                // extension search. It does retain the .js fallback required
+                // by legacy CommonJS package main/subpath resolution.
+                self.resolve_package_target(package, &format!("{target}.js"))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn resolve_exports(
@@ -923,6 +946,51 @@ mod tests {
             )
             .expect_err("relative path cannot bypass the authorized package exports map");
         assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commonjs_legacy_main_and_subpath_use_the_js_extension_fallback() {
+        let (root, resolver) = fixture();
+        let package_root = root.join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture");
+        fs::write(
+            package_root.join("legacy-entry.js"),
+            "module.exports = 'legacy';",
+        )
+        .expect("legacy entry");
+        fs::write(
+            package_root.join("legacy-subpath.js"),
+            "module.exports = 'subpath';",
+        )
+        .expect("legacy subpath");
+
+        let main = resolver
+            .resolve(
+                root.join("entry.cjs"),
+                "fixture",
+                ResolutionMode::Require,
+            )
+            .expect("fixture main");
+        assert_eq!(main.format(), ModuleFormat::CommonJs);
+
+        let subpath = resolver
+            .resolve(
+                root.join("entry.cjs"),
+                "fixture/legacy-subpath",
+                ResolutionMode::Require,
+            )
+            .expect("legacy subpath .js fallback");
+        assert_eq!(
+            subpath.filename(),
+            Some(
+                package_root
+                    .join("legacy-subpath.js")
+                    .canonicalize()
+                    .expect("canonical subpath")
+                    .as_path()
+            )
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
