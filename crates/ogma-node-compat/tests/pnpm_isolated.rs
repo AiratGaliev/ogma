@@ -31,22 +31,20 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
     let debug = resolver
         .resolve(&entry, "debug", ResolutionMode::Require)
         .expect("debug CommonJS package");
-    assert_eq!(debug.format, ModuleFormat::CommonJs);
+    assert_eq!(debug.format(), ModuleFormat::CommonJs);
     assert_eq!(
-        debug
-            .package
-            .as_ref()
+        debug.package()
             .map(|package| package.version.as_str()),
         Some("4.4.3")
     );
-    let debug_filename = debug.filename.as_ref().expect("debug entry filename");
+    let debug_filename = debug.filename().expect("debug entry filename");
 
     let ms = resolver
         .resolve(debug_filename, "ms", ResolutionMode::Require)
         .expect("debug transitive dependency");
-    assert_eq!(ms.format, ModuleFormat::CommonJs);
+    assert_eq!(ms.format(), ModuleFormat::CommonJs);
     assert_eq!(
-        ms.package.as_ref().map(|package| package.version.as_str()),
+        ms.package().map(|package| package.version.as_str()),
         Some("2.1.3")
     );
 
@@ -58,24 +56,20 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
     let strip_ansi = resolver
         .resolve(&entry, "strip-ansi", ResolutionMode::Import)
         .expect("strip-ansi ESM package");
-    assert_eq!(strip_ansi.format, ModuleFormat::EcmaScript);
+    assert_eq!(strip_ansi.format(), ModuleFormat::EcmaScript);
     assert_eq!(
-        strip_ansi
-            .package
-            .as_ref()
+        strip_ansi.package()
             .map(|package| package.version.as_str()),
         Some("7.1.0")
     );
-    let strip_filename = strip_ansi.filename.as_ref().expect("strip-ansi filename");
+    let strip_filename = strip_ansi.filename().expect("strip-ansi filename");
 
     let ansi_regex = resolver
         .resolve(strip_filename, "ansi-regex", ResolutionMode::Import)
         .expect("strip-ansi transitive dependency");
-    assert_eq!(ansi_regex.format, ModuleFormat::EcmaScript);
+    assert_eq!(ansi_regex.format(), ModuleFormat::EcmaScript);
     assert_eq!(
-        ansi_regex
-            .package
-            .as_ref()
+        ansi_regex.package()
             .map(|package| package.version.as_str()),
         Some("6.2.2")
     );
