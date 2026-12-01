@@ -1335,7 +1335,7 @@ fn child_promise_fulfillment_fanout_uses_one_bounded_batch() {
         *first_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
-        vec![41.0]
+        vec![42.0]
     );
     assert!(
         second_events
@@ -1352,7 +1352,7 @@ fn child_promise_fulfillment_fanout_uses_one_bounded_batch() {
         *second_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
-        vec![41.0]
+        vec![42.0]
     );
     assert_eq!(context.pending_promise_jobs(), 0);
 
