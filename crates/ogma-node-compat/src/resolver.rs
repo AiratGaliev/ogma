@@ -885,8 +885,8 @@ mod tests {
     #[test]
     fn project_relative_path_cannot_bypass_an_authorized_packages_exports_map() {
         let (root, resolver) = fixture();
-        let private = root
-            .join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture/private.mjs");
+        let private =
+            root.join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture/private.mjs");
         fs::write(&private, "export default 'private';").expect("private package file");
 
         let error = resolver
