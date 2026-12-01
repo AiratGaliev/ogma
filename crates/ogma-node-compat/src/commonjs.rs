@@ -366,9 +366,13 @@ mod tests {
             })
             .expect("first require");
         let second = cache
-            .require_with(&resource, 0_u32, |_cache, _identity| -> Result<(), NodeCompatError> {
-                panic!("cached module must not be evaluated again");
-            })
+            .require_with(
+                &resource,
+                0_u32,
+                |_cache, _identity| -> Result<(), NodeCompatError> {
+                    panic!("cached module must not be evaluated again");
+                },
+            )
             .expect("cached require");
         assert_eq!(first, 2);
         assert_eq!(second, 2);
@@ -389,10 +393,13 @@ mod tests {
                     .set_module_exports("first partial");
                 let second_exports =
                     cache.require_with(&second, "second initial", |cache, second_id| {
-                        let cycle_exports =
-                            cache.require_with(&first, "ignored initial", |_cache, _identity| {
+                        let cycle_exports = cache.require_with(
+                            &first,
+                            "ignored initial",
+                            |_cache, _identity| {
                                 panic!("cycle must observe the in-progress first module");
-                            })?;
+                            },
+                        )?;
                         assert_eq!(cycle_exports, "first partial");
                         cache
                             .evaluating_module_mut(second_id)

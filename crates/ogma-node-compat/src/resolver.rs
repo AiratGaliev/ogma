@@ -835,7 +835,9 @@ mod tests {
         let require = resolver.create_require(&entry).expect("createRequire");
         let builtin = require.resolve("util").expect("builtin alias");
         let mut cache = CommonJsModuleCache::new();
-        cache.cache_builtin(&builtin, "cached util").expect("builtin cache");
+        cache
+            .cache_builtin(&builtin, "cached util")
+            .expect("builtin cache");
         let exports = require
             .require_with(
                 &mut cache,
