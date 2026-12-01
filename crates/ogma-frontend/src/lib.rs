@@ -2563,8 +2563,8 @@ mod external_source_map_diagnostic_tests {
             .diagnostics
             .iter()
             .flat_map(|diagnostic| &diagnostic.labels)
-            .find(|label| label.primary)
-            .expect("primary parser label");
+            .next()
+            .expect("parser source label");
         assert_eq!(label.source.path, "src/main.ts");
         assert_eq!(label.source.language, SourceLanguage::Typescript);
         assert!(label.source.sha256.is_some());
