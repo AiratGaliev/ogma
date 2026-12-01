@@ -429,8 +429,7 @@ impl Context<'_> {
             }
         };
         if batch.is_empty() {
-            return release_job_roots(&mut self.runtime.heap, job)
-                .map_err(JobQueueError::Heap);
+            return release_job_roots(&mut self.runtime.heap, job).map_err(JobQueueError::Heap);
         }
 
         let can_extend_active_batch = self
@@ -438,9 +437,7 @@ impl Context<'_> {
             .jobs
             .active_promise_reaction_batch
             .as_ref()
-            .is_some_and(|active| {
-                active.host_functions.registry_id() == registry.registry_id()
-            })
+            .is_some_and(|active| active.host_functions.registry_id() == registry.registry_id())
             && self.runtime.jobs.queue.is_empty()
             && self.pending_promise_reactions_across_registries() == 0;
         if can_extend_active_batch {
@@ -451,8 +448,7 @@ impl Context<'_> {
                 .as_mut()
                 .expect("active batch was checked above");
             active.reactions.extend(batch);
-            return release_job_roots(&mut self.runtime.heap, job)
-                .map_err(JobQueueError::Heap);
+            return release_job_roots(&mut self.runtime.heap, job).map_err(JobQueueError::Heap);
         }
 
         if let Err(error) = self.flush_pending_promise_reactions_with_reserved_slots(1) {
@@ -788,16 +784,15 @@ impl Context<'_> {
                         if self.runtime.heap.is_promise(value) {
                             self.runtime.heap.promise_forward_to(value, child)
                         } else {
-                            self.runtime.heap.settle_promise(
-                                child,
-                                ogma_runtime::PromiseState::Fulfilled(value),
-                            )
+                            self.runtime
+                                .heap
+                                .settle_promise(child, ogma_runtime::PromiseState::Fulfilled(value))
                         }
                     }
-                    ExecutionCompletion::Throw(reason) => self.runtime.heap.settle_promise(
-                        child,
-                        ogma_runtime::PromiseState::Rejected(reason),
-                    ),
+                    ExecutionCompletion::Throw(reason) => self
+                        .runtime
+                        .heap
+                        .settle_promise(child, ogma_runtime::PromiseState::Rejected(reason)),
                     ExecutionCompletion::Interrupted(reason) => {
                         if instructions_executed == 0 && job.callback.is_some() {
                             self.runtime.jobs.queue.push_front(job);
@@ -822,11 +817,7 @@ impl Context<'_> {
                         return Err(JobQueueError::Heap(error));
                     }
                 };
-                self.enqueue_settled_promise_reaction_batch(
-                    job,
-                    &job_host_functions,
-                    reactions,
-                )?;
+                self.enqueue_settled_promise_reaction_batch(job, &job_host_functions, reactions)?;
                 jobs_executed += 1;
                 self.flush_pending_promise_reactions_for(&job_host_functions)?;
                 if let Some(reason) = interrupted {
@@ -1182,7 +1173,6 @@ fn release_job_roots(heap: &mut crate::Heap, mut job: PendingJob) -> Result<(), 
         (Ok(()), Ok(())) => Ok(()),
     }
 }
-
 
 #[cfg(test)]
 mod tests {
