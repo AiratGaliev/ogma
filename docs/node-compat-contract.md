@@ -71,11 +71,12 @@ Conditions are:
 
 `browser` is not implicit and `node-addons` is disabled. Unrecognized
 conditions do not match. Package export/import arrays, wildcard/pattern maps,
-extension probing, directory probing and arbitrary package targets are outside
-this initial profile. Relative files are limited to `.mjs`, `.cjs` and
-`.js`; `.js` uses the owning package's `type` (default CommonJS). The
-legacy `main` fallback is an exact target, defaulting to `index.js`, not a
-general Node extension search.
+general extension probing, directory probing and arbitrary package targets are
+outside this initial profile. For legacy packages without `exports`, CommonJS
+`require` applies a narrow `.js` fallback to an extensionless `main` or
+subpath target; this does not apply to ESM `import`, `exports` targets or
+directory/index probing. Relative files are limited to `.mjs`, `.cjs` and
+`.js`; `.js` uses the owning package's `type` (default CommonJS).
 
 Errors have stable Ogma/Node-style codes, including
 `ERR_PACKAGE_PATH_NOT_EXPORTED`, `ERR_PACKAGE_IMPORT_NOT_DEFINED`,

@@ -952,45 +952,63 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn commonjs_legacy_main_and_subpath_use_the_js_extension_fallback() {
-        let (root, resolver) = fixture();
-        let package_root = root.join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture");
+        use std::os::unix::fs::symlink;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ogma-node-legacy-main-{nonce}"));
+        let node_modules = root.join("node_modules");
+        let store = node_modules.join(".pnpm");
+        fs::create_dir_all(&store).expect("store");
+        let package_root = store.join("legacy@1.0.0/node_modules/legacy");
+        fs::create_dir_all(&package_root).expect("legacy package root");
         fs::write(
-            package_root.join("legacy-entry.js"),
-            "module.exports = 'legacy';",
+            package_root.join("package.json"),
+            r#"{"name":"legacy","version":"1.0.0","main":"legacy-entry"}"#,
         )
-        .expect("legacy entry");
-        fs::write(
-            package_root.join("legacy-subpath.js"),
-            "module.exports = 'subpath';",
+        .expect("legacy manifest");
+        fs::write(package_root.join("legacy-entry.js"), "module.exports = 'legacy';")
+            .expect("legacy entry");
+        fs::write(package_root.join("legacy-subpath.js"), "module.exports = 'subpath';")
+            .expect("legacy subpath");
+        symlink(&package_root, node_modules.join("legacy")).expect("root link");
+        let referrer = root.join("entry.cjs");
+        fs::write(&referrer, "").expect("project referrer");
+
+        let graph = PackageGraph::from_pnpm(
+            Box::new(StdPackageFileSystem),
+            &node_modules,
+            [AuthorizedPackage::root("legacy", "1.0.0").expect("authorization")],
         )
-        .expect("legacy subpath");
+        .expect("legacy pnpm graph");
+        let resolver =
+            NodePackageResolver::new(graph, ResolverConfig::default()).expect("resolver");
 
         let main = resolver
-            .resolve(
-                root.join("entry.cjs"),
-                "fixture",
-                ResolutionMode::Require,
-            )
-            .expect("fixture main");
+            .resolve(&referrer, "legacy", ResolutionMode::Require)
+            .expect("legacy main .js fallback");
+        let canonical_main = package_root
+            .join("legacy-entry.js")
+            .canonicalize()
+            .expect("canonical legacy main");
+        assert_eq!(main.filename(), Some(canonical_main.as_path()));
         assert_eq!(main.format(), ModuleFormat::CommonJs);
 
         let subpath = resolver
-            .resolve(
-                root.join("entry.cjs"),
-                "fixture/legacy-subpath",
-                ResolutionMode::Require,
-            )
+            .resolve(&referrer, "legacy/legacy-subpath", ResolutionMode::Require)
             .expect("legacy subpath .js fallback");
-        assert_eq!(
-            subpath.filename(),
-            Some(
-                package_root
-                    .join("legacy-subpath.js")
-                    .canonicalize()
-                    .expect("canonical subpath")
-                    .as_path()
-            )
-        );
+        let canonical_subpath = package_root
+            .join("legacy-subpath.js")
+            .canonicalize()
+            .expect("canonical legacy subpath");
+        assert_eq!(subpath.filename(), Some(canonical_subpath.as_path()));
+
+        let esm = resolver
+            .resolve(&referrer, "legacy/legacy-subpath", ResolutionMode::Import)
+            .expect_err("extension fallback is not enabled for import mode");
+        assert_eq!(esm.code(), "ERR_MODULE_NOT_FOUND");
         fs::remove_dir_all(root).expect("cleanup");
     }
 
