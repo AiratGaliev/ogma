@@ -368,7 +368,7 @@ impl ExternalSourceMap {
         // Verify every mapping boundary covered by the half-open interval.
         let first_line = span.start.line;
         let last_line = span.end.line;
-        let mut previous_original = start.clone();
+        let mut previous_original = start;
         for line in first_line..=last_line {
             let segments = self.lines.get(line.checked_sub(1)? as usize)?;
             let lower_column = if line == first_line {
