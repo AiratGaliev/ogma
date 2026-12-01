@@ -364,12 +364,11 @@ impl Context<'_> {
     }
 
     fn flush_async_task_completions(&mut self) -> Result<usize, JobQueueError> {
-        let active_batch_slots =
-            if self.runtime.jobs.active_promise_reaction_batch.is_some() {
-                1
-            } else {
-                0
-            };
+        let active_batch_slots = if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+            1
+        } else {
+            0
+        };
         let remaining = self
             .runtime
             .config

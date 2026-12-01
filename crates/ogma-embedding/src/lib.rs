@@ -3834,12 +3834,11 @@ impl Context<'_> {
     }
 
     fn refresh_promise_reaction_capacity(&self, registry: &HostFunctionRegistry) {
-        let active_batch_slots =
-            if self.runtime.jobs.active_promise_reaction_batch.is_some() {
-                1
-            } else {
-                0
-            };
+        let active_batch_slots = if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+            1
+        } else {
+            0
+        };
         let capacity = self
             .runtime
             .config
@@ -3945,12 +3944,11 @@ impl Context<'_> {
         &mut self,
         registry: &HostFunctionRegistry,
     ) -> Result<usize, JobQueueError> {
-        let active_batch_slots =
-            if self.runtime.jobs.active_promise_reaction_batch.is_some() {
-                1
-            } else {
-                0
-            };
+        let active_batch_slots = if self.runtime.jobs.active_promise_reaction_batch.is_some() {
+            1
+        } else {
+            0
+        };
         let capacity = self
             .runtime
             .config
