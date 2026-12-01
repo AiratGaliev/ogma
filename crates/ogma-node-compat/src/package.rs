@@ -470,13 +470,10 @@ impl PackageGraph {
         missing_code: &'static str,
     ) -> Result<PathBuf, NodeCompatError> {
         let canonical = canonical_file(self.filesystem.as_ref(), path, allowed_root, missing_code)?;
-        if allowed_root == self.project_root
-            && canonical.starts_with(&self.node_modules)
-            && self.package_for_referrer(&canonical).is_none()
-        {
+        if allowed_root == self.project_root && canonical.starts_with(&self.node_modules) {
             return Err(NodeCompatError::new(
                 "ERR_OGMA_PACKAGE_GRAPH",
-                "relative module resolution cannot enter an unauthorized node_modules package",
+                "project-relative module resolution cannot enter node_modules; resolve a package by its authorized specifier",
             ));
         }
         Ok(canonical)

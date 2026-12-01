@@ -883,6 +883,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn project_relative_path_cannot_bypass_an_authorized_packages_exports_map() {
+        let (root, resolver) = fixture();
+        let private = root
+            .join("node_modules/.pnpm/fixture@1.0.0/node_modules/fixture/private.mjs");
+        fs::write(&private, "export default 'private';").expect("private package file");
+
+        let error = resolver
+            .resolve(
+                root.join("entry.cjs"),
+                "./node_modules/fixture/private.mjs",
+                ResolutionMode::Import,
+            )
+            .expect_err("relative path cannot bypass the authorized package exports map");
+        assert_eq!(error.code(), "ERR_OGMA_PACKAGE_GRAPH");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn package_self_reference_obeys_its_own_exports_map() {
         let (root, resolver) = fixture();
         let package_entry = root.join("node_modules/fixture/importer.mjs");

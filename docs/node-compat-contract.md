@@ -36,6 +36,10 @@ The graph validates the pnpm isolated-linker layout:
   `node_modules` symlinks inside an authorized package.
 - Broken, cyclic, non-symlink, out-of-store and non-authorized package links
   are rejected while the graph is built.
+- Project-relative imports cannot enter `node_modules`, including an
+  authorized package's physical `.pnpm` directory; packages must be reached
+  through their approved bare specifier so the package's `exports`
+  encapsulation is always applied.
 - Resolution cannot discover arbitrary packages by walking parent directories,
   reading a package-manager lockfile, contacting a registry or consulting a
   global Node installation.
