@@ -563,13 +563,14 @@ fn file_url_to_path(value: &str) -> Result<PathBuf, NodeCompatError> {
         };
         decoded.push(byte);
     }
-    let mut path = String::from_utf8(decoded).map_err(|_| invalid())?;
-    if path.contains('\0') {
+    let decoded_path = String::from_utf8(decoded).map_err(|_| invalid())?;
+    if decoded_path.contains('\0') {
         return Err(invalid());
     }
 
     #[cfg(windows)]
-    {
+    let decoded_path = {
+        let mut path = decoded_path;
         if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
             if path.len() >= 3
                 && path.as_bytes()[0] == b'/'
@@ -578,22 +579,22 @@ fn file_url_to_path(value: &str) -> Result<PathBuf, NodeCompatError> {
             {
                 path.remove(0);
             }
-            path = path.replace('/', "\\");
+            path.replace('/', "\\")
         } else {
-            path = format!(
+            format!(
                 "\\\\{}\\{}",
                 authority,
                 path.trim_start_matches('/').replace('/', "\\")
-            );
+            )
         }
-    }
+    };
 
     #[cfg(not(windows))]
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return Err(invalid());
     }
 
-    let path = PathBuf::from(path);
+    let path = PathBuf::from(decoded_path);
     if !path.is_absolute() {
         return Err(invalid());
     }
