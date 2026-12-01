@@ -1178,7 +1178,9 @@ fn one_async_promise_can_schedule_multiple_reactions_with_bounded_capacity() {
     };
     let promise_handle = context.persist(promise).expect("persist async Promise");
     let subscribe = function_id(&context, "subscribe");
-    let promise = context.resolve(promise_handle).expect("resolve async Promise");
+    let promise = context
+        .resolve(promise_handle)
+        .expect("resolve async Promise");
     context
         .execute(
             &subscribe,
