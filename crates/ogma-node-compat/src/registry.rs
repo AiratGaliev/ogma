@@ -322,9 +322,9 @@ impl BuiltinRegistry {
             ));
         };
         if builtin_name.is_empty()
-            || builtin_name.split('/').any(|part| {
-                part.is_empty() || part == "." || part == ".."
-            })
+            || builtin_name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
             || canonical_specifier.contains('\0')
             || canonical_specifier.contains('\\')
             || canonical_specifier.contains('?')
@@ -585,10 +585,7 @@ mod tests {
         let duplicate_alias = registry
             .register("node:two-aliases", &["first", "first"], vec![])
             .expect_err("duplicate aliases within one descriptor");
-        assert_eq!(
-            duplicate_alias.code(),
-            "ERR_OGMA_INVALID_BUILTIN_METADATA"
-        );
+        assert_eq!(duplicate_alias.code(), "ERR_OGMA_INVALID_BUILTIN_METADATA");
     }
 
     #[test]
@@ -616,10 +613,7 @@ mod tests {
             "execute",
             BuiltinOwner::NodeBase,
             None,
-            Some(
-                NativeRequirementId::new("native.process.execute")
-                    .expect("native requirement"),
-            ),
+            Some(NativeRequirementId::new("native.process.execute").expect("native requirement")),
             ImplementationStatus::Deferred,
             AdapterAvailability::Deferred,
         )
