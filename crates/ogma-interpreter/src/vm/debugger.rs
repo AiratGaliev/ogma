@@ -937,13 +937,7 @@ impl DebuggerSession {
                 let Some(candidate) = self.source_files.get(key) else {
                     return true;
                 };
-                if candidate.language != first.language {
-                    return true;
-                }
-                match (&candidate.sha256, &first.sha256) {
-                    (Some(left), Some(right)) => left != right,
-                    _ => true,
-                }
+                !same_source_file_identity(candidate, first)
             });
             if collides {
                 for key in entries {
@@ -2106,6 +2100,15 @@ fn bounded_utf16_preview(units: &[u16], max_chars: usize) -> (String, bool) {
     (String::from_utf16_lossy(&units[..end]), end < units.len())
 }
 
+fn same_source_file_identity(left: &SourceFile, right: &SourceFile) -> bool {
+    left.path == right.path
+        && left.language == right.language
+        && matches!(
+            (&left.sha256, &right.sha256),
+            (Some(left_digest), Some(right_digest)) if left_digest == right_digest
+        )
+}
+
 fn qualified_source_id(function_id: &str, local_id: &str) -> String {
     qualified_source_id_with_nonce(function_id, local_id, 0)
 }
@@ -2466,6 +2469,34 @@ mod tests {
         assert!(!same_source_file_line(&first, &next_statement));
         assert!(!same_source_line(&first, &next_statement));
         assert!(!same_source_line(&first, &nested_function));
+    }
+
+    #[test]
+    fn source_identity_does_not_conflate_different_paths_with_identical_contents() {
+        let source = |path: &str| SourceFile {
+            path: path.to_owned(),
+            language: "typescript".to_owned(),
+            sha256: Some("a".repeat(64)),
+            canonical_id: "shared_source".to_owned(),
+        };
+        let first = source("src/first.ts");
+        let same_file = source("src/first.ts");
+        let copied_file = source("src/copied.ts");
+
+        assert!(same_source_file_identity(&first, &same_file));
+        assert!(
+            !same_source_file_identity(&first, &copied_file),
+            "path is part of source identity even when language and content digest match"
+        );
+
+        let unknown_digest = SourceFile {
+            sha256: None,
+            ..same_file.clone()
+        };
+        assert!(
+            !same_source_file_identity(&first, &unknown_digest),
+            "missing content identity must not be treated as proof of equivalence"
+        );
     }
 
     #[test]
