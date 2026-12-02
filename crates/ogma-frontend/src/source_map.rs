@@ -739,7 +739,7 @@ mod tests {
             .expect("column 4 is the end of a😀b in UTF-16 code units");
         assert_eq!(valid.map_position(1, 0).expect("mapping").1.column_utf16, 4);
 
-        let invalid = ExternalSourceMap::parse(&generated(), &map("AAAJ", "a😀b"));
+        let invalid = ExternalSourceMap::parse(&generated(), &map("AAAK", "a😀b"));
         assert!(
             invalid
                 .unwrap_err()
