@@ -1221,7 +1221,7 @@ mod tests {
     };
     use ogma_embedding::{
         CodeGeneration, DebugValue, ExceptionEvent, InspectedObject, ScopeSnapshot,
-        SourceLocation, SourcePosition, StackFrameSnapshot, StoppedEvent, VariableSnapshot,
+        SourceLocation, SourcePosition, StackFrameSnapshot, VariableSnapshot,
     };
 
     fn request(seq: u64, command: &str, arguments: Value) -> Value {

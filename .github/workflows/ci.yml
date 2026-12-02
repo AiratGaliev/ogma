@@ -203,12 +203,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          default_tree="$(cargo tree --locked --package ogma-cli --release --no-default-features --edges normal --prefix none)"
+          default_tree="$(cargo tree --locked --package ogma-cli --no-default-features --edges normal --prefix none)"
           if grep -q '^ogma-dap v' <<<"$default_tree"; then
             echo "::error::ogma-dap leaked into the default Release CLI dependency graph"
             exit 1
           fi
-          dap_tree="$(cargo tree --locked --package ogma-cli --release --no-default-features --features dap-transport --edges normal --prefix none)"
+          dap_tree="$(cargo tree --locked --package ogma-cli --no-default-features --features dap-transport --edges normal --prefix none)"
           grep -q '^ogma-dap v' <<<"$dap_tree"
 
       - name: Check Rust formatting, lint and tests
