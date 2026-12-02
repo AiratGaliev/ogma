@@ -2291,7 +2291,10 @@ mod tests {
         assert_eq!(status, ServerCommand::None);
         assert!(termination_requested.load(Ordering::Acquire));
         assert!(!disconnected.load(Ordering::Acquire));
-        assert!(active.is_some(), "terminate must retain the session for exit events");
+        assert!(
+            active.is_some(),
+            "terminate must retain the session for exit events"
+        );
 
         let (response, status) = adapter.handle_request(
             &mut provider,

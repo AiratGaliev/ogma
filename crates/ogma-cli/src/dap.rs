@@ -583,8 +583,11 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("create temporary workspace");
         let source_path = directory.join("main.ts");
         let artifact_path = directory.join("main.ogmb");
-        std::fs::write(&source_path, "let answer: number = 40;\nanswer = answer + 2;\n")
-            .expect("write TypeScript termination fixture");
+        std::fs::write(
+            &source_path,
+            "let answer: number = 40;\nanswer = answer + 2;\n",
+        )
+        .expect("write TypeScript termination fixture");
 
         compile_file(CompileOptions {
             source: source_path,
