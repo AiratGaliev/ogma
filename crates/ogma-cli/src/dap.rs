@@ -726,4 +726,3 @@ mod tests {
         std::fs::remove_dir_all(directory).expect("remove temporary workspace");
     }
 }
-
