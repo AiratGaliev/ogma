@@ -425,7 +425,12 @@ impl DebuggeeSession for CliDebuggeeSession {
         }
         if let Some(startup) = self.startup.take() {
             let _ = startup.send(StartupCommand::Shutdown);
-        } else {
+        } else if self
+            .debugger
+            .backend_capabilities()
+            .get("safeInspection")
+            == Some(&true)
+        {
             self.debugger.detach()?;
         }
         if let Some(worker) = self.worker.take()
@@ -513,6 +518,207 @@ fn optional_directory(
         )));
     }
     Ok(Some(path))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::{CompileOptions, SourceGoal, SourceLanguage, compile_file};
+    use ogma_embedding::DebuggerEvent;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+
+    fn test_directory() -> PathBuf {
+        let id = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ogma-dap-cli-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn cli_launch_debugs_real_typescript_artifact_and_detaches_cleanly() {
+        let directory = test_directory();
+        std::fs::create_dir_all(&directory).expect("create temporary workspace");
+        let source_path = directory.join("main.ts");
+        let artifact_path = directory.join("main.ogmb");
+        std::fs::write(
+            &source_path,
+            "let answer: number = 40;\nanswer = answer + 2;\nanswer = answer + 3;\n",
+        )
+        .expect("write TypeScript fixture");
+
+        compile_file(CompileOptions {
+            source: source_path,
+            output: artifact_path.clone(),
+            goal: SourceGoal::Script,
+            language: SourceLanguage::TypeScript,
+        })
+        .expect("compile real TypeScript fixture");
+
+        let mut arguments = Map::new();
+        arguments.insert(
+            "program".to_owned(),
+            Value::String(artifact_path.to_string_lossy().into_owned()),
+        );
+        arguments.insert(
+            "cwd".to_owned(),
+            Value::String(directory.to_string_lossy().into_owned()),
+        );
+        arguments.insert(
+            "sourceRoot".to_owned(),
+            Value::String(directory.to_string_lossy().into_owned()),
+        );
+
+        let mut provider = CliProvider;
+        let mut session = provider
+            .launch(&arguments)
+            .expect("launch verified compilation unit");
+        let source = session
+            .source_files()
+            .iter()
+            .find(|source| source.path == "main.ts")
+            .expect("loaded TypeScript source metadata")
+            .clone();
+        let breakpoint = session
+            .set_breakpoint(
+                source.source_id.clone(),
+                2,
+                None,
+                source.sha256.clone(),
+            )
+            .expect("register initial source breakpoint");
+        assert!(breakpoint.verified, "breakpoint: {breakpoint:?}");
+        assert!(
+            session
+                .remove_breakpoint(&breakpoint.id)
+                .expect("remove initial breakpoint before execution")
+        );
+        let breakpoint = session
+            .set_breakpoint(
+                source.source_id.clone(),
+                2,
+                None,
+                source.sha256.clone(),
+            )
+            .expect("register source breakpoint after removal");
+        assert!(breakpoint.verified, "replacement breakpoint: {breakpoint:?}");
+
+        session.start().expect("start debuggee after configuration");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stopped = loop {
+            if let Some(event) = session
+                .debugger
+                .recv_event_timeout(Duration::from_millis(25))
+                .expect("read debugger event")
+            {
+                if let DebuggerEvent::Stopped(stopped) = event {
+                    break stopped;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "debuggee did not hit the TypeScript source breakpoint"
+            );
+        };
+        assert_eq!(stopped.reason, "breakpoint");
+        assert_eq!(
+            stopped.location.as_ref().and_then(|location| location.source_id.as_deref()),
+            Some(source.source_id.as_str())
+        );
+        assert_eq!(
+            stopped.location.as_ref().and_then(|location| location.start).map(|position| position.line),
+            Some(2)
+        );
+
+        let stack = session
+            .debugger
+            .get_stack()
+            .expect("inspect paused call stack");
+        let frame = stack.first().expect("paused TypeScript frame");
+        assert_eq!(
+            frame.location.as_ref().and_then(|location| location.source_path.as_deref()),
+            Some("main.ts")
+        );
+        let scopes = session
+            .debugger
+            .get_scopes(frame.id.clone())
+            .expect("inspect TypeScript lexical scopes");
+        let variables = scopes
+            .iter()
+            .flat_map(|scope| {
+                session
+                    .debugger
+                    .get_variables(frame.id.clone(), scope.id.clone())
+                    .expect("inspect scope variables")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            variables.iter().any(|variable| {
+                variable.name == "answer" && variable.value.preview == "40"
+            }),
+            "paused locals: {variables:?}"
+        );
+        let evaluated = session
+            .debugger
+            .evaluate_identifier(frame.id.clone(), "answer")
+            .expect("evaluate identifier without executing an expression");
+        assert_eq!(evaluated.preview, "40");
+
+        session
+            .debugger
+            .step_over()
+            .expect("step over the current TypeScript statement");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stepped = loop {
+            if let Some(DebuggerEvent::Stopped(stopped)) = session
+                .debugger
+                .recv_event_timeout(Duration::from_millis(25))
+                .expect("read step event")
+            {
+                break stopped;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "step over did not stop at the next TypeScript source location"
+            );
+        };
+        assert_eq!(stepped.reason, "step");
+        assert_eq!(
+            stepped.location.as_ref().and_then(|location| location.start).map(|position| position.line),
+            Some(3)
+        );
+        let evaluated = session
+            .debugger
+            .evaluate_identifier(frame.id.clone(), "answer")
+            .expect("inspect updated local after source-level step");
+        assert_eq!(evaluated.preview, "42");
+
+        session
+            .disconnect(false)
+            .expect("detach while paused and allow the debuggee to finish");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit = loop {
+            if let Some(exit) = session.take_exit() {
+                break exit;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached debuggee did not report completion"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(exit.exit_code, 0, "debuggee exit: {exit:?}");
+        session
+            .disconnect(false)
+            .expect("disconnect is idempotent after natural execution completion");
+        if let Some(worker) = session.worker.take() {
+            worker.join().expect("join completed debuggee worker");
+        }
+        std::fs::remove_dir_all(directory).expect("remove temporary workspace");
+    }
 }
 
 /// Starts the optional stdio DAP server.

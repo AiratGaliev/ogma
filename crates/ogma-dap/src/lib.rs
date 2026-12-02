@@ -226,7 +226,10 @@ impl DebuggeeSession for AttachedDebuggeeSession {
         if terminate_debuggee && let Some(cancellation) = self.cancellation.as_ref() {
             cancellation.cancel();
         }
-        self.debugger.detach().map_err(Into::into)
+        if !self.is_finished() {
+            self.debugger.detach()?;
+        }
+        Ok(())
     }
 
     fn is_finished(&self) -> bool {
@@ -327,6 +330,7 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
                     if !event_stream_closed {
                         match active.debugger().recv_event_timeout(Duration::ZERO) {
                             Ok(Some(event)) => {
+                                adapter.observe_event(&event);
                                 for (name, body) in event_to_dap(event) {
                                     connection.write_event(name, body)?;
                                 }
@@ -349,6 +353,7 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
                         connection.write_event("terminated", json!({}))?;
                         disconnected = true;
                     } else if !debugger_active && active.is_finished() {
+                        adapter.clear_exception();
                         connection.write_event("terminated", json!({}))?;
                         disconnected = true;
                     }
@@ -432,6 +437,8 @@ struct RequestAdapter {
     references: HashMap<u64, VariableReference>,
     breakpoint_ids: BTreeMap<String, i64>,
     source_breakpoints: BTreeMap<String, Vec<Breakpoint>>,
+    next_exception_id: u64,
+    last_exception: Option<(u64, ExceptionEvent)>,
 }
 
 impl RequestAdapter {
@@ -443,6 +450,8 @@ impl RequestAdapter {
             references: HashMap::new(),
             breakpoint_ids: BTreeMap::new(),
             source_breakpoints: BTreeMap::new(),
+            next_exception_id: 1,
+            last_exception: None,
         }
     }
 
@@ -455,6 +464,93 @@ impl RequestAdapter {
     fn clear_references(&mut self) {
         self.frame_refs.clear();
         self.references.clear();
+    }
+
+    fn observe_event(&mut self, event: &DebuggerEvent) {
+        match event {
+            DebuggerEvent::Stopped(_) => self.clear_exception(),
+            DebuggerEvent::Exception(exception) => {
+                let id = self.next_exception_id;
+                self.next_exception_id = self.next_exception_id.saturating_add(1);
+                self.last_exception = Some((id, exception.clone()));
+            }
+        }
+    }
+
+    fn clear_exception(&mut self) {
+        self.last_exception = None;
+    }
+
+    fn exception_info(
+        &self,
+        session: &mut Option<Box<dyn DebuggeeSession>>,
+        thread_id: u64,
+    ) -> Result<Value, DapError> {
+        if thread_id != 1 {
+            return Err(DapError::new("unknown Ogma threadId"));
+        }
+        let active = require_session(session)?;
+        let (id, exception) = self
+            .last_exception
+            .as_ref()
+            .ok_or_else(|| DapError::new("there is no active exception stop"))?;
+
+        let stack_trace = active
+            .debugger()
+            .get_stack()
+            .ok()
+            .map(|frames| {
+                frames
+                    .iter()
+                    .map(|frame| {
+                        let location = frame.location.as_ref();
+                        let source = location.and_then(|location| {
+                            let source_id = location.source_id.as_ref()?;
+                            active
+                                .source_files()
+                                .iter()
+                                .find(|file| &file.source_id == source_id)
+                        });
+                        let position = location.and_then(|location| location.start);
+                        match (source, position) {
+                            (Some(source), Some(position)) => format!(
+                                "at {} ({}:{}:{})",
+                                frame.function_name,
+                                active.source_root().join(&source.path).display(),
+                                position.line,
+                                position.column.saturating_add(1),
+                            ),
+                            (_, Some(position)) => format!(
+                                "at {} ({}:{})",
+                                frame.function_name,
+                                position.line,
+                                position.column.saturating_add(1),
+                            ),
+                            _ => format!("at {}", frame.function_name),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|value| !value.is_empty());
+
+        let message = exception.value.preview.clone();
+        let break_mode = if exception.caught {
+            "userUnhandled"
+        } else {
+            "unhandled"
+        };
+        let mut details = json!({"message":message});
+        if let Some(stack_trace) = stack_trace {
+            details["stackTrace"] = json!(stack_trace);
+        }
+
+        Ok(json!({
+            "exceptionId":format!("ogma-exception-{id}"),
+            "description":format!("Ogma exception: {message}"),
+            "breakMode":break_mode,
+            "details":details
+        }))
     }
 
     fn handle_request(
@@ -500,7 +596,7 @@ impl RequestAdapter {
                                 "supportsStepBack": false,
                                 "supportsPauseRequest": true,
                                 "supportsEvaluateForHovers": false,
-                                "supportsExceptionInfoRequest": false,
+                                "supportsExceptionInfoRequest": true,
                                 "supportsSetVariable": false,
                                 "supportsTerminateRequest": true,
                                 "supportsLoadedSourcesRequest": true,
@@ -695,6 +791,7 @@ impl RequestAdapter {
                 "continue" | "next" | "stepIn" | "stepOut" => {
                     let active = require_session(session)?;
                     self.clear_references();
+                    self.clear_exception();
                     match command {
                         "continue" => active.debugger().resume()?,
                         "next" => active.debugger().step_over()?,
@@ -818,6 +915,11 @@ impl RequestAdapter {
                         ServerCommand::None,
                     ))
                 }
+                "exceptionInfo" => {
+                    let thread_id = required_u64(&arguments, "threadId")?;
+                    let body = self.exception_info(session, thread_id)?;
+                    Ok((body, ServerCommand::None))
+                }
                 "loadedSources" => {
                     let active = require_session(session)?;
                     let sources = active
@@ -868,6 +970,7 @@ impl RequestAdapter {
                     }
                     session.take();
                     self.clear_references();
+                    self.clear_exception();
                     Ok((json!({}), ServerCommand::Disconnected))
                 }
                 other => Err(DapError::new(format!("unsupported DAP command {other:?}"))),
@@ -1822,9 +1925,33 @@ mod tests {
         );
         assert_eq!(response["success"], false);
 
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(
+                10,
+                "setBreakpoints",
+                json!({
+                    "source":{"path":"/workspace/src/main.ts"},
+                    "breakpoints":[]
+                }),
+            ),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert!(response["body"]["breakpoints"].as_array().unwrap().is_empty());
+        assert!(active
+            .as_ref()
+            .expect("launched test session")
+            .debugger()
+            .list_breakpoints()
+            .expect("list remaining breakpoints")
+            .is_empty());
+
         let (response, status) = adapter.handle_request(
             &mut provider,
-            &request(10, "continue", json!({})),
+            &request(11, "continue", json!({})),
             &mut active,
             &mut initialized,
             &mut configured,
@@ -1833,7 +1960,7 @@ mod tests {
         assert_eq!(status, ServerCommand::Continued);
         let (response, _) = adapter.handle_request(
             &mut provider,
-            &request(11, "scopes", json!({"frameId":frame_id})),
+            &request(12, "scopes", json!({"frameId":frame_id})),
             &mut active,
             &mut initialized,
             &mut configured,
@@ -1842,7 +1969,7 @@ mod tests {
 
         let (response, status) = adapter.handle_request(
             &mut provider,
-            &request(12, "disconnect", json!({"terminateDebuggee":false})),
+            &request(13, "disconnect", json!({"terminateDebuggee":false})),
             &mut active,
             &mut initialized,
             &mut configured,
@@ -1874,6 +2001,9 @@ mod tests {
             request(1, "initialize", json!({})),
             request(2, "launch", json!({})),
             request(3, "configurationDone", json!({})),
+            request(4, "exceptionInfo", json!({"threadId":1})),
+            request(5, "continue", json!({})),
+            request(6, "exceptionInfo", json!({"threadId":1})),
         ];
         let mut input = Vec::new();
         for message in requests {
@@ -1903,6 +2033,31 @@ mod tests {
                     .as_str()
                     .is_some_and(|output| output.contains("failure"))
         }));
+        let exception_info = messages
+            .iter()
+            .find(|message| {
+                message["type"] == "response"
+                    && message["command"] == "exceptionInfo"
+                    && message["request_seq"] == 4
+            })
+            .expect("exceptionInfo response");
+        assert_eq!(exception_info["success"], true);
+        assert_eq!(exception_info["body"]["breakMode"], "unhandled");
+        assert_eq!(exception_info["body"]["details"]["message"], "failure");
+        assert!(
+            exception_info["body"]["details"]["stackTrace"]
+                .as_str()
+                .is_some_and(|trace| trace.contains("main"))
+        );
+        let stale_exception_info = messages
+            .iter()
+            .find(|message| {
+                message["type"] == "response"
+                    && message["command"] == "exceptionInfo"
+                    && message["request_seq"] == 6
+            })
+            .expect("stale exceptionInfo response");
+        assert_eq!(stale_exception_info["success"], false);
         assert!(disconnected.load(Ordering::Acquire));
     }
 
