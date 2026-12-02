@@ -182,15 +182,20 @@ impl ExternalSourceMap {
 
         let mut files: Vec<ExternalSourceFile> = Vec::with_capacity(sources.len());
         let mut source_file_indices = Vec::with_capacity(sources.len());
+        let mut source_content_line_lengths = Vec::with_capacity(sources.len());
         for (index, value) in sources.iter().enumerate() {
             let source = value
                 .as_str()
                 .ok_or_else(|| SourceMapError::new(format!("sources[{index}] must be a string")))?;
             let path = normalize_source_path(generated_directory, source_root, source)?;
             let language = language_for_path(&path);
-            let sha256 = source_contents
-                .and_then(|items| items[index].as_str())
-                .map(|text| sha256_hex(text.as_bytes()));
+            let source_content = source_contents.and_then(|items| items[index].as_str());
+            source_content_line_lengths.push(
+                source_content
+                    .map(source_line_utf16_lengths)
+                    .transpose()?,
+            );
+            let sha256 = source_content.map(|text| sha256_hex(text.as_bytes()));
             let path_digest = sha256_hex(path.as_bytes());
             let file = ExternalSourceFile {
                 id: format!("source_{}", &path_digest[..32]),
@@ -288,6 +293,21 @@ impl ExternalSourceMap {
                         return Err(SourceMapError::new(
                             "source map contains an out-of-range original location",
                         ));
+                    }
+                    if let Some(line_lengths) = source_content_line_lengths
+                        .get(source_index as usize)
+                        .and_then(Option::as_ref)
+                    {
+                        let Some(max_column) = line_lengths.get(original_line as usize) else {
+                            return Err(SourceMapError::new(
+                                "source map original line is outside sourcesContent",
+                            ));
+                        };
+                        if original_column as u32 > *max_column {
+                            return Err(SourceMapError::new(
+                                "source map original column is outside sourcesContent",
+                            ));
+                        }
                     }
                     if fields.len() == 5 {
                         name_index = name_index
@@ -431,6 +451,47 @@ impl ExternalSourceMap {
 
 fn position_after(start: &SourcePosition, end: &SourcePosition) -> bool {
     (end.line, end.column_utf16) >= (start.line, start.column_utf16)
+}
+
+/// Returns UTF-16 code-unit lengths for each source line, matching SourceFile's
+/// line terminators and preserving the trailing empty line after a final newline.
+fn source_line_utf16_lengths(text: &str) -> Result<Vec<u32>, SourceMapError> {
+    let mut lengths = vec![0_u32];
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                if lengths.len() >= MAX_MAPPED_LINES {
+                    return Err(SourceMapError::new(
+                        "sourcesContent has too many lines to validate safely",
+                    ));
+                }
+                lengths.push(0);
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                if lengths.len() >= MAX_MAPPED_LINES {
+                    return Err(SourceMapError::new(
+                        "sourcesContent has too many lines to validate safely",
+                    ));
+                }
+                lengths.push(0);
+            }
+            value => {
+                let current = lengths
+                    .last_mut()
+                    .expect("source content line table always has one line");
+                *current = current
+                    .checked_add(value.len_utf16() as u32)
+                    .ok_or_else(|| {
+                        SourceMapError::new("sourcesContent line length exceeds the supported range")
+                    })?;
+            }
+        }
+    }
+    Ok(lengths)
 }
 
 fn decode_vlq(encoded: &str) -> Result<Vec<i64>, SourceMapError> {
@@ -652,6 +713,45 @@ mod tests {
                 .expect("second map");
         assert_eq!(first.files()[0].id, second.files()[0].id);
         assert_ne!(first.files()[0].sha256, second.files()[0].sha256);
+    }
+
+    #[test]
+    fn validates_original_mapping_positions_against_sources_content() {
+        let missing_line =
+            ExternalSourceMap::parse(&generated(), &map("AACA", "one"));
+        assert!(
+            missing_line
+                .unwrap_err()
+                .to_string()
+                .contains("original line is outside sourcesContent")
+        );
+
+        let oversized_column =
+            ExternalSourceMap::parse(&generated(), &map("AAAU", "one"));
+        assert!(
+            oversized_column
+                .unwrap_err()
+                .to_string()
+                .contains("original column is outside sourcesContent")
+        );
+    }
+
+    #[test]
+    fn validates_source_map_columns_in_utf16_code_units() {
+        let valid = ExternalSourceMap::parse(&generated(), &map("AAAI", "a😀b"))
+            .expect("column 4 is the end of a😀b in UTF-16 code units");
+        assert_eq!(
+            valid.map_position(1, 0).expect("mapping").1.column_utf16,
+            4
+        );
+
+        let invalid = ExternalSourceMap::parse(&generated(), &map("AAAJ", "a😀b"));
+        assert!(
+            invalid
+                .unwrap_err()
+                .to_string()
+                .contains("original column is outside sourcesContent")
+        );
     }
 
     #[test]
