@@ -657,7 +657,7 @@ mod tests {
         );
         let evaluated = session
             .debugger()
-            .evaluate_identifier(frame.id.clone(), "answer")
+            .evaluate_identifier(frame.id.clone(), "answer".to_owned())
             .expect("evaluate identifier without executing an expression");
         assert_eq!(evaluated.preview, "40");
 
@@ -690,7 +690,7 @@ mod tests {
         );
         let evaluated = session
             .debugger()
-            .evaluate_identifier(frame.id.clone(), "answer")
+            .evaluate_identifier(frame.id.clone(), "answer".to_owned())
             .expect("inspect updated local after source-level step");
         assert_eq!(evaluated.preview, "42");
 
