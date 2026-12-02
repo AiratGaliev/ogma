@@ -444,6 +444,7 @@ impl RequestAdapter {
             frame_refs: HashMap::new(),
             references: HashMap::new(),
             breakpoint_ids: BTreeMap::new(),
+            source_breakpoints: BTreeMap::new(),
         }
     }
 
@@ -562,7 +563,7 @@ impl RequestAdapter {
                         .get("path")
                         .and_then(Value::as_str)
                         .ok_or_else(|| DapError::new("source.path must be a string"))?;
-                    let file = resolve_source(active.as_ref(), path)?;
+                    let file = resolve_source(active.as_ref(), path)?.clone();
                     let digest = source_digest(source)?;
                     let requested = arguments
                         .get("breakpoints")
