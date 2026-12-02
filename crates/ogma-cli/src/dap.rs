@@ -3,9 +3,8 @@
 use crate::artifact::{read_artifact, read_unit, verify_artifact};
 use ogma_dap::{DapError, DapServer, DebuggeeExit, DebuggeeProvider, DebuggeeSession};
 use ogma_embedding::{
-    Breakpoint, CancellationToken, DebugSourceFile, DebuggerHandle, DebuggerPort, DebuggerSession,
-    Engine, EngineConfig, ExecutionCompletion, ExecutionRequest, JobPumpOutcome,
-    PersistentCompletion,
+    Breakpoint, CancellationToken, DebugSourceFile, DebuggerHandle, Engine, EngineConfig,
+    ExecutionCompletion, ExecutionRequest, JobPumpOutcome, PersistentCompletion,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -415,7 +414,7 @@ impl DebuggeeSession for CliDebuggeeSession {
         if let Some(startup) = self.startup.take() {
             let _ = startup.send(StartupCommand::Shutdown);
         } else {
-            self.debugger.detach().map_err(Into::into)?;
+            self.debugger.detach()?;
         }
         if let Some(worker) = self.worker.take() {
             if worker.is_finished() {
