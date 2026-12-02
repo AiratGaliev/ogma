@@ -1,8 +1,10 @@
-//! Minimal command-line orchestration for the production Ogma M1 compiler and Runtime.
+//! Command-line orchestration for the production Ogma compiler and Runtime.
 
 mod artifact;
 mod cli;
 mod compiler;
+#[cfg(feature = "dap-transport")]
+mod dap;
 mod module_source;
 mod runner;
 

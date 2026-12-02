@@ -18,7 +18,7 @@ The initial profile contract is:
 4. **Release strips optional tooling and optional source/debug metadata by default.** It keeps metadata required by the bytecode verifier and Runtime contract. Native symbols, source maps and crash artifacts can be retained as separate build artifacts.
 5. **Node compatibility is a separate, explicit host layer.** Selecting an ECMAScript Runtime never implicitly enables Node resolution or Node APIs and does not grant ambient filesystem, process or network access.
 
-This remains an M0 architectural profile contract, not a production build implementation. Component identifiers in profiles.json are **logical build boundaries**, not a one-to-one list of Cargo crates. OGM-40 introduces only the minimal M1 package boundaries documented in [Rust workspace](rust-workspace.md); the profile graph remains the source of truth for inclusion/stripping and must not be mechanically mapped to one crate per component. OGM-19, OGM-25, OGM-27 and OGM-33 remain owners of the existing ABI, host-module, native-root and debugger subcontracts.
+This remains an M0 architectural profile contract, not a wholesale production build implementation. Component identifiers in profiles.json are **logical build boundaries**, not a one-to-one list of Cargo crates. OGM-61 adds narrow non-default Cargo features for the concrete DAP transport only; they do not translate the complete profile graph into Cargo features. OGM-40 introduces only the minimal M1 package boundaries documented in [Rust workspace](rust-workspace.md); the profile graph remains the source of truth for inclusion/stripping and must not be mechanically mapped to one crate per component. OGM-19, OGM-25, OGM-27 and OGM-33 remain owners of the existing ABI, host-module, native-root and debugger subcontracts.
 
 ## 2. Profile matrix
 
@@ -70,7 +70,7 @@ This records that Debug uses minimally optimized native code, Development uses m
 
 ### Feature-flag mapping
 
-Feature flags in profiles.json are **logical contract identifiers** for the eventual build system. They are not Cargo features today. The validator derives the expected flag set from the resolved component closure and rejects missing and stale flags.
+Feature flags in profiles.json are **logical contract identifiers** for the eventual build system. They are not a one-to-one list of Cargo features. OGM-61 introduces only the concrete, non-default Cargo features required to ship the DAP transport: `ogma-cli/dap-transport` enables `ogma-dap/dap`, which forwards `ogma-embedding/debugger` to `ogma-interpreter/debugger`. All are opt-in; default Release CLI builds do not include the DAP transport or release debugger hooks. The validator continues to derive the logical flag set from the resolved component closure and rejects missing and stale flags.
 
 - Execution: execution.portable-bytecode, execution.bytecode-verifier, execution.interpreter, execution.native-root-maps, execution.native-aot.
 - Runtime/embedding: runtime.core, runtime.host-abi, runtime.host-modules.
@@ -78,7 +78,7 @@ Feature flags in profiles.json are **logical contract identifiers** for the even
 - Tools: tools.dap-transport, tools.inspector, tools.inspector-ui, tools.repl, tools.profiler-hooks, tools.hot-reload.
 - Optional Node layer: compat.node-resolver, compat.node-api.
 
-The profile data carries the complete flag set per configuration. The M1 production interpreter adapter is currently compiled with Rust `debug_assertions`: Debug and Development retain frame identity and dispatch hooks, while Release removes its public session API and per-instruction debugger path. The profile graph remains the long-term composition contract and does not mechanically become Cargo features. The matrix deliberately does not expose flags such as language.eval, language.function-constructor or language.dynamic-code: runtime profiles cannot feature-gate ECMAScript dynamic-code semantics.
+The profile data carries the complete flag set per configuration. The M1 production interpreter adapter is compiled with Rust `debug_assertions` in ordinary Debug/Development builds: those modes retain frame identity and dispatch hooks, while default Release removes its public session API and per-instruction debugger path. A host that explicitly opts into DAP in Release enables the corresponding `debugger` Cargo feature; this is a deliberate diagnostic build, not the default Release profile. The profile graph remains the long-term composition contract and does not mechanically become Cargo features. The matrix deliberately does not expose flags such as language.eval, language.function-constructor or language.dynamic-code: runtime profiles cannot feature-gate ECMAScript dynamic-code semantics.
 
 ## 3. Language/runtime semantic invariants
 

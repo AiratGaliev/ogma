@@ -6,6 +6,7 @@ members = [
     "crates/ogma-cli",
     "crates/ogma-compiler",
     "crates/ogma-core-ir",
+    "crates/ogma-dap",
     "crates/ogma-embedding",
     "crates/ogma-frontend",
     "crates/ogma-interpreter",
@@ -32,6 +33,7 @@ syn = { version = "=2.0.119", features = ["full"] }
 ogma-bytecode = { path = "crates/ogma-bytecode" }
 ogma-compiler = { path = "crates/ogma-compiler" }
 ogma-core-ir = { path = "crates/ogma-core-ir" }
+ogma-dap = { path = "crates/ogma-dap" }
 ogma-embedding = { path = "crates/ogma-embedding" }
 ogma-frontend = { path = "crates/ogma-frontend" }
 ogma-interpreter = { path = "crates/ogma-interpreter" }

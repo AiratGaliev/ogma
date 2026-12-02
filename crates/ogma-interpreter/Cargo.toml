@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Explicit opt-in for debugger hooks/API in optimized or release host builds.
+debugger = []
+
 [dependencies]
 ogma-bytecode.workspace = true
 ogma-runtime.workspace = true

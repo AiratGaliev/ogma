@@ -1,0 +1,18 @@
+[package]
+name = "ogma-dap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+dap = ["dep:ogma-embedding"]
+
+[dependencies]
+ogma-embedding = { workspace = true, features = ["debugger"], optional = true }
+serde_json.workspace = true
+
+[lints]
+workspace = true

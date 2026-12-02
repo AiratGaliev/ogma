@@ -60,6 +60,19 @@ pub struct CodeGeneration {
     pub version: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Source file identity exposed to debugger transports without Runtime internals.
+pub struct DebugSourceFile {
+    /// Canonical source identity used by the Debugger API.
+    pub source_id: String,
+    /// Workspace-relative source path carried by verified debug metadata.
+    pub path: String,
+    /// Source language recorded by the compiler.
+    pub language: String,
+    /// Optional SHA-256 source digest.
+    pub sha256: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Source position with one-based line and zero-based UTF-16 column.
 pub struct SourcePosition {
@@ -368,6 +381,7 @@ pub struct DebuggerHandle {
     commands: SyncSender<Command>,
     events: Arc<Mutex<Receiver<DebuggerEvent>>>,
     active: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     owner_thread: ThreadId,
     session_id: String,
 }
@@ -389,6 +403,7 @@ impl DebuggerHandle {
             ("callStack", true),
             ("scopes", true),
             ("safeInspection", self.active.load(Ordering::Acquire)),
+            ("executionFinished", self.finished.load(Ordering::Acquire)),
             ("exceptionEvents", true),
         ]
         .into_iter()
@@ -647,6 +662,16 @@ pub trait DebuggerPort: Send + Sync {
     ) -> Result<InspectedObject, DebuggerError>;
     /// Returns the latest stop or exception event.
     fn event_message(&self) -> Result<Option<DebuggerEvent>, DebuggerError>;
+    /// Waits for a debugger event without blocking the Runtime owner thread.
+    ///
+    /// Backends without an asynchronous event channel may keep the default and
+    /// return no event; event-capable backends should override this method.
+    fn recv_event_timeout(
+        &self,
+        _timeout: Duration,
+    ) -> Result<Option<DebuggerEvent>, DebuggerError> {
+        Ok(None)
+    }
     /// Detaches this controller and releases retained inspection handles.
     fn detach(&self) -> Result<(), DebuggerError>;
 }
@@ -722,6 +747,12 @@ impl DebuggerPort for DebuggerHandle {
     fn event_message(&self) -> Result<Option<DebuggerEvent>, DebuggerError> {
         DebuggerHandle::event_message(self)
     }
+    fn recv_event_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<DebuggerEvent>, DebuggerError> {
+        DebuggerHandle::recv_event_timeout(self, timeout)
+    }
     fn detach(&self) -> Result<(), DebuggerError> {
         DebuggerHandle::detach(self)
     }
@@ -733,6 +764,7 @@ pub struct DebuggerSession {
     commands: Option<Receiver<Command>>,
     event_sender: mpsc::Sender<DebuggerEvent>,
     active: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     state: SessionState,
     breakpoints: BTreeMap<String, Breakpoint>,
     next_breakpoint_id: u64,
@@ -768,6 +800,7 @@ impl DebuggerSession {
             commands: Some(receiver),
             event_sender,
             active: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
             state: SessionState::Created,
             breakpoints: BTreeMap::new(),
             next_breakpoint_id: 1,
@@ -787,6 +820,7 @@ impl DebuggerSession {
             commands,
             events: Arc::new(Mutex::new(event_receiver)),
             active: session.active.clone(),
+            finished: session.finished.clone(),
             owner_thread,
             session_id: format!(
                 "debug-{}",
@@ -1148,6 +1182,23 @@ impl DebuggerSession {
         Ok(self.breakpoints.values().cloned().collect())
     }
 
+    /// Returns the canonical source identities indexed from this executable module.
+    pub fn source_files(&self) -> Result<Vec<DebugSourceFile>, DebuggerError> {
+        self.ensure_owner()?;
+        let mut sources = BTreeMap::<String, DebugSourceFile>::new();
+        for file in self.source_files.values() {
+            sources
+                .entry(file.canonical_id.clone())
+                .or_insert_with(|| DebugSourceFile {
+                    source_id: file.canonical_id.clone(),
+                    path: file.path.clone(),
+                    language: file.language.clone(),
+                    sha256: file.sha256.clone(),
+                });
+        }
+        Ok(sources.into_values().collect())
+    }
+
     /// Requests a cooperative pause from the owner thread before execution starts.
     pub fn request_pause(&mut self) -> Result<(), DebuggerError> {
         self.ensure_owner()?;
@@ -1261,6 +1312,7 @@ impl DebuggerSession {
         let cleanup = self.release_object_handles(heap);
         self.state = SessionState::Finished;
         self.active.store(false, Ordering::Release);
+        self.finished.store(true, Ordering::Release);
         self.last_instruction.clear();
         self.reject_pending_commands();
         cleanup
@@ -2337,6 +2389,7 @@ mod tests {
             .expect("return statement breakpoint is accepted");
         assert!(breakpoint.verified, "{breakpoint:?}");
 
+        let handle_state = handle.clone();
         let controller = thread::spawn(move || {
             let event = handle
                 .recv_event_timeout(Duration::from_secs(5))
@@ -2386,6 +2439,11 @@ mod tests {
             handle
                 .detach()
                 .expect("detach releases all inspection handles");
+            assert_eq!(
+                handle.backend_capabilities().get("executionFinished"),
+                Some(&false),
+                "detach must not be reported as execution completion"
+            );
         });
 
         let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
@@ -2419,6 +2477,11 @@ mod tests {
         controller.join().expect("GC debugger controller completes");
         assert!(
             matches!(report.completion, super::super::ExecutionCompletion::Return(value) if value.value_type() == ValueType::Object)
+        );
+        assert_eq!(
+            handle_state.backend_capabilities().get("executionFinished"),
+            Some(&true),
+            "only natural execution completion sets the finished capability"
         );
 
         let roots = heap.root_snapshot();
