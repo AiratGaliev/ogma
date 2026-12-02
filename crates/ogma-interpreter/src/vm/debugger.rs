@@ -2489,7 +2489,7 @@ mod tests {
             "path is part of source identity even when language and content digest match"
         );
 
-        let unknown_digest = SourceFile {
+        let unknown_digest = super::SourceFile {
             sha256: None,
             ..same_file.clone()
         };
