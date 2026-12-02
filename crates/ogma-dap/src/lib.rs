@@ -1566,10 +1566,7 @@ mod tests {
     }
 
     impl TestPort {
-        fn new(
-            event: Arc<Mutex<Option<DebuggerEvent>>>,
-            detached: Arc<AtomicBool>,
-        ) -> Self {
+        fn new(event: Arc<Mutex<Option<DebuggerEvent>>>, detached: Arc<AtomicBool>) -> Self {
             Self {
                 breakpoints: Mutex::new(Vec::new()),
                 next_breakpoint: Mutex::new(1),
