@@ -660,7 +660,15 @@ mod tests {
             frame
                 .location
                 .as_ref()
-                .and_then(|location| location.source_path.as_deref()),
+                .and_then(|location| location.source_id.as_deref()),
+            Some(source.source_id.as_str())
+        );
+        assert_eq!(
+            session
+                .source_files()
+                .iter()
+                .find(|file| file.source_id == source.source_id)
+                .map(|file| file.path.as_str()),
             Some("main.ts")
         );
         let scopes = session
