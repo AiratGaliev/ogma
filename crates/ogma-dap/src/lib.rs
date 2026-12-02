@@ -1315,7 +1315,8 @@ fn write_message<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     }
     write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
     writer.write_all(&payload)?;
-    writer.flush()}
+    writer.flush()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1968,5 +1969,4 @@ mod tests {
         adapter.clear_references();
         assert!(adapter.frame_refs.get(&77).is_none());
     }
-
 }
