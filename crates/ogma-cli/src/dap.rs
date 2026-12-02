@@ -515,6 +515,19 @@ fn optional_directory(
     Ok(Some(path))
 }
 
+/// Starts the optional stdio DAP server.
+pub(crate) fn run(arguments: &[String]) -> u8 {
+    if !arguments.is_empty() && arguments != ["--stdio"] {
+        eprintln!("usage: ogma dap [--stdio]");
+        return crate::cli::EXIT_USAGE;
+    }
+    if let Err(error) = DapServer::new(CliProvider).serve_stdio() {
+        eprintln!("Ogma DAP server failed: {error}");
+        return crate::cli::EXIT_IO;
+    }
+    crate::cli::EXIT_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,14 +606,12 @@ mod tests {
         session.start().expect("start debuggee after configuration");
         let deadline = Instant::now() + Duration::from_secs(5);
         let stopped = loop {
-            if let Some(event) = session
+            if let Some(DebuggerEvent::Stopped(stopped)) = session
                 .debugger()
                 .recv_event_timeout(Duration::from_millis(25))
                 .expect("read debugger event")
             {
-                if let DebuggerEvent::Stopped(stopped) = event {
-                    break stopped;
-                }
+                break stopped;
             }
             assert!(
                 Instant::now() < deadline,
@@ -716,15 +727,3 @@ mod tests {
     }
 }
 
-/// Starts the optional stdio DAP server.
-pub(crate) fn run(arguments: &[String]) -> u8 {
-    if !arguments.is_empty() && arguments != ["--stdio"] {
-        eprintln!("usage: ogma dap [--stdio]");
-        return crate::cli::EXIT_USAGE;
-    }
-    if let Err(error) = DapServer::new(CliProvider).serve_stdio() {
-        eprintln!("Ogma DAP server failed: {error}");
-        return crate::cli::EXIT_IO;
-    }
-    crate::cli::EXIT_SUCCESS
-}
