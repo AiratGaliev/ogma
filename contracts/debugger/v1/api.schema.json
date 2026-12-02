@@ -65,6 +65,8 @@
         "origin": { "enum": ["user", "generated"] },
         "sourceId": { "$ref": "#/$defs/id" },
         "sourceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sourcePath": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "sourceLanguage": { "enum": ["javascript", "typescript", "json", "synthetic"] },
         "start": { "$ref": "#/$defs/sourcePosition" },
         "end": { "$ref": "#/$defs/sourcePosition" },
         "reason": { "type": "string", "minLength": 1, "maxLength": 512 },
@@ -135,6 +137,7 @@
         "id": { "$ref": "#/$defs/id" },
         "name": { "type": "string", "minLength": 1, "maxLength": 128 },
         "parentId": { "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+        "sourceLocation": { "oneOf": [{ "$ref": "#/$defs/sourceLocation" }, { "type": "null" }] },
         "variables": { "type": "array", "maxItems": 65536, "items": { "$ref": "#/$defs/variable" } }
       }
     },

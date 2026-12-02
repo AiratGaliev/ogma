@@ -76,6 +76,10 @@ pub struct SourceLocation {
     pub origin: String,
     /// Describes this debugger snapshot field.
     pub source_id: Option<String>,
+    /// Workspace-relative source path for user-authored locations.
+    pub source_path: Option<String>,
+    /// Source language for user-authored locations.
+    pub source_language: Option<String>,
     /// Describes this debugger snapshot field.
     pub source_sha256: Option<String>,
     /// Describes this debugger snapshot field.
@@ -159,13 +163,15 @@ pub struct VariableSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// Lexical scope snapshot at a paused source position.
 pub struct ScopeSnapshot {
-    /// Describes this debugger snapshot field.
+    /// Stable lexical scope identity.
     pub id: String,
-    /// Describes this debugger snapshot field.
+    /// Human-readable scope name.
     pub name: String,
-    /// Describes this debugger snapshot field.
+    /// Parent scope identity in the current function.
     pub parent_id: Option<String>,
-    /// Describes this debugger snapshot field.
+    /// Source location active for this scope snapshot, when available.
+    pub source_location: Option<SourceLocation>,
+    /// Immutable variable snapshots owned by this lexical scope.
     pub variables: Vec<VariableSnapshot>,
 }
 
@@ -255,6 +261,7 @@ pub struct InspectedObject {
 
 #[derive(Clone, Debug)]
 struct SourceFile {
+    path: String,
     language: String,
     sha256: Option<String>,
     canonical_id: String,
@@ -848,7 +855,7 @@ impl DebuggerSession {
                             "source file metadata is missing its local id",
                         ));
                     };
-                    let _path = file
+                    let path = file
                         .get("path")
                         .and_then(JsonValue::as_str)
                         .filter(|value| !value.is_empty() && value.chars().count() <= 4096)
@@ -891,6 +898,7 @@ impl DebuggerSession {
                         .insert(
                             key.clone(),
                             SourceFile {
+                                path: path.to_owned(),
                                 language: language.to_owned(),
                                 sha256,
                                 canonical_id: id.to_owned(),
@@ -929,13 +937,7 @@ impl DebuggerSession {
                 let Some(candidate) = self.source_files.get(key) else {
                     return true;
                 };
-                if candidate.language != first.language {
-                    return true;
-                }
-                match (&candidate.sha256, &first.sha256) {
-                    (Some(left), Some(right)) => left != right,
-                    _ => true,
-                }
+                !same_source_file_identity(candidate, first)
             });
             if collides {
                 for key in entries {
@@ -1047,6 +1049,8 @@ impl DebuggerSession {
             _ => return None,
         }
         let source_sha256 = source_file.and_then(|file| file.sha256.clone());
+        let source_path = source_file.map(|file| file.path.clone());
+        let source_language = source_file.map(|file| file.language.clone());
         let scope_id = value
             .get("scope")
             .and_then(JsonValue::as_str)
@@ -1097,6 +1101,8 @@ impl DebuggerSession {
         Some(SourceLocation {
             origin,
             source_id,
+            source_path,
+            source_language,
             source_sha256,
             start,
             end,
@@ -1759,6 +1765,7 @@ impl DebuggerSession {
         let Some(location) = location else {
             return Ok(Vec::new());
         };
+        let source_location = self.parse_source_location(&frame.image.id, location.source.as_ref());
         let mut result = Vec::new();
         for scope in &location.lexical_scopes {
             let Some(id) = scope.get("id").and_then(JsonValue::as_str) else {
@@ -1817,6 +1824,7 @@ impl DebuggerSession {
                 id: id.to_owned(),
                 name: "Locals".to_owned(),
                 parent_id,
+                source_location: source_location.clone(),
                 variables,
             });
         }
@@ -2090,6 +2098,15 @@ fn bounded_utf16_preview(units: &[u16], max_chars: usize) -> (String, bool) {
         chars += 1;
     }
     (String::from_utf16_lossy(&units[..end]), end < units.len())
+}
+
+fn same_source_file_identity(left: &SourceFile, right: &SourceFile) -> bool {
+    left.path == right.path
+        && left.language == right.language
+        && matches!(
+            (&left.sha256, &right.sha256),
+            (Some(left_digest), Some(right_digest)) if left_digest == right_digest
+        )
 }
 
 fn qualified_source_id(function_id: &str, local_id: &str) -> String {
@@ -2452,6 +2469,34 @@ mod tests {
         assert!(!same_source_file_line(&first, &next_statement));
         assert!(!same_source_line(&first, &next_statement));
         assert!(!same_source_line(&first, &nested_function));
+    }
+
+    #[test]
+    fn source_identity_does_not_conflate_different_paths_with_identical_contents() {
+        let source = |path: &str| super::SourceFile {
+            path: path.to_owned(),
+            language: "typescript".to_owned(),
+            sha256: Some("a".repeat(64)),
+            canonical_id: "shared_source".to_owned(),
+        };
+        let first = source("src/first.ts");
+        let same_file = source("src/first.ts");
+        let copied_file = source("src/copied.ts");
+
+        assert!(same_source_file_identity(&first, &same_file));
+        assert!(
+            !same_source_file_identity(&first, &copied_file),
+            "path is part of source identity even when language and content digest match"
+        );
+
+        let unknown_digest = super::SourceFile {
+            sha256: None,
+            ..same_file.clone()
+        };
+        assert!(
+            !same_source_file_identity(&first, &unknown_digest),
+            "missing content identity must not be treated as proof of equivalence"
+        );
     }
 
     #[test]

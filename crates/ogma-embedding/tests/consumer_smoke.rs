@@ -11,9 +11,12 @@ use ogma_embedding::{
     Value, ogma_export,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
-use ogma_interpreter::{ExecutableModule, HostError, NoHost};
+use ogma_interpreter::{ExecutableModule, HostError, InstructionLocation, NoHost};
 use oxc_allocator::Allocator;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
     let allocator = Allocator::default();
@@ -639,4 +642,72 @@ fn external_rust_consumer_calls_registered_host_function_from_javascript_and_job
     context
         .unregister_host_function(rejection_slot)
         .expect("unregister rejection handler");
+}
+
+#[test]
+fn public_rust_binding_callback_receives_typescript_source_identity() {
+    let engine = Engine::new(EngineConfig::default()).expect("validated Engine");
+    let mut runtime = engine.create_runtime().expect("owner-thread Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_typescript_module(
+            "function run(callback, value: number) { return callback(value); }",
+        ))
+        .expect("TypeScript module compiles and loads");
+    let run_id = context
+        .functions()
+        .expect("verified function metadata")
+        .into_iter()
+        .find(|function| function.name == "run")
+        .expect("run function")
+        .id;
+    let observed_site = Rc::new(RefCell::new(None::<InstructionLocation>));
+    let callback_site = Rc::clone(&observed_site);
+    let slot = context
+        .register_host_function(
+            HostFunctionDescriptor::new(9_099, "consumer.source-aware"),
+            move |call, arguments| {
+                *callback_site.borrow_mut() = call.call_site().cloned();
+                Ok(HostCallCompletion::Normal(
+                    arguments.first().copied().unwrap_or(Value::undefined()),
+                ))
+            },
+        )
+        .expect("register source-aware Rust callback");
+    let callback = context
+        .create_host_function(slot)
+        .expect("create JS host function");
+    let callback = context.resolve(callback).expect("resolve JS host function");
+    let report = context
+        .execute(
+            &run_id,
+            &[callback, Value::number(41.0)],
+            ExecutionRequest::default(),
+        )
+        .expect("TypeScript invokes the Rust callback through the public embedding API");
+    assert!(matches!(
+        report.completion,
+        ExecutionCompletion::Return(value) if value.as_number() == Some(41.0)
+    ));
+
+    let call_site = observed_site
+        .borrow()
+        .clone()
+        .expect("public Rust callback receives its VM call-site snapshot");
+    assert_eq!(
+        call_site
+            .source
+            .as_ref()
+            .and_then(|source| source["origin"].as_str()),
+        Some("user")
+    );
+    let source_file = call_site
+        .source_file
+        .expect("call-site snapshot carries the source-file descriptor");
+    assert_eq!(source_file["path"], "rust-typescript-binding-consumer.ts");
+    assert_eq!(source_file["language"], "typescript");
+    assert_eq!(source_file["sha256"].as_str().map(str::len), Some(64));
+    context
+        .unregister_host_function(slot)
+        .expect("unregister source-aware callback");
 }

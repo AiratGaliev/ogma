@@ -14,7 +14,8 @@ use ogma_core_ir::{
     verify_document,
 };
 use ogma_frontend::{
-    ResolvedSyntaxFunction, ResolvedSyntaxProgram, SourceFile, SourceSpan, SyntaxAssignmentTarget,
+    ExternalSourceFile, ExternalSourceMap, ResolvedSyntaxFunction, ResolvedSyntaxProgram,
+    SourceFile, SourceLanguage as FrontendSourceLanguage, SourceSpan, SyntaxAssignmentTarget,
     SyntaxBinaryOperator, SyntaxExpression, SyntaxForInitializer, SyntaxLiteral, SyntaxMemberKey,
     SyntaxStatement, SyntaxUnaryOperator, SyntaxVariableKind,
 };
@@ -45,6 +46,26 @@ pub fn lower(
     semantic: &SemanticModule,
     syntax: &ResolvedSyntaxProgram,
 ) -> Result<Vec<FunctionDocument>, Vec<LoweringDiagnostic>> {
+    lower_with_source_metadata(
+        source,
+        semantic,
+        syntax,
+        FrontendSourceLanguage::Javascript,
+        None,
+    )
+}
+
+/// Lowers parsed syntax while preserving the original language and external source map.
+///
+/// Direct TypeScript input uses the original Oxc spans. Source Map v3 is only
+/// applied when the JavaScript input was transformed by an external tool.
+pub fn lower_with_source_metadata<'a>(
+    source: &'a SourceFile,
+    semantic: &'a SemanticModule,
+    syntax: &'a ResolvedSyntaxProgram,
+    source_language: FrontendSourceLanguage,
+    external_source_map: Option<&ExternalSourceMap>,
+) -> Result<Vec<FunctionDocument>, Vec<LoweringDiagnostic>> {
     if semantic.source_id != source.id().as_str()
         || semantic.source_sha256 != source.content_sha256()
     {
@@ -73,9 +94,18 @@ pub fn lower(
         }
     }
 
-    let source_file = match core_source_file(source) {
-        Ok(file) => file,
-        Err(diagnostic) => return Err(vec![diagnostic]),
+    let source_files = if let Some(source_map) = external_source_map {
+        source_map
+            .files()
+            .iter()
+            .map(core_source_file_from_external)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|diagnostic| vec![diagnostic])?
+    } else {
+        vec![
+            core_source_file_with_language(source, source_language)
+                .map_err(|diagnostic| vec![diagnostic])?,
+        ]
     };
     let syntax_by_id: HashMap<_, _> = syntax
         .functions
@@ -107,7 +137,9 @@ pub fn lower(
             continue;
         };
         let mut compiler = match FunctionCompiler::new(
-            &source_file,
+            &source_files,
+            source.id().as_str(),
+            external_source_map,
             semantic,
             &syntax_by_id,
             function_semantics,
@@ -187,7 +219,15 @@ fn valid_core_id(id: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-'))
 }
 
+#[cfg(test)]
 fn core_source_file(source: &SourceFile) -> Result<CoreSourceFile, LoweringDiagnostic> {
+    core_source_file_with_language(source, FrontendSourceLanguage::Javascript)
+}
+
+fn core_source_file_with_language(
+    source: &SourceFile,
+    source_language: FrontendSourceLanguage,
+) -> Result<CoreSourceFile, LoweringDiagnostic> {
     let uri = source.uri();
     let mut path = if let Some(rest) = uri.strip_prefix("memory://") {
         rest.trim_start_matches('/').to_owned()
@@ -245,8 +285,55 @@ fn core_source_file(source: &SourceFile) -> Result<CoreSourceFile, LoweringDiagn
     Ok(CoreSourceFile {
         id: source_id.to_owned(),
         path,
-        language: SourceLanguage::Javascript,
+        language: match source_language {
+            FrontendSourceLanguage::Javascript => SourceLanguage::Javascript,
+            FrontendSourceLanguage::Typescript => SourceLanguage::Typescript,
+            FrontendSourceLanguage::Json => SourceLanguage::Json,
+            FrontendSourceLanguage::Synthetic => SourceLanguage::Synthetic,
+        },
         sha256: Some(digest.to_owned()),
+    })
+}
+
+fn core_source_file_from_external(
+    source: &ExternalSourceFile,
+) -> Result<CoreSourceFile, LoweringDiagnostic> {
+    let valid_path = !source.path.is_empty()
+        && !source.path.starts_with('/')
+        && !source.path.contains('\\')
+        && !source.path.contains(':')
+        && source
+            .path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    if !valid_core_id(&source.id) || !valid_path {
+        return Err(LoweringDiagnostic {
+            code: "lowering.external_source_identity",
+            function: "<module>".to_owned(),
+            span: None,
+            message: "external source map contains an invalid source identity or path".to_owned(),
+        });
+    }
+    if source.sha256.as_ref().is_some_and(|digest| {
+        digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return Err(LoweringDiagnostic {
+            code: "lowering.external_source_digest",
+            function: "<module>".to_owned(),
+            span: None,
+            message: "external source map contains an invalid SHA-256 digest".to_owned(),
+        });
+    }
+    Ok(CoreSourceFile {
+        id: source.id.clone(),
+        path: source.path.clone(),
+        language: match source.language {
+            FrontendSourceLanguage::Javascript => SourceLanguage::Javascript,
+            FrontendSourceLanguage::Typescript => SourceLanguage::Typescript,
+            FrontendSourceLanguage::Json => SourceLanguage::Json,
+            FrontendSourceLanguage::Synthetic => SourceLanguage::Synthetic,
+        },
+        sha256: source.sha256.clone(),
     })
 }
 
@@ -362,8 +449,10 @@ fn collect_reentered_lexical_scopes(
     }
 }
 
-struct FunctionCompiler<'a> {
-    source_file: &'a CoreSourceFile,
+struct FunctionCompiler<'a, 's, 'm> {
+    source_files: &'s [CoreSourceFile],
+    source_file_id: &'a str,
+    external_source_map: Option<&'m ExternalSourceMap>,
     semantic_module: &'a SemanticModule,
     syntax_registry: &'a HashMap<&'a str, &'a ResolvedSyntaxFunction>,
     semantic: &'a FunctionSemantics,
@@ -385,9 +474,11 @@ struct FunctionCompiler<'a> {
     next_block: u64,
 }
 
-impl<'a> FunctionCompiler<'a> {
+impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
     fn new(
-        source_file: &'a CoreSourceFile,
+        source_files: &'s [CoreSourceFile],
+        source_file_id: &'a str,
+        external_source_map: Option<&'m ExternalSourceMap>,
         semantic_module: &'a SemanticModule,
         syntax_registry: &'a HashMap<&'a str, &'a ResolvedSyntaxFunction>,
         semantic: &'a FunctionSemantics,
@@ -532,7 +623,9 @@ impl<'a> FunctionCompiler<'a> {
             || statements_need_effects(&syntax.body, &effectful_bindings);
 
         Ok(Self {
-            source_file,
+            source_files,
+            source_file_id,
+            external_source_map,
             semantic_module,
             syntax_registry,
             semantic,
@@ -577,7 +670,7 @@ impl<'a> FunctionCompiler<'a> {
             name: self.syntax.name.clone(),
             parameters: self.semantic.parameters.clone(),
             return_signature: self.infer_return_signature()?,
-            source_files: vec![self.source_file.clone()],
+            source_files: self.source_files.to_vec(),
             environment: self.semantic.environment.clone(),
             captures: self.semantic.captures.clone(),
             entry_block: "entry".to_owned(),
@@ -687,8 +780,36 @@ impl<'a> FunctionCompiler<'a> {
         let mut bindings: Vec<_> = bindings.into_iter().collect();
         bindings.sort();
         bindings.dedup();
+        if let Some(source_map) = self.external_source_map {
+            let Some(mapped) = source_map.map_span(span) else {
+                return Source::Generated {
+                    reason:
+                        "external source-map span is missing, ambiguous or crosses source files"
+                            .to_owned(),
+                    scope: Some(self.semantic.environment.id.clone()),
+                    bindings,
+                    suspension: None,
+                    inline_chain: Vec::new(),
+                };
+            };
+            return Source::User {
+                file: mapped.source.id,
+                start: CoreSourcePosition {
+                    line: mapped.start.line,
+                    column: mapped.start.column_utf16,
+                },
+                end: CoreSourcePosition {
+                    line: mapped.end.line,
+                    column: mapped.end.column_utf16,
+                },
+                scope: Some(self.semantic.environment.id.clone()),
+                bindings,
+                suspension: None,
+                inline_chain: Vec::new(),
+            };
+        }
         Source::User {
-            file: self.source_file.id.clone(),
+            file: self.source_file_id.to_owned(),
             start: CoreSourcePosition {
                 line: span.start.line,
                 column: span.start.column_utf16,

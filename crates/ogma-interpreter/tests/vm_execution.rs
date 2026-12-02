@@ -5,10 +5,15 @@ use ogma_bytecode::{
     encode_register_code,
 };
 use ogma_compiler::{CompileFailure, compile_to_bytecode};
-use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_core_ir::SourceLanguage as CoreSourceLanguage;
+use ogma_frontend::{
+    ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse, parse_typescript,
+    parse_with_source_map,
+};
 use ogma_interpreter::{
     CancellationToken, ExecutableModule, ExecutionCompletion, ExecutionInterruption,
-    ExecutionOptions, Host, HostError, InterpreterError, NoHost,
+    ExecutionOptions, Host, HostCallCompletion, HostCallContext, HostError, InstructionLocation,
+    InterpreterError, NoHost,
 };
 #[cfg(debug_assertions)]
 use ogma_interpreter::{DebuggerEvent, DebuggerPort};
@@ -2190,6 +2195,123 @@ fn production_debugger_pauses_at_safe_points_and_reports_uncaught_exceptions() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn production_debugger_reports_original_typescript_exception_location() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ts-exception-source",
+        "memory:///src/typescript-exception.ts",
+        None,
+        "function run(): number {\n  throw 17;\n}\n",
+    )
+    .expect("TypeScript exception source is valid");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Script,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("TypeScript exception source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("TypeScript exception source compiles");
+    let run_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run bytecode function")
+        .id
+        .clone();
+    let module = ExecutableModule::load(
+        compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies TypeScript exception metadata");
+    let (mut session, handle) = module
+        .create_debugger_session()
+        .expect("TypeScript exception debugger session");
+    session
+        .request_pause()
+        .expect("pause before executing the TypeScript function");
+
+    let controller = std::thread::spawn(move || {
+        let paused = stopped_event(&handle);
+        assert_eq!(paused.reason, "pause");
+        let stack = handle
+            .get_stack()
+            .expect("paused TypeScript stack is readable");
+        assert_eq!(stack.len(), 1);
+        let frame_id = stack[0].id.clone();
+        let frame_location = stack[0]
+            .location
+            .as_ref()
+            .expect("paused TypeScript frame has a source location");
+        assert_eq!(
+            frame_location.source_path.as_deref(),
+            Some("src/typescript-exception.ts")
+        );
+        assert_eq!(
+            frame_location.source_language.as_deref(),
+            Some("typescript")
+        );
+        handle.resume().expect("execution resumes to the throw");
+
+        match handle
+            .recv_event_timeout(std::time::Duration::from_secs(5))
+            .expect("TypeScript exception event channel remains connected")
+            .expect("TypeScript throw is reported")
+        {
+            DebuggerEvent::Exception(exception) => {
+                assert_eq!(exception.frame_id, frame_id);
+                assert_eq!(exception.value.preview, "17");
+                let location = exception
+                    .location
+                    .as_ref()
+                    .expect("TypeScript exception carries its original source location");
+                assert_eq!(location.source_id.as_deref(), Some("ts-exception-source"));
+                assert_eq!(
+                    location.source_path.as_deref(),
+                    Some("src/typescript-exception.ts")
+                );
+                assert_eq!(location.source_language.as_deref(), Some("typescript"));
+                assert_eq!(location.start.expect("throw start").line, 2);
+                assert!(!exception.caught);
+            }
+            DebuggerEvent::Stopped(event) => {
+                panic!("expected TypeScript exception event, got stop event: {event:?}")
+            }
+        }
+        handle
+            .resume()
+            .expect("TypeScript execution resumes after exception inspection");
+    });
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let report = module
+        .execute_debugged(
+            &mut heap,
+            &run_id,
+            &[],
+            &mut NoHost,
+            ExecutionOptions::default(),
+            &mut session,
+        )
+        .expect("debugger preserves TypeScript throw completion");
+    controller
+        .join()
+        .expect("TypeScript exception debugger controller completes");
+    match report.completion {
+        ExecutionCompletion::Throw(value) => {
+            assert_eq!(value.as_number(), Some(17.0));
+        }
+        completion => panic!("expected TypeScript throw completion, got {completion:?}"),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn production_debugger_implements_backend_neutral_port_contract() {
     let (module, _) =
         compile_debugger_module("ogm49-port-contract", "function run() {\n  return 1;\n}\n");
@@ -2213,4 +2335,513 @@ fn production_debugger_implements_backend_neutral_port_contract() {
         assert_eq!(capabilities.get(capability), Some(&true), "{capability}");
     }
     assert_eq!(capabilities.get("safeInspection"), Some(&false));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn production_debugger_exposes_original_typescript_source_identity_and_span() {
+    let allocator = Allocator::default();
+    let source_text = "function run(seed: number): number {\n  const total: number = seed + 1;\n  return total;\n}\n";
+    let source = SourceFile::new(
+        "ts-debugger-main",
+        "memory:///src/debugger-main.ts",
+        None,
+        source_text,
+    )
+    .expect("TypeScript source is valid");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Script,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("direct TypeScript parses with original Oxc spans");
+    let compiled =
+        compile_to_bytecode(&parsed).expect("TypeScript compiles through the production compiler");
+    let run_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run bytecode function")
+        .id
+        .clone();
+    let module = ExecutableModule::load(
+        compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies TypeScript source metadata");
+    let (mut session, handle) = module
+        .create_debugger_session()
+        .expect("production debugger indexes TypeScript source identity");
+    let breakpoint = session
+        .set_breakpoint(
+            "ts-debugger-main",
+            3,
+            None,
+            Some(source.content_sha256().to_owned()),
+            None,
+        )
+        .expect("TypeScript line breakpoint is accepted");
+    assert!(breakpoint.verified, "{breakpoint:?}");
+    let source_digest = source.content_sha256().to_owned();
+
+    let controller = std::thread::spawn(move || {
+        let stopped = stopped_event(&handle);
+        assert_eq!(stopped.reason, "breakpoint");
+        let stack = handle
+            .get_stack()
+            .expect("paused TypeScript frame is readable");
+        let location = stack[0]
+            .location
+            .as_ref()
+            .expect("TypeScript frame has source metadata");
+        assert_eq!(location.source_id.as_deref(), Some("ts-debugger-main"));
+        assert_eq!(
+            location.source_path.as_deref(),
+            Some("src/debugger-main.ts")
+        );
+        assert_eq!(location.source_language.as_deref(), Some("typescript"));
+        assert_eq!(
+            location.source_sha256.as_deref(),
+            Some(source_digest.as_str())
+        );
+        assert_eq!(location.start.expect("source start").line, 3);
+        let scopes = handle
+            .get_scopes(stack[0].id.clone())
+            .expect("TypeScript lexical scopes are readable");
+        let scope_location = scopes
+            .first()
+            .and_then(|scope| scope.source_location.as_ref())
+            .expect("scope snapshot carries its active source location");
+        assert_eq!(
+            scope_location.source_path.as_deref(),
+            Some("src/debugger-main.ts")
+        );
+        assert_eq!(
+            scope_location.source_language.as_deref(),
+            Some("typescript")
+        );
+        handle.resume().expect("TypeScript breakpoint resumes");
+    });
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let report = module
+        .execute_debugged(
+            &mut heap,
+            &run_id,
+            &[Value::number(40.0)],
+            &mut NoHost,
+            ExecutionOptions::default(),
+            &mut session,
+        )
+        .expect("debugger does not change TypeScript execution");
+    controller
+        .join()
+        .expect("TypeScript debugger controller completes");
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(41.0)),
+        completion => panic!("expected TypeScript result, got {completion:?}"),
+    }
+}
+
+#[derive(Default)]
+struct SourceAwareHost {
+    call_site: Option<InstructionLocation>,
+}
+
+impl Host for SourceAwareHost {
+    fn call(
+        &mut self,
+        _heap: &mut Heap,
+        _capability: &str,
+        _arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        Err(HostError::Denied)
+    }
+
+    fn call_with_context(
+        &mut self,
+        context: &mut HostCallContext<'_>,
+        capability: &str,
+        arguments: &[Value],
+    ) -> Result<HostCallCompletion, HostError> {
+        if capability != "benchmark.host.echo" || arguments.len() != 1 {
+            return Err(HostError::Denied);
+        }
+        self.call_site = context.call_site().cloned();
+        let Some(value) = arguments[0].as_number() else {
+            return Err(HostError::Denied);
+        };
+        Ok(HostCallCompletion::Normal(Value::number(value + 11.0)))
+    }
+}
+
+#[test]
+fn rust_host_callback_receives_verified_typescript_call_site_metadata() {
+    let mut document: ogma_core_ir::FunctionDocument = serde_json::from_str(include_str!(
+        "../../../tests/core-ir/fixtures/positive-host-call.json"
+    ))
+    .expect("canonical host-call Core IR fixture");
+    document.function.source_files[0].path = "src/host-call.ts".to_owned();
+    document.function.source_files[0].language = CoreSourceLanguage::Typescript;
+
+    let functions = ogma_compiler::bytecode::compile_functions(&[document])
+        .expect("TypeScript source metadata is preserved by OGMB emission");
+    let module = ExecutableModule::load(
+        functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies the source-aware host-call artifact");
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let mut host = SourceAwareHost::default();
+    let report = module
+        .execute(
+            &mut heap,
+            "fn_host_call",
+            &[Value::number(31.0)],
+            &mut host,
+            ExecutionOptions::default(),
+        )
+        .expect("source-aware Rust host callback executes");
+
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),
+        completion => panic!("expected host callback result, got {completion:?}"),
+    }
+    let call_site = host
+        .call_site
+        .expect("Rust host callback receives the active VM call site");
+    assert_eq!(call_site.function_id, "fn_host_call");
+    assert_eq!(
+        call_site
+            .source
+            .as_ref()
+            .and_then(|source| source["file"].as_str()),
+        Some("src0")
+    );
+    assert_eq!(
+        call_site
+            .source
+            .as_ref()
+            .and_then(|source| source["start"]["line"].as_u64()),
+        Some(1)
+    );
+    let source_file = call_site
+        .source_file
+        .expect("call-site metadata carries its source-file descriptor");
+    assert_eq!(source_file["id"], "src0");
+    assert_eq!(source_file["path"], "src/host-call.ts");
+    assert_eq!(source_file["language"], "typescript");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn production_debugger_exception_event_preserves_typescript_source_reference() {
+    let allocator = Allocator::default();
+    let source_text = "function run(value: number) {\n  throw value;\n}\n";
+    let source = SourceFile::new(
+        "ts-exception-main",
+        "memory:///src/exception-main.ts",
+        None,
+        source_text,
+    )
+    .expect("TypeScript source is valid");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Script,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("direct TypeScript parses");
+    let compiled = compile_to_bytecode(&parsed).expect("TypeScript exception source compiles");
+    let run_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run bytecode function")
+        .id
+        .clone();
+    let module = ExecutableModule::load(
+        compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies exception source metadata");
+    let (mut session, handle) = module
+        .create_debugger_session()
+        .expect("production debugger session is initialized");
+    let source_digest = source.content_sha256().to_owned();
+
+    let controller = std::thread::spawn(move || {
+        let event = handle
+            .recv_event_timeout(std::time::Duration::from_secs(5))
+            .expect("exception event channel remains connected")
+            .expect("TypeScript throw is reported to the debugger");
+        match event {
+            DebuggerEvent::Exception(exception) => {
+                assert!(!exception.caught);
+                let location = exception
+                    .location
+                    .as_ref()
+                    .expect("exception event carries source metadata");
+                assert_eq!(location.source_id.as_deref(), Some("ts-exception-main"));
+                assert_eq!(
+                    location.source_path.as_deref(),
+                    Some("src/exception-main.ts")
+                );
+                assert_eq!(location.source_language.as_deref(), Some("typescript"));
+                assert_eq!(
+                    location.source_sha256.as_deref(),
+                    Some(source_digest.as_str())
+                );
+                assert_eq!(location.start.expect("exception source start").line, 2);
+            }
+            DebuggerEvent::Stopped(stopped) => {
+                panic!("expected TypeScript exception event, got {stopped:?}");
+            }
+        }
+        handle
+            .resume()
+            .expect("execution resumes after exception metadata inspection");
+    });
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let report = module
+        .execute_debugged(
+            &mut heap,
+            &run_id,
+            &[Value::number(19.0)],
+            &mut NoHost,
+            ExecutionOptions::default(),
+            &mut session,
+        )
+        .expect("debugger preserves TypeScript throw semantics");
+    controller
+        .join()
+        .expect("TypeScript exception debugger controller completes");
+    match report.completion {
+        ExecutionCompletion::Throw(value) => assert_eq!(value.as_number(), Some(19.0)),
+        completion => panic!("expected original TypeScript throw, got {completion:?}"),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn production_debugger_keeps_unmapped_external_frames_explicitly_generated() {
+    let allocator = Allocator::default();
+    let generated = SourceFile::new(
+        "bundle:unmapped-frame",
+        "memory:///dist/unmapped.js",
+        None,
+        "function run() { return 7; }",
+    )
+    .expect("generated JavaScript source");
+    let source_map = r#"{"version":3,"sources":["../src/unmapped.ts"],"names":[],"mappings":"A"}"#;
+    let parsed = parse_with_source_map(
+        &allocator,
+        &generated,
+        ParseRequestOptions::default(),
+        source_map,
+    )
+    .expect("valid source map with an explicit unmapped segment");
+    let compiled =
+        compile_to_bytecode(&parsed).expect("unmapped generated source remains executable");
+    let run_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run function")
+        .id
+        .clone();
+    let module = ExecutableModule::load(
+        compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies generated-only debug metadata");
+    let (mut session, handle) = module
+        .create_debugger_session()
+        .expect("debugger indexes generated-only metadata");
+    session
+        .request_pause()
+        .expect("request pause before execution");
+
+    let controller = std::thread::spawn(move || {
+        let stopped = stopped_event(&handle);
+        assert_eq!(stopped.reason, "pause");
+        let stack = handle
+            .get_stack()
+            .expect("generated paused frame is readable");
+        let location = stack[0]
+            .location
+            .as_ref()
+            .expect("generated frame still has an explicit provenance record");
+        assert_eq!(location.origin, "generated");
+        assert!(location.source_id.is_none());
+        assert!(location.source_path.is_none());
+        assert!(location.source_language.is_none());
+        assert!(location.start.is_none());
+        assert!(
+            location
+                .reason
+                .as_deref()
+                .is_some_and(|reason| { reason.contains("external source-map span is missing") }),
+            "generated provenance explains why no TypeScript location exists"
+        );
+        handle.resume().expect("generated frame resumes");
+    });
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let report = module
+        .execute_debugged(
+            &mut heap,
+            &run_id,
+            &[],
+            &mut NoHost,
+            ExecutionOptions::default(),
+            &mut session,
+        )
+        .expect("generated-only debug execution succeeds");
+    controller
+        .join()
+        .expect("generated-only debugger controller completes");
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(7.0)),
+        completion => panic!("expected generated-only result, got {completion:?}"),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn external_source_map_breakpoint_resolves_to_original_typescript_source() {
+    let allocator = Allocator::default();
+    let generated_text = "function run(value) { return value + 1; }";
+    let original_text = "function run(value: number): number { return value + 1; }";
+    let generated = SourceFile::new(
+        "bundle:external-debugger",
+        "memory:///dist/bundle.js",
+        None,
+        generated_text,
+    )
+    .expect("generated JavaScript source");
+    // The statement begins at generated column 22 and ends at 39. The
+    // corresponding TypeScript statement spans columns 38..55.
+    let source_map_json = format!(
+        r#"{{"version":3,"sources":["../src/external.ts"],"names":[],"mappings":"AAAA,sBAAsC,iBAAiB","sourcesContent":[{}]}}"#,
+        serde_json::to_string(original_text).expect("source content JSON")
+    );
+    let parsed = ogma_frontend::parse_with_source_map(
+        &allocator,
+        &generated,
+        ParseRequestOptions::default(),
+        &source_map_json,
+    )
+    .expect("external source map is parsed");
+    let original_file = parsed
+        .external_source_map
+        .as_ref()
+        .and_then(|map| map.files().first())
+        .expect("original TypeScript source metadata");
+    let source_id = original_file.id.clone();
+    let source_digest = original_file
+        .sha256
+        .clone()
+        .expect("sourcesContent provides a content digest");
+
+    let compiled =
+        compile_to_bytecode(&parsed).expect("externally transformed JavaScript compiles");
+    let run_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run bytecode function")
+        .id
+        .clone();
+    let run_artifact = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run artifact");
+    let mapped_location = run_artifact
+        .artifact
+        .source_map
+        .as_ref()
+        .and_then(|map| map["locations"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("source"))
+        .find(|source| {
+            source["origin"] == "user"
+                && source["file"] == source_id
+                && source["start"]["column"] == 38
+                && source["end"]["column"] == 55
+        })
+        .expect("Core IR/OGMB contains the mapped original TypeScript statement span");
+    assert_eq!(mapped_location["start"]["line"], 1);
+    let module = ExecutableModule::load(
+        compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies externally mapped OGMB metadata");
+    let (mut session, handle) = module
+        .create_debugger_session()
+        .expect("debugger indexes external source identity");
+    let breakpoint = session
+        .set_breakpoint(source_id, 1, None, Some(source_digest.clone()), None)
+        .expect("breakpoint binds to original TypeScript identity");
+    assert!(breakpoint.verified, "{breakpoint:?}");
+
+    let controller = std::thread::spawn(move || {
+        let stopped = stopped_event(&handle);
+        assert_eq!(stopped.reason, "breakpoint");
+        let stack = handle
+            .get_stack()
+            .expect("paused externally mapped frame is readable");
+        let location = stack[0]
+            .location
+            .as_ref()
+            .expect("stack frame retains original TypeScript location");
+        assert_eq!(location.source_path.as_deref(), Some("src/external.ts"));
+        assert_eq!(location.source_language.as_deref(), Some("typescript"));
+        assert_eq!(
+            location.source_sha256.as_deref(),
+            Some(source_digest.as_str())
+        );
+        assert_eq!(location.start.expect("source start").column, 38);
+        handle
+            .resume()
+            .expect("external source-map breakpoint resumes");
+    });
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let report = module
+        .execute_debugged(
+            &mut heap,
+            &run_id,
+            &[Value::number(41.0)],
+            &mut NoHost,
+            ExecutionOptions::default(),
+            &mut session,
+        )
+        .expect("external source-map debugging preserves execution");
+    controller
+        .join()
+        .expect("external source-map debugger controller completes");
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),
+        completion => panic!("expected mapped TypeScript result, got {completion:?}"),
+    }
 }
