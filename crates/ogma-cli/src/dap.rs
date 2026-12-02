@@ -594,7 +594,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let stopped = loop {
             if let Some(event) = session
-                .debugger
+                .debugger()
                 .recv_event_timeout(Duration::from_millis(25))
                 .expect("read debugger event")
             {
@@ -625,7 +625,7 @@ mod tests {
         );
 
         let stack = session
-            .debugger
+            .debugger()
             .get_stack()
             .expect("inspect paused call stack");
         let frame = stack.first().expect("paused TypeScript frame");
@@ -637,14 +637,14 @@ mod tests {
             Some("main.ts")
         );
         let scopes = session
-            .debugger
+            .debugger()
             .get_scopes(frame.id.clone())
             .expect("inspect TypeScript lexical scopes");
         let variables = scopes
             .iter()
             .flat_map(|scope| {
                 session
-                    .debugger
+                    .debugger()
                     .get_variables(frame.id.clone(), scope.id.clone())
                     .expect("inspect scope variables")
             })
@@ -656,19 +656,19 @@ mod tests {
             "paused locals: {variables:?}"
         );
         let evaluated = session
-            .debugger
+            .debugger()
             .evaluate_identifier(frame.id.clone(), "answer")
             .expect("evaluate identifier without executing an expression");
         assert_eq!(evaluated.preview, "40");
 
         session
-            .debugger
+            .debugger()
             .step_over()
             .expect("step over the current TypeScript statement");
         let deadline = Instant::now() + Duration::from_secs(5);
         let stepped = loop {
             if let Some(DebuggerEvent::Stopped(stopped)) = session
-                .debugger
+                .debugger()
                 .recv_event_timeout(Duration::from_millis(25))
                 .expect("read step event")
             {
@@ -689,7 +689,7 @@ mod tests {
             Some(3)
         );
         let evaluated = session
-            .debugger
+            .debugger()
             .evaluate_identifier(frame.id.clone(), "answer")
             .expect("inspect updated local after source-level step");
         assert_eq!(evaluated.preview, "42");
@@ -712,9 +712,6 @@ mod tests {
         session
             .disconnect(false)
             .expect("disconnect is idempotent after natural execution completion");
-        if let Some(worker) = session.worker.take() {
-            worker.join().expect("join completed debuggee worker");
-        }
         std::fs::remove_dir_all(directory).expect("remove temporary workspace");
     }
 }
