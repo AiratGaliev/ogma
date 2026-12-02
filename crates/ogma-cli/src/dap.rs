@@ -106,16 +106,16 @@ impl DebuggeeProvider for CliProvider {
         let (startup_tx, startup_rx) = mpsc::sync_channel::<StartupCommand>(64);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<ReadySession, String>>(1);
         let (completion_tx, completion_rx) = mpsc::sync_channel::<DebuggeeExit>(1);
-        let worker = spawn_debuggee(
+        let worker = spawn_debuggee(DebuggeeWorkerConfig {
             artifacts,
             entry_function,
             fuel,
             timeout,
-            worker_cancellation,
-            startup_rx,
-            ready_tx,
-            completion_tx,
-        )?;
+            cancellation: worker_cancellation,
+            startup: startup_rx,
+            ready: ready_tx,
+            completion: completion_tx,
+        })?;
         let ready = ready_rx
             .recv()
             .map_err(|_| DapError::new("debuggee worker stopped before initializing the Runtime"))?
@@ -143,7 +143,7 @@ impl DebuggeeProvider for CliProvider {
     }
 }
 
-fn spawn_debuggee(
+struct DebuggeeWorkerConfig {
     artifacts: Vec<Vec<u8>>,
     entry_function: String,
     fuel: Option<u64>,
@@ -152,7 +152,19 @@ fn spawn_debuggee(
     startup: Receiver<StartupCommand>,
     ready: SyncSender<Result<ReadySession, String>>,
     completion: SyncSender<DebuggeeExit>,
-) -> Result<JoinHandle<()>, DapError> {
+}
+
+fn spawn_debuggee(config: DebuggeeWorkerConfig) -> Result<JoinHandle<()>, DapError> {
+    let DebuggeeWorkerConfig {
+        artifacts,
+        entry_function,
+        fuel,
+        timeout,
+        cancellation,
+        startup,
+        ready,
+        completion,
+    } = config;
     let worker = thread::Builder::new()
         .name("ogma-dap-debuggee".to_owned())
         .spawn(move || {
@@ -416,10 +428,10 @@ impl DebuggeeSession for CliDebuggeeSession {
         } else {
             self.debugger.detach()?;
         }
-        if let Some(worker) = self.worker.take() {
-            if worker.is_finished() {
-                let _ = worker.join();
-            }
+        if let Some(worker) = self.worker.take()
+            && worker.is_finished()
+        {
+            let _ = worker.join();
         }
         Ok(())
     }
