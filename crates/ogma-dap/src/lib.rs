@@ -1561,16 +1561,19 @@ mod tests {
     struct TestPort {
         breakpoints: Mutex<Vec<Breakpoint>>,
         next_breakpoint: Mutex<u64>,
-        event: Mutex<Option<DebuggerEvent>>,
+        event: Arc<Mutex<Option<DebuggerEvent>>>,
         detached: Arc<AtomicBool>,
     }
 
     impl TestPort {
-        fn new(event: Option<DebuggerEvent>, detached: Arc<AtomicBool>) -> Self {
+        fn new(
+            event: Arc<Mutex<Option<DebuggerEvent>>>,
+            detached: Arc<AtomicBool>,
+        ) -> Self {
             Self {
                 breakpoints: Mutex::new(Vec::new()),
                 next_breakpoint: Mutex::new(1),
-                event: Mutex::new(event),
+                event,
                 detached,
             }
         }
@@ -1723,6 +1726,7 @@ mod tests {
 
     struct TestSession {
         port: TestPort,
+        event_slot: Arc<Mutex<Option<DebuggerEvent>>>,
         sources: Vec<DebugSourceFile>,
         root: PathBuf,
         disconnected: Arc<AtomicBool>,
@@ -1730,8 +1734,10 @@ mod tests {
 
     impl TestSession {
         fn new(event: Option<DebuggerEvent>, disconnected: Arc<AtomicBool>) -> Self {
+            let event_slot = Arc::new(Mutex::new(event));
             Self {
-                port: TestPort::new(event, Arc::clone(&disconnected)),
+                port: TestPort::new(Arc::clone(&event_slot), Arc::clone(&disconnected)),
+                event_slot,
                 sources: vec![DebugSourceFile {
                     source_id: "source-1".to_owned(),
                     path: "main.ts".to_owned(),
@@ -1983,6 +1989,154 @@ mod tests {
         );
         assert_eq!(response["success"], true);
         assert_eq!(status, ServerCommand::Disconnected);
+        assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    struct ChannelReader {
+        receiver: mpsc::Receiver<Vec<u8>>,
+        pending: Cursor<Vec<u8>>,
+    }
+
+    impl ChannelReader {
+        fn new(receiver: mpsc::Receiver<Vec<u8>>) -> Self {
+            Self {
+                receiver,
+                pending: Cursor::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Read for ChannelReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            loop {
+                let read = self.pending.read(buffer)?;
+                if read != 0 {
+                    return Ok(read);
+                }
+                match self.receiver.recv() {
+                    Ok(chunk) => self.pending = Cursor::new(chunk),
+                    Err(_) => return Ok(0),
+                }
+            }
+        }
+    }
+
+    struct NotifyingWriter {
+        output: Arc<Mutex<Vec<u8>>>,
+        configured: Option<mpsc::SyncSender<()>>,
+        stopped: Option<mpsc::SyncSender<()>>,
+    }
+
+    impl Write for NotifyingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output
+                .lock()
+                .expect("shared DAP output lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let output = self.output.lock().expect("shared DAP output lock");
+            let output = String::from_utf8_lossy(&output);
+            if self.configured.is_some()
+                && output.contains("\"request_seq\":3")
+                && output.contains("\"command\":\"configurationDone\"")
+            {
+                let _ = self.configured.take().expect("configured signal").send(());
+            }
+            if self.stopped.is_some() && output.contains("\"event\":\"stopped\"") {
+                let _ = self.stopped.take().expect("stopped signal").send(());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn server_delivers_events_while_the_client_is_idle_and_accepts_shutdown() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let session = TestSession::new(None, Arc::clone(&disconnected));
+        let event_slot = Arc::clone(&session.event_slot);
+        let provider = TestProvider {
+            session: Some(session),
+        };
+
+        let (input_sender, input_receiver) = mpsc::channel();
+        let mut initial_requests = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(2, "launch", json!({})),
+            request(3, "configurationDone", json!({})),
+        ] {
+            write_message(&mut initial_requests, &message).expect("encode initial DAP request");
+        }
+        input_sender
+            .send(initial_requests)
+            .expect("send initialize/launch/configurationDone");
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let (configured_sender, configured_receiver) = mpsc::sync_channel(1);
+        let (stopped_sender, stopped_receiver) = mpsc::sync_channel(1);
+        let writer = NotifyingWriter {
+            output: Arc::clone(&output),
+            configured: Some(configured_sender),
+            stopped: Some(stopped_sender),
+        };
+
+        let client = thread::spawn(move || {
+            configured_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("server completed the launch handshake");
+            thread::sleep(Duration::from_millis(25));
+            *event_slot.lock().expect("debugger event lock") =
+                Some(DebuggerEvent::Stopped(StoppedEvent {
+                    reason: "breakpoint".to_owned(),
+                    frame_id: "frame-internal".to_owned(),
+                    location: None,
+                    description: None,
+                }));
+            stopped_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("asynchronous stopped event reached the client");
+
+            let mut disconnect = Vec::new();
+            write_message(
+                &mut disconnect,
+                &request(4, "disconnect", json!({"terminateDebuggee":false})),
+            )
+            .expect("encode client shutdown");
+            input_sender
+                .send(disconnect)
+                .expect("send disconnect after asynchronous event");
+        });
+
+        DapServer::new(provider)
+            .serve(ChannelReader::new(input_receiver), writer)
+            .expect("serve idle DAP client");
+        client.join().expect("join asynchronous client");
+
+        let output = output.lock().expect("shared DAP output lock").clone();
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+        assert!(
+            messages.iter().any(|message| {
+                message["type"] == "event"
+                    && message["event"] == "stopped"
+                    && message["body"]["reason"] == "breakpoint"
+            }),
+            "event emitted while no client request was pending: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| {
+                message["type"] == "response"
+                    && message["command"] == "disconnect"
+                    && message["success"] == true
+            }),
+            "client shutdown received a successful response: {messages:?}"
+        );
         assert!(disconnected.load(Ordering::Acquire));
     }
 
