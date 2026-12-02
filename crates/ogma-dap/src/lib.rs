@@ -1940,14 +1940,21 @@ mod tests {
             &mut configured,
         );
         assert_eq!(response["success"], true);
-        assert!(response["body"]["breakpoints"].as_array().unwrap().is_empty());
-        assert!(active
-            .as_ref()
-            .expect("launched test session")
-            .debugger()
-            .list_breakpoints()
-            .expect("list remaining breakpoints")
-            .is_empty());
+        assert!(
+            response["body"]["breakpoints"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            active
+                .as_ref()
+                .expect("launched test session")
+                .debugger()
+                .list_breakpoints()
+                .expect("list remaining breakpoints")
+                .is_empty()
+        );
 
         let (response, status) = adapter.handle_request(
             &mut provider,

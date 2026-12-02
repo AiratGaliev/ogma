@@ -425,12 +425,7 @@ impl DebuggeeSession for CliDebuggeeSession {
         }
         if let Some(startup) = self.startup.take() {
             let _ = startup.send(StartupCommand::Shutdown);
-        } else if self
-            .debugger
-            .backend_capabilities()
-            .get("safeInspection")
-            == Some(&true)
-        {
+        } else if self.debugger.backend_capabilities().get("safeInspection") == Some(&true) {
             self.debugger.detach()?;
         }
         if let Some(worker) = self.worker.take()
@@ -520,7 +515,6 @@ fn optional_directory(
     Ok(Some(path))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,10 +526,7 @@ mod tests {
 
     fn test_directory() -> PathBuf {
         let id = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "ogma-dap-cli-{}-{id}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("ogma-dap-cli-{}-{id}", std::process::id()))
     }
 
     #[test]
@@ -583,12 +574,7 @@ mod tests {
             .expect("loaded TypeScript source metadata")
             .clone();
         let breakpoint = session
-            .set_breakpoint(
-                source.source_id.clone(),
-                2,
-                None,
-                source.sha256.clone(),
-            )
+            .set_breakpoint(source.source_id.clone(), 2, None, source.sha256.clone())
             .expect("register initial source breakpoint");
         assert!(breakpoint.verified, "breakpoint: {breakpoint:?}");
         assert!(
@@ -597,14 +583,12 @@ mod tests {
                 .expect("remove initial breakpoint before execution")
         );
         let breakpoint = session
-            .set_breakpoint(
-                source.source_id.clone(),
-                2,
-                None,
-                source.sha256.clone(),
-            )
+            .set_breakpoint(source.source_id.clone(), 2, None, source.sha256.clone())
             .expect("register source breakpoint after removal");
-        assert!(breakpoint.verified, "replacement breakpoint: {breakpoint:?}");
+        assert!(
+            breakpoint.verified,
+            "replacement breakpoint: {breakpoint:?}"
+        );
 
         session.start().expect("start debuggee after configuration");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -625,11 +609,18 @@ mod tests {
         };
         assert_eq!(stopped.reason, "breakpoint");
         assert_eq!(
-            stopped.location.as_ref().and_then(|location| location.source_id.as_deref()),
+            stopped
+                .location
+                .as_ref()
+                .and_then(|location| location.source_id.as_deref()),
             Some(source.source_id.as_str())
         );
         assert_eq!(
-            stopped.location.as_ref().and_then(|location| location.start).map(|position| position.line),
+            stopped
+                .location
+                .as_ref()
+                .and_then(|location| location.start)
+                .map(|position| position.line),
             Some(2)
         );
 
@@ -639,7 +630,10 @@ mod tests {
             .expect("inspect paused call stack");
         let frame = stack.first().expect("paused TypeScript frame");
         assert_eq!(
-            frame.location.as_ref().and_then(|location| location.source_path.as_deref()),
+            frame
+                .location
+                .as_ref()
+                .and_then(|location| location.source_path.as_deref()),
             Some("main.ts")
         );
         let scopes = session
@@ -656,9 +650,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(
-            variables.iter().any(|variable| {
-                variable.name == "answer" && variable.value.preview == "40"
-            }),
+            variables
+                .iter()
+                .any(|variable| { variable.name == "answer" && variable.value.preview == "40" }),
             "paused locals: {variables:?}"
         );
         let evaluated = session
@@ -687,7 +681,11 @@ mod tests {
         };
         assert_eq!(stepped.reason, "step");
         assert_eq!(
-            stepped.location.as_ref().and_then(|location| location.start).map(|position| position.line),
+            stepped
+                .location
+                .as_ref()
+                .and_then(|location| location.start)
+                .map(|position| position.line),
             Some(3)
         );
         let evaluated = session
