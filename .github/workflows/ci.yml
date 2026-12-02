@@ -210,6 +210,7 @@ jobs:
           fi
           dap_tree="$(cargo tree --locked --package ogma-cli --no-default-features --features dap-transport --edges normal --prefix none)"
           grep -q '^ogma-dap v' <<<"$dap_tree"
+          cargo check --locked --package ogma-dap --no-default-features
           cargo check --release --locked --package ogma-cli --no-default-features
           cargo check --release --locked --package ogma-cli --no-default-features --features dap-transport
 

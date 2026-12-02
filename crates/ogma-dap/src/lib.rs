@@ -3,6 +3,8 @@
 //! The crate owns DAP framing, request/response translation, event delivery and
 //! IDE reference lifetimes. It never depends on interpreter VM or Runtime internals.
 
+#![cfg(feature = "dap")]
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
