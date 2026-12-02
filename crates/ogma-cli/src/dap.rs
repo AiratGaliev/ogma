@@ -261,7 +261,14 @@ fn spawn_debuggee(config: DebuggeeWorkerConfig) -> Result<JoinHandle<()>, DapErr
                         let _ = reply.send(result);
                         if success { break; }
                     }
-                    Ok(StartupCommand::Shutdown) | Err(_) => return,
+                    Ok(StartupCommand::Shutdown) => {
+                        let _ = completion.send(DebuggeeExit {
+                            exit_code: 0,
+                            message: None,
+                        });
+                        return;
+                    }
+                    Err(_) => return,
                 }
             }
 
@@ -452,6 +459,18 @@ impl DebuggeeSession for CliDebuggeeSession {
         Ok(())
     }
 
+    fn terminate(&mut self) -> Result<(), DapError> {
+        self.cancellation.cancel();
+        if let Some(startup) = self.startup.take() {
+            let _ = startup.send(StartupCommand::Shutdown);
+        } else if self.debugger.backend_capabilities().get("safeInspection") == Some(&true) {
+            // A paused VM waits for a debugger command rather than polling cancellation.
+            // Detach releases that pause; the next VM safe point observes cancellation.
+            self.debugger.detach()?;
+        }
+        Ok(())
+    }
+
     fn take_exit(&mut self) -> Option<DebuggeeExit> {
         if let Some(exit) = self.cached_exit.take() {
             return Some(exit);
@@ -556,6 +575,81 @@ mod tests {
     fn test_directory() -> PathBuf {
         let id = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("ogma-dap-cli-{}-{id}", std::process::id()))
+    }
+
+    #[test]
+    fn cli_terminate_resumes_a_paused_debuggee_and_waits_for_execution_completion() {
+        let directory = test_directory();
+        std::fs::create_dir_all(&directory).expect("create temporary workspace");
+        let source_path = directory.join("main.ts");
+        let artifact_path = directory.join("main.ogmb");
+        std::fs::write(&source_path, "let answer: number = 40;\nanswer = answer + 2;\n")
+            .expect("write TypeScript termination fixture");
+
+        compile_file(CompileOptions {
+            source: source_path,
+            output: artifact_path.clone(),
+            goal: SourceGoal::Script,
+            language: SourceLanguage::TypeScript,
+        })
+        .expect("compile TypeScript termination fixture");
+
+        let mut arguments = Map::new();
+        arguments.insert(
+            "program".to_owned(),
+            Value::String(artifact_path.to_string_lossy().into_owned()),
+        );
+        arguments.insert(
+            "cwd".to_owned(),
+            Value::String(directory.to_string_lossy().into_owned()),
+        );
+        arguments.insert("stopOnEntry".to_owned(), Value::Bool(true));
+
+        let mut provider = CliProvider;
+        let mut session = provider
+            .launch(&arguments)
+            .expect("launch verified TypeScript compilation unit");
+        session
+            .start()
+            .expect("start debuggee with stopOnEntry enabled");
+
+        let event = session
+            .debugger()
+            .recv_event_timeout(Duration::from_secs(5))
+            .expect("read stop-on-entry event")
+            .expect("stopOnEntry pauses before executing the first statement");
+        assert!(
+            matches!(event, DebuggerEvent::Stopped(ref stopped) if stopped.reason == "pause"),
+            "expected a pause before termination, got {event:?}"
+        );
+
+        session
+            .terminate()
+            .expect("terminate cancels the execution and releases the paused VM");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit = loop {
+            if let Some(exit) = session.take_exit() {
+                break exit;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "terminated debuggee did not report execution completion"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(exit.exit_code, 1, "cancelled debuggee exit: {exit:?}");
+        assert_eq!(
+            session
+                .debugger()
+                .backend_capabilities()
+                .get("executionFinished"),
+            Some(&true),
+            "termination must not be reported as complete until the VM finishes"
+        );
+        session
+            .disconnect(false)
+            .expect("join the completed debuggee worker");
+        std::fs::remove_dir_all(directory).expect("remove temporary workspace");
     }
 
     #[test]

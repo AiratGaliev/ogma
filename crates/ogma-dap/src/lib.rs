@@ -101,11 +101,18 @@ pub trait DebuggeeSession: Send {
     fn start(&mut self) -> Result<(), DapError>;
     /// Detaches the IDE and optionally requests termination of a host-owned debuggee.
     fn disconnect(&mut self, terminate_debuggee: bool) -> Result<(), DapError>;
+    /// Requests termination while keeping the DAP connection open for completion events.
+    ///
+    /// The implementation must not report completion until the owner confirms that execution
+    /// has finished. Hosts without a cancellation mechanism should return an error.
+    fn terminate(&mut self) -> Result<(), DapError>;
     /// Returns and consumes the execution completion, when the host owns a launched task.
     fn take_exit(&mut self) -> Option<DebuggeeExit> {
         None
     }
-    /// Reports that an attached session ended without a host exit result.
+    /// Returns true only after owner-thread execution has actually completed.
+    ///
+    /// Detaching the debugger controller does not by itself finish the execution.
     fn is_finished(&self) -> bool {
         false
     }
@@ -226,7 +233,22 @@ impl DebuggeeSession for AttachedDebuggeeSession {
         if terminate_debuggee && let Some(cancellation) = self.cancellation.as_ref() {
             cancellation.cancel();
         }
-        if !self.is_finished() {
+        if self.debugger.backend_capabilities().get("safeInspection") == Some(&true) {
+            self.debugger.detach()?;
+        }
+        Ok(())
+    }
+
+    fn terminate(&mut self) -> Result<(), DapError> {
+        let cancellation = self.cancellation.as_ref().ok_or_else(|| {
+            DapError::new(
+                "the attached host did not provide a cancellation token; termination is unavailable",
+            )
+        })?;
+        cancellation.cancel();
+        if self.debugger.backend_capabilities().get("safeInspection") == Some(&true) {
+            // A paused interpreter waits for a debugger command; detach releases the pause so
+            // that the next owner-thread safepoint can observe the cancellation token.
             self.debugger.detach()?;
         }
         Ok(())
@@ -235,8 +257,8 @@ impl DebuggeeSession for AttachedDebuggeeSession {
     fn is_finished(&self) -> bool {
         self.debugger
             .backend_capabilities()
-            .get("safeInspection")
-            .is_some_and(|active| !active)
+            .get("executionFinished")
+            .is_some_and(|finished| *finished)
     }
 }
 
@@ -960,7 +982,13 @@ impl RequestAdapter {
                     }
                     Ok((json!({"removed":removed}), ServerCommand::None))
                 }
-                "disconnect" | "terminate" => {
+                "terminate" => {
+                    require_session(session)?.terminate()?;
+                    self.clear_references();
+                    self.clear_exception();
+                    Ok((json!({}), ServerCommand::None))
+                }
+                "disconnect" => {
                     let terminate = arguments
                         .get("terminateDebuggee")
                         .and_then(Value::as_bool)
@@ -1581,7 +1609,10 @@ mod tests {
             "test"
         }
         fn backend_capabilities(&self) -> BTreeMap<String, bool> {
-            BTreeMap::from([("safeInspection".to_owned(), true)])
+            BTreeMap::from([
+                ("safeInspection".to_owned(), true),
+                ("executionFinished".to_owned(), false),
+            ])
         }
         fn session_id(&self) -> &str {
             "test-session"
@@ -1727,6 +1758,7 @@ mod tests {
         sources: Vec<DebugSourceFile>,
         root: PathBuf,
         disconnected: Arc<AtomicBool>,
+        termination_requested: Arc<AtomicBool>,
     }
 
     impl TestSession {
@@ -1743,6 +1775,7 @@ mod tests {
                 }],
                 root: PathBuf::from("/workspace/src"),
                 disconnected,
+                termination_requested: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -1779,6 +1812,10 @@ mod tests {
         fn disconnect(&mut self, _terminate_debuggee: bool) -> Result<(), DapError> {
             self.disconnected.store(true, Ordering::Release);
             self.port.detach().map_err(Into::into)
+        }
+        fn terminate(&mut self) -> Result<(), DapError> {
+            self.termination_requested.store(true, Ordering::Release);
+            Ok(())
         }
     }
 
@@ -2217,6 +2254,56 @@ mod tests {
             .expect("stale exceptionInfo response");
         assert_eq!(stale_exception_info["success"], false);
         assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn terminate_requests_execution_shutdown_without_closing_the_dap_session() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let session = TestSession::new(None, Arc::clone(&disconnected));
+        let termination_requested = Arc::clone(&session.termination_requested);
+        let mut provider = TestProvider {
+            session: Some(session),
+        };
+        let mut adapter = RequestAdapter::new();
+        let mut active = None;
+        let mut initialized = false;
+        let mut configured = false;
+
+        for (seq, command) in [(1, "initialize"), (2, "launch")] {
+            let (response, _) = adapter.handle_request(
+                &mut provider,
+                &request(seq, command, json!({})),
+                &mut active,
+                &mut initialized,
+                &mut configured,
+            );
+            assert_eq!(response["success"], true);
+        }
+
+        let (response, status) = adapter.handle_request(
+            &mut provider,
+            &request(3, "terminate", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::None);
+        assert!(termination_requested.load(Ordering::Acquire));
+        assert!(!disconnected.load(Ordering::Acquire));
+        assert!(active.is_some(), "terminate must retain the session for exit events");
+
+        let (response, status) = adapter.handle_request(
+            &mut provider,
+            &request(4, "disconnect", json!({"terminateDebuggee":false})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Disconnected);
+        assert!(disconnected.load(Ordering::Acquire));
+        assert!(active.is_none());
     }
 
     #[test]
