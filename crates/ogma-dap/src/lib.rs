@@ -223,10 +223,8 @@ impl DebuggeeSession for AttachedDebuggeeSession {
     }
 
     fn disconnect(&mut self, terminate_debuggee: bool) -> Result<(), DapError> {
-        if terminate_debuggee {
-            if let Some(cancellation) = self.cancellation.as_ref() {
-                cancellation.cancel();
-            }
+        if terminate_debuggee && let Some(cancellation) = self.cancellation.as_ref() {
+            cancellation.cancel();
         }
         self.debugger.detach().map_err(Into::into)
     }
@@ -1967,6 +1965,6 @@ mod tests {
         assert_eq!(response["success"], true);
         adapter.frame_refs.insert(77, "expired-frame".to_owned());
         adapter.clear_references();
-        assert!(adapter.frame_refs.get(&77).is_none());
+        assert!(!adapter.frame_refs.contains_key(&77));
     }
 }
