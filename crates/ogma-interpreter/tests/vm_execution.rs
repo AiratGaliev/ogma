@@ -2252,7 +2252,10 @@ fn production_debugger_reports_original_typescript_exception_location() {
             frame_location.source_path.as_deref(),
             Some("src/typescript-exception.ts")
         );
-        assert_eq!(frame_location.source_language.as_deref(), Some("typescript"));
+        assert_eq!(
+            frame_location.source_language.as_deref(),
+            Some("typescript")
+        );
         handle.resume().expect("execution resumes to the throw");
 
         match handle
