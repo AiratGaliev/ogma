@@ -1,12 +1,11 @@
 //! CLI launch/attach composition for the optional DAP transport.
 
 use crate::artifact::{read_artifact, read_unit, verify_artifact};
-use ogma_dap::{
-    DapError, DapServer, DebuggeeExit, DebuggeeProvider, DebuggeeSession,
-};
+use ogma_dap::{DapError, DapServer, DebuggeeExit, DebuggeeProvider, DebuggeeSession};
 use ogma_embedding::{
-    Breakpoint, CancellationToken, DebugSourceFile, DebuggerHandle, DebuggerSession, DebuggerPort, Engine,
-    EngineConfig, ExecutionCompletion, ExecutionRequest, JobPumpOutcome, PersistentCompletion,
+    Breakpoint, CancellationToken, DebugSourceFile, DebuggerHandle, DebuggerPort, DebuggerSession,
+    Engine, EngineConfig, ExecutionCompletion, ExecutionRequest, JobPumpOutcome,
+    PersistentCompletion,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -53,14 +52,26 @@ struct CliDebuggeeSession {
 struct CliProvider;
 
 impl DebuggeeProvider for CliProvider {
-    fn launch(&mut self, arguments: &Map<String, Value>) -> Result<Box<dyn DebuggeeSession>, DapError> {
+    fn launch(
+        &mut self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Box<dyn DebuggeeSession>, DapError> {
         let program = required_string(arguments, "program")?;
         let cwd = optional_directory(arguments, "cwd")?.unwrap_or(std::env::current_dir()?);
         let program = Path::new(program);
-        let program = if program.is_absolute() { program.to_path_buf() } else { cwd.join(program) };
-        let program = std::fs::canonicalize(&program)
-            .map_err(|error| DapError::new(format!("cannot resolve launch program {}: {error}", program.display())))?;
-        let source_root = optional_directory(arguments, "sourceRoot")?.unwrap_or_else(|| cwd.clone());
+        let program = if program.is_absolute() {
+            program.to_path_buf()
+        } else {
+            cwd.join(program)
+        };
+        let program = std::fs::canonicalize(&program).map_err(|error| {
+            DapError::new(format!(
+                "cannot resolve launch program {}: {error}",
+                program.display()
+            ))
+        })?;
+        let source_root =
+            optional_directory(arguments, "sourceRoot")?.unwrap_or_else(|| cwd.clone());
         let stop_on_entry = optional_bool(arguments, "stopOnEntry")?.unwrap_or(false);
         let fuel = optional_u64(arguments, "fuel")?;
         let timeout = optional_u64(arguments, "timeoutMs")?.map(Duration::from_millis);
@@ -80,10 +91,13 @@ impl DebuggeeProvider for CliProvider {
                 (unit.artifacts, unit.manifest.entry_function)
             }
             None => {
-                let entry = verified.manifest
+                let entry = verified
+                    .manifest
                     .pointer("/metadata/function/id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| DapError::new("verified artifact is missing its entry function identity"))?;
+                    .ok_or_else(|| {
+                        DapError::new("verified artifact is missing its entry function identity")
+                    })?;
                 (vec![bytes], entry.to_owned())
             }
         };
@@ -103,7 +117,8 @@ impl DebuggeeProvider for CliProvider {
             ready_tx,
             completion_tx,
         )?;
-        let ready = ready_rx.recv()
+        let ready = ready_rx
+            .recv()
             .map_err(|_| DapError::new("debuggee worker stopped before initializing the Runtime"))?
             .map_err(DapError::new)?;
         Ok(Box::new(CliDebuggeeSession {
@@ -119,7 +134,10 @@ impl DebuggeeProvider for CliProvider {
         }))
     }
 
-    fn attach(&mut self, _arguments: &Map<String, Value>) -> Result<Box<dyn DebuggeeSession>, DapError> {
+    fn attach(
+        &mut self,
+        _arguments: &Map<String, Value>,
+    ) -> Result<Box<dyn DebuggeeSession>, DapError> {
         Err(DapError::new(
             "the CLI DAP command launches local Script artifacts; embed ogma-dap and use serve_attached_stdio to attach to a host-owned Runtime/Context session",
         ))
@@ -269,7 +287,8 @@ fn pump_promise_jobs(
     match report.outcome {
         JobPumpOutcome::Progress | JobPumpOutcome::Idle => Ok(()),
         JobPumpOutcome::PendingExternalWork => Err(
-            "PromiseJobs has pending host work; the CLI DAP host has no external executor".to_owned(),
+            "PromiseJobs has pending host work; the CLI DAP host has no external executor"
+                .to_owned(),
         ),
         JobPumpOutcome::BudgetExhausted => Err("PromiseJobs work budget exhausted".to_owned()),
         JobPumpOutcome::Interrupted => Err(format!(
@@ -280,9 +299,9 @@ fn pump_promise_jobs(
         JobPumpOutcome::Shutdown => Err("Runtime PromiseJobs queue is shut down".to_owned()),
         JobPumpOutcome::JobThrew => {
             if let Some(PersistentCompletion::Throw(handle)) = report.completion {
-                context
-                    .release(handle)
-                    .map_err(|error| format!("cannot release PromiseJob exception root: {error:?}"))?;
+                context.release(handle).map_err(|error| {
+                    format!("cannot release PromiseJob exception root: {error:?}")
+                })?;
             }
             Err("a PromiseJob completed with an uncaught JavaScript exception".to_owned())
         }
@@ -311,34 +330,58 @@ impl DebuggeeSession for CliDebuggeeSession {
     ) -> Result<Breakpoint, DapError> {
         if let Some(startup) = self.startup.as_ref() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            startup.send(StartupCommand::SetBreakpoint {
-                source_id, line, column, sha256, reply: reply_tx,
-            }).map_err(|_| DapError::new("debuggee stopped before breakpoint registration"))?;
-            return reply_rx.recv()
+            startup
+                .send(StartupCommand::SetBreakpoint {
+                    source_id,
+                    line,
+                    column,
+                    sha256,
+                    reply: reply_tx,
+                })
+                .map_err(|_| DapError::new("debuggee stopped before breakpoint registration"))?;
+            return reply_rx
+                .recv()
                 .map_err(|_| DapError::new("debuggee dropped breakpoint response"))?
                 .map_err(DapError::new);
         }
-        self.debugger.set_breakpoint(source_id, line, column, sha256, None).map_err(Into::into)
+        self.debugger
+            .set_breakpoint(source_id, line, column, sha256, None)
+            .map_err(Into::into)
     }
 
     fn remove_breakpoint(&mut self, id: &str) -> Result<bool, DapError> {
         if let Some(startup) = self.startup.as_ref() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            startup.send(StartupCommand::RemoveBreakpoint { id: id.to_owned(), reply: reply_tx })
+            startup
+                .send(StartupCommand::RemoveBreakpoint {
+                    id: id.to_owned(),
+                    reply: reply_tx,
+                })
                 .map_err(|_| DapError::new("debuggee stopped before breakpoint removal"))?;
-            return reply_rx.recv()
+            return reply_rx
+                .recv()
                 .map_err(|_| DapError::new("debuggee dropped breakpoint removal response"))?
                 .map_err(DapError::new);
         }
-        self.debugger.remove_breakpoint(id.to_owned()).map_err(Into::into)
+        self.debugger
+            .remove_breakpoint(id.to_owned())
+            .map_err(Into::into)
     }
 
     fn start(&mut self) -> Result<(), DapError> {
-        let startup = self.startup.take().ok_or_else(|| DapError::new("debuggee execution was already started"))?;
+        let startup = self
+            .startup
+            .take()
+            .ok_or_else(|| DapError::new("debuggee execution was already started"))?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        startup.send(StartupCommand::Start { stop_on_entry: self.stop_on_entry, reply: reply_tx })
+        startup
+            .send(StartupCommand::Start {
+                stop_on_entry: self.stop_on_entry,
+                reply: reply_tx,
+            })
             .map_err(|_| DapError::new("debuggee stopped before execution started"))?;
-        reply_rx.recv()
+        reply_rx
+            .recv()
             .map_err(|_| DapError::new("debuggee dropped start response"))?
             .map_err(DapError::new)?;
 
@@ -353,12 +396,16 @@ impl DebuggeeSession for CliDebuggeeSession {
                     return Ok(());
                 }
                 Err(TryRecvError::Disconnected) => {
-                    return Err(DapError::new("debuggee exited without reporting a completion"));
+                    return Err(DapError::new(
+                        "debuggee exited without reporting a completion",
+                    ));
                 }
                 Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(1)),
             }
         }
-        Err(DapError::new("debuggee did not enter the interpreter within five seconds"))
+        Err(DapError::new(
+            "debuggee did not enter the interpreter within five seconds",
+        ))
     }
 
     fn disconnect(&mut self, terminate_debuggee: bool) -> Result<(), DapError> {
@@ -370,7 +417,7 @@ impl DebuggeeSession for CliDebuggeeSession {
         } else {
             self.debugger.detach().map_err(Into::into)?;
         }
-            if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.worker.take() {
             if worker.is_finished() {
                 let _ = worker.join();
             }
@@ -398,15 +445,23 @@ impl DebuggeeSession for CliDebuggeeSession {
 }
 
 fn required_string<'a>(arguments: &'a Map<String, Value>, key: &str) -> Result<&'a str, DapError> {
-    arguments.get(key).and_then(Value::as_str)
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| DapError::new(format!("launch argument {key:?} must be a non-empty string")))
+        .ok_or_else(|| {
+            DapError::new(format!(
+                "launch argument {key:?} must be a non-empty string"
+            ))
+        })
 }
 
 fn optional_bool(arguments: &Map<String, Value>, key: &str) -> Result<Option<bool>, DapError> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_bool().map(Some)
+        Some(value) => value
+            .as_bool()
+            .map(Some)
             .ok_or_else(|| DapError::new(format!("launch argument {key:?} must be a boolean"))),
     }
 }
@@ -414,19 +469,37 @@ fn optional_bool(arguments: &Map<String, Value>, key: &str) -> Result<Option<boo
 fn optional_u64(arguments: &Map<String, Value>, key: &str) -> Result<Option<u64>, DapError> {
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value.as_u64().filter(|number| *number > 0).map(Some)
-            .ok_or_else(|| DapError::new(format!("launch argument {key:?} must be a positive integer"))),
+        Some(value) => value
+            .as_u64()
+            .filter(|number| *number > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                DapError::new(format!(
+                    "launch argument {key:?} must be a positive integer"
+                ))
+            }),
     }
 }
 
-fn optional_directory(arguments: &Map<String, Value>, key: &str) -> Result<Option<PathBuf>, DapError> {
-    let Some(value) = arguments.get(key) else { return Ok(None) };
-    let path = value.as_str().filter(|value| !value.is_empty())
-        .ok_or_else(|| DapError::new(format!("launch argument {key:?} must be a directory path")))?;
+fn optional_directory(
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<PathBuf>, DapError> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    let path = value
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            DapError::new(format!("launch argument {key:?} must be a directory path"))
+        })?;
     let path = std::fs::canonicalize(path)
         .map_err(|error| DapError::new(format!("cannot resolve {key} {}: {error}", path)))?;
     if !path.is_dir() {
-        return Err(DapError::new(format!("launch argument {key:?} is not a directory")));
+        return Err(DapError::new(format!(
+            "launch argument {key:?} is not a directory"
+        )));
     }
     Ok(Some(path))
 }

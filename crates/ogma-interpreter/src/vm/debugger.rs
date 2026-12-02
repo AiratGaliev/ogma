@@ -1182,12 +1182,14 @@ impl DebuggerSession {
         self.ensure_owner()?;
         let mut sources = BTreeMap::<String, DebugSourceFile>::new();
         for file in self.source_files.values() {
-            sources.entry(file.canonical_id.clone()).or_insert_with(|| DebugSourceFile {
-                source_id: file.canonical_id.clone(),
-                path: file.path.clone(),
-                language: file.language.clone(),
-                sha256: file.sha256.clone(),
-            });
+            sources
+                .entry(file.canonical_id.clone())
+                .or_insert_with(|| DebugSourceFile {
+                    source_id: file.canonical_id.clone(),
+                    path: file.path.clone(),
+                    language: file.language.clone(),
+                    sha256: file.sha256.clone(),
+                });
         }
         Ok(sources.into_values().collect())
     }

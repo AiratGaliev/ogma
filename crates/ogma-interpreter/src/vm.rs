@@ -23,9 +23,8 @@ mod debugger;
 pub use debugger::{
     Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
     DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject,
-    InspectedProperty,
-    ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot, StoppedEvent,
-    VariableSnapshot,
+    InspectedProperty, ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot,
+    StoppedEvent, VariableSnapshot,
 };
 
 #[cfg(not(any(debug_assertions, feature = "debugger")))]

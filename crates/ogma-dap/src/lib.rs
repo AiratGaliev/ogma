@@ -11,8 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use ogma_embedding::{
-    Breakpoint, DebugSourceFile, DebuggerEvent, DebuggerHandle, DebuggerPort,
-    DebugValue, ExceptionEvent, InspectedProperty, StackFrameSnapshot, StoppedEvent,
+    Breakpoint, DebugSourceFile, DebugValue, DebuggerEvent, DebuggerHandle, DebuggerPort,
+    ExceptionEvent, InspectedProperty, StackFrameSnapshot, StoppedEvent,
 };
 use serde_json::{Map, Value, json};
 
@@ -114,9 +114,15 @@ pub trait DebuggeeSession: Send {
 /// Host integration point for DAP launch and attach requests.
 pub trait DebuggeeProvider: Send {
     /// Creates a fresh Runtime/Context debug session for DAP `launch`.
-    fn launch(&mut self, arguments: &Map<String, Value>) -> Result<Box<dyn DebuggeeSession>, DapError>;
+    fn launch(
+        &mut self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Box<dyn DebuggeeSession>, DapError>;
     /// Supplies an already-running Runtime/Context session for DAP `attach`.
-    fn attach(&mut self, arguments: &Map<String, Value>) -> Result<Box<dyn DebuggeeSession>, DapError>;
+    fn attach(
+        &mut self,
+        arguments: &Map<String, Value>,
+    ) -> Result<Box<dyn DebuggeeSession>, DapError>;
 }
 
 /// DAP provider for a session that an embedding application has already started.
@@ -134,11 +140,19 @@ impl AttachedDebuggeeProvider {
 }
 
 impl DebuggeeProvider for AttachedDebuggeeProvider {
-    fn launch(&mut self, _arguments: &Map<String, Value>) -> Result<Box<dyn DebuggeeSession>, DapError> {
-        Err(DapError::new("this DAP endpoint exposes an existing session; use attach"))
+    fn launch(
+        &mut self,
+        _arguments: &Map<String, Value>,
+    ) -> Result<Box<dyn DebuggeeSession>, DapError> {
+        Err(DapError::new(
+            "this DAP endpoint exposes an existing session; use attach",
+        ))
     }
 
-    fn attach(&mut self, _arguments: &Map<String, Value>) -> Result<Box<dyn DebuggeeSession>, DapError> {
+    fn attach(
+        &mut self,
+        _arguments: &Map<String, Value>,
+    ) -> Result<Box<dyn DebuggeeSession>, DapError> {
         self.session
             .take()
             .ok_or_else(|| DapError::new("the attached debug session was already consumed"))
@@ -199,7 +213,9 @@ impl DebuggeeSession for AttachedDebuggeeSession {
     }
 
     fn remove_breakpoint(&mut self, id: &str) -> Result<bool, DapError> {
-        self.debugger.remove_breakpoint(id.to_owned()).map_err(Into::into)
+        self.debugger
+            .remove_breakpoint(id.to_owned())
+            .map_err(Into::into)
     }
 
     fn start(&mut self) -> Result<(), DapError> {
@@ -216,7 +232,8 @@ impl DebuggeeSession for AttachedDebuggeeSession {
     }
 
     fn is_finished(&self) -> bool {
-        self.debugger.backend_capabilities()
+        self.debugger
+            .backend_capabilities()
             .get("safeInspection")
             .is_some_and(|active| !active)
     }
@@ -258,85 +275,88 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
         let mut adapter = RequestAdapter::new();
 
         let result = (|| -> io::Result<()> {
-        while !disconnected {
-            match input_rx.recv_timeout(INPUT_POLL_INTERVAL) {
-                Ok(Input::Message(message)) => {
-                    let (response, command) = adapter.handle_request(
-                        &mut self.provider,
-                        &message,
-                        &mut session,
-                        &mut initialized,
-                        &mut configured,
-                    );
-                    connection.write_response(&response)?;
-                    if command == ServerCommand::Initialized {
-                        connection.write_event("initialized", json!({}))?;
+            while !disconnected {
+                match input_rx.recv_timeout(INPUT_POLL_INTERVAL) {
+                    Ok(Input::Message(message)) => {
+                        let (response, command) = adapter.handle_request(
+                            &mut self.provider,
+                            &message,
+                            &mut session,
+                            &mut initialized,
+                            &mut configured,
+                        );
+                        connection.write_response(&response)?;
+                        if command == ServerCommand::Initialized {
+                            connection.write_event("initialized", json!({}))?;
+                        }
+                        if command == ServerCommand::Continued {
+                            connection.write_event(
+                                "continued",
+                                json!({"threadId":1,"allThreadsContinued":true}),
+                            )?;
+                        }
+                        if command == ServerCommand::Disconnected {
+                            disconnected = true;
+                        }
                     }
-                    if command == ServerCommand::Continued {
-                        connection.write_event("continued", json!({"threadId":1,"allThreadsContinued":true}))?;
-                    }
-                    if command == ServerCommand::Disconnected {
-                        disconnected = true;
-                    }
-                }
-                Ok(Input::Failure(message)) => {
-                    connection.write_event(
+                    Ok(Input::Failure(message)) => {
+                        connection.write_event(
                         "output",
                         json!({"category":"stderr","output":format!("Ogma DAP protocol error: {message}\n")}),
                     )?;
-                    if let Some(active) = session.as_mut() {
-                        let _ = active.disconnect(true);
+                        if let Some(active) = session.as_mut() {
+                            let _ = active.disconnect(true);
+                        }
+                        break;
                     }
-                    break;
-                }
-                Ok(Input::Eof) => {
-                    if let Some(active) = session.as_mut() {
-                        let _ = active.disconnect(true);
+                    Ok(Input::Eof) => {
+                        if let Some(active) = session.as_mut() {
+                            let _ = active.disconnect(true);
+                        }
+                        break;
                     }
-                    break;
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
 
-            if let Some(active) = session.as_mut() {
-                let debugger_active = active
-                    .debugger()
-                    .backend_capabilities()
-                    .get("safeInspection")
-                    .copied()
-                    .unwrap_or(true);
-                if !event_stream_closed {
-                    match active.debugger().recv_event_timeout(Duration::ZERO) {
-                        Ok(Some(event)) => {
-                            for (name, body) in event_to_dap(event) {
-                                connection.write_event(name, body)?;
+                if let Some(active) = session.as_mut() {
+                    let debugger_active = active
+                        .debugger()
+                        .backend_capabilities()
+                        .get("safeInspection")
+                        .copied()
+                        .unwrap_or(true);
+                    if !event_stream_closed {
+                        match active.debugger().recv_event_timeout(Duration::ZERO) {
+                            Ok(Some(event)) => {
+                                for (name, body) in event_to_dap(event) {
+                                    connection.write_event(name, body)?;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                // The owner-thread sender is dropped when the debugger session ends.
+                                event_stream_closed = true;
                             }
                         }
-                        Ok(None) => {}
-                        Err(_) => {
-                            // The owner-thread sender is dropped when the debugger session ends.
-                            event_stream_closed = true;
+                    }
+                    if let Some(exit) = active.take_exit() {
+                        if let Some(message) = exit.message {
+                            connection.write_event(
+                                "output",
+                                json!({"category":"stderr","output":format!("{message}\n")}),
+                            )?;
                         }
+                        connection.write_event("exited", json!({"exitCode":exit.exit_code}))?;
+                        connection.write_event("terminated", json!({}))?;
+                        disconnected = true;
+                    } else if !debugger_active && active.is_finished() {
+                        connection.write_event("terminated", json!({}))?;
+                        disconnected = true;
                     }
-                }
-                if let Some(exit) = active.take_exit() {
-                    if let Some(message) = exit.message {
-                        connection.write_event(
-                            "output",
-                            json!({"category":"stderr","output":format!("{message}\n")}),
-                        )?;
-                    }
-                    connection.write_event("exited", json!({"exitCode":exit.exit_code}))?;
-                    connection.write_event("terminated", json!({}))?;
-                    disconnected = true;
-                } else if !debugger_active && active.is_finished() {
-                    connection.write_event("terminated", json!({}))?;
-                    disconnected = true;
                 }
             }
-        }
-        Ok(())
+            Ok(())
         })();
         if let Some(active) = session.as_mut() {
             let _ = active.disconnect(false);
@@ -348,8 +368,6 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
     pub fn serve_stdio(self) -> io::Result<()> {
         self.serve(std::io::stdin(), std::io::stdout())
     }
-
-
 }
 
 /// Runs a DAP endpoint that attaches to an already-running Ogma interpreter session.
@@ -384,7 +402,10 @@ struct Connection<W> {
 
 impl<W: Write> Connection<W> {
     fn new(writer: W) -> Self {
-        Self { writer, sequence: 1 }
+        Self {
+            writer,
+            sequence: 1,
+        }
     }
 
     fn write_response(&mut self, response: &Value) -> io::Result<()> {
@@ -493,10 +514,14 @@ impl RequestAdapter {
                 }
                 "launch" | "attach" => {
                     if !*initialized {
-                        return Err(DapError::new("initialize must complete before launch or attach"));
+                        return Err(DapError::new(
+                            "initialize must complete before launch or attach",
+                        ));
                     }
                     if session.is_some() {
-                        return Err(DapError::new("this DAP connection already owns a debug session"));
+                        return Err(DapError::new(
+                            "this DAP connection already owns a debug session",
+                        ));
                     }
                     let created = if command == "launch" {
                         provider.launch(&arguments)?
@@ -508,7 +533,9 @@ impl RequestAdapter {
                     Ok((json!({}), ServerCommand::None))
                 }
                 "configurationDone" => {
-                    let active = session.as_mut().ok_or_else(|| DapError::new("no debug session is attached"))?;
+                    let active = session
+                        .as_mut()
+                        .ok_or_else(|| DapError::new("no debug session is attached"))?;
                     if *configured {
                         return Err(DapError::new("configurationDone was already received"));
                     }
@@ -518,32 +545,54 @@ impl RequestAdapter {
                 }
                 "threads" => {
                     require_session(session)?;
-                    Ok((json!({"threads":[{"id":1,"name":"Ogma interpreter"}]}), ServerCommand::None))
+                    Ok((
+                        json!({"threads":[{"id":1,"name":"Ogma interpreter"}]}),
+                        ServerCommand::None,
+                    ))
                 }
                 "setBreakpoints" => {
-                    let active = session.as_mut().ok_or_else(|| DapError::new("no debug session is attached"))?;
-                    let source = arguments.get("source").and_then(Value::as_object)
+                    let active = session
+                        .as_mut()
+                        .ok_or_else(|| DapError::new("no debug session is attached"))?;
+                    let source = arguments
+                        .get("source")
+                        .and_then(Value::as_object)
                         .ok_or_else(|| DapError::new("setBreakpoints requires a source object"))?;
-                    let path = source.get("path").and_then(Value::as_str)
+                    let path = source
+                        .get("path")
+                        .and_then(Value::as_str)
                         .ok_or_else(|| DapError::new("source.path must be a string"))?;
                     let file = resolve_source(active.as_ref(), path)?;
                     let digest = source_digest(source)?;
-                    let requested = arguments.get("breakpoints").and_then(Value::as_array)
+                    let requested = arguments
+                        .get("breakpoints")
+                        .and_then(Value::as_array)
                         .ok_or_else(|| DapError::new("breakpoints must be an array"))?;
-                    let parsed = requested.iter().map(parse_breakpoint).collect::<Result<Vec<_>, _>>()?;
+                    let parsed = requested
+                        .iter()
+                        .map(parse_breakpoint)
+                        .collect::<Result<Vec<_>, _>>()?;
                     // Track DAP-owned breakpoints locally. A CLI launch session may still
                     // be in its startup handshake, when the Runtime owner thread is not
                     // polling the DebuggerHandle command queue.
-                    let previous = self.source_breakpoints
+                    let previous = self
+                        .source_breakpoints
                         .get(&file.source_id)
                         .cloned()
                         .unwrap_or_default();
                     let mut created = Vec::with_capacity(parsed.len());
                     for (line, column) in parsed {
-                        match active.set_breakpoint(file.source_id.clone(), line, column, digest.clone()) {
+                        match active.set_breakpoint(
+                            file.source_id.clone(),
+                            line,
+                            column,
+                            digest.clone(),
+                        ) {
                             Ok(breakpoint) => created.push(breakpoint),
                             Err(error) => {
-                                for item in &created { let _ = active.remove_breakpoint(&item.id); }
+                                for item in &created {
+                                    let _ = active.remove_breakpoint(&item.id);
+                                }
                                 return Err(error);
                             }
                         }
@@ -570,14 +619,21 @@ impl RequestAdapter {
                                         restored_items.push(restored);
                                     }
                                 }
-                                let removed_ids = removed.iter().map(|item| item.id.as_str()).collect::<std::collections::HashSet<_>>();
-                                let mut remaining = previous.iter()
+                                let removed_ids = removed
+                                    .iter()
+                                    .map(|item| item.id.as_str())
+                                    .collect::<std::collections::HashSet<_>>();
+                                let mut remaining = previous
+                                    .iter()
                                     .filter(|item| !removed_ids.contains(item.id.as_str()))
                                     .cloned()
                                     .collect::<Vec<_>>();
                                 remaining.extend(restored_items);
-                                self.source_breakpoints.insert(file.source_id.clone(), remaining);
-                                return Err(DapError::new("could not replace an existing source breakpoint"));
+                                self.source_breakpoints
+                                    .insert(file.source_id.clone(), remaining);
+                                return Err(DapError::new(
+                                    "could not replace an existing source breakpoint",
+                                ));
                             }
                             Err(error) => {
                                 for item in &created {
@@ -597,13 +653,18 @@ impl RequestAdapter {
                                         restored_items.push(restored);
                                     }
                                 }
-                                let removed_ids = removed.iter().map(|item| item.id.as_str()).collect::<std::collections::HashSet<_>>();
-                                let mut remaining = previous.iter()
+                                let removed_ids = removed
+                                    .iter()
+                                    .map(|item| item.id.as_str())
+                                    .collect::<std::collections::HashSet<_>>();
+                                let mut remaining = previous
+                                    .iter()
                                     .filter(|item| !removed_ids.contains(item.id.as_str()))
                                     .cloned()
                                     .collect::<Vec<_>>();
                                 remaining.extend(restored_items);
-                                self.source_breakpoints.insert(file.source_id.clone(), remaining);
+                                self.source_breakpoints
+                                    .insert(file.source_id.clone(), remaining);
                                 return Err(error);
                             }
                         }
@@ -611,7 +672,8 @@ impl RequestAdapter {
                     for old in removed {
                         self.breakpoint_ids.remove(&old.id);
                     }
-                    self.source_breakpoints.insert(file.source_id.clone(), created.clone());
+                    self.source_breakpoints
+                        .insert(file.source_id.clone(), created.clone());
                     let mut entries = Vec::with_capacity(created.len());
                     for item in created {
                         let dap_id = self.next_breakpoint_id as i64;
@@ -641,13 +703,18 @@ impl RequestAdapter {
                         "stepOut" => active.debugger().step_out()?,
                         _ => unreachable!(),
                     }
-                    Ok((json!({"allThreadsContinued":true}), ServerCommand::Continued))
+                    Ok((
+                        json!({"allThreadsContinued":true}),
+                        ServerCommand::Continued,
+                    ))
                 }
                 "stackTrace" => {
                     let active = require_session(session)?;
                     let frames = active.debugger().get_stack()?;
-                    let start = non_negative_usize(arguments.get("startFrame"), "startFrame")?.unwrap_or(0);
-                    let levels = non_negative_usize(arguments.get("levels"), "levels")?.unwrap_or(frames.len());
+                    let start =
+                        non_negative_usize(arguments.get("startFrame"), "startFrame")?.unwrap_or(0);
+                    let levels = non_negative_usize(arguments.get("levels"), "levels")?
+                        .unwrap_or(frames.len());
                     self.frame_refs.clear();
                     let mut page = Vec::new();
                     for frame in frames.iter().skip(start).take(levels) {
@@ -655,21 +722,29 @@ impl RequestAdapter {
                         self.frame_refs.insert(id, frame.id.clone());
                         page.push(frame_to_dap(active.as_ref(), frame, id));
                     }
-                    Ok((json!({"stackFrames":page,"totalFrames":frames.len()}), ServerCommand::None))
+                    Ok((
+                        json!({"stackFrames":page,"totalFrames":frames.len()}),
+                        ServerCommand::None,
+                    ))
                 }
                 "scopes" => {
                     let active = require_session(session)?;
                     let frame_ref = required_u64(&arguments, "frameId")?;
-                    let internal = self.frame_refs.get(&frame_ref)
-                        .cloned().ok_or_else(|| DapError::new("unknown or expired DAP frame reference"))?;
+                    let internal =
+                        self.frame_refs.get(&frame_ref).cloned().ok_or_else(|| {
+                            DapError::new("unknown or expired DAP frame reference")
+                        })?;
                     let scopes = active.debugger().get_scopes(internal.clone())?;
                     let mut output = Vec::with_capacity(scopes.len());
                     for scope in scopes {
                         let reference = self.next_reference();
-                        self.references.insert(reference, VariableReference::Scope {
-                            frame_id: internal.clone(),
-                            scope_id: scope.id,
-                        });
+                        self.references.insert(
+                            reference,
+                            VariableReference::Scope {
+                                frame_id: internal.clone(),
+                                scope_id: scope.id,
+                            },
+                        );
                         output.push(json!({
                             "name":scope.name,
                             "variablesReference":reference,
@@ -681,58 +756,98 @@ impl RequestAdapter {
                 "variables" => {
                     let active = require_session(session)?;
                     let reference = required_u64(&arguments, "variablesReference")?;
-                    let target = self.references.get(&reference)
-                        .cloned().ok_or_else(|| DapError::new("unknown or expired variablesReference"))?;
+                    let target =
+                        self.references.get(&reference).cloned().ok_or_else(|| {
+                            DapError::new("unknown or expired variablesReference")
+                        })?;
                     let variables = match target {
                         VariableReference::Scope { frame_id, scope_id } => {
                             let values = active.debugger().get_variables(frame_id, scope_id)?;
-                            values.iter().take(MAX_VARIABLES).map(|item| self.variable_to_dap(
-                                active.as_ref(), &item.name, &item.value, !item.mutable
-                            )).collect::<Result<Vec<_>, _>>()?
+                            values
+                                .iter()
+                                .take(MAX_VARIABLES)
+                                .map(|item| {
+                                    self.variable_to_dap(
+                                        active.as_ref(),
+                                        &item.name,
+                                        &item.value,
+                                        !item.mutable,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>, _>>()?
                         }
                         VariableReference::Object { object_id } => {
-                            let object = active.debugger().inspect_object(object_id, MAX_VARIABLES)?;
-                            object.properties.iter().map(|item| self.property_to_dap(active.as_ref(), item)).collect::<Result<Vec<_>, _>>()?
+                            let object =
+                                active.debugger().inspect_object(object_id, MAX_VARIABLES)?;
+                            object
+                                .properties
+                                .iter()
+                                .map(|item| self.property_to_dap(active.as_ref(), item))
+                                .collect::<Result<Vec<_>, _>>()?
                         }
                     };
                     Ok((json!({"variables":variables}), ServerCommand::None))
                 }
                 "evaluate" => {
                     let active = require_session(session)?;
-                    let expression = arguments.get("expression").and_then(Value::as_str)
+                    let expression = arguments
+                        .get("expression")
+                        .and_then(Value::as_str)
                         .ok_or_else(|| DapError::new("evaluate.expression must be a string"))?;
                     if !is_identifier(expression) {
-                        return Err(DapError::new("Ogma DAP evaluate supports one identifier only; arbitrary expressions are not executed"));
+                        return Err(DapError::new(
+                            "Ogma DAP evaluate supports one identifier only; arbitrary expressions are not executed",
+                        ));
                     }
                     let frame_ref = required_u64(&arguments, "frameId")?;
-                    let internal = self.frame_refs.get(&frame_ref)
-                        .cloned().ok_or_else(|| DapError::new("unknown or expired DAP frame reference"))?;
-                    let value = active.debugger().evaluate_identifier(internal, expression.to_owned())?;
-                    let output = self.value_to_dap(active.as_ref(), expression, &value, false, None)?;
-                    Ok((json!({
-                        "result":output["value"],
-                        "type":output["type"],
-                        "variablesReference":output["variablesReference"],
-                        "namedVariables":output["namedVariables"]
-                    }), ServerCommand::None))
+                    let internal =
+                        self.frame_refs.get(&frame_ref).cloned().ok_or_else(|| {
+                            DapError::new("unknown or expired DAP frame reference")
+                        })?;
+                    let value = active
+                        .debugger()
+                        .evaluate_identifier(internal, expression.to_owned())?;
+                    let output =
+                        self.value_to_dap(active.as_ref(), expression, &value, false, None)?;
+                    Ok((
+                        json!({
+                            "result":output["value"],
+                            "type":output["type"],
+                            "variablesReference":output["variablesReference"],
+                            "namedVariables":output["namedVariables"]
+                        }),
+                        ServerCommand::None,
+                    ))
                 }
                 "loadedSources" => {
                     let active = require_session(session)?;
-                    let sources = active.source_files().iter()
-                        .map(|file| source_to_dap(active.as_ref(), file)).collect::<Vec<_>>();
+                    let sources = active
+                        .source_files()
+                        .iter()
+                        .map(|file| source_to_dap(active.as_ref(), file))
+                        .collect::<Vec<_>>();
                     Ok((json!({"sources":sources}), ServerCommand::None))
                 }
                 "setExceptionBreakpoints" => {
-                    let filters = arguments.get("filters").and_then(Value::as_array)
-                        .ok_or_else(|| DapError::new("setExceptionBreakpoints.filters must be an array"))?;
+                    let filters = arguments
+                        .get("filters")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            DapError::new("setExceptionBreakpoints.filters must be an array")
+                        })?;
                     if !filters.is_empty() {
-                        return Err(DapError::new("exception filters are not configurable in the current Debugger API"));
+                        return Err(DapError::new(
+                            "exception filters are not configurable in the current Debugger API",
+                        ));
                     }
                     Ok((json!({}), ServerCommand::None))
                 }
                 "removeBreakpoint" => {
                     let id = required_u64(&arguments, "breakpointId")? as i64;
-                    let backend_id = self.breakpoint_ids.iter().find_map(|(backend, dap)| (*dap == id).then(|| backend.clone()))
+                    let backend_id = self
+                        .breakpoint_ids
+                        .iter()
+                        .find_map(|(backend, dap)| (*dap == id).then(|| backend.clone()))
                         .ok_or_else(|| DapError::new("unknown or expired breakpointId"))?;
                     let active = require_session(session)?;
                     let removed = active.remove_breakpoint(&backend_id)?;
@@ -745,7 +860,10 @@ impl RequestAdapter {
                     Ok((json!({"removed":removed}), ServerCommand::None))
                 }
                 "disconnect" | "terminate" => {
-                    let terminate = arguments.get("terminateDebuggee").and_then(Value::as_bool).unwrap_or(true);
+                    let terminate = arguments
+                        .get("terminateDebuggee")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     if let Some(active) = session.as_mut() {
                         active.disconnect(terminate)?;
                     }
@@ -759,7 +877,12 @@ impl RequestAdapter {
 
         let (body, command_status, success, message) = match result {
             Ok((body, status)) => (body, status, true, None),
-            Err(error) => (json!({}), ServerCommand::None, false, Some(error.to_string())),
+            Err(error) => (
+                json!({}),
+                ServerCommand::None,
+                false,
+                Some(error.to_string()),
+            ),
         };
         let mut response = json!({
             "seq":0,
@@ -786,9 +909,12 @@ impl RequestAdapter {
     ) -> Result<Value, DapError> {
         let reference = if let Some(object_id) = value.object_id.as_deref() {
             let id = self.next_reference();
-            self.references.insert(id, VariableReference::Object {
-                object_id: object_id.to_owned(),
-            });
+            self.references.insert(
+                id,
+                VariableReference::Object {
+                    object_id: object_id.to_owned(),
+                },
+            );
             id
         } else {
             0
@@ -820,7 +946,13 @@ impl RequestAdapter {
                 "namedVariables":0
             }));
         }
-        self.value_to_dap(active, &property.name, &property.value, !property.writable, None)
+        self.value_to_dap(
+            active,
+            &property.name,
+            &property.value,
+            !property.writable,
+            None,
+        )
     }
 
     fn variable_to_dap(
@@ -837,21 +969,31 @@ impl RequestAdapter {
 fn require_session(
     session: &mut Option<Box<dyn DebuggeeSession>>,
 ) -> Result<&mut Box<dyn DebuggeeSession>, DapError> {
-    session.as_mut().ok_or_else(|| DapError::new("no debug session is attached"))
+    session
+        .as_mut()
+        .ok_or_else(|| DapError::new("no debug session is attached"))
 }
 
 fn parse_breakpoint(item: &Value) -> Result<(u32, Option<u32>), DapError> {
-    let object = item.as_object().ok_or_else(|| DapError::new("each breakpoint must be an object"))?;
+    let object = item
+        .as_object()
+        .ok_or_else(|| DapError::new("each breakpoint must be an object"))?;
     let line = required_u64(object, "line")?;
     if line == 0 || line > u64::from(u32::MAX) {
-        return Err(DapError::new("breakpoint line must be a positive 32-bit integer"));
+        return Err(DapError::new(
+            "breakpoint line must be a positive 32-bit integer",
+        ));
     }
     let column = match object.get("column") {
         None | Some(Value::Null) => None,
         Some(value) => {
-            let parsed = value.as_u64().ok_or_else(|| DapError::new("breakpoint column must be a non-negative integer"))?;
+            let parsed = value
+                .as_u64()
+                .ok_or_else(|| DapError::new("breakpoint column must be a non-negative integer"))?;
             if parsed == 0 || parsed > u64::from(u32::MAX) {
-                return Err(DapError::new("DAP breakpoint columns are one-based positive integers"));
+                return Err(DapError::new(
+                    "DAP breakpoint columns are one-based positive integers",
+                ));
             }
             Some((parsed - 1) as u32)
         }
@@ -860,15 +1002,25 @@ fn parse_breakpoint(item: &Value) -> Result<(u32, Option<u32>), DapError> {
 }
 
 fn source_digest(source: &Map<String, Value>) -> Result<Option<String>, DapError> {
-    let Some(checksums) = source.get("checksums") else { return Ok(None) };
-    let checksums = checksums.as_array().ok_or_else(|| DapError::new("source.checksums must be an array"))?;
+    let Some(checksums) = source.get("checksums") else {
+        return Ok(None);
+    };
+    let checksums = checksums
+        .as_array()
+        .ok_or_else(|| DapError::new("source.checksums must be an array"))?;
     for item in checksums {
-        let item = item.as_object().ok_or_else(|| DapError::new("each source checksum must be an object"))?;
+        let item = item
+            .as_object()
+            .ok_or_else(|| DapError::new("each source checksum must be an object"))?;
         if item.get("algorithm").and_then(Value::as_str) == Some("SHA256") {
-            let digest = item.get("checksum").and_then(Value::as_str)
+            let digest = item
+                .get("checksum")
+                .and_then(Value::as_str)
                 .ok_or_else(|| DapError::new("SHA256 checksum value must be a string"))?;
             if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err(DapError::new("source SHA256 checksum must contain 64 hexadecimal characters"));
+                return Err(DapError::new(
+                    "source SHA256 checksum must contain 64 hexadecimal characters",
+                ));
             }
             return Ok(Some(digest.to_ascii_lowercase()));
         }
@@ -892,13 +1044,19 @@ fn resolve_source<'a>(
     };
     let normalized = normalize_relative_path(relative);
     let exact = normalized.as_deref();
-    let matches = session.source_files().iter().filter(|source| {
-        normalize_relative_path(Path::new(&source.path)).as_deref() == exact
-    }).collect::<Vec<_>>();
+    let matches = session
+        .source_files()
+        .iter()
+        .filter(|source| normalize_relative_path(Path::new(&source.path)).as_deref() == exact)
+        .collect::<Vec<_>>();
     match matches.as_slice() {
         [source] => Ok(*source),
-        [] => Err(DapError::new(format!("source path {requested_path:?} is not present in the loaded Debugger API metadata"))),
-        _ => Err(DapError::new(format!("source path {requested_path:?} is ambiguous; use a path relative to sourceRoot"))),
+        [] => Err(DapError::new(format!(
+            "source path {requested_path:?} is not present in the loaded Debugger API metadata"
+        ))),
+        _ => Err(DapError::new(format!(
+            "source path {requested_path:?} is ambiguous; use a path relative to sourceRoot"
+        ))),
     }
 }
 
@@ -923,20 +1081,29 @@ fn source_to_dap(session: &dyn DebuggeeSession, file: &DebugSourceFile) -> Value
     })
 }
 
-fn frame_to_dap(
-    session: &dyn DebuggeeSession,
-    frame: &StackFrameSnapshot,
-    dap_id: u64,
-) -> Value {
+fn frame_to_dap(session: &dyn DebuggeeSession, frame: &StackFrameSnapshot, dap_id: u64) -> Value {
     let location = frame.location.as_ref();
     let source = location.and_then(|location| {
         let id = location.source_id.as_ref()?;
-        session.source_files().iter().find(|file| &file.source_id == id)
+        session
+            .source_files()
+            .iter()
+            .find(|file| &file.source_id == id)
     });
     let path = source.map(|file| session.source_root().join(&file.path));
-    let name = source.map(|file| Path::new(&file.path).file_name().and_then(|name| name.to_str()).unwrap_or(&file.path).to_owned());
-    let line = location.and_then(|location| location.start).map_or(0, |value| value.line);
-    let column = location.and_then(|location| location.start).map_or(0, |value| value.column.saturating_add(1));
+    let name = source.map(|file| {
+        Path::new(&file.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&file.path)
+            .to_owned()
+    });
+    let line = location
+        .and_then(|location| location.start)
+        .map_or(0, |value| value.line);
+    let column = location
+        .and_then(|location| location.start)
+        .map_or(0, |value| value.column.saturating_add(1));
     json!({
         "id":dap_id,
         "name":frame.function_name,
@@ -988,22 +1155,31 @@ fn non_negative_usize(value: Option<&Value>, name: &str) -> Result<Option<usize>
     match value {
         None => Ok(None),
         Some(value) => {
-            let parsed = value.as_u64().ok_or_else(|| DapError::new(format!("{name} must be a non-negative integer")))?;
-            usize::try_from(parsed).map(Some).map_err(|_| DapError::new(format!("{name} is out of range")))
+            let parsed = value
+                .as_u64()
+                .ok_or_else(|| DapError::new(format!("{name} must be a non-negative integer")))?;
+            usize::try_from(parsed)
+                .map(Some)
+                .map_err(|_| DapError::new(format!("{name} is out of range")))
         }
     }
 }
 
 fn required_u64(map: &Map<String, Value>, key: &str) -> Result<u64, DapError> {
-    map.get(key).and_then(Value::as_u64).filter(|value| *value > 0)
+    map.get(key)
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
         .ok_or_else(|| DapError::new(format!("{key} must be a positive integer")))
 }
 
 fn is_identifier(value: &str) -> bool {
     let mut chars = value.chars();
-    let Some(first) = chars.next() else { return false };
+    let Some(first) = chars.next() else {
+        return false;
+    };
     (first == '_' || first == '$' || first.is_alphabetic())
-        && chars.all(|character| character == '_' || character == '$' || character.is_alphanumeric())
+        && chars
+            .all(|character| character == '_' || character == '$' || character.is_alphanumeric())
 }
 
 enum Input {
@@ -1017,7 +1193,9 @@ fn read_loop<R: Read>(reader: R, sender: SyncSender<Input>) {
     loop {
         match read_message(&mut reader) {
             Ok(Some(message)) => {
-                if sender.send(Input::Message(message)).is_err() { return; }
+                if sender.send(Input::Message(message)).is_err() {
+                    return;
+                }
             }
             Ok(None) => {
                 let _ = sender.send(Input::Eof);
@@ -1072,7 +1250,10 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
             if total_header_bytes == 0 {
                 return Ok(None);
             }
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete DAP header"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete DAP header",
+            ));
         };
         total_header_bytes += bytes.len();
         if bytes.last() == Some(&b'\n') {
@@ -1081,43 +1262,59 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
-        let line = std::str::from_utf8(&bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DAP header is not valid UTF-8"))?;
+        let line = std::str::from_utf8(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "DAP header is not valid UTF-8")
+        })?;
         if line.is_empty() {
             break;
         }
-        let (name, value) = line.split_once(':')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed DAP header line"))?;
+        let (name, value) = line.split_once(':').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed DAP header line")
+        })?;
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate Content-Length header"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Content-Length header",
+                ));
             }
-            let parsed = value.trim().parse::<usize>()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header"))?;
+            let parsed = value.trim().parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+            })?;
             if parsed == 0 || parsed > MAX_MESSAGE_BYTES {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "DAP message size is outside the allowed range"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DAP message size is outside the allowed range",
+                ));
             }
             content_length = Some(parsed);
         }
     }
-    let length = content_length.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header"))?;
+    let length = content_length.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
+    })?;
     let mut payload = vec![0u8; length];
     reader.read_exact(&mut payload)?;
-    serde_json::from_slice(&payload)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("invalid DAP JSON payload: {error}")))
+    serde_json::from_slice(&payload).map(Some).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid DAP JSON payload: {error}"),
+        )
+    })
 }
 
 fn write_message<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     let payload = serde_json::to_vec(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if payload.len() > MAX_MESSAGE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "outgoing DAP message exceeds the size limit"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "outgoing DAP message exceeds the size limit",
+        ));
     }
     write!(writer, "Content-Length: {}\r\n\r\n", payload.len())?;
     writer.write_all(&payload)?;
-    writer.flush()
-}
+    writer.flush()}
 
 #[cfg(test)]
 mod tests {
@@ -1127,9 +1324,15 @@ mod tests {
     #[test]
     fn content_length_codec_handles_frames_and_rejects_malformed_headers() {
         let payload = br#"{"seq":1,"type":"request","command":"initialize"}"#;
-        let framed = format!("Content-Length: {}\r\n\r\n{}", payload.len(), String::from_utf8_lossy(payload));
+        let framed = format!(
+            "Content-Length: {}\r\n\r\n{}",
+            payload.len(),
+            String::from_utf8_lossy(payload)
+        );
         let mut input = Cursor::new(framed.into_bytes());
-        let message = read_message(&mut input).expect("well-formed frame").expect("message");
+        let message = read_message(&mut input)
+            .expect("well-formed frame")
+            .expect("message");
         assert_eq!(message["command"], "initialize");
 
         for header in [
@@ -1138,7 +1341,10 @@ mod tests {
             "Content-Length: 1\r\nContent-Length: 1\r\n\r\n{}",
             "Content-Length: 9000000\r\n\r\n",
         ] {
-            assert!(read_message(&mut Cursor::new(header.as_bytes())).is_err(), "{header}");
+            assert!(
+                read_message(&mut Cursor::new(header.as_bytes())).is_err(),
+                "{header}"
+            );
         }
     }
 
@@ -1168,7 +1374,10 @@ mod tests {
 
     #[test]
     fn source_paths_are_normalized_without_parent_traversal() {
-        assert_eq!(normalize_relative_path(Path::new("./src\\main.ts")).as_deref(), Some("src/main.ts"));
+        assert_eq!(
+            normalize_relative_path(Path::new("./src\\main.ts")).as_deref(),
+            Some("src/main.ts")
+        );
         assert_eq!(normalize_relative_path(Path::new("../main.ts")), None);
         assert_eq!(normalize_relative_path(Path::new("/etc/passwd")), None);
     }
@@ -1188,40 +1397,43 @@ mod tests {
         let session = TestSession::new(None, disconnected);
         let mut adapter = RequestAdapter::new();
         let property = InspectedProperty {
-            name:"dangerous".to_owned(),
-            value:DebugValue {
-                value_type:"object".to_owned(),
-                preview:"<accessor>".to_owned(),
-                object_id:Some("object-1".to_owned()),
-                availability:"available".to_owned(),
-                truncated:false,
+            name: "dangerous".to_owned(),
+            value: DebugValue {
+                value_type: "object".to_owned(),
+                preview: "<accessor>".to_owned(),
+                object_id: Some("object-1".to_owned()),
+                availability: "available".to_owned(),
+                truncated: false,
             },
-            enumerable:true,
-            writable:false,
-            configurable:true,
-            is_accessor:true,
+            enumerable: true,
+            writable: false,
+            configurable: true,
+            is_accessor: true,
         };
-        let output = adapter.property_to_dap(&session,&property).expect("accessor snapshot");
-        assert_eq!(output["variablesReference"],0);
-        assert_eq!(output["value"],"<accessor; not evaluated>");
+        let output = adapter
+            .property_to_dap(&session, &property)
+            .expect("accessor snapshot");
+        assert_eq!(output["variablesReference"], 0);
+        assert_eq!(output["value"], "<accessor; not evaluated>");
         assert!(adapter.references.is_empty());
     }
 
     #[test]
     fn dap_columns_are_translated_between_one_based_wire_and_zero_based_debugger() {
-        let (line, column) = parse_breakpoint(&json!({"line":3,"column":4})).expect("valid breakpoint");
+        let (line, column) =
+            parse_breakpoint(&json!({"line":3,"column":4})).expect("valid breakpoint");
         assert_eq!((line, column), (3, Some(3)));
         assert!(parse_breakpoint(&json!({"line":0})).is_err());
         assert!(parse_breakpoint(&json!({"line":3,"column":0})).is_err());
     }
+    use ogma_embedding::{
+        CodeGeneration, DebugValue, ExceptionEvent, InspectedObject, ScopeSnapshot, SourceLocation,
+        SourcePosition, StackFrameSnapshot, VariableSnapshot,
+    };
     use std::collections::BTreeMap;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-    };
-    use ogma_embedding::{
-        CodeGeneration, DebugValue, ExceptionEvent, InspectedObject, ScopeSnapshot,
-        SourceLocation, SourcePosition, StackFrameSnapshot, VariableSnapshot,
     };
 
     fn request(seq: u64, command: &str, arguments: Value) -> Value {
@@ -1235,11 +1447,11 @@ mod tests {
 
     fn sample_value() -> DebugValue {
         DebugValue {
-            value_type:"number".to_owned(),
-            preview:"42".to_owned(),
-            object_id:None,
-            availability:"available".to_owned(),
-            truncated:false
+            value_type: "number".to_owned(),
+            preview: "42".to_owned(),
+            object_id: None,
+            availability: "available".to_owned(),
+            truncated: false,
         }
     }
 
@@ -1253,108 +1465,155 @@ mod tests {
     impl TestPort {
         fn new(event: Option<DebuggerEvent>, detached: Arc<AtomicBool>) -> Self {
             Self {
-                breakpoints:Mutex::new(Vec::new()),
-                next_breakpoint:Mutex::new(1),
-                event:Mutex::new(event),
+                breakpoints: Mutex::new(Vec::new()),
+                next_breakpoint: Mutex::new(1),
+                event: Mutex::new(event),
                 detached,
             }
         }
     }
 
     impl DebuggerPort for TestPort {
-        fn backend_name(&self) -> &'static str { "test" }
-        fn backend_capabilities(&self) -> BTreeMap<String,bool> {
-            BTreeMap::from([("safeInspection".to_owned(),true)])
+        fn backend_name(&self) -> &'static str {
+            "test"
         }
-        fn session_id(&self) -> &str { "test-session" }
+        fn backend_capabilities(&self) -> BTreeMap<String, bool> {
+            BTreeMap::from([("safeInspection".to_owned(), true)])
+        }
+        fn session_id(&self) -> &str {
+            "test-session"
+        }
         fn set_breakpoint(
-            &self, source_id:String, line:u32, column:Option<u32>,
-            sha256:Option<String>, code_generation:Option<CodeGeneration>,
+            &self,
+            source_id: String,
+            line: u32,
+            column: Option<u32>,
+            sha256: Option<String>,
+            code_generation: Option<CodeGeneration>,
         ) -> Result<Breakpoint, ogma_embedding::DebuggerError> {
-            let mut next=self.next_breakpoint.lock().expect("breakpoint id lock");
-            let item=Breakpoint {
-                id:format!("bp-{}",*next),
+            let mut next = self.next_breakpoint.lock().expect("breakpoint id lock");
+            let item = Breakpoint {
+                id: format!("bp-{}", *next),
                 source_id,
-                source_sha256:sha256,
+                source_sha256: sha256,
                 code_generation,
                 line,
                 column,
-                verified:true,
-                message:None,
+                verified: true,
+                message: None,
             };
-            *next+=1;
-            self.breakpoints.lock().expect("breakpoint lock").push(item.clone());
+            *next += 1;
+            self.breakpoints
+                .lock()
+                .expect("breakpoint lock")
+                .push(item.clone());
             Ok(item)
         }
-        fn remove_breakpoint(&self,id:String)->Result<bool,ogma_embedding::DebuggerError>{
-            let mut items=self.breakpoints.lock().expect("breakpoint lock");
-            let old=items.len();
-            items.retain(|item|item.id!=id);
-            Ok(items.len()!=old)
+        fn remove_breakpoint(&self, id: String) -> Result<bool, ogma_embedding::DebuggerError> {
+            let mut items = self.breakpoints.lock().expect("breakpoint lock");
+            let old = items.len();
+            items.retain(|item| item.id != id);
+            Ok(items.len() != old)
         }
-        fn list_breakpoints(&self)->Result<Vec<Breakpoint>,ogma_embedding::DebuggerError>{
+        fn list_breakpoints(&self) -> Result<Vec<Breakpoint>, ogma_embedding::DebuggerError> {
             Ok(self.breakpoints.lock().expect("breakpoint lock").clone())
         }
-        fn request_pause(&self)->Result<(),ogma_embedding::DebuggerError>{Ok(())}
-        fn resume(&self)->Result<(),ogma_embedding::DebuggerError>{Ok(())}
-        fn step_into(&self)->Result<(),ogma_embedding::DebuggerError>{Ok(())}
-        fn step_over(&self)->Result<(),ogma_embedding::DebuggerError>{Ok(())}
-        fn step_out(&self)->Result<(),ogma_embedding::DebuggerError>{Ok(())}
-        fn get_stack(&self)->Result<Vec<StackFrameSnapshot>,ogma_embedding::DebuggerError>{
+        fn request_pause(&self) -> Result<(), ogma_embedding::DebuggerError> {
+            Ok(())
+        }
+        fn resume(&self) -> Result<(), ogma_embedding::DebuggerError> {
+            Ok(())
+        }
+        fn step_into(&self) -> Result<(), ogma_embedding::DebuggerError> {
+            Ok(())
+        }
+        fn step_over(&self) -> Result<(), ogma_embedding::DebuggerError> {
+            Ok(())
+        }
+        fn step_out(&self) -> Result<(), ogma_embedding::DebuggerError> {
+            Ok(())
+        }
+        fn get_stack(&self) -> Result<Vec<StackFrameSnapshot>, ogma_embedding::DebuggerError> {
             Ok(vec![StackFrameSnapshot {
-                id:"frame-internal".to_owned(),
-                function_id:"function-1".to_owned(),
-                function_name:"main".to_owned(),
-                code_generation:CodeGeneration{id:"generation-1".to_owned(),version:"1".to_owned()},
-                location:Some(SourceLocation {
-                    origin:"user".to_owned(),
-                    source_id:Some("source-1".to_owned()),
-                    source_path:Some("main.ts".to_owned()),
-                    source_language:Some("typescript".to_owned()),
-                    source_sha256:None,
-                    start:Some(SourcePosition{line:4,column:2}),
-                    end:Some(SourcePosition{line:4,column:8}),
-                    reason:None,
-                    scope_id:Some("scope-internal".to_owned()),
-                    binding_ids:vec!["answer-binding".to_owned()],
-                    inline_chain:Vec::new(),
+                id: "frame-internal".to_owned(),
+                function_id: "function-1".to_owned(),
+                function_name: "main".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "generation-1".to_owned(),
+                    version: "1".to_owned(),
+                },
+                location: Some(SourceLocation {
+                    origin: "user".to_owned(),
+                    source_id: Some("source-1".to_owned()),
+                    source_path: Some("main.ts".to_owned()),
+                    source_language: Some("typescript".to_owned()),
+                    source_sha256: None,
+                    start: Some(SourcePosition { line: 4, column: 2 }),
+                    end: Some(SourcePosition { line: 4, column: 8 }),
+                    reason: None,
+                    scope_id: Some("scope-internal".to_owned()),
+                    binding_ids: vec!["answer-binding".to_owned()],
+                    inline_chain: Vec::new(),
                 }),
-                scope_ids:vec!["scope-internal".to_owned()],
-                backend:"test".to_owned(),
+                scope_ids: vec!["scope-internal".to_owned()],
+                backend: "test".to_owned(),
             }])
         }
-        fn get_scopes(&self,_frame_id:String)->Result<Vec<ScopeSnapshot>,ogma_embedding::DebuggerError>{
+        fn get_scopes(
+            &self,
+            _frame_id: String,
+        ) -> Result<Vec<ScopeSnapshot>, ogma_embedding::DebuggerError> {
             Ok(vec![ScopeSnapshot {
-                id:"scope-internal".to_owned(),
-                name:"Local".to_owned(),
-                parent_id:None,
-                source_location:None,
-                variables:Vec::new(),
+                id: "scope-internal".to_owned(),
+                name: "Local".to_owned(),
+                parent_id: None,
+                source_location: None,
+                variables: Vec::new(),
             }])
         }
-        fn get_variables(&self,_frame_id:String,_scope_id:String)->Result<Vec<VariableSnapshot>,ogma_embedding::DebuggerError>{
+        fn get_variables(
+            &self,
+            _frame_id: String,
+            _scope_id: String,
+        ) -> Result<Vec<VariableSnapshot>, ogma_embedding::DebuggerError> {
             Ok(vec![VariableSnapshot {
-                binding_id:"answer-binding".to_owned(),
-                name:"answer".to_owned(),
-                mutable:false,
-                availability:"available".to_owned(),
-                value:sample_value(),
+                binding_id: "answer-binding".to_owned(),
+                name: "answer".to_owned(),
+                mutable: false,
+                availability: "available".to_owned(),
+                value: sample_value(),
             }])
         }
-        fn evaluate_identifier(&self,_frame_id:String,_identifier:String)->Result<DebugValue,ogma_embedding::DebuggerError>{
+        fn evaluate_identifier(
+            &self,
+            _frame_id: String,
+            _identifier: String,
+        ) -> Result<DebugValue, ogma_embedding::DebuggerError> {
             Ok(sample_value())
         }
-        fn inspect_object(&self,object_id:String,_limit:usize)->Result<InspectedObject,ogma_embedding::DebuggerError>{
-            Ok(InspectedObject{object_id,is_proxy:false,properties:Vec::new(),truncated:false})
+        fn inspect_object(
+            &self,
+            object_id: String,
+            _limit: usize,
+        ) -> Result<InspectedObject, ogma_embedding::DebuggerError> {
+            Ok(InspectedObject {
+                object_id,
+                is_proxy: false,
+                properties: Vec::new(),
+                truncated: false,
+            })
         }
-        fn event_message(&self)->Result<Option<DebuggerEvent>,ogma_embedding::DebuggerError>{
+        fn event_message(&self) -> Result<Option<DebuggerEvent>, ogma_embedding::DebuggerError> {
             Ok(self.event.lock().expect("event lock").clone())
         }
-        fn recv_event_timeout(&self,_timeout:Duration)->Result<Option<DebuggerEvent>,ogma_embedding::DebuggerError>{
+        fn recv_event_timeout(
+            &self,
+            _timeout: Duration,
+        ) -> Result<Option<DebuggerEvent>, ogma_embedding::DebuggerError> {
             Ok(self.event.lock().expect("event lock").take())
         }
-        fn detach(&self)->Result<(),ogma_embedding::DebuggerError>{
-            self.detached.store(true,Ordering::Release);
+        fn detach(&self) -> Result<(), ogma_embedding::DebuggerError> {
+            self.detached.store(true, Ordering::Release);
             Ok(())
         }
     }
@@ -1367,201 +1626,344 @@ mod tests {
     }
 
     impl TestSession {
-        fn new(event:Option<DebuggerEvent>,disconnected:Arc<AtomicBool>)->Self {
+        fn new(event: Option<DebuggerEvent>, disconnected: Arc<AtomicBool>) -> Self {
             Self {
-                port:TestPort::new(event,Arc::clone(&disconnected)),
-                sources:vec![DebugSourceFile {
-                    source_id:"source-1".to_owned(),
-                    path:"main.ts".to_owned(),
-                    language:"typescript".to_owned(),
-                    sha256:None,
+                port: TestPort::new(event, Arc::clone(&disconnected)),
+                sources: vec![DebugSourceFile {
+                    source_id: "source-1".to_owned(),
+                    path: "main.ts".to_owned(),
+                    language: "typescript".to_owned(),
+                    sha256: None,
                 }],
-                root:PathBuf::from("/workspace/src"),
+                root: PathBuf::from("/workspace/src"),
                 disconnected,
             }
         }
     }
 
     impl DebuggeeSession for TestSession {
-        fn debugger(&self)->&dyn DebuggerPort { &self.port }
-        fn source_files(&self)->&[DebugSourceFile] { &self.sources }
-        fn source_root(&self)->&Path { &self.root }
+        fn debugger(&self) -> &dyn DebuggerPort {
+            &self.port
+        }
+        fn source_files(&self) -> &[DebugSourceFile] {
+            &self.sources
+        }
+        fn source_root(&self) -> &Path {
+            &self.root
+        }
         fn set_breakpoint(
-            &mut self,source_id:String,line:u32,column:Option<u32>,sha256:Option<String>,
-        )->Result<Breakpoint,DapError>{
-            self.port.set_breakpoint(source_id,line,column,sha256,None).map_err(Into::into)
+            &mut self,
+            source_id: String,
+            line: u32,
+            column: Option<u32>,
+            sha256: Option<String>,
+        ) -> Result<Breakpoint, DapError> {
+            self.port
+                .set_breakpoint(source_id, line, column, sha256, None)
+                .map_err(Into::into)
         }
-        fn remove_breakpoint(&mut self,id:&str)->Result<bool,DapError>{
-            self.port.remove_breakpoint(id.to_owned()).map_err(Into::into)
+        fn remove_breakpoint(&mut self, id: &str) -> Result<bool, DapError> {
+            self.port
+                .remove_breakpoint(id.to_owned())
+                .map_err(Into::into)
         }
-        fn start(&mut self)->Result<(),DapError>{Ok(())}
-        fn disconnect(&mut self,_terminate_debuggee:bool)->Result<(),DapError>{
-            self.disconnected.store(true,Ordering::Release);
+        fn start(&mut self) -> Result<(), DapError> {
+            Ok(())
+        }
+        fn disconnect(&mut self, _terminate_debuggee: bool) -> Result<(), DapError> {
+            self.disconnected.store(true, Ordering::Release);
             self.port.detach().map_err(Into::into)
         }
     }
 
-    struct TestProvider { session: Option<TestSession> }
+    struct TestProvider {
+        session: Option<TestSession>,
+    }
 
     impl DebuggeeProvider for TestProvider {
-        fn launch(&mut self,_arguments:&Map<String,Value>)->Result<Box<dyn DebuggeeSession>,DapError>{
-            self.session.take().map(|session|Box::new(session) as Box<dyn DebuggeeSession>)
-                .ok_or_else(||DapError::new("test session already consumed"))
+        fn launch(
+            &mut self,
+            _arguments: &Map<String, Value>,
+        ) -> Result<Box<dyn DebuggeeSession>, DapError> {
+            self.session
+                .take()
+                .map(|session| Box::new(session) as Box<dyn DebuggeeSession>)
+                .ok_or_else(|| DapError::new("test session already consumed"))
         }
-        fn attach(&mut self,_arguments:&Map<String,Value>)->Result<Box<dyn DebuggeeSession>,DapError>{
+        fn attach(
+            &mut self,
+            _arguments: &Map<String, Value>,
+        ) -> Result<Box<dyn DebuggeeSession>, DapError> {
             self.launch(_arguments)
         }
     }
 
     #[test]
     fn adapter_maps_breakpoints_stack_scopes_variables_and_identifier_evaluate() {
-        let disconnected=Arc::new(AtomicBool::new(false));
-        let session=TestSession::new(None,Arc::clone(&disconnected));
-        let mut provider=TestProvider{session:Some(session)};
-        let mut adapter=RequestAdapter::new();
-        let mut active=None;
-        let mut initialized=false;
-        let mut configured=false;
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let session = TestSession::new(None, Arc::clone(&disconnected));
+        let mut provider = TestProvider {
+            session: Some(session),
+        };
+        let mut adapter = RequestAdapter::new();
+        let mut active = None;
+        let mut initialized = false;
+        let mut configured = false;
 
-        let (response,status)=adapter.handle_request(
-            &mut provider,&request(1,"initialize",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
-        assert_eq!(status,ServerCommand::Initialized);
-        let (response,status)=adapter.handle_request(
-            &mut provider,&request(2,"launch",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
-        assert_eq!(status,ServerCommand::None);
-
-        let (response,_)=adapter.handle_request(
+        let (response, status) = adapter.handle_request(
             &mut provider,
-            &request(3,"setBreakpoints",json!({
-                "source":{"path":"/workspace/src/main.ts"},
-                "breakpoints":[{"line":4,"column":3}]
-            })),
-            &mut active,&mut initialized,&mut configured);
-        assert_eq!(response["body"]["breakpoints"][0]["verified"],true);
-        assert_eq!(response["body"]["breakpoints"][0]["line"],4);
-        assert_eq!(response["body"]["breakpoints"][0]["column"],3);
+            &request(1, "initialize", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Initialized);
+        let (response, status) = adapter.handle_request(
+            &mut provider,
+            &request(2, "launch", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::None);
 
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(4,"configurationDone",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(
+                3,
+                "setBreakpoints",
+                json!({
+                    "source":{"path":"/workspace/src/main.ts"},
+                    "breakpoints":[{"line":4,"column":3}]
+                }),
+            ),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["body"]["breakpoints"][0]["verified"], true);
+        assert_eq!(response["body"]["breakpoints"][0]["line"], 4);
+        assert_eq!(response["body"]["breakpoints"][0]["column"], 3);
 
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(5,"stackTrace",json!({})),&mut active,&mut initialized,&mut configured);
-        let frame_id=response["body"]["stackFrames"][0]["id"].as_u64().expect("DAP frame id");
-        assert_eq!(response["body"]["stackFrames"][0]["line"],4);
-        assert_eq!(response["body"]["stackFrames"][0]["column"],3);
-        assert_eq!(response["body"]["stackFrames"][0]["source"]["path"],"/workspace/src/main.ts");
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(4, "configurationDone", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
 
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(6,"scopes",json!({"frameId":frame_id})),&mut active,&mut initialized,&mut configured);
-        let variables_reference=response["body"]["scopes"][0]["variablesReference"].as_u64().expect("scope reference");
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(7,"variables",json!({"variablesReference":variables_reference})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["body"]["variables"][0]["name"],"answer");
-        assert_eq!(response["body"]["variables"][0]["value"],"42");
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(5, "stackTrace", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        let frame_id = response["body"]["stackFrames"][0]["id"]
+            .as_u64()
+            .expect("DAP frame id");
+        assert_eq!(response["body"]["stackFrames"][0]["line"], 4);
+        assert_eq!(response["body"]["stackFrames"][0]["column"], 3);
+        assert_eq!(
+            response["body"]["stackFrames"][0]["source"]["path"],
+            "/workspace/src/main.ts"
+        );
 
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(8,"evaluate",json!({"frameId":frame_id,"expression":"answer"})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["body"]["result"],"42");
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(9,"evaluate",json!({"frameId":frame_id,"expression":"answer + 1"})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],false);
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(6, "scopes", json!({"frameId":frame_id})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        let variables_reference = response["body"]["scopes"][0]["variablesReference"]
+            .as_u64()
+            .expect("scope reference");
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(
+                7,
+                "variables",
+                json!({"variablesReference":variables_reference}),
+            ),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["body"]["variables"][0]["name"], "answer");
+        assert_eq!(response["body"]["variables"][0]["value"], "42");
 
-        let (response,status)=adapter.handle_request(
-            &mut provider,&request(10,"continue",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
-        assert_eq!(status,ServerCommand::Continued);
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(11,"scopes",json!({"frameId":frame_id})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],false);
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(
+                8,
+                "evaluate",
+                json!({"frameId":frame_id,"expression":"answer"}),
+            ),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["body"]["result"], "42");
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(
+                9,
+                "evaluate",
+                json!({"frameId":frame_id,"expression":"answer + 1"}),
+            ),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], false);
 
-        let (response,status)=adapter.handle_request(
-            &mut provider,&request(12,"disconnect",json!({"terminateDebuggee":false})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
-        assert_eq!(status,ServerCommand::Disconnected);
+        let (response, status) = adapter.handle_request(
+            &mut provider,
+            &request(10, "continue", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Continued);
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(11, "scopes", json!({"frameId":frame_id})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], false);
+
+        let (response, status) = adapter.handle_request(
+            &mut provider,
+            &request(12, "disconnect", json!({"terminateDebuggee":false})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Disconnected);
         assert!(disconnected.load(Ordering::Acquire));
     }
 
     #[test]
     fn server_streams_exception_events_and_uses_monotonic_wire_sequences_on_shutdown() {
-        let disconnected=Arc::new(AtomicBool::new(false));
-        let exception=DebuggerEvent::Exception(ExceptionEvent {
-            value:DebugValue {
-                value_type:"string".to_owned(),
-                preview:"failure".to_owned(),
-                object_id:None,
-                availability:"available".to_owned(),
-                truncated:false,
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let exception = DebuggerEvent::Exception(ExceptionEvent {
+            value: DebugValue {
+                value_type: "string".to_owned(),
+                preview: "failure".to_owned(),
+                object_id: None,
+                availability: "available".to_owned(),
+                truncated: false,
             },
-            frame_id:"frame-internal".to_owned(),
-            location:None,
-            caught:false,
+            frame_id: "frame-internal".to_owned(),
+            location: None,
+            caught: false,
         });
-        let provider=TestProvider {
-            session:Some(TestSession::new(Some(exception),Arc::clone(&disconnected))),
+        let provider = TestProvider {
+            session: Some(TestSession::new(Some(exception), Arc::clone(&disconnected))),
         };
-        let requests=[
-            request(1,"initialize",json!({})),
-            request(2,"launch",json!({})),
-            request(3,"configurationDone",json!({})),
+        let requests = [
+            request(1, "initialize", json!({})),
+            request(2, "launch", json!({})),
+            request(3, "configurationDone", json!({})),
         ];
-        let mut input=Vec::new();
-        for message in requests { write_message(&mut input,&message).expect("write request frame"); }
-        let mut output=Vec::new();
+        let mut input = Vec::new();
+        for message in requests {
+            write_message(&mut input, &message).expect("write request frame");
+        }
+        let mut output = Vec::new();
         DapServer::new(provider)
-            .serve(Cursor::new(input),&mut output)
+            .serve(Cursor::new(input), &mut output)
             .expect("serve DAP session");
 
-        let mut reader=Cursor::new(output);
-        let mut messages=Vec::new();
-        while let Some(message)=read_message(&mut reader).expect("read DAP output") {
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("read DAP output") {
             messages.push(message);
         }
-        let sequences=messages.iter().map(|message|message["seq"].as_u64().expect("server seq")).collect::<Vec<_>>();
-        assert!(sequences.windows(2).all(|pair|pair[0]<pair[1]));
-        assert!(messages.iter().any(|message|message["event"]=="stopped"
-            && message["body"]["reason"]=="exception"));
-        assert!(messages.iter().any(|message|message["event"]=="output"
-            && message["body"]["output"].as_str().is_some_and(|output|output.contains("failure"))));
+        let sequences = messages
+            .iter()
+            .map(|message| message["seq"].as_u64().expect("server seq"))
+            .collect::<Vec<_>>();
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(messages.iter().any(
+            |message| message["event"] == "stopped" && message["body"]["reason"] == "exception"
+        ));
+        assert!(messages.iter().any(|message| {
+            message["event"] == "output"
+                && message["body"]["output"]
+                    .as_str()
+                    .is_some_and(|output| output.contains("failure"))
+        }));
         assert!(disconnected.load(Ordering::Acquire));
     }
 
     #[test]
     fn malformed_requests_and_stale_frame_references_fail_closed() {
-        let disconnected=Arc::new(AtomicBool::new(false));
-        let mut provider=TestProvider {
-            session:Some(TestSession::new(None,disconnected)),
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut provider = TestProvider {
+            session: Some(TestSession::new(None, disconnected)),
         };
-        let mut adapter=RequestAdapter::new();
-        let mut active=None;
-        let mut initialized=false;
-        let mut configured=false;
+        let mut adapter = RequestAdapter::new();
+        let mut active = None;
+        let mut initialized = false;
+        let mut configured = false;
 
-        let (response,_)=adapter.handle_request(
+        let (response, _) = adapter.handle_request(
             &mut provider,
             &json!({"seq":0,"type":"request","command":"initialize"}),
-            &mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],false);
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], false);
 
-        let (response,_)=adapter.handle_request(
+        let (response, _) = adapter.handle_request(
             &mut provider,
             &json!({"seq":1,"type":"event","event":"stopped"}),
-            &mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],false);
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], false);
 
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(2,"launch",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],false,"launch before initialize must be rejected");
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(2, "launch", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(
+            response["success"], false,
+            "launch before initialize must be rejected"
+        );
 
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(3,"initialize",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
-        let (response,_)=adapter.handle_request(
-            &mut provider,&request(4,"attach",json!({})),&mut active,&mut initialized,&mut configured);
-        assert_eq!(response["success"],true);
-        adapter.frame_refs.insert(77,"expired-frame".to_owned());
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(3, "initialize", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        let (response, _) = adapter.handle_request(
+            &mut provider,
+            &request(4, "attach", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        adapter.frame_refs.insert(77, "expired-frame".to_owned());
         adapter.clear_references();
         assert!(adapter.frame_refs.get(&77).is_none());
     }

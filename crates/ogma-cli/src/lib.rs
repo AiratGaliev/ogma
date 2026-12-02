@@ -2,9 +2,9 @@
 
 mod artifact;
 mod cli;
+mod compiler;
 #[cfg(feature = "dap-transport")]
 mod dap;
-mod compiler;
 mod module_source;
 mod runner;
 

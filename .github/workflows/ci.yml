@@ -211,29 +211,6 @@ jobs:
           dap_tree="$(cargo tree --locked --package ogma-cli --no-default-features --features dap-transport --edges normal --prefix none)"
           grep -q '^ogma-dap v' <<<"$dap_tree"
 
-      - name: Export rustfmt-formatted OGM-61 sources
-        if: hashFiles('Cargo.toml') != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --all
-          mkdir -p .artifacts/ogm-61-rustfmt
-          cp crates/ogma-cli/src/dap.rs .artifacts/ogm-61-rustfmt/cli-dap.rs
-          cp crates/ogma-cli/src/lib.rs .artifacts/ogm-61-rustfmt/cli-lib.rs
-          cp crates/ogma-dap/src/lib.rs .artifacts/ogm-61-rustfmt/dap-lib.rs
-          cp crates/ogma-embedding/src/lib.rs .artifacts/ogm-61-rustfmt/embedding-lib.rs
-          cp crates/ogma-interpreter/src/vm/debugger.rs .artifacts/ogm-61-rustfmt/interpreter-debugger.rs
-          cp crates/ogma-interpreter/src/vm.rs .artifacts/ogm-61-rustfmt/interpreter-vm.rs
-
-      - name: Upload rustfmt source snapshot
-        if: hashFiles('Cargo.toml') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: ogm-61-rustfmt-source
-          path: .artifacts/ogm-61-rustfmt/
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Check Rust formatting, lint and tests
         if: hashFiles('Cargo.toml') != ''
         env:

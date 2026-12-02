@@ -1630,9 +1630,9 @@ impl Context<'_> {
         &self,
     ) -> Result<(DebuggerSession, DebuggerHandle), ContextError> {
         let module = self.module.as_ref().ok_or(ContextError::ModuleNotLoaded)?;
-        module
-            .create_debugger_session()
-            .map_err(|error| ContextError::Interpreter(InterpreterError::Debugger(error.to_string())))
+        module.create_debugger_session().map_err(|error| {
+            ContextError::Interpreter(InterpreterError::Debugger(error.to_string()))
+        })
     }
 
     /// Executes the active verified module while servicing a debugger session.
