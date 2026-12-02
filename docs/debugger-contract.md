@@ -114,7 +114,7 @@ cargo build --release -p ogma-cli --features dap-transport
 ogma dap --stdio
 ```
 
-Embedding hosts attach to an existing Context by calling `serve_attached_stdio(debugger_handle, source_files, source_root, cancellation_token)`, or provide a custom `DebuggeeProvider` to `DapServer`. An attached host must pass the cancellation token if it wants `terminate` or `disconnect(terminateDebuggee=true)` to cancel execution. If no token is supplied, `terminate` returns an unsupported-operation error rather than treating detach as execution completion. The server does not open network listeners and does not claim remote attach or authentication support.
+Embedding hosts attach to an existing Context by calling `serve_attached_stdio(debugger_handle, source_files, source_root, cancellation_token)`, or provide a custom `DebuggeeProvider` to `DapServer`. An attached host must pass the cancellation token if it wants `terminate` or `disconnect(terminateDebuggee=true)` to cancel execution. If no token is supplied, both requests return an unsupported-operation error rather than silently treating detach as successful termination. The server does not open network listeners and does not claim remote attach or authentication support.
 
 Abrupt client shutdown detaches the Debugger API controller, which resumes a paused owner-thread interpreter, clears frame/step state and releases retained inspection handles. CLI-launched scripts pump queued PromiseJobs before sending `exited`; async/generator continuation stepping remains outside the existing Debugger API.
 

@@ -230,9 +230,7 @@ impl DebuggeeSession for AttachedDebuggeeSession {
     }
 
     fn disconnect(&mut self, terminate_debuggee: bool) -> Result<(), DapError> {
-        if terminate_debuggee && let Some(cancellation) = self.cancellation.as_ref() {
-            cancellation.cancel();
-        }
+        request_termination(terminate_debuggee, self.cancellation.as_ref())?;
         if self.debugger.backend_capabilities().get("safeInspection") == Some(&true) {
             self.debugger.detach()?;
         }
@@ -240,12 +238,7 @@ impl DebuggeeSession for AttachedDebuggeeSession {
     }
 
     fn terminate(&mut self) -> Result<(), DapError> {
-        let cancellation = self.cancellation.as_ref().ok_or_else(|| {
-            DapError::new(
-                "the attached host did not provide a cancellation token; termination is unavailable",
-            )
-        })?;
-        cancellation.cancel();
+        request_termination(true, self.cancellation.as_ref())?;
         if self.debugger.backend_capabilities().get("safeInspection") == Some(&true) {
             // A paused interpreter waits for a debugger command; detach releases the pause so
             // that the next owner-thread safepoint can observe the cancellation token.
@@ -260,6 +253,22 @@ impl DebuggeeSession for AttachedDebuggeeSession {
             .get("executionFinished")
             .is_some_and(|finished| *finished)
     }
+}
+
+fn request_termination(
+    terminate_debuggee: bool,
+    cancellation: Option<&ogma_embedding::CancellationToken>,
+) -> Result<(), DapError> {
+    if !terminate_debuggee {
+        return Ok(());
+    }
+    let cancellation = cancellation.ok_or_else(|| {
+        DapError::new(
+            "the attached host did not provide a cancellation token; termination is unavailable",
+        )
+    })?;
+    cancellation.cancel();
+    Ok(())
 }
 
 /// DAP server over caller-provided byte streams.
@@ -1485,6 +1494,17 @@ mod tests {
         let error = read_message(&mut Cursor::new(oversized.into_bytes()))
             .expect_err("oversized header must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn attached_termination_requires_a_host_cancellation_token() {
+        assert!(request_termination(false, None).is_ok());
+        assert!(request_termination(true, None).is_err());
+
+        let cancellation = ogma_embedding::CancellationToken::new();
+        assert!(!cancellation.is_cancelled());
+        request_termination(true, Some(&cancellation)).expect("request host cancellation");
+        assert!(cancellation.is_cancelled());
     }
 
     #[test]
