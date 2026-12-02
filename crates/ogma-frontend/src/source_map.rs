@@ -190,11 +190,8 @@ impl ExternalSourceMap {
             let path = normalize_source_path(generated_directory, source_root, source)?;
             let language = language_for_path(&path);
             let source_content = source_contents.and_then(|items| items[index].as_str());
-            source_content_line_lengths.push(
-                source_content
-                    .map(source_line_utf16_lengths)
-                    .transpose()?,
-            );
+            source_content_line_lengths
+                .push(source_content.map(source_line_utf16_lengths).transpose()?);
             let sha256 = source_content.map(|text| sha256_hex(text.as_bytes()));
             let path_digest = sha256_hex(path.as_bytes());
             let file = ExternalSourceFile {
@@ -486,7 +483,9 @@ fn source_line_utf16_lengths(text: &str) -> Result<Vec<u32>, SourceMapError> {
                 *current = current
                     .checked_add(value.len_utf16() as u32)
                     .ok_or_else(|| {
-                        SourceMapError::new("sourcesContent line length exceeds the supported range")
+                        SourceMapError::new(
+                            "sourcesContent line length exceeds the supported range",
+                        )
                     })?;
             }
         }
@@ -717,8 +716,7 @@ mod tests {
 
     #[test]
     fn validates_original_mapping_positions_against_sources_content() {
-        let missing_line =
-            ExternalSourceMap::parse(&generated(), &map("AACA", "one"));
+        let missing_line = ExternalSourceMap::parse(&generated(), &map("AACA", "one"));
         assert!(
             missing_line
                 .unwrap_err()
@@ -726,8 +724,7 @@ mod tests {
                 .contains("original line is outside sourcesContent")
         );
 
-        let oversized_column =
-            ExternalSourceMap::parse(&generated(), &map("AAAU", "one"));
+        let oversized_column = ExternalSourceMap::parse(&generated(), &map("AAAU", "one"));
         assert!(
             oversized_column
                 .unwrap_err()
@@ -740,10 +737,7 @@ mod tests {
     fn validates_source_map_columns_in_utf16_code_units() {
         let valid = ExternalSourceMap::parse(&generated(), &map("AAAI", "a😀b"))
             .expect("column 4 is the end of a😀b in UTF-16 code units");
-        assert_eq!(
-            valid.map_position(1, 0).expect("mapping").1.column_utf16,
-            4
-        );
+        assert_eq!(valid.map_position(1, 0).expect("mapping").1.column_utf16, 4);
 
         let invalid = ExternalSourceMap::parse(&generated(), &map("AAAJ", "a😀b"));
         assert!(
