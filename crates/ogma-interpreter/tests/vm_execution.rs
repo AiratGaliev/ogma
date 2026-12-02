@@ -2195,6 +2195,120 @@ fn production_debugger_pauses_at_safe_points_and_reports_uncaught_exceptions() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn production_debugger_reports_original_typescript_exception_location() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ts-exception-source",
+        "memory:///src/typescript-exception.ts",
+        None,
+        "function run(): number {\n  throw 17;\n}\n",
+    )
+    .expect("TypeScript exception source is valid");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Script,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("TypeScript exception source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("TypeScript exception source compiles");
+    let run_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "run")
+        .expect("run bytecode function")
+        .id
+        .clone();
+    let module = ExecutableModule::load(
+        compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes),
+    )
+    .expect("interpreter verifies TypeScript exception metadata");
+    let (mut session, handle) = module
+        .create_debugger_session()
+        .expect("TypeScript exception debugger session");
+    session
+        .request_pause()
+        .expect("pause before executing the TypeScript function");
+
+    let controller = std::thread::spawn(move || {
+        let paused = stopped_event(&handle);
+        assert_eq!(paused.reason, "pause");
+        let stack = handle
+            .get_stack()
+            .expect("paused TypeScript stack is readable");
+        assert_eq!(stack.len(), 1);
+        let frame_id = stack[0].id.clone();
+        let frame_location = stack[0]
+            .location
+            .as_ref()
+            .expect("paused TypeScript frame has a source location");
+        assert_eq!(
+            frame_location.source_path.as_deref(),
+            Some("src/typescript-exception.ts")
+        );
+        assert_eq!(frame_location.source_language.as_deref(), Some("typescript"));
+        handle.resume().expect("execution resumes to the throw");
+
+        match handle
+            .recv_event_timeout(std::time::Duration::from_secs(5))
+            .expect("TypeScript exception event channel remains connected")
+            .expect("TypeScript throw is reported")
+        {
+            DebuggerEvent::Exception(exception) => {
+                assert_eq!(exception.frame_id, frame_id);
+                assert_eq!(exception.value.preview, "17");
+                let location = exception
+                    .location
+                    .as_ref()
+                    .expect("TypeScript exception carries its original source location");
+                assert_eq!(location.source_id.as_deref(), Some("ts-exception-source"));
+                assert_eq!(
+                    location.source_path.as_deref(),
+                    Some("src/typescript-exception.ts")
+                );
+                assert_eq!(location.source_language.as_deref(), Some("typescript"));
+                assert_eq!(location.start.expect("throw start").line, 2);
+                assert!(!exception.caught);
+            }
+            DebuggerEvent::Stopped(event) => {
+                panic!("expected TypeScript exception event, got stop event: {event:?}")
+            }
+        }
+        handle
+            .resume()
+            .expect("TypeScript execution resumes after exception inspection");
+    });
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let report = module
+        .execute_debugged(
+            &mut heap,
+            &run_id,
+            &[],
+            &mut NoHost,
+            ExecutionOptions::default(),
+            &mut session,
+        )
+        .expect("debugger preserves TypeScript throw completion");
+    controller
+        .join()
+        .expect("TypeScript exception debugger controller completes");
+    match report.completion {
+        ExecutionCompletion::Throw(value) => {
+            assert_eq!(value.as_number(), Some(17.0));
+        }
+        completion => panic!("expected TypeScript throw completion, got {completion:?}"),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn production_debugger_implements_backend_neutral_port_contract() {
     let (module, _) =
         compile_debugger_module("ogm49-port-contract", "function run() {\n  return 1;\n}\n");
