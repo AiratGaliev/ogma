@@ -2473,7 +2473,7 @@ mod tests {
 
     #[test]
     fn source_identity_does_not_conflate_different_paths_with_identical_contents() {
-        let source = |path: &str| SourceFile {
+        let source = |path: &str| super::SourceFile {
             path: path.to_owned(),
             language: "typescript".to_owned(),
             sha256: Some("a".repeat(64)),
