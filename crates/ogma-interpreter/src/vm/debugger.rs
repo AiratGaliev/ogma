@@ -60,6 +60,19 @@ pub struct CodeGeneration {
     pub version: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Source file identity exposed to debugger transports without Runtime internals.
+pub struct DebugSourceFile {
+    /// Canonical source identity used by the Debugger API.
+    pub source_id: String,
+    /// Workspace-relative source path carried by verified debug metadata.
+    pub path: String,
+    /// Source language recorded by the compiler.
+    pub language: String,
+    /// Optional SHA-256 source digest.
+    pub sha256: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Source position with one-based line and zero-based UTF-16 column.
 pub struct SourcePosition {
@@ -647,6 +660,16 @@ pub trait DebuggerPort: Send + Sync {
     ) -> Result<InspectedObject, DebuggerError>;
     /// Returns the latest stop or exception event.
     fn event_message(&self) -> Result<Option<DebuggerEvent>, DebuggerError>;
+    /// Waits for a debugger event without blocking the Runtime owner thread.
+    ///
+    /// Backends without an asynchronous event channel may keep the default and
+    /// return no event; event-capable backends should override this method.
+    fn recv_event_timeout(
+        &self,
+        _timeout: Duration,
+    ) -> Result<Option<DebuggerEvent>, DebuggerError> {
+        Ok(None)
+    }
     /// Detaches this controller and releases retained inspection handles.
     fn detach(&self) -> Result<(), DebuggerError>;
 }
@@ -721,6 +744,12 @@ impl DebuggerPort for DebuggerHandle {
     }
     fn event_message(&self) -> Result<Option<DebuggerEvent>, DebuggerError> {
         DebuggerHandle::event_message(self)
+    }
+    fn recv_event_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<DebuggerEvent>, DebuggerError> {
+        DebuggerHandle::recv_event_timeout(self, timeout)
     }
     fn detach(&self) -> Result<(), DebuggerError> {
         DebuggerHandle::detach(self)
@@ -1146,6 +1175,21 @@ impl DebuggerSession {
     pub fn list_breakpoints(&self) -> Result<Vec<Breakpoint>, DebuggerError> {
         self.ensure_owner()?;
         Ok(self.breakpoints.values().cloned().collect())
+    }
+
+    /// Returns the canonical source identities indexed from this executable module.
+    pub fn source_files(&self) -> Result<Vec<DebugSourceFile>, DebuggerError> {
+        self.ensure_owner()?;
+        let mut sources = BTreeMap::<String, DebugSourceFile>::new();
+        for file in self.source_files.values() {
+            sources.entry(file.canonical_id.clone()).or_insert_with(|| DebugSourceFile {
+                source_id: file.canonical_id.clone(),
+                path: file.path.clone(),
+                language: file.language.clone(),
+                sha256: file.sha256.clone(),
+            });
+        }
+        Ok(sources.into_values().collect())
     }
 
     /// Requests a cooperative pause from the owner thread before execution starts.

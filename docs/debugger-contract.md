@@ -5,12 +5,13 @@
 - **Machine-readable contract:** [API schema](../contracts/debugger/v1/api.schema.json)
 - **Public facade:** [debugger_api.py](../benchmarks/debugger/debugger_api.py)
 - **M0 proof:** [prototype.py](../benchmarks/debugger/prototype.py)
-- **DAP boundary:** [dap_adapter.py](../benchmarks/debugger/dap_adapter.py)
+- **M0 DAP proof:** [dap_adapter.py](../benchmarks/debugger/dap_adapter.py)
+- **Production DAP transport:** [`ogma-dap`](../crates/ogma-dap/src/lib.rs) (OGM-61)
 - **Architecture authority:** Notion specification, section 19 (Developer Tooling & Debugging Architecture).
 
 ## 1. Status and boundaries
 
-This document defines the backend-neutral M0 API contract and retains the deterministic Python fixture harness as its original proof. OGM-49 now connects the contract source-level commands and immutable DTOs to the M1 Rust register-bytecode interpreter and managed Runtime heap. The fixture interpreter remains a separate proof tool; neither implementation is a complete ECMAScript debugger, native AOT backend, network DAP server or IDE integration.
+This document defines the backend-neutral Debugger API and retains the deterministic Python fixture harness as its original proof. OGM-49 connects the contract source-level commands and immutable DTOs to the Rust register-bytecode interpreter and managed Runtime heap. OGM-61 adds an opt-in DAP stdio server over the shared API. The fixture interpreter remains a separate proof tool; native AOT/mixed-stack debugging and full IDE-client acceptance remain outside this contract.
 
 The contract fixes the data and ownership boundary before M1 VM implementation. It does not prescribe interpreter internals, registers, operand stacks, object layouts, heap pointers, code addresses, native ABI or a particular backend.
 
@@ -68,7 +69,7 @@ The stable facade is DebuggerPort. The production Rust interpreter implements th
 
 The synchronous Rust host callback boundary exposes its calling VM instruction through `HostCallContext::call_site()`: the immutable location includes source provenance and the matching source-file descriptor. Completion contexts or callbacks outside active JavaScript execution return no call site. Rust macro/binding diagnostics remain Rust compiler diagnostics carrying original `syn` token spans; they are not relabeled as JavaScript source locations.
 
-The host/transport integration owns launch and attach orchestration and supplies an already-created execution session to the backend-neutral DebuggerPort. The port then exposes source breakpoints, pause/resume, step into/over/out, call stack, scopes, variables, explicit identifier evaluation, object inspection and detach. The M0 DAP translator does not launch processes or attach to remote targets. Each backend reports real capabilities; an adapter must not advertise operations unsupported by the active backend/profile.
+The host/transport integration owns launch and attach orchestration and supplies execution sessions through the backend-neutral DebuggerPort. OGM-61's `ogma-dap` crate provides a host-owned `DebuggeeProvider`/`DebuggeeSession` boundary: `DapServer` can launch or attach through a provider, while `serve_attached_stdio` wraps an already-running interpreter `DebuggerHandle` without transferring Runtime ownership. The `ogma-cli dap` provider launches verified Script `.ogmb` artifacts and their validated compilation-unit sidecars; ESM module-graph launch is not implemented. External hosts can attach to sessions they already own. The port exposes source breakpoints, pause/resume, step into/over/out, call stack, scopes, variables, explicit identifier evaluation, object inspection and detach. Each backend reports real capabilities; an adapter must not advertise operations unsupported by the active backend/profile.
 
 A value optimized away or unavailable in the selected frame is returned as optimized_out or unavailable. The debugger must not synthesize a value from a type annotation or infer it from unrelated state.
 
@@ -96,15 +97,33 @@ Expression evaluation is a separate explicit operation and may have side effects
 
 ## 7. DAP adapter boundary
 
-DAP is an IDE transport adapter over DebuggerPort, not a VM/ECMAScript Runtime dependency. The in-process M0 adapter validates a limited command set and translates normalized requests/results. It has no socket, stdio Content-Length framing, authentication, launch/attach process management or full DAP event loop. Production transport and protocol-conformance tests remain separate implementation work.
+DAP is an IDE transport adapter over DebuggerPort, not a VM/ECMAScript Runtime dependency. OGM-61's `ogma-dap` crate provides a host-owned `DebuggeeProvider`/`DebuggeeSession` boundary: `DapServer` can launch or attach through a provider, while `serve_attached_stdio` wraps an already-running interpreter `DebuggerHandle` without transferring Runtime ownership. The `ogma-cli dap` provider launches verified Script `.ogmb` artifacts and their validated compilation-unit sidecars; ESM module-graph launch is not implemented. External hosts can attach to sessions they already own. The port exposes source breakpoints, pause/resume, step into/over/out, call stack, scopes, variables, explicit identifier evaluation, object inspection and detach. Each backend reports real capabilities; an adapter must not advertise operations unsupported by the active backend/profile.
 
-The adapter advertises capabilities from the selected backend. It does not advertise unsupported conditional breakpoints, logpoints, step-back, hover evaluation or exceptionInfo.
+The transport serves stdio using bounded `Content-Length` framing, a dedicated input reader, monotonic response/event sequence numbers and asynchronous stop/exception event delivery. It supports `initialize`, `launch`/`attach`, `configurationDone`, `threads`, `setBreakpoints`, `pause`, `continue`, `next`, `stepIn`, `stepOut`, `stackTrace`, `scopes`, `variables`, `evaluate` (one identifier only), `loadedSources`, `setExceptionBreakpoints` (empty filter set only), `disconnect` and `terminate`. An explicit `removeBreakpoint` extension is also provided. It does not advertise conditional breakpoints, hit conditions, logpoints, step-back, hover evaluation, arbitrary expression evaluation, `setVariable` or `exceptionInfo`.
 
+The CLI launch adapter currently accepts Script compilation units only; ESM module-graph debugging remains unsupported because the module-graph evaluator does not yet run through `DebuggerSession`. Launch arguments are:
+- `program` (required): path to a verified `.ogmb` Script artifact;
+- `cwd` (optional): launch working directory;
+- `sourceRoot` (optional): original source workspace root used to resolve TypeScript debug metadata paths; defaults to `cwd`;
+- `stopOnEntry` (optional boolean), `fuel` (optional positive instruction budget) and `timeoutMs` (optional positive execution deadline).
+
+Build and start the opt-in CLI endpoint with:
+
+```bash
+cargo build --release -p ogma-cli --features dap-transport
+ogma dap --stdio
+```
+
+Embedding hosts attach to an existing Context by calling `serve_attached_stdio(debugger_handle, source_files, source_root, cancellation_token)`, or provide a custom `DebuggeeProvider` to `DapServer`. An attached host must pass the cancellation token if it wants `disconnect(terminateDebuggee=true)` to cancel execution. The server does not open network listeners and does not claim remote attach or authentication support.
+
+Abrupt client shutdown detaches the Debugger API controller, which resumes a paused owner-thread interpreter, clears frame/step state and releases retained inspection handles. CLI-launched scripts pump queued PromiseJobs before sending `exited`; async/generator continuation stepping remains outside the existing Debugger API.
+
+The adapter advertises only the implemented subset. It does not advertise unsupported conditional breakpoints, logpoints, step-back, hover evaluation or exceptionInfo.
 ## 8. Metadata profiles and stripping
 
 - **Debug:** retain source maps, scope/binding locations, breakpoints and inspection metadata for the selected backend.
 - **Development:** retain available metadata and generation identities; optimized-out values are explicit.
-- **Release:** may omit the optional source-map section, source text, IDE transport and interactive Inspector unless explicitly requested by the host.
+- **Release:** may omit the optional source-map section, source text, IDE transport and interactive Inspector unless explicitly requested by the host. DAP remains excluded from the default release graph; explicitly build the CLI with `--features dap-transport` to include the transport and interpreter debugger hooks.
 
 Stripping debug metadata must not change executable bytecode, Core IR semantics, exceptions, effects, module identity or runtime behaviour. Do not strip metadata required by the bytecode verifier or Runtime contract: .ogmb function identity, code-generation/cache identity, frame layout, environment/capture descriptors, suspension state and verifier summary remain in the existing manifest when required by that contract. The proof helper strips only source/debug additions and verifies the executable instruction payload is unchanged.
 
@@ -119,7 +138,7 @@ Stripping debug metadata must not change executable bytecode, Core IR semantics,
 | Exception event | M0 fixture and M1 propagated interpreter throw events | No complete caught/uncaught ECMAScript exception policy. |
 | Safe object inspection | M1 managed Runtime heap, own data descriptors, bounded preview and temporary roots | Current M1 Runtime has no Proxy/accessor representation; accessors are never executed. |
 | Frontend/Core IR → .ogmb source metadata projection | Compiler preserves direct TypeScript identity/spans and maps external transforms before OGMB emission | Unmapped or ambiguous external spans are explicitly generated; no guessed source location. |
-| DAP boundary | M0 in-process adapter proof | Not a DAP server or client compatibility claim; production transport remains later work. |
-| Release stripping | M1 interpreter hooks and public debugger API are gated by `debug_assertions` | Production packaging/profile composition beyond the Rust interpreter crate remains a separate build concern. |
+| DAP boundary | OGM-61 production stdio DAP server and protocol unit tests over DebuggerPort; M0 translator remains a separate proof | CLI launch supports Script artifacts; ESM module graphs and remote network attach are not implemented; external hosts attach through an existing Context session. IDE-client/browser acceptance is not claimed. |
+| Release stripping | Interpreter hooks/API are gated by `debug_assertions` or the explicit non-default `debugger` feature; DAP CLI is gated by `dap-transport` | Default Release excludes DAP; explicitly opted-in diagnostic Release builds retain the selected debug hooks and metadata. |
 
-These boundaries are intentional. OGM-49 supplies the M1 register-interpreter adapter and Runtime-backed inspection described above; it does not claim native AOT/mixed-stack debugging, async/generator continuation, Hot Reload generations, general expression evaluation, DAP transport or IDE-client acceptance.
+These boundaries are intentional. OGM-49 supplies the interpreter adapter and Runtime-backed inspection; OGM-60 supplies TypeScript source identities/spans; OGM-61 supplies the opt-in DAP transport. This work does not claim native AOT/mixed-stack debugging, async/generator continuation, Hot Reload generations, general expression evaluation, ESM module-graph launch, remote transport or IDE-client acceptance.

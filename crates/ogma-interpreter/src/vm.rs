@@ -14,20 +14,21 @@ use std::time::{Duration, Instant};
 
 static NEXT_RUNTIME_FUNCTION_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debugger"))]
 static NEXT_VM_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debugger"))]
 mod debugger;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debugger"))]
 pub use debugger::{
-    Breakpoint, CodeGeneration, DebugValue, DebuggerError, DebuggerEvent, DebuggerHandle,
-    DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject, InspectedProperty,
+    Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
+    DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject,
+    InspectedProperty,
     ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot, StoppedEvent,
     VariableSnapshot,
 };
 
-#[cfg(not(debug_assertions))]
+#[cfg(not(any(debug_assertions, feature = "debugger")))]
 pub(crate) struct DebuggerSession;
 
 use ogma_bytecode::{
@@ -791,7 +792,7 @@ pub enum InterpreterError {
         limit: usize,
     },
     /// The owner-thread Debugger adapter rejected a command or inspection request.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "debugger"))]
     Debugger(String),
 }
 
@@ -1140,7 +1141,7 @@ impl ExecutableModule {
     /// The returned session remains on the Runtime owner thread. Use its handle
     /// from a separate control thread to issue requests while execution is active.
     /// This API is compiled only in Debug and Development profiles.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "debugger"))]
     pub fn create_debugger_session(
         &self,
     ) -> Result<(DebuggerSession, DebuggerHandle), DebuggerError> {
@@ -1151,7 +1152,7 @@ impl ExecutableModule {
     ///
     /// Breakpoints, stepping and inspection are handled on the Runtime owner
     /// thread at VM dispatch safe points. This API is absent from Release builds.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "debugger"))]
     pub fn execute_debugged<H: Host>(
         &self,
         heap: &mut Heap,
@@ -1669,9 +1670,9 @@ impl ExecutableModule {
         debugger: Option<&mut DebuggerSession>,
         mut frames: Vec<VmFrame>,
     ) -> Result<ExecutionCompletion, InterpreterError> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(debug_assertions, feature = "debugger"))]
         let mut debugger = debugger;
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(debug_assertions, feature = "debugger")))]
         let _ = debugger;
 
         loop {
@@ -1732,7 +1733,7 @@ impl ExecutableModule {
                 return Err(error);
             }
 
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, feature = "debugger"))]
             {
                 frame.last_offset = Some(instruction.offset);
                 if let Some(session) = debugger.as_deref_mut()
@@ -1752,7 +1753,7 @@ impl ExecutableModule {
 
             let step = self.dispatch(heap, host, options, state, &mut frame, scope, &instruction);
 
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, feature = "debugger"))]
             if let Ok(Step::Complete(ExecutionCompletion::Throw(value))) = &step
                 && let Some(session) = debugger.as_deref_mut()
                 && let Err(error) = session.on_exception(
@@ -1845,7 +1846,7 @@ impl ExecutableModule {
                         self.unwind_frames(heap, &mut frames)?;
                         return Err(error.into());
                     }
-                    #[cfg(debug_assertions)]
+                    #[cfg(any(debug_assertions, feature = "debugger"))]
                     if let Some(session) = debugger.as_deref_mut() {
                         session.frame_exited(frame.id);
                     }
@@ -3115,9 +3116,9 @@ enum RegisterValue {
 }
 
 struct VmFrame {
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "debugger"))]
     id: u64,
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "debugger"))]
     last_offset: Option<u32>,
     image: Rc<FunctionImage>,
     activation: CallActivation,
@@ -3198,9 +3199,9 @@ impl VmFrame {
             write_register_slot(&mut registers, register, value)?;
         }
         Ok(Self {
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, feature = "debugger"))]
             id: NEXT_VM_FRAME_ID.fetch_add(1, Ordering::Relaxed),
-            #[cfg(debug_assertions)]
+            #[cfg(any(debug_assertions, feature = "debugger"))]
             last_offset: None,
             stack_bytes: Self::estimated_stack_bytes(&image),
             image: image.clone(),

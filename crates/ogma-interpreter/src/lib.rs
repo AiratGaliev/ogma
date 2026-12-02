@@ -22,12 +22,12 @@ pub use vm::{
     ModuleBindingLink, NoHost, ScopedHostValue,
 };
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "debugger"))]
 pub use vm::{
-    Breakpoint, CodeGeneration, DebugValue, DebuggerError, DebuggerEvent, DebuggerHandle,
-    DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject, InspectedProperty,
-    ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot, StoppedEvent,
-    VariableSnapshot,
+    Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
+    DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject,
+    InspectedProperty, ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot,
+    StoppedEvent, VariableSnapshot,
 };
 
 /// OGMB container version consumed by the interpreter.

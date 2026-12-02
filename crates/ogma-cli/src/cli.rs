@@ -20,11 +20,13 @@ USAGE:
   ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script]
   ogma inspect <program.ogmb>
   ogma run <program.ogmb> [resource options]
+  ogma dap [--stdio]             Start the optional Debug Adapter Protocol server.
 
 COMMANDS:
   compile   Compile JavaScript or the pinned TypeScript subset through the production frontend/compiler to verified OGMB v1.
   inspect   Validate and display OGMB container, function and source/debug metadata.
   run       Verify persisted OGMB and execute it through the production Runtime/interpreter.
+  dap       Serve DAP over stdio (requires --features dap-transport).
 
 COMPILE OPTIONS:
   -o, --output <file>   Output portable bytecode artifact (required).
@@ -70,6 +72,13 @@ pub(crate) fn run(args: Vec<String>) -> u8 {
         "compile" => compile_command(&args[1..]),
         "inspect" => inspect_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        #[cfg(feature = "dap-transport")]
+        "dap" => crate::dap::run(&args[1..]),
+        #[cfg(not(feature = "dap-transport"))]
+        "dap" => {
+            eprintln!("DAP transport is disabled; rebuild ogma-cli with --features dap-transport.");
+            EXIT_USAGE
+        }
         command => {
             eprintln!("error: unknown command {command:?}");
             eprintln!("Run ogma --help for usage.");

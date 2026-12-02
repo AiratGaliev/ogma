@@ -54,6 +54,14 @@ pub use ogma_interpreter::{
     HostCallRoot, HostError, InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport,
     ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
 };
+
+#[cfg(any(debug_assertions, feature = "debugger"))]
+pub use ogma_interpreter::{
+    Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
+    DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InspectedObject,
+    InspectedProperty, ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot,
+    StoppedEvent, VariableSnapshot,
+};
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
 pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value, ValueType};
 use ogma_runtime::{
@@ -1606,6 +1614,52 @@ impl Context<'_> {
             arguments,
             &mut host,
             options,
+        );
+        self.flush_pending_promise_reactions_for(&host)
+            .map_err(ContextError::JobQueue)?;
+        result.map_err(ContextError::Interpreter)
+    }
+
+    /// Creates an owner-thread debugger session for the active verified module.
+    ///
+    /// Use the returned thread-safe handle from a separate control/transport
+    /// thread. This API is available in Debug/Development builds or when the
+    /// embedding host explicitly enables the `debugger` feature.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn create_debugger_session(
+        &self,
+    ) -> Result<(DebuggerSession, DebuggerHandle), ContextError> {
+        let module = self.module.as_ref().ok_or(ContextError::ModuleNotLoaded)?;
+        module
+            .create_debugger_session()
+            .map_err(|error| ContextError::Interpreter(InterpreterError::Debugger(error.to_string())))
+    }
+
+    /// Executes the active verified module while servicing a debugger session.
+    ///
+    /// All VM inspection and mutations remain on this Context's Runtime owner
+    /// thread. Debugger commands are applied at interpreter dispatch safepoints.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn execute_debugged(
+        &mut self,
+        entry_function_id: &str,
+        arguments: &[Value],
+        request: ExecutionRequest,
+        debugger: &mut DebuggerSession,
+    ) -> Result<ExecutionReport, ContextError> {
+        let options = request
+            .options(&self.runtime.config)
+            .map_err(ContextError::Configuration)?;
+        let module = Rc::clone(self.module.as_ref().ok_or(ContextError::ModuleNotLoaded)?);
+        let mut host = self.host_functions.clone();
+        self.refresh_promise_reaction_capacity(&host);
+        let result = module.execute_debugged(
+            &mut self.runtime.heap,
+            entry_function_id,
+            arguments,
+            &mut host,
+            options,
+            debugger,
         );
         self.flush_pending_promise_reactions_for(&host)
             .map_err(ContextError::JobQueue)?;

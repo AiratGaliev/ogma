@@ -367,6 +367,7 @@ dependencies = [
  "ogma-bytecode",
  "ogma-compiler",
  "ogma-core-ir",
+ "ogma-dap",
  "ogma-embedding",
  "ogma-frontend",
  "ogma-runtime",
@@ -401,6 +402,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "ogma-dap"
+version = "0.1.0"
+dependencies = [
+ "ogma-embedding",
+ "serde_json",
 ]
 
 [[package]]

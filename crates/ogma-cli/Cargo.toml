@@ -14,10 +14,15 @@ path = "src/main.rs"
 name = "ogma-test262-adapter"
 path = "src/bin/test262_adapter.rs"
 
+[features]
+default = []
+dap-transport = ["dep:ogma-dap", "ogma-dap/dap", "ogma-embedding/debugger"]
+
 [dependencies]
 ogma-bytecode.workspace = true
 ogma-compiler.workspace = true
 ogma-core-ir.workspace = true
+ogma-dap = { workspace = true, optional = true }
 ogma-embedding.workspace = true
 ogma-frontend.workspace = true
 ogma-runtime.workspace = true
