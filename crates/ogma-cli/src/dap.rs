@@ -77,7 +77,7 @@ impl DebuggeeProvider for CliProvider {
         let bytes = read_artifact(&program).map_err(DapError::new)?;
         let verified = verify_artifact(&bytes).map_err(DapError::new)?;
         let unit = read_unit(&program, &bytes).map_err(DapError::new)?;
-        let (artifacts, entry_function) = match unit {
+        let (artifacts, entry_function, source_override) = match unit {
             Some(unit) => {
                 if unit.manifest.module.is_some()
                     || !unit.dependencies.is_empty()
@@ -87,7 +87,11 @@ impl DebuggeeProvider for CliProvider {
                         "DAP launch currently supports Script compilation units only; ESM module-graph debugging is not yet implemented",
                     ));
                 }
-                (unit.artifacts, unit.manifest.entry_function)
+                (
+                    unit.artifacts,
+                    unit.manifest.entry_function,
+                    Some((unit.manifest.source.id, unit.manifest.source.path)),
+                )
             }
             None => {
                 let entry = verified
@@ -97,7 +101,7 @@ impl DebuggeeProvider for CliProvider {
                     .ok_or_else(|| {
                         DapError::new("verified artifact is missing its entry function identity")
                     })?;
-                (vec![bytes], entry.to_owned())
+                (vec![bytes], entry.to_owned(), None)
             }
         };
 
@@ -120,9 +124,21 @@ impl DebuggeeProvider for CliProvider {
             .recv()
             .map_err(|_| DapError::new("debuggee worker stopped before initializing the Runtime"))?
             .map_err(DapError::new)?;
+        let mut sources = ready.sources;
+        if let Some((source_id, source_path)) = source_override {
+            let source = sources
+                .iter_mut()
+                .find(|source| source.source_id == source_id)
+                .ok_or_else(|| {
+                    DapError::new(
+                        "verified compilation-unit source identity is missing from Debugger API metadata",
+                    )
+                })?;
+            source.path = source_path;
+        }
         Ok(Box::new(CliDebuggeeSession {
             debugger: ready.debugger,
-            sources: ready.sources,
+            sources,
             source_root,
             startup: Some(startup_tx),
             cancellation,

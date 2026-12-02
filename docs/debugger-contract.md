@@ -104,7 +104,7 @@ The transport serves stdio using bounded `Content-Length` framing, a dedicated i
 Focused protocol tests cover framed transport, exceptionInfo availability only during an exception stop, source breakpoint removal and stale frame references. The CLI provider integration test compiles a real TypeScript Script artifact and exercises breakpoint setup/removal, source-level stack and locals, identifier evaluation, step-over and detach/Runtime completion. The CLI launch adapter currently accepts Script compilation units only; ESM module-graph debugging remains unsupported because the module-graph evaluator does not yet run through `DebuggerSession`. Launch arguments are:
 - `program` (required): path to a verified `.ogmb` Script artifact;
 - `cwd` (optional): launch working directory;
-- `sourceRoot` (optional): original source workspace root used to resolve TypeScript debug metadata paths; defaults to `cwd`;
+- `sourceRoot` (optional): original source workspace root used to resolve TypeScript debug metadata paths; defaults to `cwd`. For CLI compilation units, the adapter projects the verified sidecar's relative source path onto the matching Debugger API source identity, keeping absolute workspace paths out of the portable artifact;
 - `stopOnEntry` (optional boolean), `fuel` (optional positive instruction budget) and `timeoutMs` (optional positive execution deadline).
 
 Build and start the opt-in CLI endpoint with:
