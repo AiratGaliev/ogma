@@ -30,10 +30,11 @@ use oxc_transformer::{JsxOptions, TransformOptions, Transformer};
 mod syntax;
 pub use syntax::{
     ResolvedSyntaxFunction, ResolvedSyntaxProgram, SyntaxAssignmentTarget, SyntaxBinaryOperator,
+    SyntaxClassField, SyntaxClassMethod, SyntaxClassMethodKind, SyntaxCompoundAssignmentOperator,
     SyntaxDeclarator, SyntaxExport, SyntaxExportKind, SyntaxExpression, SyntaxForInitializer,
-    SyntaxImport, SyntaxImportKind, SyntaxLiteral, SyntaxMemberKey, SyntaxModule,
-    SyntaxModuleUnsupported, SyntaxStatement, SyntaxUnaryOperator, SyntaxUpdateOperator,
-    SyntaxVariableKind,
+    SyntaxImport, SyntaxImportKind, SyntaxLiteral, SyntaxLogicalOperator, SyntaxMemberKey,
+    SyntaxModule, SyntaxModuleUnsupported, SyntaxObjectProperty, SyntaxStatement,
+    SyntaxUnaryOperator, SyntaxUpdateOperator, SyntaxVariableKind,
 };
 
 /// Stable identity for one source file within a compilation/debugging session.
@@ -1637,6 +1638,8 @@ pub enum ResolvedBindingKind {
     Import,
     /// Function declaration or named function-expression binding.
     Function,
+    /// Class declaration binding (mutable lexical binding).
+    Class,
     /// A symbol kind outside the supported JavaScript value bindings.
     Other,
 }
@@ -1914,6 +1917,8 @@ fn build_semantic_snapshot(
             || flags.is_const_variable()
         {
             ResolvedBindingKind::Const
+        } else if flags.contains(oxc_syntax::symbol::SymbolFlags::Class) {
+            ResolvedBindingKind::Class
         } else if flags.contains(oxc_syntax::symbol::SymbolFlags::BlockScopedVariable) {
             ResolvedBindingKind::Let
         } else if flags.is_function_scoped_declaration()
@@ -2361,6 +2366,68 @@ mod syntax_projection_tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn projects_class_bindings_fields_constructor_and_instance_methods() {
+        let code = "class Pilot { private count: number = 1; constructor(initial: number) { this.count = initial; } update(delta: number) { this.count = this.count + delta; } }";
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "class-projection",
+            "memory:///class-projection.ts",
+            None,
+            code,
+        )
+        .expect("source is valid");
+        let parsed = parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+            .expect("TypeScript class parses");
+
+        let class_binding = parsed
+            .semantic
+            .bindings
+            .iter()
+            .find(|binding| binding.name == "Pilot")
+            .expect("class has a resolved lexical binding");
+        assert_eq!(class_binding.kind, ResolvedBindingKind::Class);
+        assert!(class_binding.mutable);
+
+        let class = parsed.syntax.functions[0]
+            .body
+            .iter()
+            .find_map(|statement| match statement {
+                SyntaxStatement::ClassDeclaration {
+                    name,
+                    binding,
+                    methods,
+                    fields,
+                    ..
+                } => Some((name, binding, methods, fields)),
+                _ => None,
+            })
+            .expect("class declaration is projected");
+        assert_eq!(class.0, "Pilot");
+        assert_eq!(class.1.as_deref(), Some(class_binding.id.as_str()));
+        assert_eq!(class.2.len(), 2);
+        assert_eq!(class.2[0].kind, syntax::SyntaxClassMethodKind::Constructor);
+        assert_eq!(class.2[1].key, "update");
+        assert_eq!(class.3.len(), 1);
+        assert_eq!(class.3[0].key, "count");
+        assert!(matches!(
+            class.3[0].initializer,
+            Some(SyntaxExpression::Literal {
+                value: SyntaxLiteral::Number(1.0),
+                ..
+            })
+        ));
+        for method in class.2.iter() {
+            assert!(
+                parsed
+                    .syntax
+                    .functions
+                    .iter()
+                    .any(|function| function.id == method.function)
+            );
+        }
     }
 
     #[test]

@@ -1367,6 +1367,98 @@ fn lower_instruction(
     }
 
     match instruction.op.as_str() {
+        "js.global_this" => {
+            let destination = required_destination(destination, &instruction.id)?;
+            emit!(
+                RegisterOperation::Call {
+                    destination,
+                    kind: CallKind::GlobalThis,
+                    sources: Vec::new(),
+                },
+                false,
+                source
+            );
+        }
+        "js.object_create" => {
+            let destination = required_destination(destination, &instruction.id)?;
+            emit!(
+                RegisterOperation::Call {
+                    destination,
+                    kind: CallKind::ObjectCreate,
+                    sources: Vec::new(),
+                },
+                true,
+                source
+            );
+        }
+        "js.array_create" => {
+            let destination = required_destination(destination, &instruction.id)?;
+            emit!(
+                RegisterOperation::Call {
+                    destination,
+                    kind: CallKind::ArrayCreate,
+                    sources: Vec::new(),
+                },
+                true,
+                source
+            );
+        }
+        "js.iterable_snapshot" => {
+            let sources = unique_registers(
+                instruction
+                    .operands
+                    .iter()
+                    .map(|operand| reg(operand))
+                    .collect::<Result<Vec<_>, _>>()?,
+                allocator,
+                &source,
+                &mut output,
+            )?;
+            let destination = required_destination(destination, &instruction.id)?;
+            emit!(
+                RegisterOperation::Call {
+                    destination,
+                    kind: CallKind::IterableSnapshot,
+                    sources,
+                },
+                true,
+                source
+            );
+        }
+        "js.object_spread" => {
+            let sources = unique_registers(
+                instruction
+                    .operands
+                    .iter()
+                    .map(|operand| reg(operand))
+                    .collect::<Result<Vec<_>, _>>()?,
+                allocator,
+                &source,
+                &mut output,
+            )?;
+            let destination = required_destination(destination, &instruction.id)?;
+            emit!(
+                RegisterOperation::Call {
+                    destination,
+                    kind: CallKind::ObjectSpread,
+                    sources,
+                },
+                true,
+                source
+            );
+        }
+        "js.this" => {
+            let destination = required_destination(destination, &instruction.id)?;
+            emit!(
+                RegisterOperation::Call {
+                    destination,
+                    kind: CallKind::This,
+                    sources: Vec::new(),
+                },
+                false,
+                source
+            );
+        }
         "js.constant" => {
             let destination = required_destination(destination, &instruction.id)?;
             let literal = instruction
@@ -1417,13 +1509,27 @@ fn lower_instruction(
                 source.clone()
             );
         }
-        "js.to_boolean" | "js.to_number" | "js.to_string" | "js.typeof" => {
+        "js.copy" => {
+            let destination = required_destination(destination, &instruction.id)?;
+            let source_register = one_operand(instruction, &reg)?;
+            emit!(
+                RegisterOperation::Unary {
+                    destination,
+                    source: source_register,
+                    operation: UnaryOperation::Copy,
+                },
+                false,
+                source
+            );
+        }
+        "js.to_boolean" | "js.to_number" | "js.to_string" | "js.typeof" | "js.is_nullish" => {
             let destination = required_destination(destination, &instruction.id)?;
             let operand = one_operand(instruction, &reg)?;
             let operation = match instruction.op.as_str() {
                 "js.to_boolean" => UnaryOperation::ToBoolean,
                 "js.to_number" => UnaryOperation::ToNumber,
                 "js.to_string" => UnaryOperation::ToString,
+                "js.is_nullish" => UnaryOperation::IsNullish,
                 _ => UnaryOperation::TypeOf,
             };
             emit!(
@@ -1436,7 +1542,14 @@ fn lower_instruction(
                 source
             );
         }
-        "js.add" | "js.strict_equal" | "js.less_than" | "js.greater_than" => {
+        "js.add"
+        | "js.subtract"
+        | "js.multiply"
+        | "js.strict_equal"
+        | "js.less_than"
+        | "js.greater_than"
+        | "js.less_than_or_equal"
+        | "js.greater_than_or_equal" => {
             let destination = required_destination(destination, &instruction.id)?;
             let mut operands = unique_registers(
                 instruction
@@ -1457,6 +1570,10 @@ fn lower_instruction(
             }
             let operation = match instruction.op.as_str() {
                 "js.add" => BinaryOperation::Add,
+                "js.subtract" => BinaryOperation::Subtract,
+                "js.multiply" => BinaryOperation::Multiply,
+                "js.less_than_or_equal" => BinaryOperation::LessThanOrEqual,
+                "js.greater_than_or_equal" => BinaryOperation::GreaterThanOrEqual,
                 "js.strict_equal" => BinaryOperation::StrictEqual,
                 "js.less_than" => BinaryOperation::LessThan,
                 _ => BinaryOperation::GreaterThan,

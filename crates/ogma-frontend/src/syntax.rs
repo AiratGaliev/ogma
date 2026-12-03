@@ -31,14 +31,33 @@ pub enum SyntaxLiteral {
 pub enum SyntaxBinaryOperator {
     /// JavaScript addition with dynamic coercion.
     Add,
+    /// JavaScript numeric subtraction.
+    Subtract,
+    /// JavaScript numeric multiplication.
+    Multiply,
     /// Strict equality.
     StrictEqual,
     /// Strict inequality.
     StrictNotEqual,
     /// Less-than.
     LessThan,
+    /// Less-than or equal.
+    LessThanOrEqual,
     /// Greater-than.
     GreaterThan,
+    /// Greater-than or equal.
+    GreaterThanOrEqual,
+}
+
+/// Short-circuit logical operator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyntaxLogicalOperator {
+    /// Logical OR.
+    Or,
+    /// Logical AND.
+    And,
+    /// Nullish coalescing.
+    Coalesce,
 }
 
 /// Unary operator represented in the M1 syntax subset.
@@ -52,6 +71,13 @@ pub enum SyntaxUnaryOperator {
     Negate,
     /// Unary numeric plus.
     Positive,
+}
+
+/// Compound assignment operator in the supported syntax subset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyntaxCompoundAssignmentOperator {
+    /// Addition assignment (+=).
+    Add,
 }
 
 /// Prefix or postfix update operation.
@@ -112,6 +138,11 @@ pub enum SyntaxExpression {
         /// Original source range.
         span: SourceSpan,
     },
+    /// The current ECMAScript this binding.
+    This {
+        /// Original source range.
+        span: SourceSpan,
+    },
     /// Identifier reference.
     Identifier {
         /// Identifier spelling.
@@ -129,6 +160,28 @@ pub enum SyntaxExpression {
         left: Box<SyntaxExpression>,
         /// Right expression.
         right: Box<SyntaxExpression>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Short-circuit logical expression.
+    Logical {
+        /// Operator.
+        operator: SyntaxLogicalOperator,
+        /// Left expression.
+        left: Box<SyntaxExpression>,
+        /// Right expression.
+        right: Box<SyntaxExpression>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Conditional expression.
+    Conditional {
+        /// Test expression.
+        test: Box<SyntaxExpression>,
+        /// Selected when test is truthy.
+        consequent: Box<SyntaxExpression>,
+        /// Selected when test is falsy.
+        alternate: Box<SyntaxExpression>,
         /// Original source range.
         span: SourceSpan,
     },
@@ -150,6 +203,38 @@ pub enum SyntaxExpression {
         /// Original source range.
         span: SourceSpan,
     },
+    /// Constructor invocation.
+    New {
+        /// Constructor expression.
+        callee: Box<SyntaxExpression>,
+        /// Arguments in source order.
+        arguments: Vec<SyntaxExpression>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Array literal with dense, non-spread elements.
+    Array {
+        /// Elements in source order.
+        elements: Vec<SyntaxExpression>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Object literal with static data properties and spread properties.
+    Object {
+        /// Properties in source order.
+        properties: Vec<SyntaxObjectProperty>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Untagged template literal.
+    Template {
+        /// Cooked string segments; always one more than the expressions.
+        quasis: Vec<String>,
+        /// Substitution expressions in source order.
+        expressions: Vec<SyntaxExpression>,
+        /// Original source range.
+        span: SourceSpan,
+    },
     /// Property or element access.
     Member {
         /// Base object.
@@ -164,6 +249,17 @@ pub enum SyntaxExpression {
         /// Assignment target.
         target: SyntaxAssignmentTarget,
         /// Assigned value.
+        value: Box<SyntaxExpression>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Compound assignment with single-evaluation target semantics.
+    CompoundAssign {
+        /// Assignment target.
+        target: SyntaxAssignmentTarget,
+        /// Supported compound operator.
+        operator: SyntaxCompoundAssignmentOperator,
+        /// Right-hand side expression.
         value: Box<SyntaxExpression>,
         /// Original source range.
         span: SourceSpan,
@@ -230,6 +326,60 @@ pub struct SyntaxDeclarator {
     pub span: SourceSpan,
 }
 
+/// One supported object-literal property or spread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyntaxObjectProperty {
+    /// Ordinary own data property with a static key.
+    Data {
+        /// Property key.
+        key: String,
+        /// Property initializer.
+        value: SyntaxExpression,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Copy enumerable own properties from another value.
+    Spread {
+        /// Source value.
+        expression: SyntaxExpression,
+        /// Original source range.
+        span: SourceSpan,
+    },
+}
+
+/// Instance method kind projected from an ECMAScript class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyntaxClassMethodKind {
+    /// The class constructor method.
+    Constructor,
+    /// An ordinary prototype method.
+    Method,
+}
+
+/// One supported, non-static class method.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxClassMethod {
+    /// Static property name.
+    pub key: String,
+    /// Stable function identity of the method body.
+    pub function: String,
+    /// Constructor or ordinary method.
+    pub kind: SyntaxClassMethodKind,
+    /// Original source range.
+    pub span: SourceSpan,
+}
+
+/// One supported, non-static public class field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxClassField {
+    /// Static property name.
+    pub key: String,
+    /// Optional field initializer.
+    pub initializer: Option<SyntaxExpression>,
+    /// Original source range.
+    pub span: SourceSpan,
+}
+
 /// Initializer of a C-style for loop.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SyntaxForInitializer {
@@ -279,6 +429,21 @@ pub enum SyntaxStatement {
         /// Original source range.
         span: SourceSpan,
     },
+    /// A class declaration without heritage, computed/private/static members or accessors.
+    ClassDeclaration {
+        /// Declared class name.
+        name: String,
+        /// Mutable lexical class binding.
+        binding: Option<String>,
+        /// Nearest enclosing Program/function environment.
+        parent_function_scope: String,
+        /// Instance constructor and methods.
+        methods: Vec<SyntaxClassMethod>,
+        /// Instance fields in declaration order.
+        fields: Vec<SyntaxClassField>,
+        /// Original source range.
+        span: SourceSpan,
+    },
     /// Expression statement.
     Expression {
         /// Expression value.
@@ -318,6 +483,33 @@ pub enum SyntaxStatement {
         update: Option<SyntaxExpression>,
         /// Loop body.
         body: Box<SyntaxStatement>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Synchronous for-of over the supported built-in iterable values.
+    ForOf {
+        /// Loop lexical scope.
+        scope: Option<String>,
+        /// Binding kind.
+        kind: SyntaxVariableKind,
+        /// Resolved loop binding.
+        binding: Option<String>,
+        /// Loop binding name.
+        name: String,
+        /// Iterable expression.
+        iterable: SyntaxExpression,
+        /// Loop body.
+        body: Box<SyntaxStatement>,
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Continue to the next loop iteration.
+    Continue {
+        /// Original source range.
+        span: SourceSpan,
+    },
+    /// Exit the innermost loop.
+    Break {
         /// Original source range.
         span: SourceSpan,
     },
@@ -540,6 +732,7 @@ fn expression(
             value: SyntaxLiteral::Bigint(literal.value.to_string()),
             span,
         },
+        E::ThisExpression(_) => SyntaxExpression::This { span },
         E::Identifier(identifier) => resolved_reference(identifier, semantic, source),
         E::ParenthesizedExpression(parenthesized) => SyntaxExpression::Parenthesized {
             expression: Box::new(expression(&parenthesized.expression, semantic, source)),
@@ -549,6 +742,8 @@ fn expression(
             use oxc_syntax::operator::BinaryOperator as B;
             let (operator, left, right) = match binary.operator {
                 B::Addition => (SyntaxBinaryOperator::Add, &binary.left, &binary.right),
+                B::Subtraction => (SyntaxBinaryOperator::Subtract, &binary.left, &binary.right),
+                B::Multiplication => (SyntaxBinaryOperator::Multiply, &binary.left, &binary.right),
                 B::StrictEquality => (
                     SyntaxBinaryOperator::StrictEqual,
                     &binary.left,
@@ -560,8 +755,18 @@ fn expression(
                     &binary.right,
                 ),
                 B::LessThan => (SyntaxBinaryOperator::LessThan, &binary.left, &binary.right),
+                B::LessEqualThan => (
+                    SyntaxBinaryOperator::LessThanOrEqual,
+                    &binary.left,
+                    &binary.right,
+                ),
                 B::GreaterThan => (
                     SyntaxBinaryOperator::GreaterThan,
+                    &binary.left,
+                    &binary.right,
+                ),
+                B::GreaterEqualThan => (
+                    SyntaxBinaryOperator::GreaterThanOrEqual,
                     &binary.left,
                     &binary.right,
                 ),
@@ -579,6 +784,25 @@ fn expression(
                 span,
             }
         }
+        E::LogicalExpression(logical) => {
+            let operator = match logical.operator {
+                oxc_syntax::operator::LogicalOperator::Or => SyntaxLogicalOperator::Or,
+                oxc_syntax::operator::LogicalOperator::And => SyntaxLogicalOperator::And,
+                oxc_syntax::operator::LogicalOperator::Coalesce => SyntaxLogicalOperator::Coalesce,
+            };
+            SyntaxExpression::Logical {
+                operator,
+                left: Box::new(expression(&logical.left, semantic, source)),
+                right: Box::new(expression(&logical.right, semantic, source)),
+                span,
+            }
+        }
+        E::ConditionalExpression(conditional) => SyntaxExpression::Conditional {
+            test: Box::new(expression(&conditional.test, semantic, source)),
+            consequent: Box::new(expression(&conditional.consequent, semantic, source)),
+            alternate: Box::new(expression(&conditional.alternate, semantic, source)),
+            span,
+        },
         E::UnaryExpression(unary) => {
             use oxc_syntax::operator::UnaryOperator as U;
             let operator = match unary.operator {
@@ -596,6 +820,114 @@ fn expression(
             SyntaxExpression::Unary {
                 operator,
                 argument: Box::new(expression(&unary.argument, semantic, source)),
+                span,
+            }
+        }
+        E::ArrayExpression(array) => {
+            let mut elements = Vec::with_capacity(array.elements.len());
+            for element in &array.elements {
+                let Some(value) = element.as_expression() else {
+                    return SyntaxExpression::Unsupported {
+                        syntax: "array_hole_or_spread".to_owned(),
+                        span,
+                    };
+                };
+                elements.push(expression(value, semantic, source));
+            }
+            SyntaxExpression::Array { elements, span }
+        }
+        E::ObjectExpression(object) => {
+            let mut properties = Vec::with_capacity(object.properties.len());
+            for property in &object.properties {
+                match property {
+                    ast::ObjectPropertyKind::ObjectProperty(property) => {
+                        if property.kind != ast::PropertyKind::Init
+                            || property.method
+                            || property.computed
+                        {
+                            return SyntaxExpression::Unsupported {
+                                syntax: "computed_method_or_accessor_object_property".to_owned(),
+                                span: source
+                                    .span(property.span.start as usize, property.span.end as usize),
+                            };
+                        }
+                        let key = match &property.key {
+                            ast::PropertyKey::StaticIdentifier(identifier) => {
+                                identifier.name.as_str().to_owned()
+                            }
+                            ast::PropertyKey::StringLiteral(literal) => {
+                                let Some(value) = literal.value.as_str() else {
+                                    return SyntaxExpression::Unsupported {
+                                        syntax: "object_key_with_lone_surrogate".to_owned(),
+                                        span,
+                                    };
+                                };
+                                value.to_owned()
+                            }
+                            _ => {
+                                return SyntaxExpression::Unsupported {
+                                    syntax: "computed_or_numeric_object_key".to_owned(),
+                                    span: source.span(
+                                        property.span.start as usize,
+                                        property.span.end as usize,
+                                    ),
+                                };
+                            }
+                        };
+                        properties.push(SyntaxObjectProperty::Data {
+                            key,
+                            value: expression(&property.value, semantic, source),
+                            span: source
+                                .span(property.span.start as usize, property.span.end as usize),
+                        });
+                    }
+                    ast::ObjectPropertyKind::SpreadProperty(spread) => {
+                        properties.push(SyntaxObjectProperty::Spread {
+                            expression: expression(&spread.argument, semantic, source),
+                            span: source.span(spread.span.start as usize, spread.span.end as usize),
+                        });
+                    }
+                }
+            }
+            SyntaxExpression::Object { properties, span }
+        }
+        E::TemplateLiteral(template) => {
+            let mut quasis = Vec::with_capacity(template.quasis.len());
+            for quasi in &template.quasis {
+                let Some(cooked) = quasi.value.cooked.as_ref().and_then(|value| value.as_str())
+                else {
+                    return SyntaxExpression::Unsupported {
+                        syntax: "template_literal_invalid_or_non_utf8_segment".to_owned(),
+                        span: source.span(quasi.span.start as usize, quasi.span.end as usize),
+                    };
+                };
+                quasis.push(cooked.to_owned());
+            }
+            let expressions = template
+                .expressions
+                .iter()
+                .map(|value| expression(value, semantic, source))
+                .collect();
+            SyntaxExpression::Template {
+                quasis,
+                expressions,
+                span,
+            }
+        }
+        E::NewExpression(new_expression) => {
+            let mut arguments = Vec::with_capacity(new_expression.arguments.len());
+            for argument in &new_expression.arguments {
+                let Some(value) = argument.as_expression() else {
+                    return SyntaxExpression::Unsupported {
+                        syntax: "spread_constructor_argument".to_owned(),
+                        span,
+                    };
+                };
+                arguments.push(expression(value, semantic, source));
+            }
+            SyntaxExpression::New {
+                callee: Box::new(expression(&new_expression.callee, semantic, source)),
+                arguments,
                 span,
             }
         }
@@ -631,13 +963,20 @@ fn expression(
             span,
         },
         E::AssignmentExpression(assignment)
-            if matches!(
-                assignment.operator,
-                oxc_syntax::operator::AssignmentOperator::Assign
-            ) =>
+            if assignment.operator == oxc_syntax::operator::AssignmentOperator::Assign =>
         {
             SyntaxExpression::Assign {
                 target: assignment_target(&assignment.left, semantic, source),
+                value: Box::new(expression(&assignment.right, semantic, source)),
+                span,
+            }
+        }
+        E::AssignmentExpression(assignment)
+            if assignment.operator == oxc_syntax::operator::AssignmentOperator::Addition =>
+        {
+            SyntaxExpression::CompoundAssign {
+                target: assignment_target(&assignment.left, semantic, source),
+                operator: SyntaxCompoundAssignmentOperator::Add,
                 value: Box::new(expression(&assignment.right, semantic, source)),
                 span,
             }
@@ -834,6 +1173,7 @@ fn syntax_declaration(
         ast::Declaration::FunctionDeclaration(function) => {
             function_declaration(function, semantic, source)
         }
+        ast::Declaration::ClassDeclaration(class) => class_declaration(class, semantic, source),
         _ => SyntaxStatement::Unsupported {
             syntax: format!("declaration:{:?}", std::mem::discriminant(node)),
             span,
@@ -869,6 +1209,7 @@ fn syntax_statement(
             }
         }
         S::FunctionDeclaration(function) => function_declaration(function, semantic, source),
+        S::ClassDeclaration(class) => class_declaration(class, semantic, source),
         S::ImportDeclaration(_)
         | S::ExportNamedDeclaration(_)
         | S::ExportFromDeclaration(_)
@@ -943,6 +1284,43 @@ fn syntax_statement(
                 span,
             }
         }
+        S::ForOfStatement(loop_statement) => {
+            if loop_statement.r#await {
+                return SyntaxStatement::Unsupported {
+                    syntax: "for_await_of".to_owned(),
+                    span,
+                };
+            }
+            let (kind, declarations, declaration_span) = match &loop_statement.left {
+                ast::ForStatementLeft::VariableDeclaration(declaration) => {
+                    variable_declaration(declaration, semantic, source)
+                }
+                _ => {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "for_of_assignment_target".to_owned(),
+                        span,
+                    };
+                }
+            };
+            if declarations.len() != 1 || declarations[0].initializer.is_some() {
+                return SyntaxStatement::Unsupported {
+                    syntax: "for_of_requires_one_simple_binding".to_owned(),
+                    span: declaration_span,
+                };
+            }
+            let declaration = &declarations[0];
+            SyntaxStatement::ForOf {
+                scope: loop_statement.scope_id.get().map(scope_id),
+                kind,
+                binding: declaration.binding.clone(),
+                name: declaration.name.clone(),
+                iterable: expression(&loop_statement.right, semantic, source),
+                body: Box::new(syntax_statement(&loop_statement.body, semantic, source)),
+                span,
+            }
+        }
+        S::ContinueStatement(_) => SyntaxStatement::Continue { span },
+        S::BreakStatement(_) => SyntaxStatement::Break { span },
         S::ReturnStatement(return_statement) => SyntaxStatement::Return {
             value: return_statement
                 .argument
@@ -958,6 +1336,166 @@ fn syntax_statement(
             syntax: format!("statement:{:?}", std::mem::discriminant(node)),
             span,
         },
+    }
+}
+
+fn static_class_property_name(key: &ast::PropertyKey<'_>) -> Option<String> {
+    match key {
+        ast::PropertyKey::StaticIdentifier(identifier) => Some(identifier.name.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+fn enclosing_function_scope(class_scope: &str, semantic: &SemanticSnapshot) -> Option<String> {
+    let scopes: std::collections::HashMap<_, _> = semantic
+        .scopes
+        .iter()
+        .map(|scope| (scope.id.as_str(), scope))
+        .collect();
+    let function_scopes: std::collections::HashSet<_> = semantic
+        .functions
+        .iter()
+        .map(|function| function.scope.as_str())
+        .collect();
+    let mut current = Some(class_scope);
+    while let Some(scope_id) = current {
+        if function_scopes.contains(scope_id) {
+            return Some(scope_id.to_owned());
+        }
+        current = scopes
+            .get(scope_id)
+            .and_then(|scope| scope.parent.as_deref());
+    }
+    None
+}
+
+fn class_declaration(
+    node: &ast::Class<'_>,
+    semantic: &SemanticSnapshot,
+    source: &SourceFile,
+) -> SyntaxStatement {
+    let span = source.span(node.span.start as usize, node.span.end as usize);
+    let Some(class_scope) = node.scope_id.get().map(scope_id) else {
+        return SyntaxStatement::Unsupported {
+            syntax: "class_scope_missing".to_owned(),
+            span,
+        };
+    };
+    let Some(parent_function_scope) = enclosing_function_scope(&class_scope, semantic) else {
+        return SyntaxStatement::Unsupported {
+            syntax: "class_parent_function_scope_missing".to_owned(),
+            span,
+        };
+    };
+    let Some(identifier) = node.id.as_ref() else {
+        return SyntaxStatement::Unsupported {
+            syntax: "anonymous_class_declaration".to_owned(),
+            span,
+        };
+    };
+    if node.heritage.is_some() || node.r#abstract || node.declare || !node.decorators.is_empty() {
+        return SyntaxStatement::Unsupported {
+            syntax: "class_heritage_abstract_or_decorators".to_owned(),
+            span,
+        };
+    }
+
+    let mut methods = Vec::new();
+    let mut fields = Vec::new();
+    for element in &node.body.body {
+        match element {
+            ast::ClassElement::MethodDefinition(method) => {
+                if method.r#static
+                    || method.computed
+                    || method.optional
+                    || method.r#override
+                    || !method.decorators.is_empty()
+                    || method.r#type != ast::MethodDefinitionType::MethodDefinition
+                {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "static_computed_or_decorated_class_method".to_owned(),
+                        span: source.span(method.span.start as usize, method.span.end as usize),
+                    };
+                }
+                let kind = match method.kind {
+                    ast::MethodDefinitionKind::Constructor => SyntaxClassMethodKind::Constructor,
+                    ast::MethodDefinitionKind::Method => SyntaxClassMethodKind::Method,
+                    ast::MethodDefinitionKind::Get | ast::MethodDefinitionKind::Set => {
+                        return SyntaxStatement::Unsupported {
+                            syntax: "class_accessor_method".to_owned(),
+                            span: source.span(method.span.start as usize, method.span.end as usize),
+                        };
+                    }
+                };
+                let Some(key) = static_class_property_name(&method.key) else {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "computed_or_private_class_method".to_owned(),
+                        span: source.span(method.span.start as usize, method.span.end as usize),
+                    };
+                };
+                let Some(scope) = method.value.scope_id.get() else {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "class_method_without_scope".to_owned(),
+                        span: source.span(method.span.start as usize, method.span.end as usize),
+                    };
+                };
+                let Some(function) = resolved_function(scope, semantic) else {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "class_method_scope_missing".to_owned(),
+                        span: source.span(method.span.start as usize, method.span.end as usize),
+                    };
+                };
+                methods.push(SyntaxClassMethod {
+                    key,
+                    function: function.id.clone(),
+                    kind,
+                    span: source.span(method.span.start as usize, method.span.end as usize),
+                });
+            }
+            ast::ClassElement::PropertyDefinition(property) => {
+                if property.r#static
+                    || property.computed
+                    || property.declare
+                    || property.definite
+                    || !property.decorators.is_empty()
+                    || property.r#type != ast::PropertyDefinitionType::PropertyDefinition
+                {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "static_computed_or_decorated_class_field".to_owned(),
+                        span: source.span(property.span.start as usize, property.span.end as usize),
+                    };
+                }
+                let Some(key) = static_class_property_name(&property.key) else {
+                    return SyntaxStatement::Unsupported {
+                        syntax: "computed_or_private_class_field".to_owned(),
+                        span: source.span(property.span.start as usize, property.span.end as usize),
+                    };
+                };
+                fields.push(SyntaxClassField {
+                    key,
+                    initializer: property
+                        .value
+                        .as_ref()
+                        .map(|value| expression(value, semantic, source)),
+                    span: source.span(property.span.start as usize, property.span.end as usize),
+                });
+            }
+            _ => {
+                return SyntaxStatement::Unsupported {
+                    syntax: "unsupported_class_element".to_owned(),
+                    span,
+                };
+            }
+        }
+    }
+
+    SyntaxStatement::ClassDeclaration {
+        name: identifier.name.as_str().to_owned(),
+        binding: binding_id(identifier.symbol_id.get()),
+        parent_function_scope,
+        methods,
+        fields,
+        span,
     }
 }
 
@@ -1465,11 +2003,24 @@ fn namespace_assignment_target(target: &mut SyntaxAssignmentTarget, prefix: &str
 
 fn namespace_expression(expression: &mut SyntaxExpression, prefix: &str) {
     match expression {
-        SyntaxExpression::Literal { .. } | SyntaxExpression::Unsupported { .. } => {}
+        SyntaxExpression::Literal { .. }
+        | SyntaxExpression::This { .. }
+        | SyntaxExpression::Unsupported { .. } => {}
         SyntaxExpression::Identifier { binding, .. } => qualify_optional(prefix, binding),
-        SyntaxExpression::Binary { left, right, .. } => {
+        SyntaxExpression::Binary { left, right, .. }
+        | SyntaxExpression::Logical { left, right, .. } => {
             namespace_expression(left, prefix);
             namespace_expression(right, prefix);
+        }
+        SyntaxExpression::Conditional {
+            test,
+            consequent,
+            alternate,
+            ..
+        } => {
+            namespace_expression(test, prefix);
+            namespace_expression(consequent, prefix);
+            namespace_expression(alternate, prefix);
         }
         SyntaxExpression::Unary { argument, .. }
         | SyntaxExpression::Parenthesized {
@@ -1480,17 +2031,43 @@ fn namespace_expression(expression: &mut SyntaxExpression, prefix: &str) {
         }
         SyntaxExpression::Call {
             callee, arguments, ..
+        }
+        | SyntaxExpression::New {
+            callee, arguments, ..
         } => {
             namespace_expression(callee, prefix);
             for argument in arguments {
                 namespace_expression(argument, prefix);
             }
         }
+        SyntaxExpression::Array { elements, .. } => {
+            for element in elements {
+                namespace_expression(element, prefix);
+            }
+        }
+        SyntaxExpression::Object { properties, .. } => {
+            for property in properties {
+                match property {
+                    SyntaxObjectProperty::Data { value, .. } => {
+                        namespace_expression(value, prefix);
+                    }
+                    SyntaxObjectProperty::Spread { expression, .. } => {
+                        namespace_expression(expression, prefix);
+                    }
+                }
+            }
+        }
+        SyntaxExpression::Template { expressions, .. } => {
+            for expression in expressions {
+                namespace_expression(expression, prefix);
+            }
+        }
         SyntaxExpression::Member { object, key, .. } => {
             namespace_expression(object, prefix);
             namespace_member_key(key, prefix);
         }
-        SyntaxExpression::Assign { target, value, .. } => {
+        SyntaxExpression::Assign { target, value, .. }
+        | SyntaxExpression::CompoundAssign { target, value, .. } => {
             namespace_assignment_target(target, prefix);
             namespace_expression(value, prefix);
         }
@@ -1531,6 +2108,24 @@ fn namespace_statement(statement: &mut SyntaxStatement, prefix: &str) {
         } => {
             qualify_id(prefix, function);
             qualify_optional(prefix, binding);
+        }
+        SyntaxStatement::ClassDeclaration {
+            binding,
+            parent_function_scope,
+            methods,
+            fields,
+            ..
+        } => {
+            qualify_optional(prefix, binding);
+            qualify_id(prefix, parent_function_scope);
+            for method in methods {
+                qualify_id(prefix, &mut method.function);
+            }
+            for field in fields {
+                if let Some(initializer) = &mut field.initializer {
+                    namespace_expression(initializer, prefix);
+                }
+            }
         }
         SyntaxStatement::Expression { expression, .. } => namespace_expression(expression, prefix),
         SyntaxStatement::If {
@@ -1576,13 +2171,28 @@ fn namespace_statement(statement: &mut SyntaxStatement, prefix: &str) {
             }
             namespace_statement(body, prefix);
         }
+        SyntaxStatement::ForOf {
+            scope,
+            binding,
+            iterable,
+            body,
+            ..
+        } => {
+            qualify_optional(prefix, scope);
+            qualify_optional(prefix, binding);
+            namespace_expression(iterable, prefix);
+            namespace_statement(body, prefix);
+        }
         SyntaxStatement::Return { value, .. } => {
             if let Some(value) = value {
                 namespace_expression(value, prefix);
             }
         }
         SyntaxStatement::Throw { value, .. } => namespace_expression(value, prefix),
-        SyntaxStatement::Empty { .. } | SyntaxStatement::Unsupported { .. } => {}
+        SyntaxStatement::Continue { .. }
+        | SyntaxStatement::Break { .. }
+        | SyntaxStatement::Empty { .. }
+        | SyntaxStatement::Unsupported { .. } => {}
     }
 }
 

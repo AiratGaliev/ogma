@@ -17,7 +17,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,7 +68,8 @@ pub use ogma_interpreter::{
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
 pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value, ValueType};
 use ogma_runtime::{
-    Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, ScopeToken,
+    Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, PropertyDescriptor,
+    ScopeToken,
 };
 
 /// ABI major version implemented by this crate.
@@ -411,6 +415,15 @@ impl Engine {
         &self.config
     }
 
+    /// Creates a long-lived, Runtime-owning Context for application embedding.
+    ///
+    /// Unlike Runtime::create_context, the returned value owns both objects
+    /// and keeps the Runtime at a stable address for the complete Context
+    /// lifetime. It is still owner-thread-only and neither Send nor Sync.
+    pub fn create_owned_context(&self) -> Result<OwnedContext, RuntimeError> {
+        OwnedContext::new(self)
+    }
+
     /// Creates an independent owner-thread Runtime with its own heap and GC.
     pub fn create_runtime(&self) -> Result<Runtime, RuntimeError> {
         let id = NEXT_RUNTIME_ID
@@ -418,16 +431,21 @@ impl Engine {
                 value.checked_add(1)
             })
             .map_err(|_| RuntimeError::IdentitySpaceExhausted)?;
-        let heap = Heap::new(HeapConfig::new(
+        let mut heap = Heap::new(HeapConfig::new(
             self.config.heap_quota_bytes,
             self.config.max_allocation_bytes,
         ))
         .map_err(RuntimeError::Heap)?;
+        let global_this_value = heap.allocate_object().map_err(RuntimeError::Heap)?;
+        let global_this = heap
+            .retain_host_value(global_this_value)
+            .map_err(RuntimeError::Heap)?;
         Ok(Runtime {
             id,
             owner_thread: thread::current().id(),
             config: self.config.clone(),
             heap,
+            global_this,
             abi_runtime: Rc::new(OgmaRuntime::new(id)),
             next_context_id: 1,
             jobs: JobScheduler::default(),
@@ -449,6 +467,7 @@ pub struct Runtime {
     owner_thread: ThreadId,
     config: EngineConfig,
     heap: Heap,
+    global_this: HostHandle,
     abi_runtime: Rc<OgmaRuntime>,
     next_context_id: u64,
     jobs: JobScheduler,
@@ -510,7 +529,7 @@ impl Runtime {
         .map_err(RuntimeError::HostRegistry)?;
         host_functions.attach_async_tasks(Rc::downgrade(&self.async_tasks));
         host_functions.set_max_pending_jobs(self.config.max_pending_jobs);
-        Ok(Context {
+        let mut context = Context {
             runtime: self,
             context_id,
             module: None,
@@ -520,7 +539,9 @@ impl Runtime {
             exported_types: Vec::new(),
             exported_modules: Vec::new(),
             registered_export_functions: RefCell::new(Vec::new()),
-        })
+        };
+        context.install_intrinsics()?;
+        Ok(context)
     }
 
     fn ensure_owner_thread(&self) -> Result<(), RuntimeError> {
@@ -1346,6 +1367,65 @@ fn evaluate_module_recursive(
     }
     result
 }
+/// A long-lived Context which owns and pins its Runtime.
+///
+/// This is the convenient application-embedding form for consumers that keep
+/// one scripting Context alive across many frames. It is owner-thread-only.
+/// The Context is destroyed before its pinned Runtime; callers should use the
+/// normal persistent-handle APIs for values that must outlive an execution.
+pub struct OwnedContext {
+    context: ManuallyDrop<Context<'static>>,
+    runtime: Pin<Box<Runtime>>,
+}
+
+impl OwnedContext {
+    /// Creates a fresh Runtime, pins it, and creates its Context.
+    pub fn new(engine: &Engine) -> Result<Self, RuntimeError> {
+        let mut runtime = Box::pin(engine.create_runtime()?);
+        // SAFETY: runtime is pinned in a Box before the Context borrows it.
+        // The Box allocation is never moved or replaced while OwnedContext
+        // exists. The Context<'static> lifetime is confined to this wrapper
+        // and is never returned independently.
+        let context = unsafe { runtime.as_mut().get_unchecked_mut().create_context()? };
+        // SAFETY: the borrowed Runtime is owned by this wrapper and its stable
+        // address is retained in runtime. Drop explicitly destroys Context
+        // before Runtime, so the extended lifetime cannot outlive its referent.
+        let context = unsafe { std::mem::transmute::<Context<'_>, Context<'static>>(context) };
+        Ok(Self {
+            context: ManuallyDrop::new(context),
+            runtime,
+        })
+    }
+
+    /// Returns the identity of the owned Runtime.
+    #[must_use]
+    pub fn runtime_id(&self) -> u64 {
+        self.runtime.id()
+    }
+}
+
+impl Deref for OwnedContext {
+    type Target = Context<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
+}
+
+impl DerefMut for OwnedContext {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.context
+    }
+}
+
+impl Drop for OwnedContext {
+    fn drop(&mut self) {
+        // SAFETY: Context borrows the Runtime stored in self.runtime.
+        // It must be destroyed here before the Runtime field is dropped.
+        unsafe { ManuallyDrop::drop(&mut self.context) };
+    }
+}
+
 /// A loaded execution Context borrowing one Runtime.
 ///
 /// Module metadata, host-function registration and capabilities are scoped to
@@ -1364,7 +1444,339 @@ pub struct Context<'runtime> {
     registered_export_functions: RefCell<Vec<RegisteredExportFunction>>,
 }
 
+fn set_receiver(context: &mut HostCallContext<'_>) -> Result<(Value, Value, u32), HostError> {
+    let receiver = context.this_value();
+    if receiver.value_type() != ValueType::Object {
+        return Err(context.type_error("Set method called on incompatible receiver"));
+    }
+    let values = context
+        .read_property(receiver, "__ogma_set_values")
+        .map_err(HostError::Runtime)?;
+    if values.value_type() != ValueType::Object {
+        return Err(context.type_error("Set method called on incompatible receiver"));
+    }
+    let length = context.array_length(values).map_err(HostError::Runtime)?;
+    Ok((receiver, values, length))
+}
+
 impl Context<'_> {
+    fn create_builtin_function<F>(
+        &mut self,
+        function_id: u64,
+        name: &'static str,
+        callback: F,
+    ) -> Result<HostHandle, RuntimeError>
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        let slot = self
+            .host_functions
+            .register(HostFunctionDescriptor::new(function_id, name), callback)
+            .map_err(RuntimeError::HostRegistry)?;
+        let token = self
+            .host_functions
+            .token_for_slot(slot)
+            .map_err(RuntimeError::HostRegistry)?;
+        self.runtime
+            .heap
+            .create_host_function(token)
+            .map_err(RuntimeError::Heap)
+    }
+
+    fn install_host_function_property(
+        &mut self,
+        target: Value,
+        property: &str,
+        function: HostHandle,
+    ) -> Result<(), RuntimeError> {
+        let result = (|| {
+            let value = self
+                .runtime
+                .heap
+                .resolve_host_handle(function)
+                .map_err(RuntimeError::Heap)?;
+            let key = self
+                .runtime
+                .heap
+                .intern_property_key(property)
+                .map_err(RuntimeError::Heap)?;
+            self.runtime
+                .heap
+                .set_property_or_throw(target, key, value)
+                .map_err(RuntimeError::Heap)
+        })();
+        let cleanup = self
+            .runtime
+            .heap
+            .release_host_handle(function)
+            .map_err(RuntimeError::Heap);
+        result.and(cleanup)
+    }
+
+    fn install_intrinsics(&mut self) -> Result<(), RuntimeError> {
+        let global = self
+            .runtime
+            .heap
+            .resolve_host_handle(self.runtime.global_this)
+            .map_err(RuntimeError::Heap)?;
+
+        let set_prototype = self
+            .runtime
+            .heap
+            .allocate_object()
+            .map_err(RuntimeError::Heap)?;
+        let set_prototype_root = self
+            .runtime
+            .heap
+            .retain_host_value(set_prototype)
+            .map_err(RuntimeError::Heap)?;
+
+        let set_constructor =
+            self.create_builtin_function(0x1001, "Set", |context, _arguments| {
+                let receiver = context.this_value();
+                if receiver.value_type() != ValueType::Object {
+                    return Err(context.type_error("Constructor Set requires 'new'"));
+                }
+                let values = context.create_array().map_err(HostError::Runtime)?;
+                let root = context.retain_value(values).map_err(HostError::Runtime)?;
+                let result = (|| {
+                    context
+                        .write_property(receiver, "__ogma_set_values", values)
+                        .map_err(HostError::Runtime)?;
+                    context
+                        .write_property(receiver, "size", Value::number(0.0))
+                        .map_err(HostError::Runtime)?;
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                })();
+                let cleanup = context.release_root(root).map_err(HostError::Runtime);
+                match (result, cleanup) {
+                    (Ok(value), Ok(())) => Ok(value),
+                    (Err(error), _) => Err(error),
+                    (Ok(_), Err(error)) => Err(error),
+                }
+            })?;
+        let constructor_value = self
+            .runtime
+            .heap
+            .resolve_host_handle(set_constructor)
+            .map_err(RuntimeError::Heap)?;
+        let constructor_result = (|| {
+            let prototype_key = self
+                .runtime
+                .heap
+                .intern_property_key("prototype")
+                .map_err(RuntimeError::Heap)?;
+            self.runtime
+                .heap
+                .set_property_or_throw(constructor_value, prototype_key, set_prototype)
+                .map_err(RuntimeError::Heap)?;
+            let constructor_key = self
+                .runtime
+                .heap
+                .intern_property_key("constructor")
+                .map_err(RuntimeError::Heap)?;
+            self.runtime
+                .heap
+                .set_property_or_throw(set_prototype, constructor_key, constructor_value)
+                .map_err(RuntimeError::Heap)?;
+            let global_set_key = self
+                .runtime
+                .heap
+                .intern_property_key("Set")
+                .map_err(RuntimeError::Heap)?;
+            self.runtime
+                .heap
+                .set_property_or_throw(global, global_set_key, constructor_value)
+                .map_err(RuntimeError::Heap)
+        })();
+        let constructor_cleanup = self
+            .runtime
+            .heap
+            .release_host_handle(set_constructor)
+            .map_err(RuntimeError::Heap);
+        constructor_result.and(constructor_cleanup)?;
+
+        let add =
+            self.create_builtin_function(0x1002, "Set.prototype.add", |context, arguments| {
+                let (receiver, values, length) = set_receiver(context)?;
+                let value = arguments.first().copied().unwrap_or_else(Value::undefined);
+                for index in 0..length {
+                    let existing = context
+                        .read_array_element(values, index)
+                        .map_err(HostError::Runtime)?;
+                    if context
+                        .same_value_zero(existing, value)
+                        .map_err(HostError::Runtime)?
+                    {
+                        return Ok(HostCallCompletion::Normal(receiver));
+                    }
+                }
+                context
+                    .push_array(values, value)
+                    .map_err(HostError::Runtime)?;
+                context
+                    .write_property(receiver, "size", Value::number(f64::from(length + 1)))
+                    .map_err(HostError::Runtime)?;
+                Ok(HostCallCompletion::Normal(receiver))
+            })?;
+        self.install_host_function_property(set_prototype, "add", add)?;
+
+        let has =
+            self.create_builtin_function(0x1003, "Set.prototype.has", |context, arguments| {
+                let (_receiver, values, length) = set_receiver(context)?;
+                let value = arguments.first().copied().unwrap_or_else(Value::undefined);
+                for index in 0..length {
+                    let existing = context
+                        .read_array_element(values, index)
+                        .map_err(HostError::Runtime)?;
+                    if context
+                        .same_value_zero(existing, value)
+                        .map_err(HostError::Runtime)?
+                    {
+                        return Ok(HostCallCompletion::Normal(Value::boolean(true)));
+                    }
+                }
+                Ok(HostCallCompletion::Normal(Value::boolean(false)))
+            })?;
+        self.install_host_function_property(set_prototype, "has", has)?;
+
+        let delete =
+            self.create_builtin_function(0x1004, "Set.prototype.delete", |context, arguments| {
+                let (receiver, values, length) = set_receiver(context)?;
+                let value = arguments.first().copied().unwrap_or_else(Value::undefined);
+                let replacement = context.create_array().map_err(HostError::Runtime)?;
+                let root = context
+                    .retain_value(replacement)
+                    .map_err(HostError::Runtime)?;
+                let result = (|| {
+                    let mut removed = false;
+                    let mut next_index = 0;
+                    for index in 0..length {
+                        let existing = context
+                            .read_array_element(values, index)
+                            .map_err(HostError::Runtime)?;
+                        if !removed
+                            && context
+                                .same_value_zero(existing, value)
+                                .map_err(HostError::Runtime)?
+                        {
+                            removed = true;
+                        } else {
+                            context
+                                .write_array_element(replacement, next_index, existing)
+                                .map_err(HostError::Runtime)?;
+                            next_index += 1;
+                        }
+                    }
+                    context
+                        .write_property(receiver, "__ogma_set_values", replacement)
+                        .map_err(HostError::Runtime)?;
+                    context
+                        .write_property(receiver, "size", Value::number(f64::from(next_index)))
+                        .map_err(HostError::Runtime)?;
+                    Ok(HostCallCompletion::Normal(Value::boolean(removed)))
+                })();
+                let cleanup = context.release_root(root).map_err(HostError::Runtime);
+                match (result, cleanup) {
+                    (Ok(value), Ok(())) => Ok(value),
+                    (Err(error), _) => Err(error),
+                    (Ok(_), Err(error)) => Err(error),
+                }
+            })?;
+        self.install_host_function_property(set_prototype, "delete", delete)?;
+
+        let clear =
+            self.create_builtin_function(0x1005, "Set.prototype.clear", |context, _arguments| {
+                let (receiver, _values, _length) = set_receiver(context)?;
+                let replacement = context.create_array().map_err(HostError::Runtime)?;
+                let root = context
+                    .retain_value(replacement)
+                    .map_err(HostError::Runtime)?;
+                let result = (|| {
+                    context
+                        .write_property(receiver, "__ogma_set_values", replacement)
+                        .map_err(HostError::Runtime)?;
+                    context
+                        .write_property(receiver, "size", Value::number(0.0))
+                        .map_err(HostError::Runtime)?;
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                })();
+                let cleanup = context.release_root(root).map_err(HostError::Runtime);
+                match (result, cleanup) {
+                    (Ok(value), Ok(())) => Ok(value),
+                    (Err(error), _) => Err(error),
+                    (Ok(_), Err(error)) => Err(error),
+                }
+            })?;
+        self.install_host_function_property(set_prototype, "clear", clear)?;
+
+        let number = self.create_builtin_function(0x1010, "Number", |context, arguments| {
+            let input = arguments.first().copied().unwrap_or(Value::number(0.0));
+            let value = context.to_number(input).map_err(HostError::Runtime)?;
+            Ok(HostCallCompletion::Normal(Value::number(value)))
+        })?;
+        self.install_host_function_property(global, "Number", number)?;
+
+        let math = self
+            .runtime
+            .heap
+            .allocate_object()
+            .map_err(RuntimeError::Heap)?;
+        let math_root = self
+            .runtime
+            .heap
+            .retain_host_value(math)
+            .map_err(RuntimeError::Heap)?;
+        let min = self.create_builtin_function(0x1020, "Math.min", |context, arguments| {
+            let mut result = f64::INFINITY;
+            for argument in arguments {
+                let value = context.to_number(*argument).map_err(HostError::Runtime)?;
+                if value.is_nan() {
+                    return Ok(HostCallCompletion::Normal(Value::number(f64::NAN)));
+                }
+                result = result.min(value);
+            }
+            Ok(HostCallCompletion::Normal(Value::number(result)))
+        })?;
+        self.install_host_function_property(math, "min", min)?;
+        let max = self.create_builtin_function(0x1021, "Math.max", |context, arguments| {
+            let mut result = f64::NEG_INFINITY;
+            for argument in arguments {
+                let value = context.to_number(*argument).map_err(HostError::Runtime)?;
+                if value.is_nan() {
+                    return Ok(HostCallCompletion::Normal(Value::number(f64::NAN)));
+                }
+                result = result.max(value);
+            }
+            Ok(HostCallCompletion::Normal(Value::number(result)))
+        })?;
+        self.install_host_function_property(math, "max", max)?;
+
+        let math_key = self
+            .runtime
+            .heap
+            .intern_property_key("Math")
+            .map_err(RuntimeError::Heap)?;
+        let math_result = self
+            .runtime
+            .heap
+            .set_property_or_throw(global, math_key, math)
+            .map_err(RuntimeError::Heap);
+        let math_cleanup = self
+            .runtime
+            .heap
+            .release_host_handle(math_root)
+            .map_err(RuntimeError::Heap);
+        math_result.and(math_cleanup)?;
+
+        self.runtime
+            .heap
+            .release_host_handle(set_prototype_root)
+            .map_err(RuntimeError::Heap)?;
+        Ok(())
+    }
+
     /// Loads and verifies another OGMB module into this Context.
     ///
     /// The most recently loaded module becomes the direct execution target.
@@ -1428,6 +1840,24 @@ impl Context<'_> {
     #[must_use]
     pub fn latest_loaded_module_id(&self) -> Option<LoadedModuleId> {
         self.loaded_modules.last().map(|entry| entry.id)
+    }
+
+    fn execution_options(
+        &self,
+        request: &ExecutionRequest,
+    ) -> Result<ExecutionOptions, ContextError> {
+        let mut options = request
+            .options(&self.runtime.config)
+            .map_err(ContextError::Configuration)?;
+        options.global_this = match request.global_this {
+            Some(value) => value,
+            None => self
+                .runtime
+                .heap
+                .resolve_host_handle(self.runtime.global_this)
+                .map_err(ContextError::Heap)?,
+        };
+        Ok(options)
     }
 
     fn loaded_module_entry(
@@ -1602,9 +2032,7 @@ impl Context<'_> {
         arguments: &[Value],
         request: ExecutionRequest,
     ) -> Result<ExecutionReport, ContextError> {
-        let options = request
-            .options(&self.runtime.config)
-            .map_err(ContextError::Configuration)?;
+        let options = self.execution_options(&request)?;
         let module = Rc::clone(self.module.as_ref().ok_or(ContextError::ModuleNotLoaded)?);
         let mut host = self.host_functions.clone();
         self.refresh_promise_reaction_capacity(&host);
@@ -1647,9 +2075,7 @@ impl Context<'_> {
         request: ExecutionRequest,
         debugger: &mut DebuggerSession,
     ) -> Result<ExecutionReport, ContextError> {
-        let options = request
-            .options(&self.runtime.config)
-            .map_err(ContextError::Configuration)?;
+        let options = self.execution_options(&request)?;
         let module = Rc::clone(self.module.as_ref().ok_or(ContextError::ModuleNotLoaded)?);
         let mut host = self.host_functions.clone();
         self.refresh_promise_reaction_capacity(&host);
@@ -1677,9 +2103,7 @@ impl Context<'_> {
         arguments: &[Value],
         request: ExecutionRequest,
     ) -> Result<ExecutionReport, ContextError> {
-        let options = request
-            .options(&self.runtime.config)
-            .map_err(ContextError::Configuration)?;
+        let options = self.execution_options(&request)?;
         let module = Rc::clone(&self.loaded_module_entry(module_id)?.executable);
         let mut host = self.host_functions.clone();
         self.refresh_promise_reaction_capacity(&host);
@@ -1776,9 +2200,7 @@ impl Context<'_> {
                 "entry module ID must contain 1..=4096 UTF-8 bytes".to_owned(),
             ));
         }
-        let options = request
-            .options(&self.runtime.config)
-            .map_err(ContextError::Configuration)?;
+        let options = self.execution_options(&request)?;
 
         let reused = self.module_graph.is_some();
         if self.module_graph.is_none() {
@@ -2050,6 +2472,41 @@ impl Context<'_> {
     /// Allocates a plain ECMAScript object in this Runtime.
     pub fn create_object(&mut self) -> Result<Value, HeapError> {
         self.runtime.heap.allocate_object()
+    }
+
+    /// Returns this Runtime's persistent globalThis object.
+    pub fn global_this(&self) -> Result<Value, HeapError> {
+        self.runtime
+            .heap
+            .resolve_host_handle(self.runtime.global_this)
+    }
+
+    /// Defines an own enumerable, writable and configurable data property.
+    ///
+    /// The object and value are transient managed values. Root them with
+    /// persist() when they must survive another allocation or collection.
+    pub fn define_own_data_property(
+        &mut self,
+        object: Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let key = self.runtime.heap.intern_property_key(name)?;
+        if self.runtime.heap.define_own_property(
+            object,
+            key,
+            PropertyDescriptor::data(value, true, true, true),
+        )? {
+            Ok(())
+        } else {
+            Err(HeapError::ReadOnlyProperty)
+        }
+    }
+
+    /// Reads an own or inherited data property by static name.
+    pub fn get_property(&mut self, object: Value, name: &str) -> Result<Value, HeapError> {
+        let key = self.runtime.heap.intern_property_key(name)?;
+        self.runtime.heap.get_property(object, key)
     }
 
     /// Reads a String as UTF-16 code units without losing unpaired surrogates.
@@ -4564,7 +5021,7 @@ mod tests {
             (
                 "promise-constructor",
                 "new Promise(function(resolve) {});",
-                "lowering.unsupported_expression",
+                "lowering.unresolved_global",
             ),
             (
                 "mutable-let",
@@ -5061,6 +5518,58 @@ mod tests {
             negotiate_abi(1, 0, 1 << 63),
             Err(AbiNegotiationError::UnsupportedFeatures { missing: 1 << 63 })
         );
+    }
+
+    #[test]
+    fn owned_context_keeps_runtime_and_global_state_alive_across_executions() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut context = engine.create_owned_context().expect("owned Context");
+        let runtime_id = context.runtime_id();
+        context
+            .load_module(compile_source(
+                "function initialize() { globalThis.counter = 0; } function update() { globalThis.counter += 1; return globalThis.counter; }",
+            ))
+            .expect("game lifecycle fixture compiles and loads");
+        let functions = context.functions().expect("function metadata");
+        let initialize = functions
+            .iter()
+            .find(|function| function.name == "initialize")
+            .expect("initialize hook")
+            .id
+            .clone();
+        let update = functions
+            .iter()
+            .find(|function| function.name == "update")
+            .expect("update hook")
+            .id
+            .clone();
+
+        context
+            .execute_persistent(&initialize, &[], ExecutionRequest::default())
+            .expect("initialize hook");
+        for expected in [1.0, 2.0] {
+            let report = context
+                .execute_persistent(&update, &[], ExecutionRequest::default())
+                .expect("update hook");
+            let PersistentCompletion::Return(value) = report.completion else {
+                panic!("expected persistent numeric frame result");
+            };
+            assert_eq!(
+                context
+                    .resolve(value)
+                    .expect("persistent frame value")
+                    .as_number(),
+                Some(expected)
+            );
+            context.release(value).expect("release frame value");
+        }
+
+        assert_eq!(context.runtime_id(), runtime_id);
+        let global = context.global_this().expect("persistent globalThis");
+        let counter = context
+            .get_property(global, "counter")
+            .expect("global counter property");
+        assert_eq!(counter.as_number(), Some(2.0));
     }
 
     #[test]
@@ -6090,15 +6599,16 @@ mod tests {
         let mut runtime = engine.create_runtime().expect("Runtime");
         let context = runtime.create_context().expect("Context");
         let registry = context.host_function_registry();
+        let initial_version = registry.table_version();
         let descriptor = HostFunctionDescriptor::new(10, "host.test");
         let slot = registry
             .register(descriptor, |_call, _arguments| {
                 Ok(HostCallCompletion::Normal(Value::undefined()))
             })
             .expect("registration");
-        assert_eq!(registry.table_version(), 1);
+        assert_eq!(registry.table_version(), initial_version + 1);
         registry.unregister(slot).expect("unregister");
-        assert_eq!(registry.table_version(), 2);
+        assert_eq!(registry.table_version(), initial_version + 2);
         assert_eq!(
             registry.unregister(slot),
             Err(HostRegistrationError::StaleSlot)
@@ -6386,6 +6896,417 @@ mod tests {
         .join()
         .expect("wrong-thread helper call completes");
         assert_eq!(result, OgmaStatus::WRONG_THREAD);
+    }
+
+    #[test]
+    fn this_expression_returns_the_member_call_receiver() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function invoke(receiver) { receiver.readThis = function() { return this; }; return receiver.readThis(); } function sameValue(left, right) { return left === right; }",
+            ))
+            .expect("source with a member call and this compiles");
+        let functions = context.functions().expect("function metadata");
+        let invoke = functions
+            .iter()
+            .find(|function| function.name == "invoke")
+            .expect("invoke function");
+        let same_value = functions
+            .iter()
+            .find(|function| function.name == "sameValue")
+            .expect("sameValue function");
+        let receiver = context.create_object().expect("receiver object");
+        let expected_receiver = context.persist(receiver).expect("root receiver");
+        let report = context
+            .execute_persistent(&invoke.id, &[receiver], ExecutionRequest::default())
+            .expect("method returns its actual receiver");
+        let PersistentCompletion::Return(result) = report.completion else {
+            panic!("expected returned receiver");
+        };
+        let actual_receiver = context.resolve(result).expect("persistent receiver");
+        let equality = context
+            .execute_persistent(
+                &same_value.id,
+                &[actual_receiver, receiver],
+                ExecutionRequest::default(),
+            )
+            .expect("strict equality compares the returned receiver");
+        let PersistentCompletion::Return(is_same) = equality.completion else {
+            panic!("expected strict equality result");
+        };
+        assert_eq!(
+            context
+                .resolve(is_same)
+                .expect("persistent equality result")
+                .as_boolean(),
+            Some(true),
+            "object.method() must pass the object as this, including for strict functions"
+        );
+        context.release(is_same).expect("release equality result");
+        context
+            .release(expected_receiver)
+            .expect("release expected receiver root");
+        context.release(result).expect("release returned receiver");
+    }
+
+    #[test]
+    fn class_default_constructor_initializes_fields_and_installs_prototype_methods() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { class Counter { value = 4; getValue() { return this.value; } } const counter = new Counter(); return counter.getValue(); }",
+            ))
+            .expect("class declaration and default constructor compile to OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("class construction and instance method call execute");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected instance method result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent method result")
+                .as_number(),
+            Some(4.0),
+            "default construction must initialize instance fields and bind prototype methods"
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn object_array_spread_and_template_literals_execute_end_to_end() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { const base = { x: 2, y: 3 }; const config = { ...base, z: 4 }; const values = [config.x, config.y, config.z]; return `${values[0]}:${values[1]}:${values[2]}`; }",
+            ))
+            .expect("object/array/spread/template source compiles to OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("object/array/spread/template source executes");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected template string");
+        };
+        let units = context
+            .read_string_utf16(context.resolve(value).expect("persistent string"))
+            .expect("template result is a String");
+        assert_eq!(
+            String::from_utf16(&units).expect("valid template text"),
+            "2:3:4"
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn logical_and_conditional_expressions_short_circuit_with_value_preservation() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { let touched = 0; const andValue = false && (touched = 1); const orValue = true || (touched = 2); const nullish = null ?? (touched = 4); const zero = 0 ?? (touched = 8); const selected = true ? 3 : (touched = 16); return touched + nullish + zero + selected; }",
+            ))
+            .expect("logical and conditional expressions compile to verified OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("short-circuit expressions execute");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected numeric result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent numeric result")
+                .as_number(),
+            Some(11.0),
+            "&& and || must skip the right side; ?? must only evaluate its right side for nullish values; ?: must evaluate only the selected branch"
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn global_this_is_a_runtime_managed_persistent_object() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { globalThis.game = { score: 42 }; return globalThis.game.score; }",
+            ))
+            .expect("globalThis access compiles to verified OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("globalThis property access executes");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected global property result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent score")
+                .as_number(),
+            Some(42.0)
+        );
+        context.release(value).expect("release score");
+    }
+
+    #[test]
+    fn nested_for_headers_continue_and_break_execute_with_correct_targets() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { let total = 0; for (let outer = 0; outer < 2; outer = outer + 1) { for (let index = 0; index < 4; index = index + 1) { if (index === 1) continue; if (index === 3) break; total = total + 1; } } return total; }",
+            ))
+            .expect("nested for headers and loop-control statements compile to OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("nested for/continue/break execute");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected loop result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent loop result")
+                .as_number(),
+            Some(4.0),
+            "continue must execute the for update before retesting; break must skip the update and exit only the inner loop"
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn multiplication_and_compound_addition_execute_end_to_end() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { let total = 0; total += (2 * 3); const state = { score: 1 }; state.score += 4; return total + state.score; }",
+            ))
+            .expect("multiply and += compile to verified OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("multiply and += execute");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected numeric result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent numeric result")
+                .as_number(),
+            Some(11.0)
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn for_of_iterates_a_dense_array_with_const_bindings_and_continue() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { let total = 0; for (const value of [1, 2, 3, 4]) { if (value === 2) continue; total += value; } return total; }",
+            ))
+            .expect("for-of array source compiles to verified OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("for-of array loop executes");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected numeric loop result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent loop result")
+                .as_number(),
+            Some(8.0)
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn set_builtin_supports_dedup_membership_mutation_and_for_of() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { const values = new Set(); values.add(2); values.add(3); values.add(2); const before = values.size; const has = values.has(3); let total = 0; for (const value of values) { total += value; } const deleted = values.delete(2); const after = values.size; values.clear(); return total + before + (has ? 1 : 0) + (deleted ? 1 : 0) + after + values.size; }",
+            ))
+            .expect("Set constructor, prototype methods and for-of compile to OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("Set methods and iteration execute");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected Set aggregate result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent Set result")
+                .as_number(),
+            Some(10.0),
+            "Set must preserve insertion order, deduplicate with SameValueZero, update size, and expose a stable for-of snapshot"
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn number_and_math_builtins_coerce_and_select_numeric_extrema() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { return Math.max(0, Number(true) * 5) + Math.min(4, Number(false) + 3); }",
+            ))
+            .expect("Number/Math globals compile to OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("Number/Math builtins execute");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected numeric builtin result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent Number result")
+                .as_number(),
+            Some(8.0)
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn non_captured_const_bindings_in_loop_blocks_reinitialize_per_iteration() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { let total = 0; for (let index = 0; index < 4; index = index + 1) { const current = index + 1; total += current; } return total; }",
+            ))
+            .expect("loop-local non-captured const compiles");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("loop-local const reinitializes");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected numeric loop result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent loop result")
+                .as_number(),
+            Some(10.0),
+            "SSA value for a non-captured const must be refreshed on each loop iteration"
+        );
+        context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn new_expression_constructs_an_instance_and_runs_the_constructor() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function run() { function Box(value) { this.value = value; } const box = new Box(42); return box.value; }",
+            ))
+            .expect("constructor invocation compiles to OGMB");
+        let run = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run function");
+        let report = context
+            .execute_persistent(&run.id, &[], ExecutionRequest::default())
+            .expect("new expression executes");
+        let PersistentCompletion::Return(value) = report.completion else {
+            panic!("expected constructor result");
+        };
+        assert_eq!(
+            context
+                .resolve(value)
+                .expect("persistent result")
+                .as_number(),
+            Some(42.0),
+            "new must create an object and invoke the constructor with that object as this"
+        );
+        context.release(value).expect("release result");
     }
 
     #[test]

@@ -16,8 +16,9 @@ use ogma_core_ir::{
 use ogma_frontend::{
     ExternalSourceFile, ExternalSourceMap, ResolvedSyntaxFunction, ResolvedSyntaxProgram,
     SourceFile, SourceLanguage as FrontendSourceLanguage, SourceSpan, SyntaxAssignmentTarget,
-    SyntaxBinaryOperator, SyntaxExpression, SyntaxForInitializer, SyntaxLiteral, SyntaxMemberKey,
-    SyntaxStatement, SyntaxUnaryOperator, SyntaxVariableKind,
+    SyntaxBinaryOperator, SyntaxClassMethodKind, SyntaxCompoundAssignmentOperator,
+    SyntaxExpression, SyntaxForInitializer, SyntaxLiteral, SyntaxLogicalOperator, SyntaxMemberKey,
+    SyntaxObjectProperty, SyntaxStatement, SyntaxUnaryOperator, SyntaxVariableKind,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -404,6 +405,228 @@ fn member_call_reference(
     }
 }
 
+fn syntax_member_key_references_binding(key: &SyntaxMemberKey, binding: &str) -> bool {
+    match key {
+        SyntaxMemberKey::Static(_) => false,
+        SyntaxMemberKey::Computed(expression) => {
+            syntax_expression_references_binding(expression, binding)
+        }
+    }
+}
+
+fn syntax_assignment_target_references_binding(
+    target: &SyntaxAssignmentTarget,
+    binding: &str,
+) -> bool {
+    match target {
+        SyntaxAssignmentTarget::Identifier {
+            binding: target_binding,
+            ..
+        } => target_binding.as_deref() == Some(binding),
+        SyntaxAssignmentTarget::Member { object, key, .. } => {
+            syntax_expression_references_binding(object, binding)
+                || syntax_member_key_references_binding(key, binding)
+        }
+        SyntaxAssignmentTarget::Unsupported { .. } => false,
+    }
+}
+
+fn syntax_expression_references_binding(expression: &SyntaxExpression, binding: &str) -> bool {
+    match expression {
+        SyntaxExpression::Identifier {
+            binding: candidate, ..
+        } => candidate.as_deref() == Some(binding),
+        SyntaxExpression::Binary { left, right, .. }
+        | SyntaxExpression::Logical { left, right, .. } => {
+            syntax_expression_references_binding(left, binding)
+                || syntax_expression_references_binding(right, binding)
+        }
+        SyntaxExpression::Conditional {
+            test,
+            consequent,
+            alternate,
+            ..
+        } => {
+            syntax_expression_references_binding(test, binding)
+                || syntax_expression_references_binding(consequent, binding)
+                || syntax_expression_references_binding(alternate, binding)
+        }
+        SyntaxExpression::Unary { argument, .. }
+        | SyntaxExpression::Parenthesized {
+            expression: argument,
+            ..
+        } => syntax_expression_references_binding(argument, binding),
+        SyntaxExpression::Call {
+            callee, arguments, ..
+        }
+        | SyntaxExpression::New {
+            callee, arguments, ..
+        } => {
+            syntax_expression_references_binding(callee, binding)
+                || arguments
+                    .iter()
+                    .any(|argument| syntax_expression_references_binding(argument, binding))
+        }
+        SyntaxExpression::Array { elements, .. } => elements
+            .iter()
+            .any(|element| syntax_expression_references_binding(element, binding)),
+        SyntaxExpression::Object { properties, .. } => {
+            properties.iter().any(|property| match property {
+                SyntaxObjectProperty::Data { value, .. } => {
+                    syntax_expression_references_binding(value, binding)
+                }
+                SyntaxObjectProperty::Spread { expression, .. } => {
+                    syntax_expression_references_binding(expression, binding)
+                }
+            })
+        }
+        SyntaxExpression::Template { expressions, .. } => expressions
+            .iter()
+            .any(|item| syntax_expression_references_binding(item, binding)),
+        SyntaxExpression::Member { object, key, .. } => {
+            syntax_expression_references_binding(object, binding)
+                || syntax_member_key_references_binding(key, binding)
+        }
+        SyntaxExpression::Assign { target, value, .. }
+        | SyntaxExpression::CompoundAssign { target, value, .. } => {
+            syntax_assignment_target_references_binding(target, binding)
+                || syntax_expression_references_binding(value, binding)
+        }
+        SyntaxExpression::Update { target, .. } => {
+            syntax_assignment_target_references_binding(target, binding)
+        }
+        SyntaxExpression::Function { captures, .. } => {
+            captures.iter().any(|capture| capture == binding)
+        }
+        SyntaxExpression::Literal { .. }
+        | SyntaxExpression::This { .. }
+        | SyntaxExpression::Unsupported { .. } => false,
+    }
+}
+
+fn collect_reentered_for_header_scopes(
+    statements: &[SyntaxStatement],
+    inside_loop_body: bool,
+    output: &mut HashSet<String>,
+) {
+    for statement in statements {
+        match statement {
+            SyntaxStatement::Block { body, .. } => {
+                collect_reentered_for_header_scopes(body, inside_loop_body, output);
+            }
+            SyntaxStatement::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                collect_reentered_for_header_scopes(
+                    std::slice::from_ref(consequent),
+                    inside_loop_body,
+                    output,
+                );
+                if let Some(alternate) = alternate {
+                    collect_reentered_for_header_scopes(
+                        std::slice::from_ref(alternate),
+                        inside_loop_body,
+                        output,
+                    );
+                }
+            }
+            SyntaxStatement::While { body, .. } => {
+                collect_reentered_for_header_scopes(std::slice::from_ref(body), true, output);
+            }
+            SyntaxStatement::For { scope, body, .. } => {
+                if inside_loop_body && let Some(scope) = scope {
+                    output.insert(scope.clone());
+                }
+                collect_reentered_for_header_scopes(std::slice::from_ref(body), true, output);
+            }
+            SyntaxStatement::ForOf { body, .. } => {
+                collect_reentered_for_header_scopes(std::slice::from_ref(body), true, output);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn for_header_initializer_reads_binding(
+    statements: &[SyntaxStatement],
+    target_scope: &str,
+    binding: &str,
+) -> bool {
+    for statement in statements {
+        match statement {
+            SyntaxStatement::Block { body, .. } => {
+                if for_header_initializer_reads_binding(body, target_scope, binding) {
+                    return true;
+                }
+            }
+            SyntaxStatement::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                if for_header_initializer_reads_binding(
+                    std::slice::from_ref(consequent),
+                    target_scope,
+                    binding,
+                ) || alternate.as_ref().is_some_and(|alternate| {
+                    for_header_initializer_reads_binding(
+                        std::slice::from_ref(alternate),
+                        target_scope,
+                        binding,
+                    )
+                }) {
+                    return true;
+                }
+            }
+            SyntaxStatement::While { body, .. } => {
+                if for_header_initializer_reads_binding(
+                    std::slice::from_ref(body),
+                    target_scope,
+                    binding,
+                ) {
+                    return true;
+                }
+            }
+            SyntaxStatement::For {
+                scope,
+                initializer,
+                body,
+                ..
+            } => {
+                if scope.as_deref() == Some(target_scope)
+                    && initializer
+                        .as_ref()
+                        .is_some_and(|initializer| match initializer {
+                            SyntaxForInitializer::Variable { declarations, .. } => declarations
+                                .iter()
+                                .find(|declaration| declaration.binding.as_deref() == Some(binding))
+                                .and_then(|declaration| declaration.initializer.as_ref())
+                                .is_some_and(|expression| {
+                                    syntax_expression_references_binding(expression, binding)
+                                }),
+                            SyntaxForInitializer::Expression(expression) => {
+                                syntax_expression_references_binding(expression, binding)
+                            }
+                        })
+                {
+                    return true;
+                }
+                if for_header_initializer_reads_binding(
+                    std::slice::from_ref(body),
+                    target_scope,
+                    binding,
+                ) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn collect_reentered_lexical_scopes(
     statements: &[SyntaxStatement],
     inside_loop_body: bool,
@@ -438,8 +661,14 @@ fn collect_reentered_lexical_scopes(
             SyntaxStatement::While { body, .. } => {
                 collect_reentered_lexical_scopes(std::slice::from_ref(body), true, output);
             }
-            SyntaxStatement::For { scope, body, .. } => {
-                if inside_loop_body && let Some(scope) = scope {
+            SyntaxStatement::For { body, .. } => {
+                // A C-style for-header initializer executes every time control
+                // enters this loop, including when nested in an outer loop.
+                // Lexical blocks inside the body still require fresh scopes.
+                collect_reentered_lexical_scopes(std::slice::from_ref(body), true, output);
+            }
+            SyntaxStatement::ForOf { scope, body, .. } => {
+                if let Some(scope) = scope {
                     output.insert(scope.clone());
                 }
                 collect_reentered_lexical_scopes(std::slice::from_ref(body), true, output);
@@ -464,6 +693,8 @@ struct FunctionCompiler<'a, 's, 'm> {
     promise_bindings: HashSet<String>,
     unsupported_mutable_promise_bindings: HashSet<String>,
     hoisted_functions: HashSet<String>,
+    loop_continue_targets: Vec<String>,
+    loop_break_targets: Vec<String>,
     blocks: Vec<BasicBlock>,
     current: Option<usize>,
     current_effect: Option<String>,
@@ -500,26 +731,27 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
             .cloned()
             .map(|binding| (binding.id.clone(), binding))
             .collect();
-        let captures_by_binding = semantic
+        let captures_by_binding: HashMap<_, _> = semantic
             .captures
             .iter()
             .cloned()
             .map(|capture| (capture.binding.clone(), capture))
             .collect();
 
-        // Core IR v1 exposes a function environment but has no operation for
-        // entering/resetting a nested lexical environment. A mutable binding
-        // in a loop-reentered block would retain stale initialized state and
-        // could bypass TDZ on the next entry. Single-entry block bindings can
-        // be flattened when they are not captured; captured block bindings
-        // are rejected separately because their environment must outlive the
-        // block. A for-header scope nested inside a re-entered loop body must
-        // also be rejected; only a non-re-entered for-header lifetime is safe
-        // to flatten without allocating a fresh environment.
+        // Core IR v1 has no operation for entering a fresh lexical
+        // environment. A mutable binding in a loop-reentered block would
+        // retain stale initialized state and could bypass TDZ, so those scopes
+        // remain fail-closed. A C-style for-header initializer is different:
+        // its initializer runs on every entry to the loop. We can flatten an
+        // uncaptured header binding unless that initializer reads the binding
+        // before its repeated initialization (which would require a fresh
+        // environment and TDZ state).
         let mut reentered_block_scopes = HashSet::new();
         collect_reentered_lexical_scopes(&syntax.body, false, &mut reentered_block_scopes);
+        let mut reentered_for_header_scopes = HashSet::new();
+        collect_reentered_for_header_scopes(&syntax.body, false, &mut reentered_for_header_scopes);
         for binding in &semantic.environment.bindings {
-            if binding.kind != BindingKind::Let {
+            if !matches!(binding.kind, BindingKind::Let | BindingKind::Const) {
                 continue;
             }
             let Some(source_binding) = semantic_module
@@ -534,13 +766,50 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                     format!("binding {:?} has no source lexical scope", binding.id),
                 ));
             };
-            if reentered_block_scopes.contains(&source_binding.lexical_scope) {
+            let reentered_block = reentered_block_scopes.contains(&source_binding.lexical_scope);
+            if binding.kind == BindingKind::Let && reentered_block {
                 return Err(diag(
                     syntax,
                     "lowering.block_environment_lifetime",
                     Some(source_binding.declaration),
                     format!(
                         "mutable block-scoped binding {:?} is declared in a loop-reentered block; Core IR v1 lowering cannot reset a fresh lexical environment on each entry",
+                        binding.name
+                    ),
+                ));
+            }
+            let captured_by_nested_function = semantic_module.functions.iter().any(|function| {
+                function
+                    .captures
+                    .iter()
+                    .any(|capture| capture.binding == binding.id)
+            });
+            if binding.kind == BindingKind::Const && reentered_block && captured_by_nested_function
+            {
+                return Err(diag(
+                    syntax,
+                    "lowering.const_loop_capture",
+                    Some(source_binding.declaration),
+                    format!(
+                        "const binding {:?} is captured from a loop-reentered block; Core IR v1 cannot materialize a fresh captured environment for each iteration",
+                        binding.name
+                    ),
+                ));
+            }
+            if binding.kind == BindingKind::Let
+                && reentered_for_header_scopes.contains(&source_binding.lexical_scope)
+                && for_header_initializer_reads_binding(
+                    &syntax.body,
+                    &source_binding.lexical_scope,
+                    &binding.id,
+                )
+            {
+                return Err(diag(
+                    syntax,
+                    "lowering.for_header_tdz_reentry",
+                    Some(source_binding.declaration),
+                    format!(
+                        "re-entered for-header initializer for {:?} reads the binding before the new iteration initializes it; Core IR v1 cannot materialize a fresh TDZ environment for that loop entry",
                         binding.name
                     ),
                 ));
@@ -637,6 +906,8 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
             promise_bindings: HashSet::new(),
             unsupported_mutable_promise_bindings: HashSet::new(),
             hoisted_functions: HashSet::new(),
+            loop_continue_targets: Vec::new(),
+            loop_break_targets: Vec::new(),
             blocks: Vec::new(),
             current: None,
             current_effect: None,
@@ -743,6 +1014,20 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
             },
         });
         self.blocks.len() - 1
+    }
+
+    fn create_value_block(&mut self, ty: ValueType) -> (usize, ValueRef) {
+        let block = self.create_block();
+        let value = ValueDefinition {
+            id: self.next_value_id(),
+            kind: "value".to_owned(),
+            semantic_type: ty.semantic,
+            representation: ty.representation,
+        };
+        self.blocks[block]
+            .parameters
+            .insert(0, BlockParameter::Value(value.clone()));
+        (block, ValueRef { id: value.id, ty })
     }
 
     fn block_id(&self, block: usize) -> String {
@@ -1129,6 +1414,32 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
         })
     }
 
+    fn emit_dynamic_copy(
+        &mut self,
+        value: ValueRef,
+        span: SourceSpan,
+    ) -> Result<ValueRef, LoweringDiagnostic> {
+        if value.ty == ValueType::DYNAMIC {
+            return Ok(value);
+        }
+        self.emit_instruction(
+            "js.copy",
+            vec![value.id],
+            Some(ValueType::DYNAMIC),
+            BTreeMap::new(),
+            Effects::default(),
+            self.user_source(span, Vec::new()),
+        )?
+        .ok_or_else(|| {
+            diag(
+                self.syntax,
+                "lowering.dynamic_copy_result",
+                Some(span),
+                "dynamic value copy produced no result",
+            )
+        })
+    }
+
     fn emit_binary(
         &mut self,
         op: &str,
@@ -1459,6 +1770,183 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
     ) -> Result<ValueRef, LoweringDiagnostic> {
         match expression {
             SyntaxExpression::Literal { value, span } => self.emit_literal(value, *span),
+            SyntaxExpression::This { span } => self
+                .emit_instruction(
+                    "js.this",
+                    Vec::new(),
+                    Some(ValueType::DYNAMIC),
+                    BTreeMap::new(),
+                    Effects::default(),
+                    self.user_source(*span, Vec::new()),
+                )?
+                .ok_or_else(|| {
+                    diag(
+                        self.syntax,
+                        "lowering.this_result",
+                        Some(*span),
+                        "js.this did not produce the current receiver",
+                    )
+                }),
+            SyntaxExpression::Array { elements, span } => {
+                let array = self
+                    .emit_instruction(
+                        "js.array_create",
+                        Vec::new(),
+                        Some(ValueType::DYNAMIC),
+                        BTreeMap::new(),
+                        dynamic_effects(),
+                        self.user_source(*span, Vec::new()),
+                    )?
+                    .ok_or_else(|| {
+                        diag(
+                            self.syntax,
+                            "lowering.array_result",
+                            Some(*span),
+                            "array allocation produced no value",
+                        )
+                    })?;
+                for (index, element) in elements.iter().enumerate() {
+                    let index_value =
+                        self.emit_literal(&SyntaxLiteral::Number(index as f64), *span)?;
+                    let value = self.emit_expression(element)?;
+                    self.emit_member_set(
+                        array.clone(),
+                        EvaluatedMemberKey::Computed(index_value),
+                        value,
+                        *span,
+                    )?;
+                }
+                Ok(array)
+            }
+            SyntaxExpression::Object { properties, span } => {
+                let mut object = self
+                    .emit_instruction(
+                        "js.object_create",
+                        Vec::new(),
+                        Some(ValueType::DYNAMIC),
+                        BTreeMap::new(),
+                        dynamic_effects(),
+                        self.user_source(*span, Vec::new()),
+                    )?
+                    .ok_or_else(|| {
+                        diag(
+                            self.syntax,
+                            "lowering.object_result",
+                            Some(*span),
+                            "object allocation produced no value",
+                        )
+                    })?;
+                for property in properties {
+                    match property {
+                        SyntaxObjectProperty::Data {
+                            key,
+                            value,
+                            span: property_span,
+                        } => {
+                            let value = self.emit_expression(value)?;
+                            self.emit_member_set(
+                                object.clone(),
+                                EvaluatedMemberKey::Static(key.clone()),
+                                value,
+                                *property_span,
+                            )?;
+                        }
+                        SyntaxObjectProperty::Spread {
+                            expression,
+                            span: property_span,
+                        } => {
+                            let source = self.emit_expression(expression)?;
+                            object = self
+                                .emit_instruction(
+                                    "js.object_spread",
+                                    vec![object.id, source.id],
+                                    Some(ValueType::DYNAMIC),
+                                    BTreeMap::new(),
+                                    dynamic_effects(),
+                                    self.user_source(*property_span, Vec::new()),
+                                )?
+                                .ok_or_else(|| {
+                                    diag(
+                                        self.syntax,
+                                        "lowering.object_spread_result",
+                                        Some(*property_span),
+                                        "object spread produced no target object",
+                                    )
+                                })?;
+                        }
+                    }
+                }
+                Ok(object)
+            }
+            SyntaxExpression::Template {
+                quasis,
+                expressions,
+                span,
+            } => {
+                if quasis.len() != expressions.len() + 1 {
+                    return self.fail(
+                        "lowering.template_arity",
+                        Some(*span),
+                        "template literal requires exactly one more quasi than substitutions",
+                    );
+                }
+                let mut result =
+                    self.emit_literal(&SyntaxLiteral::String(quasis[0].clone()), *span)?;
+                for (index, expression) in expressions.iter().enumerate() {
+                    let value = self.emit_expression(expression)?;
+                    let value = self
+                        .emit_instruction(
+                            "js.to_string",
+                            vec![value.id],
+                            Some(ValueType::STRING),
+                            BTreeMap::new(),
+                            dynamic_effects(),
+                            self.user_source(*span, Vec::new()),
+                        )?
+                        .ok_or_else(|| {
+                            diag(
+                                self.syntax,
+                                "lowering.template_string_result",
+                                Some(*span),
+                                "template substitution string conversion produced no value",
+                            )
+                        })?;
+                    result = self.emit_binary(
+                        "js.add",
+                        result,
+                        value,
+                        ValueType::DYNAMIC,
+                        dynamic_effects(),
+                        *span,
+                    )?;
+                    let quasi = self
+                        .emit_literal(&SyntaxLiteral::String(quasis[index + 1].clone()), *span)?;
+                    result = self.emit_binary(
+                        "js.add",
+                        result,
+                        quasi,
+                        ValueType::DYNAMIC,
+                        dynamic_effects(),
+                        *span,
+                    )?;
+                }
+                self.emit_instruction(
+                    "js.to_string",
+                    vec![result.id],
+                    Some(ValueType::STRING),
+                    BTreeMap::new(),
+                    dynamic_effects(),
+                    self.user_source(*span, Vec::new()),
+                )?
+                .ok_or_else(|| {
+                    diag(
+                        self.syntax,
+                        "lowering.template_result",
+                        Some(*span),
+                        "template literal final string conversion produced no value",
+                    )
+                })
+            }
             SyntaxExpression::Identifier {
                 name,
                 binding,
@@ -1484,6 +1972,63 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 if name == "undefined" {
                     return self.emit_undefined("materialize unresolved global undefined");
                 }
+                if name == "globalThis" {
+                    return self
+                        .emit_instruction(
+                            "js.global_this",
+                            Vec::new(),
+                            Some(ValueType::DYNAMIC),
+                            BTreeMap::new(),
+                            Effects::default(),
+                            self.user_source(*span, Vec::new()),
+                        )?
+                        .ok_or_else(|| {
+                            diag(
+                                self.syntax,
+                                "lowering.global_this_result",
+                                Some(*span),
+                                "js.global_this produced no global object",
+                            )
+                        });
+                }
+                if matches!(name.as_str(), "Set" | "Number" | "Math") {
+                    let global = self
+                        .emit_instruction(
+                            "js.global_this",
+                            Vec::new(),
+                            Some(ValueType::DYNAMIC),
+                            BTreeMap::new(),
+                            Effects::default(),
+                            self.user_source(*span, Vec::new()),
+                        )?
+                        .ok_or_else(|| {
+                            diag(
+                                self.syntax,
+                                "lowering.global_this_result",
+                                Some(*span),
+                                "js.global_this produced no global object",
+                            )
+                        })?;
+                    let mut attributes = BTreeMap::new();
+                    attributes.insert("key".to_owned(), JsonValue::String(name.clone()));
+                    return self
+                        .emit_instruction(
+                            "js.get_property",
+                            vec![global.id],
+                            Some(ValueType::DYNAMIC),
+                            attributes,
+                            dynamic_effects(),
+                            self.user_source(*span, Vec::new()),
+                        )?
+                        .ok_or_else(|| {
+                            diag(
+                                self.syntax,
+                                "lowering.global_property_result",
+                                Some(*span),
+                                format!("global property {name:?} produced no value"),
+                            )
+                        });
+                }
                 self.fail(
                     "lowering.unresolved_global",
                     Some(*span),
@@ -1493,6 +2038,18 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 )
             }
             SyntaxExpression::Parenthesized { expression, .. } => self.emit_expression(expression),
+            SyntaxExpression::Logical {
+                operator,
+                left,
+                right,
+                span,
+            } => self.emit_logical_expression(*operator, left, right, *span),
+            SyntaxExpression::Conditional {
+                test,
+                consequent,
+                alternate,
+                span,
+            } => self.emit_conditional_expression(test, consequent, alternate, *span),
             SyntaxExpression::Binary {
                 operator,
                 left,
@@ -1507,6 +2064,22 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                         left,
                         right,
                         ValueType::DYNAMIC,
+                        dynamic_effects(),
+                        *span,
+                    ),
+                    SyntaxBinaryOperator::Subtract => self.emit_binary(
+                        "js.subtract",
+                        left,
+                        right,
+                        ValueType::NUMBER,
+                        dynamic_effects(),
+                        *span,
+                    ),
+                    SyntaxBinaryOperator::Multiply => self.emit_binary(
+                        "js.multiply",
+                        left,
+                        right,
+                        ValueType::NUMBER,
                         dynamic_effects(),
                         *span,
                     ),
@@ -1548,6 +2121,22 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                     ),
                     SyntaxBinaryOperator::GreaterThan => self.emit_binary(
                         "js.greater_than",
+                        left,
+                        right,
+                        ValueType::BOOLEAN,
+                        dynamic_effects(),
+                        *span,
+                    ),
+                    SyntaxBinaryOperator::LessThanOrEqual => self.emit_binary(
+                        "js.less_than_or_equal",
+                        left,
+                        right,
+                        ValueType::BOOLEAN,
+                        dynamic_effects(),
+                        *span,
+                    ),
+                    SyntaxBinaryOperator::GreaterThanOrEqual => self.emit_binary(
+                        "js.greater_than_or_equal",
                         left,
                         right,
                         ValueType::BOOLEAN,
@@ -1652,6 +2241,33 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                     )
                 }
             },
+            SyntaxExpression::New {
+                callee,
+                arguments,
+                span,
+            } => {
+                let constructor = self.emit_expression(callee)?;
+                let mut operands = vec![constructor.id.clone(), constructor.id];
+                for argument in arguments {
+                    operands.push(self.emit_expression(argument)?.id);
+                }
+                self.emit_instruction(
+                    "js.construct",
+                    operands,
+                    Some(ValueType::DYNAMIC),
+                    BTreeMap::new(),
+                    dynamic_effects(),
+                    self.user_source(*span, Vec::new()),
+                )?
+                .ok_or_else(|| {
+                    diag(
+                        self.syntax,
+                        "lowering.construct_result",
+                        Some(*span),
+                        "js.construct produced no instance value",
+                    )
+                })
+            }
             SyntaxExpression::Call {
                 callee,
                 arguments,
@@ -1896,6 +2512,70 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 }
                 self.emit_assignment_target(target, value, *span)
             }
+            SyntaxExpression::CompoundAssign {
+                target,
+                operator,
+                value,
+                span,
+            } => {
+                let target = self.evaluate_assignment_target(target, *span)?;
+                let current = match &target {
+                    EvaluatedAssignmentTarget::Binding(binding) => {
+                        self.emit_env_load(binding, *span)?
+                    }
+                    EvaluatedAssignmentTarget::Member { object, key } => match key {
+                        EvaluatedMemberKey::Static(name) => {
+                            let mut attributes = BTreeMap::new();
+                            attributes.insert("key".to_owned(), JsonValue::String(name.clone()));
+                            self.emit_instruction(
+                                "js.get_property",
+                                vec![object.id.clone()],
+                                Some(ValueType::DYNAMIC),
+                                attributes,
+                                dynamic_effects(),
+                                self.user_source(*span, Vec::new()),
+                            )?
+                            .ok_or_else(|| {
+                                diag(
+                                    self.syntax,
+                                    "lowering.compound_property_read",
+                                    Some(*span),
+                                    "compound assignment property read produced no value",
+                                )
+                            })?
+                        }
+                        EvaluatedMemberKey::Computed(key) => self
+                            .emit_instruction(
+                                "js.get_element",
+                                vec![object.id.clone(), key.id.clone()],
+                                Some(ValueType::DYNAMIC),
+                                BTreeMap::new(),
+                                dynamic_effects(),
+                                self.user_source(*span, Vec::new()),
+                            )?
+                            .ok_or_else(|| {
+                                diag(
+                                    self.syntax,
+                                    "lowering.compound_element_read",
+                                    Some(*span),
+                                    "compound assignment element read produced no value",
+                                )
+                            })?,
+                    },
+                };
+                let rhs = self.emit_expression(value)?;
+                let result = match operator {
+                    SyntaxCompoundAssignmentOperator::Add => self.emit_binary(
+                        "js.add",
+                        current,
+                        rhs,
+                        ValueType::DYNAMIC,
+                        dynamic_effects(),
+                        *span,
+                    )?,
+                };
+                self.emit_assignment_target(target, result, *span)
+            }
             SyntaxExpression::Update { span, .. } => self.fail(
                 "lowering.update_expression_unsupported",
                 Some(*span),
@@ -2114,6 +2794,37 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                             let is_promise = self.is_promise_expression(initializer);
                             let is_unsupported_alias = self.is_mutable_promise_alias(initializer);
                             let value = self.emit_expression(initializer)?;
+                            if self.blocks.iter().any(|block| {
+                                block.instructions.iter().any(|instruction| {
+                                    instruction
+                                        .result
+                                        .as_ref()
+                                        .is_some_and(|result| result.id == value.id)
+                                })
+                            }) {
+                                self.attach_binding_to_value_source(
+                                    &value.id,
+                                    binding_id,
+                                    declaration.span,
+                                )?;
+                            }
+                            let value = self
+                                .emit_instruction(
+                                    "js.copy",
+                                    vec![value.id],
+                                    Some(value.ty),
+                                    BTreeMap::new(),
+                                    Effects::default(),
+                                    self.user_source(declaration.span, Vec::new()),
+                                )?
+                                .ok_or_else(|| {
+                                    diag(
+                                        self.syntax,
+                                        "lowering.const_copy_result",
+                                        Some(declaration.span),
+                                        "const initializer identity copy produced no value",
+                                    )
+                                })?;
                             self.attach_binding_to_value_source(
                                 &value.id,
                                 binding_id,
@@ -2155,6 +2866,78 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 Some(*span),
                 "function declaration has no resolved lexical binding",
             ),
+            SyntaxStatement::ClassDeclaration {
+                binding,
+                methods,
+                span,
+                ..
+            } => {
+                let Some(binding) = binding.as_deref() else {
+                    return self.fail(
+                        "lowering.class_binding_missing",
+                        Some(*span),
+                        "class declaration has no resolved lexical binding",
+                    );
+                };
+                let Some(constructor) = methods
+                    .iter()
+                    .find(|method| method.kind == SyntaxClassMethodKind::Constructor)
+                else {
+                    return self.fail(
+                        "lowering.class_constructor_missing",
+                        Some(*span),
+                        "class declaration has no materialized constructor function",
+                    );
+                };
+
+                let constructor_value = self.emit_closure(&constructor.function, *span)?;
+                let prototype = self
+                    .emit_instruction(
+                        "js.object_create",
+                        Vec::new(),
+                        Some(ValueType::DYNAMIC),
+                        BTreeMap::new(),
+                        dynamic_effects(),
+                        self.user_source(*span, Vec::new()),
+                    )?
+                    .ok_or_else(|| {
+                        diag(
+                            self.syntax,
+                            "lowering.class_prototype_result",
+                            Some(*span),
+                            "class prototype allocation produced no object",
+                        )
+                    })?;
+
+                self.emit_member_set(
+                    constructor_value.clone(),
+                    EvaluatedMemberKey::Static("prototype".to_owned()),
+                    prototype.clone(),
+                    *span,
+                )?;
+                self.emit_member_set(
+                    prototype.clone(),
+                    EvaluatedMemberKey::Static("constructor".to_owned()),
+                    constructor_value.clone(),
+                    *span,
+                )?;
+
+                for method in methods {
+                    if method.kind == SyntaxClassMethodKind::Constructor {
+                        continue;
+                    }
+                    let closure = self.emit_closure(&method.function, method.span)?;
+                    self.emit_member_set(
+                        prototype.clone(),
+                        EvaluatedMemberKey::Static(method.key.clone()),
+                        closure,
+                        method.span,
+                    )?;
+                }
+
+                self.emit_env_store(binding, constructor_value, Some(*span), None)?;
+                Ok(())
+            }
             SyntaxStatement::Expression { expression, .. } => {
                 self.emit_expression(expression)?;
                 Ok(())
@@ -2180,6 +2963,34 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 body,
                 *span,
             ),
+            SyntaxStatement::ForOf {
+                kind,
+                binding,
+                iterable,
+                body,
+                span,
+                ..
+            } => self.compile_for_of(binding.as_deref(), *kind, iterable, body, *span),
+            SyntaxStatement::Continue { span } => {
+                let Some(target) = self.loop_continue_targets.last().cloned() else {
+                    return self.fail(
+                        "lowering.continue_outside_loop",
+                        Some(*span),
+                        "continue statement has no enclosing loop target",
+                    );
+                };
+                self.terminate_jump(&target, *span)
+            }
+            SyntaxStatement::Break { span } => {
+                let Some(target) = self.loop_break_targets.last().cloned() else {
+                    return self.fail(
+                        "lowering.break_outside_loop",
+                        Some(*span),
+                        "break statement has no enclosing loop target",
+                    );
+                };
+                self.terminate_jump(&target, *span)
+            }
             SyntaxStatement::Return { value, span } => {
                 let value = if let Some(value) = value {
                     self.emit_expression(value)?
@@ -2223,6 +3034,308 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 format!("statement {syntax:?} is outside the implemented Core IR lowering subset"),
             ),
         }
+    }
+
+    fn emit_logical_expression(
+        &mut self,
+        operator: SyntaxLogicalOperator,
+        left: &SyntaxExpression,
+        right: &SyntaxExpression,
+        span: SourceSpan,
+    ) -> Result<ValueRef, LoweringDiagnostic> {
+        let left_value = self.emit_expression(left)?;
+        let condition = match operator {
+            SyntaxLogicalOperator::And | SyntaxLogicalOperator::Or => {
+                self.emit_to_boolean(left_value.clone(), span)?
+            }
+            SyntaxLogicalOperator::Coalesce => self
+                .emit_instruction(
+                    "js.is_nullish",
+                    vec![left_value.id.clone()],
+                    Some(ValueType::BOOLEAN),
+                    BTreeMap::new(),
+                    Effects::default(),
+                    self.user_source(span, Vec::new()),
+                )?
+                .ok_or_else(|| {
+                    diag(
+                        self.syntax,
+                        "lowering.nullish_test",
+                        Some(span),
+                        "nullish test did not produce a boolean value",
+                    )
+                })?,
+        };
+
+        let Some(predecessor) = self.cursor() else {
+            return self.fail(
+                "lowering.logical_without_block",
+                Some(span),
+                "logical expression has no active predecessor",
+            );
+        };
+        let right_block = self.create_block();
+        let short_block = self.create_block();
+        let (merge_block, result) = self.create_value_block(ValueType::DYNAMIC);
+        let right_id = self.block_id(right_block);
+        let short_id = self.block_id(short_block);
+        let merge_id = self.block_id(merge_block);
+        let effect_arguments: Vec<String> = predecessor.effect.clone().into_iter().collect();
+        let right_on_true = !matches!(operator, SyntaxLogicalOperator::Or);
+        let branch_source = self.user_source(span, Vec::new());
+        self.blocks[predecessor.block].terminator = Terminator::Branch {
+            condition: condition.id,
+            then_edge: Edge {
+                target: if right_on_true {
+                    right_id.clone()
+                } else {
+                    short_id.clone()
+                },
+                arguments: effect_arguments.clone(),
+            },
+            else_edge: Edge {
+                target: if right_on_true { short_id } else { right_id },
+                arguments: effect_arguments,
+            },
+            source: branch_source,
+        };
+
+        self.select_block(right_block);
+        let right_value = self.emit_expression(right)?;
+        let right_value = self.emit_dynamic_copy(right_value, span)?;
+        let right_cursor = self.cursor();
+
+        self.select_block(short_block);
+        let short_value = self.emit_dynamic_copy(left_value, span)?;
+        let short_cursor = self.cursor();
+
+        if let Some(cursor) = right_cursor {
+            self.restore_cursor(cursor);
+            self.terminate_jump_with_values(&merge_id, vec![right_value.id], span)?;
+        }
+        if let Some(cursor) = short_cursor {
+            self.restore_cursor(cursor);
+            self.terminate_jump_with_values(&merge_id, vec![short_value.id], span)?;
+        }
+        self.select_block(merge_block);
+        Ok(result)
+    }
+
+    fn emit_conditional_expression(
+        &mut self,
+        test: &SyntaxExpression,
+        consequent: &SyntaxExpression,
+        alternate: &SyntaxExpression,
+        span: SourceSpan,
+    ) -> Result<ValueRef, LoweringDiagnostic> {
+        let condition = self.emit_expression(test)?;
+        let condition = self.emit_to_boolean(condition, span)?;
+        let Some(predecessor) = self.cursor() else {
+            return self.fail(
+                "lowering.conditional_without_block",
+                Some(span),
+                "conditional expression has no active predecessor",
+            );
+        };
+        let consequent_block = self.create_block();
+        let alternate_block = self.create_block();
+        let (merge_block, result) = self.create_value_block(ValueType::DYNAMIC);
+        let consequent_id = self.block_id(consequent_block);
+        let alternate_id = self.block_id(alternate_block);
+        let merge_id = self.block_id(merge_block);
+        let effect_arguments: Vec<String> = predecessor.effect.clone().into_iter().collect();
+        self.blocks[predecessor.block].terminator = Terminator::Branch {
+            condition: condition.id,
+            then_edge: Edge {
+                target: consequent_id,
+                arguments: effect_arguments.clone(),
+            },
+            else_edge: Edge {
+                target: alternate_id,
+                arguments: effect_arguments,
+            },
+            source: self.user_source(span, Vec::new()),
+        };
+
+        self.select_block(consequent_block);
+        let consequent_value = self.emit_expression(consequent)?;
+        let consequent_value = self.emit_dynamic_copy(consequent_value, span)?;
+        let consequent_cursor = self.cursor();
+
+        self.select_block(alternate_block);
+        let alternate_value = self.emit_expression(alternate)?;
+        let alternate_value = self.emit_dynamic_copy(alternate_value, span)?;
+        let alternate_cursor = self.cursor();
+
+        if let Some(cursor) = consequent_cursor {
+            self.restore_cursor(cursor);
+            self.terminate_jump_with_values(&merge_id, vec![consequent_value.id], span)?;
+        }
+        if let Some(cursor) = alternate_cursor {
+            self.restore_cursor(cursor);
+            self.terminate_jump_with_values(&merge_id, vec![alternate_value.id], span)?;
+        }
+        self.select_block(merge_block);
+        Ok(result)
+    }
+
+    fn compile_for_of(
+        &mut self,
+        binding: Option<&str>,
+        kind: SyntaxVariableKind,
+        iterable: &SyntaxExpression,
+        body: &SyntaxStatement,
+        span: SourceSpan,
+    ) -> Result<(), LoweringDiagnostic> {
+        let Some(binding) = binding else {
+            return self.fail(
+                "lowering.for_of_binding_missing",
+                Some(span),
+                "for-of requires a resolved lexical binding",
+            );
+        };
+        if kind != SyntaxVariableKind::Const {
+            return self.fail(
+                "lowering.for_of_declaration_kind",
+                Some(span),
+                "for-of currently supports const bindings only; per-iteration mutable let environments are not yet represented in Core IR v1",
+            );
+        }
+
+        let iterable = self.emit_expression(iterable)?;
+        let snapshot = self
+            .emit_instruction(
+                "js.iterable_snapshot",
+                vec![iterable.id],
+                Some(ValueType::DYNAMIC),
+                BTreeMap::new(),
+                dynamic_effects(),
+                self.user_source(span, Vec::new()),
+            )?
+            .ok_or_else(|| {
+                diag(
+                    self.syntax,
+                    "lowering.for_of_snapshot",
+                    Some(span),
+                    "iterable snapshot produced no array",
+                )
+            })?;
+        let length = self.emit_member_get(
+            snapshot.clone(),
+            &SyntaxMemberKey::Static("length".to_owned()),
+            span,
+        )?;
+        let zero = self.emit_literal(&SyntaxLiteral::Number(0.0), span)?;
+        let (header_block, index) = self.create_value_block(ValueType::NUMBER);
+        let header_id = self.block_id(header_block);
+        self.terminate_jump_with_values(&header_id, vec![zero.id], span)?;
+
+        self.select_block(header_block);
+        let test = self.emit_binary(
+            "js.less_than",
+            index.clone(),
+            length,
+            ValueType::BOOLEAN,
+            dynamic_effects(),
+            span,
+        )?;
+        let body_block = self.create_block();
+        let update_block = self.create_block();
+        let exit_block = self.create_block();
+        let body_id = self.block_id(body_block);
+        let update_id = self.block_id(update_block);
+        let exit_id = self.block_id(exit_block);
+        let Some(predecessor) = self.cursor() else {
+            return self.fail(
+                "lowering.for_of_header",
+                Some(span),
+                "for-of header has no active control-flow block",
+            );
+        };
+        let effect_arguments: Vec<String> = predecessor.effect.clone().into_iter().collect();
+        self.blocks[predecessor.block].terminator = Terminator::Branch {
+            condition: test.id,
+            then_edge: Edge {
+                target: body_id,
+                arguments: effect_arguments.clone(),
+            },
+            else_edge: Edge {
+                target: exit_id.clone(),
+                arguments: effect_arguments,
+            },
+            source: self.user_source(span, Vec::new()),
+        };
+        self.current = None;
+        self.current_effect = None;
+
+        self.select_block(body_block);
+        let element = self
+            .emit_instruction(
+                "js.get_element",
+                vec![snapshot.id.clone(), index.id.clone()],
+                Some(ValueType::DYNAMIC),
+                BTreeMap::new(),
+                dynamic_effects(),
+                self.user_source(span, Vec::new()),
+            )?
+            .ok_or_else(|| {
+                diag(
+                    self.syntax,
+                    "lowering.for_of_element",
+                    Some(span),
+                    "for-of indexed read produced no value",
+                )
+            })?;
+        let value = self.emit_dynamic_copy(element, span)?;
+        let previous_const_value = self.const_values.insert(binding.to_owned(), value);
+
+        self.loop_continue_targets.push(update_id.clone());
+        self.loop_break_targets.push(exit_id.clone());
+        let body_result = self.compile_statement(body);
+        self.loop_continue_targets.pop();
+        self.loop_break_targets.pop();
+        body_result?;
+        if let Some(cursor) = self.cursor() {
+            self.restore_cursor(cursor);
+            self.terminate_jump(&update_id, span)?;
+        }
+
+        self.select_block(update_block);
+        let one = self.emit_literal(&SyntaxLiteral::Number(1.0), span)?;
+        let next_dynamic = self.emit_binary(
+            "js.add",
+            index,
+            one,
+            ValueType::DYNAMIC,
+            dynamic_effects(),
+            span,
+        )?;
+        let next_index = self
+            .emit_instruction(
+                "js.to_number",
+                vec![next_dynamic.id],
+                Some(ValueType::NUMBER),
+                BTreeMap::new(),
+                dynamic_effects(),
+                self.user_source(span, Vec::new()),
+            )?
+            .ok_or_else(|| {
+                diag(
+                    self.syntax,
+                    "lowering.for_of_index",
+                    Some(span),
+                    "for-of index increment produced no Number",
+                )
+            })?;
+        if self.cursor().is_some() {
+            self.terminate_jump_with_values(&header_id, vec![next_index.id], span)?;
+        }
+        self.select_block(exit_block);
+        self.const_values.remove(binding);
+        if let Some(value) = previous_const_value {
+            self.const_values.insert(binding.to_owned(), value);
+        }
+        Ok(())
     }
 
     fn compile_if(
@@ -2330,14 +3443,19 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 arguments: effect_args.clone(),
             },
             else_edge: Edge {
-                target: exit_id,
+                target: exit_id.clone(),
                 arguments: effect_args,
             },
             source: branch_source,
         };
 
         self.select_block(body_block);
-        self.compile_statement(body)?;
+        self.loop_continue_targets.push(header_id.clone());
+        self.loop_break_targets.push(exit_id.clone());
+        let body_result = self.compile_statement(body);
+        self.loop_continue_targets.pop();
+        self.loop_break_targets.pop();
+        body_result?;
         if let Some(cursor) = self.cursor() {
             self.restore_cursor(cursor);
             self.terminate_jump(&header_id, span)?;
@@ -2411,23 +3529,30 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 arguments: effect_args.clone(),
             },
             else_edge: Edge {
-                target: exit_id,
+                target: exit_id.clone(),
                 arguments: effect_args,
             },
             source: branch_source,
         };
 
+        let update_block = self.create_block();
+        let update_id = self.block_id(update_block);
         self.select_block(body_block);
-        self.compile_statement(body)?;
+        self.loop_continue_targets.push(update_id.clone());
+        self.loop_break_targets.push(exit_id.clone());
+        let body_result = self.compile_statement(body);
+        self.loop_continue_targets.pop();
+        self.loop_break_targets.pop();
+        body_result?;
         if let Some(body_cursor) = self.cursor() {
-            let update_block = self.create_block();
-            let update_id = self.block_id(update_block);
             self.restore_cursor(body_cursor);
             self.terminate_jump(&update_id, span)?;
-            self.select_block(update_block);
-            if let Some(update) = update {
-                self.emit_expression(update)?;
-            }
+        }
+        self.select_block(update_block);
+        if let Some(update) = update {
+            self.emit_expression(update)?;
+        }
+        if self.cursor().is_some() {
             self.terminate_jump(&header_id, span)?;
         }
         self.select_block(exit_block);
@@ -2435,6 +3560,15 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
     }
 
     fn terminate_jump(&mut self, target: &str, span: SourceSpan) -> Result<(), LoweringDiagnostic> {
+        self.terminate_jump_with_values(target, Vec::new(), span)
+    }
+
+    fn terminate_jump_with_values(
+        &mut self,
+        target: &str,
+        mut values: Vec<String>,
+        span: SourceSpan,
+    ) -> Result<(), LoweringDiagnostic> {
         let Some(block) = self.current else {
             return self.fail(
                 "lowering.jump_without_block",
@@ -2442,11 +3576,11 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                 "jump has no active source block",
             );
         };
-        let arguments: Vec<String> = self.current_effect.clone().into_iter().collect();
+        values.extend(self.current_effect.clone());
         let source = self.user_source(span, Vec::new());
         self.blocks[block].terminator = Terminator::Jump {
             target: target.to_owned(),
-            arguments,
+            arguments: values,
             source,
         };
         self.current = None;
@@ -2569,7 +3703,9 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                         self.collect_return_types(std::slice::from_ref(alternate), output)?;
                     }
                 }
-                SyntaxStatement::While { body, .. } | SyntaxStatement::For { body, .. } => {
+                SyntaxStatement::While { body, .. }
+                | SyntaxStatement::For { body, .. }
+                | SyntaxStatement::ForOf { body, .. } => {
                     self.collect_return_types(std::slice::from_ref(body), output)?;
                 }
                 _ => {}
@@ -2584,6 +3720,7 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
     ) -> Result<ValueType, LoweringDiagnostic> {
         match expression {
             SyntaxExpression::Literal { value, .. } => Ok(literal_type(value)),
+            SyntaxExpression::This { .. } => Ok(ValueType::DYNAMIC),
             SyntaxExpression::Identifier {
                 name,
                 binding,
@@ -2596,12 +3733,18 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                             representation: Representation::Boxed,
                         });
                     }
+                    if matches!(name.as_str(), "globalThis" | "Set" | "Number" | "Math") {
+                        return Ok(ValueType::DYNAMIC);
+                    }
                     return self.fail(
                         "lowering.unresolved_global",
                         Some(*span),
                         format!("unresolved global {name:?} has no Core IR contract"),
                     );
                 };
+                if let Some(value) = self.const_values.get(binding) {
+                    return Ok(value.ty);
+                }
                 if let Some(local) = self.local_bindings.get(binding) {
                     if local.kind == BindingKind::Const {
                         let initializer =
@@ -2636,11 +3779,19 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
             }
             SyntaxExpression::Binary { operator, .. } => match operator {
                 SyntaxBinaryOperator::Add => Ok(ValueType::DYNAMIC),
+                SyntaxBinaryOperator::Subtract | SyntaxBinaryOperator::Multiply => {
+                    Ok(ValueType::NUMBER)
+                }
                 SyntaxBinaryOperator::StrictEqual
                 | SyntaxBinaryOperator::StrictNotEqual
                 | SyntaxBinaryOperator::LessThan
-                | SyntaxBinaryOperator::GreaterThan => Ok(ValueType::BOOLEAN),
+                | SyntaxBinaryOperator::LessThanOrEqual
+                | SyntaxBinaryOperator::GreaterThan
+                | SyntaxBinaryOperator::GreaterThanOrEqual => Ok(ValueType::BOOLEAN),
             },
+            SyntaxExpression::Logical { .. } | SyntaxExpression::Conditional { .. } => {
+                Ok(ValueType::DYNAMIC)
+            }
             SyntaxExpression::Unary {
                 operator,
                 argument,
@@ -2666,10 +3817,15 @@ impl<'a, 's, 'm> FunctionCompiler<'a, 's, 'm> {
                     }
                 }
             },
-            SyntaxExpression::Call { .. } | SyntaxExpression::Member { .. } => {
+            SyntaxExpression::Array { .. } | SyntaxExpression::Object { .. } => {
                 Ok(ValueType::DYNAMIC)
             }
-            SyntaxExpression::Assign { value, .. } => self.infer_expression_type(value),
+            SyntaxExpression::Template { .. } => Ok(ValueType::STRING),
+            SyntaxExpression::Call { .. }
+            | SyntaxExpression::New { .. }
+            | SyntaxExpression::Member { .. } => Ok(ValueType::DYNAMIC),
+            SyntaxExpression::Assign { value, .. }
+            | SyntaxExpression::CompoundAssign { value, .. } => self.infer_expression_type(value),
             SyntaxExpression::Update { span, .. } => self.fail(
                 "lowering.update_expression_unsupported",
                 Some(*span),
@@ -2794,7 +3950,9 @@ fn collect_const_initializers(statements: &[SyntaxStatement]) -> HashMap<String,
                         visit(std::slice::from_ref(alternate), output);
                     }
                 }
-                SyntaxStatement::While { body, .. } | SyntaxStatement::For { body, .. } => {
+                SyntaxStatement::While { body, .. }
+                | SyntaxStatement::For { body, .. }
+                | SyntaxStatement::ForOf { body, .. } => {
                     visit(std::slice::from_ref(body), output);
                 }
                 _ => {}
@@ -2831,7 +3989,9 @@ fn statement_needs_effects(
                     })
                 })
         }
-        SyntaxStatement::FunctionDeclaration { .. } => true,
+        SyntaxStatement::FunctionDeclaration { .. } | SyntaxStatement::ClassDeclaration { .. } => {
+            true
+        }
         SyntaxStatement::Expression { expression, .. } => {
             expression_needs_effects(expression, effectful_bindings)
         }
@@ -2883,11 +4043,19 @@ fn statement_needs_effects(
                 })
                 || statement_needs_effects(body, effectful_bindings)
         }
+        SyntaxStatement::ForOf { iterable, body, .. } => {
+            expression_needs_effects(iterable, effectful_bindings)
+                || statement_needs_effects(body, effectful_bindings)
+                || true
+        }
         SyntaxStatement::Return { value, .. } => value
             .as_ref()
             .is_some_and(|expression| expression_needs_effects(expression, effectful_bindings)),
         SyntaxStatement::Throw { .. } => true,
-        SyntaxStatement::Empty { .. } | SyntaxStatement::Unsupported { .. } => false,
+        SyntaxStatement::Continue { .. }
+        | SyntaxStatement::Break { .. }
+        | SyntaxStatement::Empty { .. }
+        | SyntaxStatement::Unsupported { .. } => false,
     }
 }
 
@@ -2896,7 +4064,7 @@ fn expression_needs_effects(
     effectful_bindings: &HashSet<String>,
 ) -> bool {
     match expression {
-        SyntaxExpression::Literal { .. } => false,
+        SyntaxExpression::Literal { .. } | SyntaxExpression::This { .. } => false,
         SyntaxExpression::Identifier {
             binding: None,
             name,
@@ -2948,8 +4116,15 @@ fn expression_needs_effects(
             }
         }
         SyntaxExpression::Call { .. }
+        | SyntaxExpression::New { .. }
+        | SyntaxExpression::Logical { .. }
+        | SyntaxExpression::Conditional { .. }
+        | SyntaxExpression::Array { .. }
+        | SyntaxExpression::Object { .. }
+        | SyntaxExpression::Template { .. }
         | SyntaxExpression::Member { .. }
         | SyntaxExpression::Assign { .. }
+        | SyntaxExpression::CompoundAssign { .. }
         | SyntaxExpression::Update { .. }
         | SyntaxExpression::Function { .. } => true,
         SyntaxExpression::Parenthesized { expression, .. } => {
@@ -2984,7 +4159,9 @@ fn statement_can_fallthrough(statement: &SyntaxStatement) -> bool {
                     .as_ref()
                     .is_none_or(|item| statement_can_fallthrough(item))
         }
-        SyntaxStatement::While { .. } | SyntaxStatement::For { .. } => true,
+        SyntaxStatement::While { .. }
+        | SyntaxStatement::For { .. }
+        | SyntaxStatement::ForOf { .. } => true,
         _ => true,
     }
 }

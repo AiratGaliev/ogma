@@ -117,4 +117,30 @@ The local compile probes are intentionally recorded as **failures of the current
 
 ## Acceptance boundary
 
-Until both frozen game sources compile, the Ogma backend executes through the public API, gameplay parity is demonstrated, the three-round report is produced and the interactive desktop smoke is recorded, OGM-100 must remain incomplete. A successful CLI build or a green workspace test suite alone is not sufficient.
+The conclusion above is the preflight decision captured before OGM-100 implementation. It is retained as historical evidence; current delivery status and verification are recorded below.
+
+## Post-implementation follow-up — 2026-12-03
+
+### Implemented consumer slice
+
+- Both frozen inputs now compile through the Ogma TypeScript/JavaScript frontend and compiler to verified OGMB: the original `scripts/game.ts` is parsed as TypeScript, and the unchanged generated `assets/game.js` is compiled as JavaScript.
+- The consumer has a selectable backend: QuickJS-NG remains the default/reference (`CGE_SCRIPT_BACKEND=quickjs`), and Ogma is selected with `CGE_SCRIPT_BACKEND=ogma`. Both use the same ECS, Jolt Physics, keyboard/gamepad, time and audio host-command contract.
+- Ogma executes the pinned game through a Runtime-owning Context. Its headless lifecycle tests cover initialization, repeated update and shutdown; the selected `globalThis` state remains alive across frame executions.
+- Deterministic QuickJS-NG differential tests compare initialization and recorded frame commands, then run collision processing through all 36 bricks, victory and score, three lives, Game Over and Set-based restart. Both backends emit identical `RuntimeCommand` sequences for those recorded cases.
+- The compatibility profile has been revised to 1.2.0. It declares only the exact OGM-100 language/builtin subset as partial; it does not widen the three-test Test262 allowlist or claim general ECMAScript conformance.
+
+### Verification completed
+
+- `cargo test --locked --workspace` in Ogma — passed, including compiler 55/55 and embedding 74/74.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings` in Ogma — passed.
+- `cargo test --offline` in `rust-brick-breaker` — 58 library tests and 4 runner tests passed.
+- `cargo clippy --offline --all-targets -- -D warnings` in `rust-brick-breaker` — passed.
+- `cargo fmt --all -- --check` / `cargo fmt -- --check` — passed after formatting both workspaces.
+- Release desktop smoke with `CGE_SCRIPT_BACKEND=ogma` — window `Codogma Native 2D Runtime` remained responsive; WGPU selected NVIDIA GeForce RTX 3060 Laptop GPU; the pinned game created 44 ECS entities, 40 rectangles, 1 circle, 3 labels and 41 Jolt bodies. Escape produced a confirmed clean process exit. This verifies native startup/initialization/shutdown; the live game's visual states were not inspected with a frame capture.
+- Three independent Criterion rounds (`ogm100-round-1/2/3`) were saved under `target/criterion`. The report and interpretation are in the consumer's `BENCHMARKS.md`. Ogma's steady Brick Breaker update measured 645.291 µs mean (outer range of per-round 95% CIs: 589.126–713.670 µs) versus QuickJS-NG 0.941 µs (0.854–1.057 µs). The measured workload remains below 1 ms at p99 for the sample game, but the generic managed-Array batch host API is a material performance limitation at larger sizes (about 7.25 ms / 22.06 ms / 84.25 ms for 16 / 64 / 256 positions). These are CPU microbenchmarks, not whole-frame/GPU results.
+
+### Decision
+
+**Conditional Go for the pinned Brick Breaker vertical slice only.** The exact consumer sources compile and execute, the deterministic headless gameplay parity scenarios pass, the three-round benchmark record exists, and a release native desktop startup/exit smoke succeeded. This does not qualify Ogma for general JavaScript applications: per-iteration lexical environments, arbitrary iterator protocol, broader built-ins, exception-handler regions and full ECMAScript/Test262 coverage remain incomplete. The managed Array host-batch performance needs a separate representation/API optimization before it is recommended for larger data-oriented consumers.
+
+The following remain open before calling OGM-100 fully closed: review/commit/push/PR of the uncommitted changes, visual in-window inspection of the game states, and a follow-up design/benchmark for the Array/host-batch bottleneck. No PR has been created and the Linear issue remains In Progress.
