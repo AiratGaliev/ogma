@@ -917,7 +917,10 @@ mod tests {
                 .expect("write normalized verification input");
 
                 let mut result = None;
-                for interpreter in ["python3", "python"] {
+                // Prefer the canonical launcher: on Windows, python3.exe may
+                // resolve to the Microsoft Store execution alias even when a real
+                // python.exe is installed and available through PATH.
+                for interpreter in ["python", "python3"] {
                     match Command::new(interpreter)
                         .arg(&verifier)
                         .arg("--container")

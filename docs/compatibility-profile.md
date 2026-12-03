@@ -459,7 +459,7 @@ The report must cover gameplay parity; runtime/context startup and script load/i
 
 The expected outcome is an evidence-based Go / Conditional Go / No-Go decision for replacing QuickJS-NG **for this workload**. There is no fabricated pass requirement that Ogma must be faster; an honest No-Go is a valid experiment result. This M2 pilot is interpreter/portable-bytecode only. Native AOT/hybrid execution belongs to M3, and the broader public Rust embedding, async, GC and interpreter/AOT consumer acceptance remains M4 in [OGM-78](https://linear.app/ogma-engine/issue/OGM-78/validate-rust-embedding-contract-and-integrate-the-cge-experiments). The pilot itself is tracked by [OGM-100](https://linear.app/ogma-engine/issue/OGM-100/run-the-cge-experiments-brick-breaker-on-ogma-and-compare-quickjs-ng).
 
-**Evidence state at this profile revision:** baseline and measurement method are pinned; only the QuickJS-NG consumer path and its existing benchmark harness are present. No Ogma execution, parity result or side-by-side Ogma performance result has been produced.
+**Evidence state at this profile revision:** baseline and measurement method are pinned; only the QuickJS-NG consumer path and its existing benchmark harness are present. No Ogma execution, parity result or side-by-side Ogma performance result has been produced. The local preflight and exact compile blockers are recorded in the [OGM-100 readiness assessment](ogm-100-readiness-assessment.md).
 
 ### M2 pnpm-backed package and Node Base API proof
 
