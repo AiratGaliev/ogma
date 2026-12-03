@@ -544,6 +544,66 @@ impl HostCallContext<'_> {
         }
     }
 
+    /// Allocates an empty dense JavaScript Array in the active Runtime.
+    pub fn create_array(&mut self) -> Result<Value, HeapError> {
+        self.heap.allocate_array()
+    }
+
+    /// Returns the current length of a managed JavaScript Array.
+    pub fn array_length(&self, array: Value) -> Result<u32, HeapError> {
+        self.heap.array_length(array)
+    }
+
+    /// Reads an indexed element from a managed JavaScript Array.
+    pub fn read_array_element(&mut self, array: Value, index: u32) -> Result<Value, HeapError> {
+        let key = self.heap.intern_property_key(&index.to_string())?;
+        self.heap.get_property(array, key)
+    }
+
+    /// Writes an indexed element to a managed JavaScript Array.
+    pub fn write_array_element(
+        &mut self,
+        array: Value,
+        index: u32,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let key = self.heap.intern_property_key(&index.to_string())?;
+        self.heap.set_property_or_throw(array, key, value)
+    }
+
+    /// Appends one value to a managed JavaScript Array.
+    pub fn push_array(&mut self, array: Value, value: Value) -> Result<(), HeapError> {
+        let length = self.heap.array_length(array)?;
+        self.write_array_element(array, length, value)
+    }
+
+    /// Reads an own or inherited JavaScript data property.
+    pub fn read_property(&mut self, object: Value, name: &str) -> Result<Value, HeapError> {
+        let key = self.heap.intern_property_key(name)?;
+        self.heap.get_property(object, key)
+    }
+
+    /// Writes a JavaScript data property, honoring inherited/read-only descriptors.
+    pub fn write_property(
+        &mut self,
+        object: Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let key = self.heap.intern_property_key(name)?;
+        self.heap.set_property_or_throw(object, key, value)
+    }
+
+    /// Converts a JavaScript value to Number using the active Runtime semantics.
+    pub fn to_number(&mut self, value: Value) -> Result<f64, HeapError> {
+        self.heap.to_number(value)
+    }
+
+    /// Compares two values using ECMAScript SameValueZero semantics.
+    pub fn same_value_zero(&self, left: Value, right: Value) -> Result<bool, HeapError> {
+        self.heap.same_value_zero(left, right)
+    }
+
     /// Runs an operation with an object rooted across allocations and collections.
     ///
     /// The root is released on both success and error. The returned Value is
@@ -1954,6 +2014,10 @@ impl ExecutableModule {
                     UnaryOperation::ToString => {
                         RegisterValue::Value(to_js_string(heap, read_value_slot(&source_value)?)?)
                     }
+                    UnaryOperation::IsNullish => RegisterValue::Value(Value::boolean(matches!(
+                        read_value_slot(&source_value)?.value_type(),
+                        ValueType::Null | ValueType::Undefined
+                    ))),
                     UnaryOperation::TypeOf => {
                         let value = read_value_slot(&source_value)?;
                         let text = match value.value_type() {
@@ -1979,10 +2043,16 @@ impl ExecutableModule {
                 if *operation == UnaryOperation::Copy
                     && let Some(binding) = frame.image.register_bindings.get(destination)
                     && frame.image.const_binding_ids.contains(binding)
+                    && !frame.initialized_bindings.contains(binding)
                 {
-                    if frame.initialized_bindings.contains(binding) {
-                        return Err(InterpreterError::Runtime(HeapError::AlreadyInitialized));
-                    }
+                    // A non-captured const declared in a loop-reentered block
+                    // shares this function activation's flattened environment
+                    // in Core IR v1. Its value lives in the SSA register, which
+                    // is overwritten on each iteration; only the first value
+                    // must be installed in the environment for ordinary
+                    // lexical/capture bookkeeping. The compiler rejects
+                    // captured consts from re-entered blocks until per-iteration
+                    // lexical environments are available.
                     let value = read_value_slot(&result)?;
                     heap.initialize_binding(frame.activation.environment(), *binding, value)?;
                     frame.initialized_bindings.insert(*binding);
@@ -2003,6 +2073,12 @@ impl ExecutableModule {
                 let right = read_value(frame, *right)?;
                 let result = match operation {
                     BinaryOperation::Add => RegisterValue::Value(js_add(heap, left, right)?),
+                    BinaryOperation::Subtract => RegisterValue::Value(Value::number(
+                        heap.to_number(left)? - heap.to_number(right)?,
+                    )),
+                    BinaryOperation::Multiply => RegisterValue::Value(Value::number(
+                        heap.to_number(left)? * heap.to_number(right)?,
+                    )),
                     BinaryOperation::StrictEqual => {
                         RegisterValue::Value(Value::boolean(heap.strict_equal(left, right)?))
                     }
@@ -2011,6 +2087,12 @@ impl ExecutableModule {
                     )),
                     BinaryOperation::GreaterThan => RegisterValue::Value(Value::boolean(
                         abstract_relational_compare(heap, left, right, true)?,
+                    )),
+                    BinaryOperation::LessThanOrEqual => RegisterValue::Value(Value::boolean(
+                        abstract_relational_compare_inclusive(heap, left, right, false, true)?,
+                    )),
+                    BinaryOperation::GreaterThanOrEqual => RegisterValue::Value(Value::boolean(
+                        abstract_relational_compare_inclusive(heap, left, right, true, true)?,
                     )),
                 };
                 write_register(frame, *destination, result)?;
@@ -2093,6 +2175,85 @@ impl ExecutableModule {
         offset: u32,
     ) -> Result<Step, InterpreterError> {
         match kind {
+            CallKind::GlobalThis => {
+                let value = options.global_this;
+                heap.scope_root(scope, value)?;
+                write_register(frame, destination, RegisterValue::Value(value))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::ObjectCreate => {
+                let value = heap.allocate_object()?;
+                heap.scope_root(scope, value)?;
+                write_register(frame, destination, RegisterValue::Value(value))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::ArrayCreate => {
+                let value = heap.allocate_array()?;
+                heap.scope_root(scope, value)?;
+                write_register(frame, destination, RegisterValue::Value(value))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::IterableSnapshot => {
+                let iterable = read_value(frame, sources[0])?;
+                heap.scope_root(scope, iterable)?;
+                let values_key = heap.intern_property_key("__ogma_set_values")?;
+                let values = heap.get_property(iterable, values_key)?;
+                let source = if values.is_undefined() {
+                    iterable
+                } else {
+                    values
+                };
+                heap.scope_root(scope, source)?;
+                let length = heap.array_length(source)?;
+                let snapshot = heap.allocate_array()?;
+                heap.scope_root(scope, snapshot)?;
+                for index in 0..length {
+                    let key = heap.intern_property_key(&index.to_string())?;
+                    let value = heap.get_property(source, key)?;
+                    heap.set_property_or_throw(snapshot, key, value)?;
+                }
+                write_register(frame, destination, RegisterValue::Value(snapshot))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::ObjectSpread => {
+                let target = read_value(frame, sources[0])?;
+                let source = read_value(frame, sources[1])?;
+                heap.scope_root(scope, target)?;
+                heap.scope_root(scope, source)?;
+                for key in heap.own_property_keys(source)? {
+                    if let Some(descriptor) = heap.get_own_property_descriptor(source, key)?
+                        && descriptor.enumerable
+                    {
+                        heap.set_property_or_throw(target, key, descriptor.value)?;
+                    }
+                }
+                write_register(frame, destination, RegisterValue::Value(target))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::This => {
+                let value = frame.activation.this_value();
+                heap.scope_root(scope, value)?;
+                write_register(frame, destination, RegisterValue::Value(value))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
             CallKind::JavaScript => {
                 let callee = read_value(frame, sources[0])?;
                 let this_arg = read_value(frame, sources[1])?;
@@ -2155,8 +2316,10 @@ impl ExecutableModule {
             CallKind::Construct => {
                 let constructor = read_value(frame, sources[0])?;
                 let new_target = read_value(frame, sources[1])?;
-                let _ = heap.function_id(constructor)?;
-                let _ = heap.function_id(new_target)?;
+                let arguments = sources[2..]
+                    .iter()
+                    .map(|register| read_value(frame, *register))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let instance = heap.allocate_object()?;
                 heap.scope_root(scope, instance)?;
                 let prototype_key = heap.intern_property_key("prototype")?;
@@ -2172,23 +2335,67 @@ impl ExecutableModule {
                 if !heap.set_prototype_of(instance, prototype)? {
                     return Err(InterpreterError::Runtime(HeapError::PrototypeCycle));
                 }
-                let arguments = sources[2..]
-                    .iter()
-                    .map(|register| read_value(frame, *register))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.prepare_child_call(
-                    heap,
-                    options,
-                    state,
-                    frame,
-                    scope,
-                    destination,
-                    constructor,
-                    instance,
-                    &arguments,
-                    PendingKind::Construct(instance),
-                    offset,
-                )
+                if let Some(token) = heap.host_function_token(constructor)? {
+                    let mut call_context = HostCallContext {
+                        heap,
+                        state,
+                        options,
+                        parent_depth: frame.depth,
+                        this_value: instance,
+                        call_site: frame.image.location(offset),
+                    };
+                    match host.call_registered_with_context(&mut call_context, token, &arguments) {
+                        Ok(HostCallCompletion::Normal(value)) => {
+                            let result = if matches!(
+                                value.value_type(),
+                                ValueType::Object | ValueType::Function
+                            ) {
+                                value
+                            } else {
+                                instance
+                            };
+                            call_context.heap.scope_root(scope, result)?;
+                            write_register(frame, destination, RegisterValue::Value(result))?;
+                            Ok(Step::Continue {
+                                next_pc: frame.pc + 1,
+                                back_edge: false,
+                            })
+                        }
+                        Ok(HostCallCompletion::Throw(value)) | Err(HostError::Throw(value)) => {
+                            call_context.heap.scope_root(scope, value)?;
+                            Ok(Step::Complete(ExecutionCompletion::Throw(value)))
+                        }
+                        Ok(HostCallCompletion::Interrupted(reason)) => {
+                            Ok(Step::Complete(ExecutionCompletion::Interrupted(reason)))
+                        }
+                        Err(HostError::Denied) => Err(InterpreterError::HostCapabilityDenied(
+                            "registered constructor".to_owned(),
+                        )),
+                        Err(HostError::WrongRuntime) => Err(InterpreterError::HostRuntimeMismatch),
+                        Err(HostError::Runtime(error)) => Err(InterpreterError::Runtime(error)),
+                        Err(HostError::Panicked) => Err(InterpreterError::HostCallbackPanicked),
+                        Err(HostError::CallbackFailed) => Err(InterpreterError::HostCallbackFailed),
+                        Err(HostError::InvalidCompletion) => {
+                            Err(InterpreterError::InvalidHostCompletion)
+                        }
+                    }
+                } else {
+                    let _ = heap.function_id(constructor)?;
+                    let _ = heap.function_id(new_target)?;
+                    self.prepare_child_call(
+                        heap,
+                        options,
+                        state,
+                        frame,
+                        scope,
+                        destination,
+                        constructor,
+                        instance,
+                        &arguments,
+                        PendingKind::Construct(instance),
+                        offset,
+                    )
+                }
             }
             CallKind::Host => {
                 let capability =
@@ -3415,17 +3622,49 @@ fn abstract_relational_compare(
     right: Value,
     greater_than: bool,
 ) -> Result<bool, InterpreterError> {
+    abstract_relational_compare_with_inclusivity(heap, left, right, greater_than, false)
+}
+
+fn abstract_relational_compare_inclusive(
+    heap: &mut Heap,
+    left: Value,
+    right: Value,
+    greater_than: bool,
+    inclusive: bool,
+) -> Result<bool, InterpreterError> {
+    abstract_relational_compare_with_inclusivity(heap, left, right, greater_than, inclusive)
+}
+
+fn abstract_relational_compare_with_inclusivity(
+    heap: &mut Heap,
+    left: Value,
+    right: Value,
+    greater_than: bool,
+    inclusive: bool,
+) -> Result<bool, InterpreterError> {
     let (first, second) = if greater_than {
         (right, left)
     } else {
         (left, right)
     };
     if first.value_type() == ValueType::String && second.value_type() == ValueType::String {
-        return Ok(heap.string_utf16(first)?.to_vec() < heap.string_utf16(second)?.to_vec());
+        let ordering = heap.string_utf16(first)?.cmp(heap.string_utf16(second)?);
+        return Ok(if inclusive {
+            !ordering.is_gt()
+        } else {
+            ordering.is_lt()
+        });
     }
     let first = heap.to_number(first)?;
     let second = heap.to_number(second)?;
-    Ok(!first.is_nan() && !second.is_nan() && first < second)
+    if first.is_nan() || second.is_nan() {
+        return Ok(false);
+    }
+    Ok(if inclusive {
+        first <= second
+    } else {
+        first < second
+    })
 }
 
 fn to_js_string(heap: &mut Heap, value: Value) -> Result<Value, InterpreterError> {

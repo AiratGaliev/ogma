@@ -116,7 +116,7 @@ pub fn analyze(
             ResolvedBindingKind::Catch => BindingKind::Catch,
             ResolvedBindingKind::Import => BindingKind::Import,
             ResolvedBindingKind::Function if scope.is_var => BindingKind::Var,
-            ResolvedBindingKind::Function => BindingKind::Let,
+            ResolvedBindingKind::Function | ResolvedBindingKind::Class => BindingKind::Let,
             ResolvedBindingKind::Other => {
                 diagnostics.push(SemanticDiagnostic {
                     code: "semantic.unsupported_binding",

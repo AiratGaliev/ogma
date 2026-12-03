@@ -194,6 +194,8 @@ pub enum UnaryOperation {
     TypeOf = 4,
     /// Load a lexical binding, performing its TDZ check.
     LoadBinding = 5,
+    /// Return whether the operand is null or undefined.
+    IsNullish = 6,
 }
 
 impl UnaryOperation {
@@ -205,6 +207,7 @@ impl UnaryOperation {
             3 => Self::ToString,
             4 => Self::TypeOf,
             5 => Self::LoadBinding,
+            6 => Self::IsNullish,
             _ => return None,
         })
     }
@@ -222,6 +225,14 @@ pub enum BinaryOperation {
     LessThan = 2,
     /// ECMAScript greater-than.
     GreaterThan = 3,
+    /// ECMAScript numeric subtraction.
+    Subtract = 4,
+    /// ECMAScript numeric multiplication.
+    Multiply = 5,
+    /// ECMAScript abstract relational less-than-or-equal.
+    LessThanOrEqual = 6,
+    /// ECMAScript abstract relational greater-than-or-equal.
+    GreaterThanOrEqual = 7,
 }
 
 impl BinaryOperation {
@@ -231,6 +242,10 @@ impl BinaryOperation {
             1 => Self::StrictEqual,
             2 => Self::LessThan,
             3 => Self::GreaterThan,
+            4 => Self::Subtract,
+            5 => Self::Multiply,
+            6 => Self::LessThanOrEqual,
+            7 => Self::GreaterThanOrEqual,
             _ => return None,
         })
     }
@@ -270,6 +285,18 @@ pub enum CallKind {
     PromiseReject = 13,
     /// ECMAScript Promise.prototype.then(onFulfilled, onRejected).
     PromiseThen = 14,
+    /// Read the current function activation's ECMAScript this binding.
+    This = 15,
+    /// Allocate a plain ECMAScript object.
+    ObjectCreate = 16,
+    /// Allocate an empty ECMAScript array.
+    ArrayCreate = 17,
+    /// Copy enumerable own data properties from source to target.
+    ObjectSpread = 18,
+    /// Read the embedding Runtime's global object.
+    GlobalThis = 19,
+    /// Materialize a stable dense snapshot of a supported iterable.
+    IterableSnapshot = 20,
 }
 
 impl CallKind {
@@ -290,6 +317,12 @@ impl CallKind {
             12 => Self::PromiseResolve,
             13 => Self::PromiseReject,
             14 => Self::PromiseThen,
+            15 => Self::This,
+            16 => Self::ObjectCreate,
+            17 => Self::ArrayCreate,
+            18 => Self::ObjectSpread,
+            19 => Self::GlobalThis,
+            20 => Self::IterableSnapshot,
             _ => return None,
         })
     }
@@ -305,6 +338,9 @@ impl CallKind {
             }
             Self::StoreCapture | Self::StoreBinding => count == 2,
             Self::PromiseThen => count == 3,
+            Self::This | Self::ObjectCreate | Self::ArrayCreate | Self::GlobalThis => count == 0,
+            Self::ObjectSpread => count == 2,
+            Self::IterableSnapshot => count == 1,
         }
     }
 }
@@ -442,7 +478,16 @@ pub fn encode_register_code(
     }
     for (index, instruction) in instructions.iter().enumerate() {
         if let RegisterOperation::Call { kind, sources, .. } = &instruction.operation {
-            if sources.is_empty() || sources.len() > 1025 {
+            if (sources.is_empty()
+                && !matches!(
+                    *kind,
+                    CallKind::This
+                        | CallKind::ObjectCreate
+                        | CallKind::ArrayCreate
+                        | CallKind::GlobalThis
+                ))
+                || sources.len() > 1025
+            {
                 return Err(vec![Diagnostic::new(
                     "operand.call_arity",
                     format!("$.instructions[{index}]"),
@@ -527,7 +572,16 @@ pub fn encode_register_code(
                 kind,
                 sources,
             } => {
-                if sources.is_empty() || sources.len() > 1025 {
+                if (sources.is_empty()
+                    && !matches!(
+                        *kind,
+                        CallKind::This
+                            | CallKind::ObjectCreate
+                            | CallKind::ArrayCreate
+                            | CallKind::GlobalThis
+                    ))
+                    || sources.len() > 1025
+                {
                     return Err(vec![Diagnostic::new(
                         "operand.call_arity",
                         format!("$.instructions[{index}]"),
@@ -1139,7 +1193,7 @@ fn decode_register_code(
                         format!("unknown binary operation {operation}"),
                     )]);
                 }
-                requires_may_throw = matches!(operation, 0 | 2 | 3);
+                requires_may_throw = matches!(operation, 0 | 2 | 3 | 4 | 5 | 6 | 7);
                 reads.extend([left, right]);
                 writes.push(destination);
                 "binary"
@@ -1156,9 +1210,21 @@ fn decode_register_code(
                 };
                 // All call semantics except pure closure materialization can
                 // complete abruptly in the M1 compatibility profile.
-                requires_may_throw = call_kind != CallKind::MakeClosure;
+                requires_may_throw = !matches!(
+                    call_kind,
+                    CallKind::MakeClosure | CallKind::This | CallKind::GlobalThis
+                );
                 let count = read_u16(code, &mut cursor).map_err(|error| vec![error])? as usize;
-                if count == 0 || count > 1025 {
+                if (count == 0
+                    && !matches!(
+                        call_kind,
+                        CallKind::This
+                            | CallKind::ObjectCreate
+                            | CallKind::ArrayCreate
+                            | CallKind::GlobalThis
+                    ))
+                    || count > 1025
+                {
                     return Err(vec![Diagnostic::new(
                         "operand.call_arity",
                         format!("$.instructions[{start}]"),
@@ -1182,9 +1248,25 @@ fn decode_register_code(
                         "call source registers must be unique",
                     )]);
                 }
-                argument_count = Some((count - 1) as u32);
+                argument_count = (!matches!(
+                    call_kind,
+                    CallKind::This
+                        | CallKind::ObjectCreate
+                        | CallKind::ArrayCreate
+                        | CallKind::ObjectSpread
+                        | CallKind::GlobalThis
+                ))
+                .then_some(count.saturating_sub(1) as u32);
                 writes.push(destination);
-                "call"
+                match call_kind {
+                    CallKind::This => "this",
+                    CallKind::ObjectCreate => "object_create",
+                    CallKind::ArrayCreate => "array_create",
+                    CallKind::ObjectSpread => "object_spread",
+                    CallKind::GlobalThis => "global_this",
+                    CallKind::IterableSnapshot => "iterable_snapshot",
+                    _ => "call",
+                }
             }
             OP_JUMP => {
                 let target = read_u32(code, &mut cursor).map_err(|error| vec![error])?;
@@ -1574,6 +1656,9 @@ fn verify_register_program(
             "constant" => Some((0, 1)),
             "unary" => Some((1, 1)),
             "binary" => Some((2, 1)),
+            "this" | "object_create" | "array_create" | "global_this" => Some((0, 1)),
+            "object_spread" => Some((2, 1)),
+            "iterable_snapshot" => Some((1, 1)),
             "call" => {
                 let count = instruction.argument_count.unwrap_or(u32::MAX);
                 if count > 1024 || instruction.reads.len() != count as usize + 1 {

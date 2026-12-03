@@ -12,9 +12,11 @@ pub mod lowering;
 pub mod semantic;
 
 use bytecode::{ModuleDescriptor, ModuleExport, ModuleExportKind, ModuleImport, ModuleImportKind};
-use ogma_core_ir::{CONTRACT_ID, FunctionDocument};
+use ogma_core_ir::{CONTRACT_ID, Environment, FunctionDocument};
 use ogma_frontend::{
-    ParseDiagnostic, ParseGoal, ParsedProgram, SyntaxExportKind, SyntaxImportKind,
+    ParseDiagnostic, ParseGoal, ParsedProgram, ResolvedSyntaxFunction, ResolvedSyntaxProgram,
+    SyntaxAssignmentTarget, SyntaxClassMethod, SyntaxClassMethodKind, SyntaxExportKind,
+    SyntaxExpression, SyntaxImportKind, SyntaxMemberKey, SyntaxStatement,
 };
 
 /// Canonical Core IR contract consumed by the compiler pipeline.
@@ -74,12 +76,14 @@ pub fn compile(parsed: &ParsedProgram<'_>) -> Result<CompiledModule, CompileFail
                 .collect(),
         ));
     }
-    let semantic =
+    let mut semantic =
         semantic::analyze(parsed.source, &parsed.semantic).map_err(CompileFailure::Semantic)?;
+    let mut syntax = parsed.syntax.clone();
+    materialize_class_constructors(&mut semantic, &mut syntax).map_err(CompileFailure::Lowering)?;
     let functions = lowering::lower_with_source_metadata(
         parsed.source,
         &semantic,
-        &parsed.syntax,
+        &syntax,
         parsed.source_language,
         parsed.external_source_map.as_ref(),
     )
@@ -155,6 +159,214 @@ pub fn compile(parsed: &ParsedProgram<'_>) -> Result<CompiledModule, CompileFail
         frontend_diagnostics: parsed.diagnostics.clone(),
         module,
     })
+}
+
+fn class_field_initializers(fields: &[ogma_frontend::SyntaxClassField]) -> Vec<SyntaxStatement> {
+    fields
+        .iter()
+        .map(|field| {
+            let this_value = SyntaxExpression::This { span: field.span };
+            let value = field
+                .initializer
+                .clone()
+                .unwrap_or_else(|| SyntaxExpression::Identifier {
+                    name: "undefined".to_owned(),
+                    binding: None,
+                    span: field.span,
+                });
+            SyntaxStatement::Expression {
+                expression: SyntaxExpression::Assign {
+                    target: SyntaxAssignmentTarget::Member {
+                        object: Box::new(this_value),
+                        key: SyntaxMemberKey::Static(field.key.clone()),
+                        span: field.span,
+                    },
+                    value: Box::new(value),
+                    span: field.span,
+                },
+                span: field.span,
+            }
+        })
+        .collect()
+}
+
+fn materialize_class_constructors(
+    semantic: &mut semantic::SemanticModule,
+    syntax: &mut ResolvedSyntaxProgram,
+) -> Result<(), Vec<lowering::LoweringDiagnostic>> {
+    let mut generated_semantics = Vec::new();
+    let mut generated_syntax = Vec::new();
+    let mut constructor_prefixes = Vec::<(String, Vec<SyntaxStatement>)>::new();
+
+    fn visit_statements(
+        statements: &mut [SyntaxStatement],
+        owner_scope: &str,
+        generated_semantics: &mut Vec<semantic::FunctionSemantics>,
+        generated_syntax: &mut Vec<ResolvedSyntaxFunction>,
+        constructor_prefixes: &mut Vec<(String, Vec<SyntaxStatement>)>,
+    ) -> Result<(), lowering::LoweringDiagnostic> {
+        for statement in statements {
+            match statement {
+                SyntaxStatement::ClassDeclaration {
+                    name,
+                    binding,
+                    parent_function_scope,
+                    methods,
+                    fields,
+                    span,
+                } => {
+                    if parent_function_scope != owner_scope {
+                        return Err(lowering::LoweringDiagnostic {
+                            code: "lowering.class_parent_scope_mismatch",
+                            function: owner_scope.to_owned(),
+                            span: Some(*span),
+                            message: format!(
+                                "class {:?} was projected into {:?} but is owned by {:?}",
+                                name, owner_scope, parent_function_scope
+                            ),
+                        });
+                    }
+                    let field_initializers = class_field_initializers(fields);
+                    if let Some(constructor) = methods
+                        .iter()
+                        .find(|method| method.kind == SyntaxClassMethodKind::Constructor)
+                    {
+                        if !field_initializers.is_empty() {
+                            constructor_prefixes
+                                .push((constructor.function.clone(), field_initializers));
+                        }
+                    } else {
+                        let Some(binding) = binding.as_deref() else {
+                            return Err(lowering::LoweringDiagnostic {
+                                code: "lowering.class_binding_missing",
+                                function: owner_scope.to_owned(),
+                                span: Some(*span),
+                                message: format!(
+                                    "class {:?} has no resolved lexical binding",
+                                    name
+                                ),
+                            });
+                        };
+                        let function_id = format!("fn_class_default_ctor_{binding}");
+                        let scope_id = format!("scope_class_default_ctor_{binding}");
+                        let constructor_name = format!("{name}::<constructor>");
+                        let function_span = *span;
+                        methods.push(SyntaxClassMethod {
+                            key: "constructor".to_owned(),
+                            function: function_id.clone(),
+                            kind: SyntaxClassMethodKind::Constructor,
+                            span: function_span,
+                        });
+                        generated_semantics.push(semantic::FunctionSemantics {
+                            id: function_id.clone(),
+                            name: constructor_name.clone(),
+                            environment: Environment {
+                                id: scope_id.clone(),
+                                parent: Some(owner_scope.to_owned()),
+                                bindings: Vec::new(),
+                            },
+                            parameters: Vec::new(),
+                            captures: Vec::new(),
+                            span: function_span,
+                            parent_function_scope: Some(owner_scope.to_owned()),
+                            is_arrow: false,
+                            is_async: false,
+                            is_generator: false,
+                        });
+                        generated_syntax.push(ResolvedSyntaxFunction {
+                            id: function_id,
+                            name: constructor_name,
+                            scope: scope_id,
+                            parent_function_scope: Some(owner_scope.to_owned()),
+                            parameters: Vec::new(),
+                            captures: Vec::new(),
+                            body: field_initializers,
+                            span: function_span,
+                            is_arrow: false,
+                            is_async: false,
+                            is_generator: false,
+                            has_private_self_name: false,
+                        });
+                    }
+                }
+                SyntaxStatement::Block { body, .. } => visit_statements(
+                    body,
+                    owner_scope,
+                    generated_semantics,
+                    generated_syntax,
+                    constructor_prefixes,
+                )?,
+                SyntaxStatement::If {
+                    consequent,
+                    alternate,
+                    ..
+                } => {
+                    visit_statements(
+                        std::slice::from_mut(consequent),
+                        owner_scope,
+                        generated_semantics,
+                        generated_syntax,
+                        constructor_prefixes,
+                    )?;
+                    if let Some(alternate) = alternate {
+                        visit_statements(
+                            std::slice::from_mut(alternate),
+                            owner_scope,
+                            generated_semantics,
+                            generated_syntax,
+                            constructor_prefixes,
+                        )?;
+                    }
+                }
+                SyntaxStatement::While { body, .. } | SyntaxStatement::For { body, .. } => {
+                    visit_statements(
+                        std::slice::from_mut(body),
+                        owner_scope,
+                        generated_semantics,
+                        generated_syntax,
+                        constructor_prefixes,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    for function in &mut syntax.functions {
+        if let Err(error) = visit_statements(
+            &mut function.body,
+            &function.scope,
+            &mut generated_semantics,
+            &mut generated_syntax,
+            &mut constructor_prefixes,
+        ) {
+            return Err(vec![error]);
+        }
+    }
+
+    for (function_id, prefix) in constructor_prefixes {
+        let Some(function) = syntax
+            .functions
+            .iter_mut()
+            .find(|function| function.id == function_id)
+        else {
+            return Err(vec![lowering::LoweringDiagnostic {
+                code: "lowering.class_constructor_missing",
+                function: function_id.clone(),
+                span: None,
+                message: "class field initialization refers to a missing constructor function"
+                    .to_owned(),
+            }]);
+        };
+        let mut body = prefix;
+        body.append(&mut function.body);
+        function.body = body;
+    }
+
+    semantic.functions.extend(generated_semantics);
+    syntax.functions.extend(generated_syntax);
+    Ok(())
 }
 
 impl CompiledModule {
@@ -760,11 +972,69 @@ mod tests {
         };
         let diagnostic = diagnostics
             .iter()
-            .find(|diagnostic| diagnostic.code == "lowering.block_environment_lifetime")
-            .expect("re-entered for-header lifetime diagnostic");
+            .find(|diagnostic| diagnostic.code == "lowering.for_header_tdz_reentry")
+            .expect("re-entered for-header TDZ diagnostic");
         assert!(diagnostic.span.is_some());
-        assert!(diagnostic.message.contains("loop-reentered"));
+        assert!(diagnostic.message.contains("reads the binding"));
     }
+
+    #[test]
+    fn compiles_nested_for_headers_with_independent_initializers() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "nested-for-header-independent-test",
+            "memory:///nested-for-header-independent-test.js",
+            None,
+            "function run() { let total = 0; for (let outer = 0; outer < 2; outer = outer + 1) { for (let index = 0; index < 2; index = index + 1) { total = total + 1; } } return total; }",
+        )
+        .expect("source is valid");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("nested independent for-header initializers parse");
+        let compiled = compile(&parsed)
+            .expect("a non-self-referential for-header can be reinitialized on every entry");
+        let run = compiled
+            .functions
+            .iter()
+            .find(|document| document.function.name == "run")
+            .expect("run function Core IR document");
+        assert!(
+            run.function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+                .filter(|instruction| instruction.op == "env.store")
+                .count()
+                >= 4,
+            "both loop headers must materialize their initializers"
+        );
+        assert!(verify_document(run).is_empty());
+    }
+
+    #[test]
+    fn rejects_captured_const_from_for_of_iteration_scope() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "for-of-const-capture-test",
+            "memory:///for-of-const-capture-test.js",
+            None,
+            "function run() { for (const value of [1, 2]) { const read = () => value; } }",
+        )
+        .expect("source is valid");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("for-of const capture parses");
+        let failure = compile(&parsed)
+            .expect_err("captured const requires a fresh per-iteration lexical environment");
+        let CompileFailure::Lowering(diagnostics) = failure else {
+            panic!("valid syntax should reach loop capture lifetime validation");
+        };
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "lowering.const_loop_capture")
+            .expect("per-iteration captured const diagnostic");
+        assert!(diagnostic.span.is_some());
+        assert!(diagnostic.message.contains("fresh captured environment"));
+    }
+
     #[test]
     fn rejects_reentered_block_let_without_a_fresh_lexical_environment() {
         let allocator = Allocator::default();

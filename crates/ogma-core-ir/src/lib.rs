@@ -724,12 +724,30 @@ fn operation_effects(op: &str) -> Option<Effects> {
         may_mutate_shape: true,
     };
     match op {
-        "js.constant" | "js.to_boolean" | "js.strict_equal" | "js.typeof" => Some(E::default()),
-        "js.add" | "js.less_than" | "js.greater_than" | "js.get_property" | "js.set_property"
-        | "js.get_element" | "js.set_element" | "js.call" | "js.construct" | "js.to_number"
-        | "js.to_string" | "js.promise_resolve" | "js.promise_reject" | "js.promise_then" => {
-            Some(dynamic)
-        }
+        "js.constant" | "js.copy" | "js.to_boolean" | "js.strict_equal" | "js.typeof"
+        | "js.this" | "js.is_nullish" | "js.global_this" => Some(E::default()),
+        "js.add"
+        | "js.subtract"
+        | "js.multiply"
+        | "js.less_than"
+        | "js.greater_than"
+        | "js.less_than_or_equal"
+        | "js.greater_than_or_equal"
+        | "js.get_property"
+        | "js.set_property"
+        | "js.get_element"
+        | "js.set_element"
+        | "js.call"
+        | "js.construct"
+        | "js.object_create"
+        | "js.array_create"
+        | "js.object_spread"
+        | "js.iterable_snapshot"
+        | "js.to_number"
+        | "js.to_string"
+        | "js.promise_resolve"
+        | "js.promise_reject"
+        | "js.promise_then" => Some(dynamic),
         "env.load" | "env.store" => Some(E {
             may_throw: true,
             ..E::default()
@@ -765,13 +783,23 @@ fn operation_effects(op: &str) -> Option<Effects> {
 
 fn operation_arity(op: &str) -> Option<(usize, Option<usize>)> {
     match op {
-        "js.constant" | "env.load" | "closure.create" => Some((0, Some(0))),
-        "js.add" | "js.less_than" | "js.greater_than" | "js.strict_equal" => Some((2, Some(2))),
-        "js.get_property" | "js.to_boolean" | "js.to_number" | "js.to_string" | "js.typeof"
-        | "async.await" => Some((1, Some(1))),
+        "js.constant" | "js.this" | "js.global_this" | "js.object_create" | "js.array_create"
+        | "env.load" | "closure.create" => Some((0, Some(0))),
+        "js.add"
+        | "js.subtract"
+        | "js.multiply"
+        | "js.less_than"
+        | "js.greater_than"
+        | "js.less_than_or_equal"
+        | "js.greater_than_or_equal"
+        | "js.strict_equal" => Some((2, Some(2))),
+        "js.copy" | "js.get_property" | "js.to_boolean" | "js.to_number" | "js.to_string"
+        | "js.typeof" | "js.is_nullish" | "async.await" => Some((1, Some(1))),
         "js.throw" => Some((1, Some(1))),
         "js.set_property" | "js.get_element" => Some((2, Some(2))),
         "js.set_element" => Some((3, Some(3))),
+        "js.object_spread" => Some((2, Some(2))),
+        "js.iterable_snapshot" => Some((1, Some(1))),
         "js.call" | "js.construct" => Some((2, None)),
         "js.promise_resolve" | "js.promise_reject" => Some((1, Some(1))),
         "js.promise_then" => Some((3, Some(3))),
@@ -1478,15 +1506,30 @@ pub fn verify_document(document: &FunctionDocument) -> Vec<Diagnostic> {
                     ));
                 }
                 let expected_type = match instruction.op.as_str() {
-                    "js.add" | "js.get_property" | "js.get_element" | "js.call"
-                    | "js.construct" | "js.promise_resolve" | "js.promise_reject"
-                    | "js.promise_then" | "host.call" | "async.await" => {
-                        Some(SemanticType::Dynamic)
-                    }
-                    "js.to_boolean" | "js.strict_equal" | "js.less_than" | "js.greater_than" => {
-                        Some(SemanticType::Boolean)
-                    }
-                    "js.to_number" => Some(SemanticType::Number),
+                    "js.add"
+                    | "js.get_property"
+                    | "js.get_element"
+                    | "js.call"
+                    | "js.construct"
+                    | "js.this"
+                    | "js.global_this"
+                    | "js.object_create"
+                    | "js.array_create"
+                    | "js.object_spread"
+                    | "js.iterable_snapshot"
+                    | "js.promise_resolve"
+                    | "js.promise_reject"
+                    | "js.promise_then"
+                    | "host.call"
+                    | "async.await" => Some(SemanticType::Dynamic),
+                    "js.to_boolean"
+                    | "js.strict_equal"
+                    | "js.less_than"
+                    | "js.greater_than"
+                    | "js.less_than_or_equal"
+                    | "js.greater_than_or_equal"
+                    | "js.is_nullish" => Some(SemanticType::Boolean),
+                    "js.subtract" | "js.multiply" | "js.to_number" => Some(SemanticType::Number),
                     "js.to_string" | "js.typeof" => Some(SemanticType::String),
                     "closure.create" => Some(SemanticType::Function),
                     _ => None,
