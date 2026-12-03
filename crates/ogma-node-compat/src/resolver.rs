@@ -738,6 +738,7 @@ fn classify_format(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
     #[cfg(unix)]
     use crate::package::{AuthorizedPackage, StdPackageFileSystem};

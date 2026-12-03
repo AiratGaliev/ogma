@@ -366,7 +366,10 @@ fn static_module_registration_and_declarations_share_one_descriptor_table() {
     let declarations = context
         .generate_typescript_declarations()
         .expect("validated metadata generates TypeScript declarations");
-    assert_eq!(declarations, include_str!("fixtures/ogma-game.d.ts"));
+    // include_str! observes the checkout's native line endings on Windows
+    // (core.autocrlf=true), while the generator deliberately emits LF.
+    let expected_declarations = include_str!("fixtures/ogma-game.d.ts").replace("\r\n", "\n");
+    assert_eq!(declarations, expected_declarations);
     assert_eq!(
         declarations,
         context

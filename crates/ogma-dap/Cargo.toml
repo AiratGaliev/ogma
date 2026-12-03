@@ -8,11 +8,11 @@ repository.workspace = true
 
 [features]
 default = []
-dap = ["dep:ogma-embedding"]
+dap = ["dep:ogma-embedding", "dep:serde_json"]
 
 [dependencies]
 ogma-embedding = { workspace = true, features = ["debugger"], optional = true }
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 
 [lints]
 workspace = true

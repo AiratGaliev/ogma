@@ -1521,8 +1521,15 @@ mod tests {
     fn source_lookup_requires_a_canonical_relative_path_not_a_matching_basename() {
         let disconnected = Arc::new(AtomicBool::new(false));
         let session = TestSession::new(None, disconnected);
-        assert!(resolve_source(&session, "/outside/main.ts").is_err());
-        assert!(resolve_source(&session, "/workspace/src/main.ts").is_ok());
+        let outside = session
+            .source_root()
+            .parent()
+            .expect("workspace parent")
+            .join("outside")
+            .join("main.ts");
+        let inside = session.source_root().join("main.ts");
+        assert!(resolve_source(&session, &outside.to_string_lossy()).is_err());
+        assert!(resolve_source(&session, &inside.to_string_lossy()).is_ok());
     }
 
     #[test]
@@ -1596,6 +1603,14 @@ mod tests {
             "command":command,
             "arguments":arguments
         })
+    }
+
+    fn test_source_root() -> PathBuf {
+        std::env::temp_dir().join("ogma-dap-workspace").join("src")
+    }
+
+    fn test_source_path() -> PathBuf {
+        test_source_root().join("main.ts")
     }
 
     fn sample_value() -> DebugValue {
@@ -1795,7 +1810,7 @@ mod tests {
                     language: "typescript".to_owned(),
                     sha256: None,
                 }],
-                root: PathBuf::from("/workspace/src"),
+                root: test_source_root(),
                 disconnected,
                 termination_requested: Arc::new(AtomicBool::new(false)),
             }
@@ -1900,7 +1915,7 @@ mod tests {
                 3,
                 "setBreakpoints",
                 json!({
-                    "source":{"path":"/workspace/src/main.ts"},
+                    "source":{"path":test_source_path().to_string_lossy().into_owned()},
                     "breakpoints":[{"line":4,"column":3}]
                 }),
             ),
@@ -1935,7 +1950,7 @@ mod tests {
         assert_eq!(response["body"]["stackFrames"][0]["column"], 3);
         assert_eq!(
             response["body"]["stackFrames"][0]["source"]["path"],
-            "/workspace/src/main.ts"
+            test_source_path().to_string_lossy().as_ref()
         );
 
         let (response, _) = adapter.handle_request(
@@ -1993,7 +2008,7 @@ mod tests {
                 10,
                 "setBreakpoints",
                 json!({
-                    "source":{"path":"/workspace/src/main.ts"},
+                    "source":{"path":test_source_path().to_string_lossy().into_owned()},
                     "breakpoints":[]
                 }),
             ),
