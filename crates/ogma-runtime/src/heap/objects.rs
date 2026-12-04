@@ -329,9 +329,29 @@ impl ObjectData {
     }
 }
 
+/// Maximum array index kept in the directly indexed dense element vector.
+pub(super) const DENSE_ARRAY_LIMIT: u32 = 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SparseArrayElement {
+    pub(super) index: u32,
+    pub(super) descriptor: PropertyDescriptorData,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnPropertyLocation {
+    ObjectProperty(usize),
+    DenseArrayElement(usize),
+    SparseArrayElement(usize),
+}
+
 #[derive(Debug)]
 pub(super) struct ArrayData {
     pub(super) object: ObjectData,
+    /// Packed/holey low indices. An empty slot represents an absent own property.
+    pub(super) elements: Vec<Option<PropertyDescriptorData>>,
+    /// Sorted dictionary-like storage for canonical indices outside the dense range.
+    pub(super) sparse_elements: Vec<SparseArrayElement>,
     pub(super) length: u32,
     pub(super) length_writable: bool,
 }
@@ -340,6 +360,8 @@ impl ArrayData {
     pub(super) fn new() -> Self {
         Self {
             object: ObjectData::new(),
+            elements: Vec::new(),
+            sparse_elements: Vec::new(),
             length: 0,
             length_writable: true,
         }
@@ -579,6 +601,111 @@ impl Heap {
         }
     }
 
+    /// Reads an indexed Array element without materializing a decimal property key
+    /// when the element is present in the managed dense or sparse element storage.
+    ///
+    /// Missing elements use the ordinary property path so prototype lookup remains
+    /// observable. The maximum uint32 value is not an ECMAScript array index.
+    pub fn read_array_element(&mut self, array: Value, index: u32) -> Result<Value, HeapError> {
+        let object_index = self.array_index(array)?;
+        self.read_array_element_at(object_index, array, index)
+    }
+
+    /// Writes an indexed Array element directly when an own element exists.
+    ///
+    /// Missing elements follow OrdinarySet, including inherited-property and
+    /// length-writability checks. Values are published to the GC edge graph
+    /// before the descriptor is replaced.
+    pub fn write_array_element(
+        &mut self,
+        array: Value,
+        index: u32,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let object_index = self.array_index(array)?;
+        self.write_array_element_at(object_index, array, index, value)
+    }
+
+    fn read_array_element_at(
+        &mut self,
+        object_index: usize,
+        array: Value,
+        index: u32,
+    ) -> Result<Value, HeapError> {
+        if index != u32::MAX
+            && let Some(descriptor) = self.array_element_descriptor_at(object_index, index)?
+        {
+            return Ok(descriptor.value);
+        }
+        let key = self.intern_property_key(&index.to_string())?;
+        self.get_property(array, key)
+    }
+
+    fn write_array_element_at(
+        &mut self,
+        object_index: usize,
+        array: Value,
+        index: u32,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        self.validate_value(value)?;
+        if index != u32::MAX
+            && let Some(current) = self.array_element_descriptor_at(object_index, index)?
+        {
+            if !current.writable {
+                return Err(HeapError::ReadOnlyProperty);
+            }
+            self.replace_property_value(object_index, current.value, value)?;
+            self.set_array_element_descriptor(
+                object_index,
+                index,
+                PropertyDescriptorData { value, ..current },
+            )?;
+            return Ok(());
+        }
+        let key = self.intern_property_key(&index.to_string())?;
+        self.set_property_or_throw(array, key, value)
+    }
+
+    /// Reads a JavaScript element with a guarded fast path for existing Array indices.
+    ///
+    /// Numeric and canonical decimal-string keys are resolved without atom
+    /// interning when the element is present. Holes and all other keys retain
+    /// generic ToPropertyKey and prototype semantics.
+    pub fn get_element(&mut self, object: Value, key: Value) -> Result<Value, HeapError> {
+        if let Some((_, _, descriptor)) = self.own_array_element(object, key)? {
+            return Ok(descriptor.value);
+        }
+        let property_key = self.to_property_key(key)?;
+        self.get_property(object, property_key)
+    }
+
+    /// Performs JavaScript element assignment with a guarded Array-own-element fast path.
+    ///
+    /// Holes, inherited properties, non-index keys and non-Array receivers use
+    /// the ordinary property assignment path.
+    pub fn set_element(
+        &mut self,
+        object: Value,
+        key: Value,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        if let Some((object_index, array_index, current)) = self.own_array_element(object, key)? {
+            self.validate_value(value)?;
+            if !current.writable {
+                return Err(HeapError::ReadOnlyProperty);
+            }
+            self.replace_property_value(object_index, current.value, value)?;
+            self.set_array_element_descriptor(
+                object_index,
+                array_index,
+                PropertyDescriptorData { value, ..current },
+            )?;
+            return Ok(());
+        }
+        let property_key = self.to_property_key(key)?;
+        self.set_property_or_throw(object, property_key, value)
+    }
     /// Returns an own data descriptor, including an array's special length.
     pub fn get_own_property_descriptor(
         &self,
@@ -601,10 +728,10 @@ impl Heap {
                 configurable: false,
             }));
         }
-        let Some(position) = self.find_own_property(object_index, key_index)? else {
+        let Some(location) = self.find_own_property(object_index, key_index)? else {
             return Ok(None);
         };
-        let descriptor = self.object_data(object_index)?.properties[position].descriptor;
+        let descriptor = self.own_property_descriptor(object_index, location)?;
         Ok(Some(CompletePropertyDescriptor {
             value: descriptor.value,
             writable: descriptor.writable,
@@ -628,10 +755,8 @@ impl Heap {
             {
                 return Ok(Value::number(f64::from(array.length)));
             }
-            if let Some(position) = self.find_own_property(index, key_index)? {
-                return Ok(self.object_data(index)?.properties[position]
-                    .descriptor
-                    .value);
+            if let Some(location) = self.find_own_property(index, key_index)? {
+                return Ok(self.own_property_descriptor(index, location)?.value);
             }
             let Some(prototype) = self.object_data(index)?.prototype else {
                 return Ok(Value::undefined());
@@ -717,8 +842,8 @@ impl Heap {
             return self.define_array_length(object_index, descriptor);
         }
 
-        if let Some(position) = self.find_own_property(object_index, key_index)? {
-            let current = self.object_data(object_index)?.properties[position].descriptor;
+        if let Some(location) = self.find_own_property(object_index, key_index)? {
+            let current = self.own_property_descriptor(object_index, location)?;
             if !current.configurable {
                 if descriptor.configurable == Some(true)
                     || descriptor
@@ -745,7 +870,7 @@ impl Heap {
                 configurable: descriptor.configurable.unwrap_or(current.configurable),
             };
             self.replace_property_value(object_index, current.value, next.value)?;
-            self.object_data_mut(object_index)?.properties[position].descriptor = next;
+            self.set_own_property_descriptor(object_index, location, next)?;
             return Ok(true);
         }
 
@@ -769,6 +894,29 @@ impl Heap {
             enumerable: descriptor.enumerable.unwrap_or(false),
             configurable: descriptor.configurable.unwrap_or(false),
         };
+        if let Some(array_index) = self.array_index_from_atom(key_index)
+            && matches!(
+                &self.slots[object_index]
+                    .cell
+                    .as_ref()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind,
+                CellKind::Array(_)
+            )
+        {
+            self.insert_array_element(object_index, array_index, next)?;
+            if let CellKind::Array(array) = &mut self.slots[object_index]
+                .cell
+                .as_mut()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+                && array_index >= array.length
+            {
+                array.length = array_index + 1;
+            }
+            return Ok(true);
+        }
+
         self.reserve_object_properties(object_index, 1)?;
         self.add_value_edge(object_index, next.value)?;
         self.object_data_mut(object_index)?
@@ -777,16 +925,6 @@ impl Heap {
                 key: key_index as u32,
                 descriptor: next,
             });
-        if let Some(array_index) = self.array_index_from_atom(key_index)
-            && let CellKind::Array(array) = &mut self.slots[object_index]
-                .cell
-                .as_mut()
-                .ok_or(HeapError::StaleReference)?
-                .kind
-            && array_index >= array.length
-        {
-            array.length = array_index + 1;
-        }
         Ok(true)
     }
 
@@ -823,11 +961,8 @@ impl Heap {
                 }
                 return self.define_array_length(index, PropertyDescriptor::value(value));
             }
-            if let Some(position) = self.find_own_property(index, key_index)? {
-                if !self.object_data(index)?.properties[position]
-                    .descriptor
-                    .writable
-                {
+            if let Some(location) = self.find_own_property(index, key_index)? {
+                if !self.own_property_descriptor(index, location)?.writable {
                     return Ok(false);
                 }
                 return self.define_assignment_property(receiver_index, key_index, value);
@@ -877,17 +1012,15 @@ impl Heap {
         {
             return Ok(false);
         }
-        let Some(position) = self.find_own_property(object_index, key_index)? else {
+        let Some(location) = self.find_own_property(object_index, key_index)? else {
             return Ok(true);
         };
-        let property = self.object_data(object_index)?.properties[position];
-        if !property.descriptor.configurable {
+        let descriptor = self.own_property_descriptor(object_index, location)?;
+        if !descriptor.configurable {
             return Ok(false);
         }
-        self.object_data_mut(object_index)?
-            .properties
-            .remove(position);
-        self.remove_value_edge(object_index, property.descriptor.value)?;
+        let removed = self.remove_own_property(object_index, location)?;
+        self.remove_value_edge(object_index, removed.value)?;
         Ok(true)
     }
 
@@ -953,35 +1086,64 @@ impl Heap {
     /// Returns own keys: integer indices sorted numerically, then strings in insertion order.
     pub fn own_property_keys(&mut self, object: Value) -> Result<Vec<PropertyKey>, HeapError> {
         let index = self.object_index(object)?;
-        let length_key = if matches!(
-            &self.slots[index]
+        let mut indices = Vec::new();
+        let mut strings = Vec::new();
+        let is_array;
+        {
+            let cell = self.slots[index]
                 .cell
                 .as_ref()
-                .ok_or(HeapError::StaleReference)?
-                .kind,
-            CellKind::Array(_)
-        ) {
+                .ok_or(HeapError::StaleReference)?;
+            let (array, properties) = match &cell.kind {
+                CellKind::Object(data) => (None, data.properties.as_slice()),
+                CellKind::Array(data) => (Some(data.as_ref()), data.object.properties.as_slice()),
+                CellKind::Function(data) => (None, data.object.properties.as_slice()),
+                _ => return Err(HeapError::NotObject),
+            };
+            is_array = array.is_some();
+            let dense_count = array.map_or(0, |data| {
+                data.elements
+                    .iter()
+                    .filter(|element| element.is_some())
+                    .count()
+            });
+            let array_index_count = dense_count
+                .checked_add(array.map_or(0, |data| data.sparse_elements.len()))
+                .ok_or(HeapError::SizeOverflow)?;
+            let index_capacity = properties
+                .len()
+                .checked_add(array_index_count)
+                .ok_or(HeapError::SizeOverflow)?;
+            indices
+                .try_reserve_exact(index_capacity)
+                .map_err(|_| HeapError::AllocationFailed)?;
+            strings
+                .try_reserve_exact(properties.len())
+                .map_err(|_| HeapError::AllocationFailed)?;
+
+            if let Some(array) = array {
+                for (position, descriptor) in array.elements.iter().enumerate() {
+                    if descriptor.is_some() {
+                        indices.push(u32::try_from(position).map_err(|_| HeapError::SizeOverflow)?);
+                    }
+                }
+                indices.extend(array.sparse_elements.iter().map(|element| element.index));
+            }
+            for property in properties {
+                if let Some(array_index) = self.array_index_from_atom(property.key as usize) {
+                    indices.push(array_index);
+                } else {
+                    strings.push(property.key);
+                }
+            }
+        }
+
+        indices.sort_unstable();
+        let length_key = if is_array {
             Some(self.intern_property_key("length")?)
         } else {
             None
         };
-        let properties = &self.object_data(index)?.properties;
-        let mut indices = Vec::new();
-        let mut strings = Vec::new();
-        indices
-            .try_reserve_exact(properties.len())
-            .map_err(|_| HeapError::AllocationFailed)?;
-        strings
-            .try_reserve_exact(properties.len())
-            .map_err(|_| HeapError::AllocationFailed)?;
-        for property in properties {
-            if let Some(array_index) = self.array_index_from_atom(property.key as usize) {
-                indices.push((array_index, property.key));
-            } else {
-                strings.push(property.key);
-            }
-        }
-        indices.sort_unstable_by_key(|entry| entry.0);
         let key_count = indices
             .len()
             .checked_add(strings.len())
@@ -991,8 +1153,9 @@ impl Heap {
         result
             .try_reserve_exact(key_count)
             .map_err(|_| HeapError::AllocationFailed)?;
-        for (_, key) in indices {
-            result.push(self.property_key_for_index(key));
+        for array_index in indices {
+            let name = array_index.to_string();
+            result.push(self.intern_property_key(&name)?);
         }
         if let Some(key) = length_key {
             result.push(key);
@@ -1016,49 +1179,72 @@ impl Heap {
         limit: usize,
     ) -> Result<(Vec<PropertyKey>, bool), HeapError> {
         let index = self.object_index(object)?;
-        let is_array = matches!(
-            &self.slots[index]
+        let mut indices = BinaryHeap::<u32>::new();
+        let mut strings = Vec::new();
+        let (is_array, total_count) = {
+            let cell = self.slots[index]
                 .cell
                 .as_ref()
-                .ok_or(HeapError::StaleReference)?
-                .kind,
-            CellKind::Array(_)
-        );
-        let properties = &self.object_data(index)?.properties;
-        let total_count = properties
-            .len()
-            .checked_add(usize::from(is_array))
-            .ok_or(HeapError::SizeOverflow)?;
-        let capacity = limit.min(total_count);
-        if capacity == 0 {
-            return Ok((Vec::new(), total_count != 0));
-        }
-
-        let mut indices = BinaryHeap::<(u32, u32)>::new();
-        indices
-            .try_reserve(capacity.min(properties.len()))
-            .map_err(|_| HeapError::AllocationFailed)?;
-        let mut strings = Vec::new();
-        strings
-            .try_reserve_exact(capacity.min(properties.len()))
-            .map_err(|_| HeapError::AllocationFailed)?;
-
-        for property in properties {
-            if let Some(array_index) = self.array_index_from_atom(property.key as usize) {
-                if indices.len() < capacity {
-                    indices.push((array_index, property.key));
-                } else if indices
-                    .peek()
-                    .is_some_and(|(largest, _)| array_index < *largest)
-                {
-                    indices.pop();
-                    indices.push((array_index, property.key));
-                }
-            } else if strings.len() < capacity {
-                strings.push(property.key);
+                .ok_or(HeapError::StaleReference)?;
+            let (array, properties) = match &cell.kind {
+                CellKind::Object(data) => (None, data.properties.as_slice()),
+                CellKind::Array(data) => (Some(data.as_ref()), data.object.properties.as_slice()),
+                CellKind::Function(data) => (None, data.object.properties.as_slice()),
+                _ => return Err(HeapError::NotObject),
+            };
+            let array_element_count = array.map_or(0, |data| {
+                data.elements
+                    .iter()
+                    .filter(|element| element.is_some())
+                    .count()
+                    + data.sparse_elements.len()
+            });
+            let total_count = properties
+                .len()
+                .checked_add(array_element_count)
+                .and_then(|count| count.checked_add(usize::from(array.is_some())))
+                .ok_or(HeapError::SizeOverflow)?;
+            let capacity = limit.min(total_count);
+            if capacity == 0 {
+                return Ok((Vec::new(), total_count != 0));
             }
-        }
 
+            indices
+                .try_reserve(capacity.min(total_count))
+                .map_err(|_| HeapError::AllocationFailed)?;
+            strings
+                .try_reserve_exact(capacity.min(properties.len()))
+                .map_err(|_| HeapError::AllocationFailed)?;
+
+            let mut retain_smallest = |array_index: u32| {
+                if indices.len() < capacity {
+                    indices.push(array_index);
+                } else if indices.peek().is_some_and(|largest| array_index < *largest) {
+                    indices.pop();
+                    indices.push(array_index);
+                }
+            };
+            if let Some(array) = array {
+                for (position, descriptor) in array.elements.iter().enumerate() {
+                    if descriptor.is_some() {
+                        retain_smallest(u32::try_from(position).expect("dense index is bounded"));
+                    }
+                }
+                for element in &array.sparse_elements {
+                    retain_smallest(element.index);
+                }
+            }
+            for property in properties {
+                if let Some(array_index) = self.array_index_from_atom(property.key as usize) {
+                    retain_smallest(array_index);
+                } else if strings.len() < capacity {
+                    strings.push(property.key);
+                }
+            }
+            (array.is_some(), total_count)
+        };
+
+        let capacity = limit.min(total_count);
         let length_key = if is_array && capacity > indices.len() {
             Some(self.intern_property_key("length")?)
         } else {
@@ -1068,8 +1254,9 @@ impl Heap {
         result
             .try_reserve_exact(capacity)
             .map_err(|_| HeapError::AllocationFailed)?;
-        for (_, key) in indices.into_sorted_vec() {
-            result.push(self.property_key_for_index(key));
+        for array_index in indices.into_sorted_vec() {
+            let name = array_index.to_string();
+            result.push(self.intern_property_key(&name)?);
         }
         if result.len() < capacity
             && let Some(key) = length_key
@@ -1900,7 +2087,10 @@ impl Heap {
     }
 
     fn array_index_from_atom(&self, index: usize) -> Option<u32> {
-        let units = self.atoms.get(index)?;
+        Self::array_index_from_utf16(self.atoms.get(index)?)
+    }
+
+    fn array_index_from_utf16(units: &[u16]) -> Option<u32> {
         if units.is_empty() || units.len() > 10 || (units.len() > 1 && units[0] == 48) {
             return None;
         }
@@ -1915,6 +2105,23 @@ impl Heap {
             }
         }
         Some(value as u32)
+    }
+
+    fn array_index_from_value(&self, value: Value) -> Result<Option<u32>, HeapError> {
+        if let Some(number) = value.as_number() {
+            if number.is_finite()
+                && number >= 0.0
+                && number.fract() == 0.0
+                && number <= f64::from(u32::MAX - 1)
+            {
+                return Ok(Some(number as u32));
+            }
+            return Ok(None);
+        }
+        if value.value_type() == ValueType::String {
+            return Ok(Self::array_index_from_utf16(self.string_utf16(value)?));
+        }
+        Ok(None)
     }
 
     fn object_reference(&self, value: Value) -> Result<GcRef, HeapError> {
@@ -2055,12 +2262,370 @@ impl Heap {
         }
     }
 
-    fn find_own_property(&self, index: usize, key: usize) -> Result<Option<usize>, HeapError> {
+    fn array_element_descriptor(
+        array: &ArrayData,
+        array_index: u32,
+    ) -> Option<PropertyDescriptorData> {
+        if array_index < DENSE_ARRAY_LIMIT {
+            return array.elements.get(array_index as usize).copied().flatten();
+        }
+        array
+            .sparse_elements
+            .binary_search_by_key(&array_index, |element| element.index)
+            .ok()
+            .and_then(|position| array.sparse_elements.get(position))
+            .map(|element| element.descriptor)
+    }
+
+    fn array_element_descriptor_at(
+        &self,
+        object_index: usize,
+        array_index: u32,
+    ) -> Result<Option<PropertyDescriptorData>, HeapError> {
+        let cell = self.slots[object_index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?;
+        match &cell.kind {
+            CellKind::Array(array) => Ok(Self::array_element_descriptor(array, array_index)),
+            _ => Err(HeapError::InvalidObjectKind),
+        }
+    }
+
+    /// Resolves an existing own Array element without repeating object-kind and
+    /// slot lookups in the indexed get/set hot path. Missing elements retain the
+    /// generic property fallback, including ToPropertyKey and prototype semantics.
+    fn own_array_element(
+        &self,
+        object: Value,
+        key: Value,
+    ) -> Result<Option<(usize, u32, PropertyDescriptorData)>, HeapError> {
+        let reference = match object.repr() {
+            ValueRepr::Object(reference) | ValueRepr::Function(reference) => reference,
+            _ => return Ok(None),
+        };
+        let Ok(object_index) = self.validate_ref(reference) else {
+            return Ok(None);
+        };
+        let Some(cell) = self.slots[object_index].cell.as_ref() else {
+            return Ok(None);
+        };
+        let CellKind::Array(array) = &cell.kind else {
+            return Ok(None);
+        };
+        let Some(array_index) = self.array_index_from_value(key)? else {
+            return Ok(None);
+        };
+        Ok(Self::array_element_descriptor(array, array_index)
+            .map(|descriptor| (object_index, array_index, descriptor)))
+    }
+    fn set_array_element_descriptor(
+        &mut self,
+        object_index: usize,
+        array_index: u32,
+        descriptor: PropertyDescriptorData,
+    ) -> Result<(), HeapError> {
+        let array = match &mut self.slots[object_index]
+            .cell
+            .as_mut()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Array(array) => array,
+            _ => return Err(HeapError::InvalidObjectKind),
+        };
+        if array_index < DENSE_ARRAY_LIMIT {
+            let slot = array
+                .elements
+                .get_mut(array_index as usize)
+                .ok_or(HeapError::AccountingInvariant)?;
+            if slot.is_none() {
+                return Err(HeapError::AccountingInvariant);
+            }
+            *slot = Some(descriptor);
+            return Ok(());
+        }
+        let position = array
+            .sparse_elements
+            .binary_search_by_key(&array_index, |element| element.index)
+            .map_err(|_| HeapError::AccountingInvariant)?;
+        array.sparse_elements[position].descriptor = descriptor;
+        Ok(())
+    }
+
+    fn find_array_element_location(
+        &self,
+        object_index: usize,
+        array_index: u32,
+    ) -> Result<Option<OwnPropertyLocation>, HeapError> {
+        let array = match &self.slots[object_index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Array(array) => array,
+            _ => return Err(HeapError::InvalidObjectKind),
+        };
+        if array_index < DENSE_ARRAY_LIMIT {
+            let position = array_index as usize;
+            return Ok(array
+                .elements
+                .get(position)
+                .is_some_and(Option::is_some)
+                .then_some(OwnPropertyLocation::DenseArrayElement(position)));
+        }
+        Ok(array
+            .sparse_elements
+            .binary_search_by_key(&array_index, |element| element.index)
+            .ok()
+            .map(OwnPropertyLocation::SparseArrayElement))
+    }
+
+    fn find_own_property(
+        &self,
+        index: usize,
+        key: usize,
+    ) -> Result<Option<OwnPropertyLocation>, HeapError> {
+        if matches!(
+            &self.slots[index]
+                .cell
+                .as_ref()
+                .ok_or(HeapError::StaleReference)?
+                .kind,
+            CellKind::Array(_)
+        ) && let Some(array_index) = self.array_index_from_atom(key)
+        {
+            return self.find_array_element_location(index, array_index);
+        }
+
         Ok(self
             .object_data(index)?
             .properties
             .iter()
-            .position(|property| property.key as usize == key))
+            .position(|property| property.key as usize == key)
+            .map(OwnPropertyLocation::ObjectProperty))
+    }
+
+    fn own_property_descriptor(
+        &self,
+        object_index: usize,
+        location: OwnPropertyLocation,
+    ) -> Result<PropertyDescriptorData, HeapError> {
+        match location {
+            OwnPropertyLocation::ObjectProperty(position) => self
+                .object_data(object_index)?
+                .properties
+                .get(position)
+                .map(|property| property.descriptor)
+                .ok_or(HeapError::AccountingInvariant),
+            OwnPropertyLocation::DenseArrayElement(position) => match &self.slots[object_index]
+                .cell
+                .as_ref()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                CellKind::Array(array) => array
+                    .elements
+                    .get(position)
+                    .copied()
+                    .flatten()
+                    .ok_or(HeapError::AccountingInvariant),
+                _ => Err(HeapError::InvalidObjectKind),
+            },
+            OwnPropertyLocation::SparseArrayElement(position) => match &self.slots[object_index]
+                .cell
+                .as_ref()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                CellKind::Array(array) => array
+                    .sparse_elements
+                    .get(position)
+                    .map(|element| element.descriptor)
+                    .ok_or(HeapError::AccountingInvariant),
+                _ => Err(HeapError::InvalidObjectKind),
+            },
+        }
+    }
+
+    fn set_own_property_descriptor(
+        &mut self,
+        object_index: usize,
+        location: OwnPropertyLocation,
+        descriptor: PropertyDescriptorData,
+    ) -> Result<(), HeapError> {
+        match location {
+            OwnPropertyLocation::ObjectProperty(position) => {
+                let property = self
+                    .object_data_mut(object_index)?
+                    .properties
+                    .get_mut(position)
+                    .ok_or(HeapError::AccountingInvariant)?;
+                property.descriptor = descriptor;
+                Ok(())
+            }
+            OwnPropertyLocation::DenseArrayElement(position) => {
+                let array = match &mut self.slots[object_index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind
+                {
+                    CellKind::Array(array) => array,
+                    _ => return Err(HeapError::InvalidObjectKind),
+                };
+                let slot = array
+                    .elements
+                    .get_mut(position)
+                    .ok_or(HeapError::AccountingInvariant)?;
+                *slot = Some(descriptor);
+                Ok(())
+            }
+            OwnPropertyLocation::SparseArrayElement(position) => {
+                let array = match &mut self.slots[object_index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind
+                {
+                    CellKind::Array(array) => array,
+                    _ => return Err(HeapError::InvalidObjectKind),
+                };
+                let element = array
+                    .sparse_elements
+                    .get_mut(position)
+                    .ok_or(HeapError::AccountingInvariant)?;
+                element.descriptor = descriptor;
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_own_property(
+        &mut self,
+        object_index: usize,
+        location: OwnPropertyLocation,
+    ) -> Result<PropertyDescriptorData, HeapError> {
+        match location {
+            OwnPropertyLocation::ObjectProperty(position) => {
+                let property = self
+                    .object_data_mut(object_index)?
+                    .properties
+                    .remove(position);
+                Ok(property.descriptor)
+            }
+            OwnPropertyLocation::DenseArrayElement(position) => {
+                let array = match &mut self.slots[object_index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind
+                {
+                    CellKind::Array(array) => array,
+                    _ => return Err(HeapError::InvalidObjectKind),
+                };
+                array
+                    .elements
+                    .get_mut(position)
+                    .and_then(Option::take)
+                    .ok_or(HeapError::AccountingInvariant)
+            }
+            OwnPropertyLocation::SparseArrayElement(position) => {
+                let array = match &mut self.slots[object_index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind
+                {
+                    CellKind::Array(array) => array,
+                    _ => return Err(HeapError::InvalidObjectKind),
+                };
+                Ok(array.sparse_elements.remove(position).descriptor)
+            }
+        }
+    }
+
+    fn insert_array_element(
+        &mut self,
+        object_index: usize,
+        array_index: u32,
+        descriptor: PropertyDescriptorData,
+    ) -> Result<(), HeapError> {
+        if array_index < DENSE_ARRAY_LIMIT {
+            let required = array_index as usize + 1;
+            let Self { budget, slots, .. } = self;
+            let array = match &mut slots[object_index]
+                .cell
+                .as_mut()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                CellKind::Array(array) => array,
+                _ => return Err(HeapError::InvalidObjectKind),
+            };
+            let current_length = array.elements.len();
+            if required > current_length {
+                reserve_vec(budget, &mut array.elements, required - current_length)?;
+            }
+            self.add_value_edge(object_index, descriptor.value)?;
+            let array = match &mut self.slots[object_index]
+                .cell
+                .as_mut()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                CellKind::Array(array) => array,
+                _ => return Err(HeapError::InvalidObjectKind),
+            };
+            if array.elements.len() < required {
+                array.elements.resize(required, None);
+            }
+            array.elements[array_index as usize] = Some(descriptor);
+            return Ok(());
+        }
+
+        let position = match &self.slots[object_index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Array(array) => array
+                .sparse_elements
+                .binary_search_by_key(&array_index, |element| element.index)
+                .unwrap_or_else(|position| position),
+            _ => return Err(HeapError::InvalidObjectKind),
+        };
+        let Self { budget, slots, .. } = self;
+        let array = match &mut slots[object_index]
+            .cell
+            .as_mut()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Array(array) => array,
+            _ => return Err(HeapError::InvalidObjectKind),
+        };
+        reserve_vec(budget, &mut array.sparse_elements, 1)?;
+        self.add_value_edge(object_index, descriptor.value)?;
+        let array = match &mut self.slots[object_index]
+            .cell
+            .as_mut()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Array(array) => array,
+            _ => return Err(HeapError::InvalidObjectKind),
+        };
+        array.sparse_elements.insert(
+            position,
+            SparseArrayElement {
+                index: array_index,
+                descriptor,
+            },
+        );
+        Ok(())
     }
 
     fn allocate_promise_record(&mut self, state: super::PromiseState) -> Result<Value, HeapError> {
@@ -2418,15 +2983,17 @@ impl Heap {
         {
             return self.define_array_length(receiver, PropertyDescriptor::value(value));
         }
-        if let Some(position) = self.find_own_property(receiver, key)? {
-            let current = self.object_data(receiver)?.properties[position].descriptor;
+        if let Some(location) = self.find_own_property(receiver, key)? {
+            let current = self.own_property_descriptor(receiver, location)?;
             if !current.writable {
                 return Ok(false);
             }
             self.replace_property_value(receiver, current.value, value)?;
-            self.object_data_mut(receiver)?.properties[position]
-                .descriptor
-                .value = value;
+            self.set_own_property_descriptor(
+                receiver,
+                location,
+                PropertyDescriptorData { value, ..current },
+            )?;
             return Ok(true);
         }
         if !self.object_data(receiver)?.extensible {
@@ -2443,6 +3010,37 @@ impl Heap {
         {
             return Ok(false);
         }
+        if let Some(array_index) = self.array_index_from_atom(key)
+            && matches!(
+                &self.slots[receiver]
+                    .cell
+                    .as_ref()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind,
+                CellKind::Array(_)
+            )
+        {
+            self.insert_array_element(
+                receiver,
+                array_index,
+                PropertyDescriptorData {
+                    value,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                },
+            )?;
+            if let CellKind::Array(array) = &mut self.slots[receiver]
+                .cell
+                .as_mut()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                array.length = array.length.max(array_index + 1);
+            }
+            return Ok(true);
+        }
+
         self.reserve_object_properties(receiver, 1)?;
         self.add_value_edge(receiver, value)?;
         self.object_data_mut(receiver)?
@@ -2456,14 +3054,113 @@ impl Heap {
                     configurable: true,
                 },
             });
-        if let Some(array_index) = self.array_index_from_atom(key)
-            && let CellKind::Array(array) = &mut self.slots[receiver]
+        Ok(true)
+    }
+
+    fn shrink_array_elements(
+        &mut self,
+        object_index: usize,
+        new_length: u32,
+        make_read_only: bool,
+    ) -> Result<bool, HeapError> {
+        loop {
+            let last_sparse = match &self.slots[object_index]
+                .cell
+                .as_ref()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                CellKind::Array(array) => array.sparse_elements.last().copied(),
+                _ => return Err(HeapError::InvalidObjectKind),
+            };
+            let Some(element) = last_sparse.filter(|element| element.index >= new_length) else {
+                break;
+            };
+            if !element.descriptor.configurable {
+                if let CellKind::Array(array) = &mut self.slots[object_index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind
+                {
+                    array.length = element.index + 1;
+                    if make_read_only {
+                        array.length_writable = false;
+                    }
+                }
+                return Ok(false);
+            }
+            let removed = match &mut self.slots[object_index]
                 .cell
                 .as_mut()
                 .ok_or(HeapError::StaleReference)?
                 .kind
+            {
+                CellKind::Array(array) => array
+                    .sparse_elements
+                    .pop()
+                    .ok_or(HeapError::AccountingInvariant)?,
+                _ => return Err(HeapError::InvalidObjectKind),
+            };
+            self.remove_value_edge(object_index, removed.descriptor.value)?;
+        }
+
+        let dense_length = match &self.slots[object_index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?
+            .kind
         {
-            array.length = array.length.max(array_index + 1);
+            CellKind::Array(array) => array.elements.len(),
+            _ => return Err(HeapError::InvalidObjectKind),
+        };
+        let dense_shrink_to = (new_length as usize).min(dense_length);
+        for position in (dense_shrink_to..dense_length).rev() {
+            let descriptor = match &self.slots[object_index]
+                .cell
+                .as_ref()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                CellKind::Array(array) => array.elements[position],
+                _ => return Err(HeapError::InvalidObjectKind),
+            };
+            let Some(descriptor) = descriptor else {
+                continue;
+            };
+            let array_index = u32::try_from(position).map_err(|_| HeapError::SizeOverflow)?;
+            if !descriptor.configurable {
+                if let CellKind::Array(array) = &mut self.slots[object_index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?
+                    .kind
+                {
+                    array.length = array_index + 1;
+                    array.elements.truncate(position + 1);
+                    if make_read_only {
+                        array.length_writable = false;
+                    }
+                }
+                return Ok(false);
+            }
+            if let CellKind::Array(array) = &mut self.slots[object_index]
+                .cell
+                .as_mut()
+                .ok_or(HeapError::StaleReference)?
+                .kind
+            {
+                array.elements[position] = None;
+            }
+            self.remove_value_edge(object_index, descriptor.value)?;
+        }
+        if let CellKind::Array(array) = &mut self.slots[object_index]
+            .cell
+            .as_mut()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            array.elements.truncate(dense_shrink_to);
         }
         Ok(true)
     }
@@ -2505,39 +3202,14 @@ impl Heap {
             if !old_writable && new_length != old_length {
                 return Ok(false);
             }
-            if new_length < old_length {
-                loop {
-                    let candidate = self
-                        .object_data(index)?
-                        .properties
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(position, property)| {
-                            self.array_index_from_atom(property.key as usize)
-                                .filter(|array_index| *array_index >= new_length)
-                                .map(|array_index| (position, array_index, property.descriptor))
-                        })
-                        .max_by_key(|entry| entry.1);
-                    let Some((position, array_index, property)) = candidate else {
-                        break;
-                    };
-                    if !property.configurable {
-                        if let CellKind::Array(array) = &mut self.slots[index]
-                            .cell
-                            .as_mut()
-                            .ok_or(HeapError::StaleReference)?
-                            .kind
-                        {
-                            array.length = array_index + 1;
-                            if descriptor.writable == Some(false) {
-                                array.length_writable = false;
-                            }
-                        }
-                        return Ok(false);
-                    }
-                    self.object_data_mut(index)?.properties.remove(position);
-                    self.remove_value_edge(index, property.value)?;
-                }
+            if new_length < old_length
+                && !self.shrink_array_elements(
+                    index,
+                    new_length,
+                    descriptor.writable == Some(false),
+                )?
+            {
+                return Ok(false);
             }
             if let CellKind::Array(array) = &mut self.slots[index]
                 .cell
@@ -2752,6 +3424,372 @@ mod tests {
 
     fn key(heap: &mut Heap, text: &str) -> PropertyKey {
         heap.intern_property_key(text).unwrap()
+    }
+
+    #[test]
+    fn managed_array_dense_and_sparse_paths_preserve_index_semantics() {
+        let mut heap = heap();
+        let array = heap.allocate_array().unwrap();
+        let roots = heap.open_scope().unwrap();
+        heap.scope_root(roots, array).unwrap();
+
+        heap.write_array_element(array, 3, Value::number(30.0))
+            .unwrap();
+        heap.write_array_element(array, 1, Value::number(10.0))
+            .unwrap();
+        heap.write_array_element(array, 1024, Value::number(10240.0))
+            .unwrap();
+        assert_eq!(heap.array_length(array).unwrap(), 1025);
+        assert_eq!(
+            heap.read_array_element(array, 3).unwrap().as_number(),
+            Some(30.0)
+        );
+        assert_eq!(
+            heap.read_array_element(array, 1).unwrap().as_number(),
+            Some(10.0)
+        );
+        assert_eq!(
+            heap.read_array_element(array, 1024).unwrap().as_number(),
+            Some(10240.0)
+        );
+        assert_eq!(
+            heap.read_array_element(array, 2).unwrap().value_type(),
+            ValueType::Undefined
+        );
+        let hole = key(&mut heap, "2");
+        assert!(!heap.has_own_property(array, hole).unwrap());
+
+        heap.set_element(array, Value::number(-0.0), Value::number(5.0))
+            .unwrap();
+        assert_eq!(
+            heap.get_element(array, Value::number(0.0))
+                .unwrap()
+                .as_number(),
+            Some(5.0)
+        );
+        heap.set_element(array, Value::number(3.0), Value::number(31.0))
+            .unwrap();
+        assert_eq!(
+            heap.get_element(array, Value::number(3.0))
+                .unwrap()
+                .as_number(),
+            Some(31.0)
+        );
+
+        let leading_zero = key(&mut heap, "01");
+        let maximum_index = key(&mut heap, "4294967295");
+        assert!(
+            heap.define_own_property(
+                array,
+                leading_zero,
+                PropertyDescriptor::value(Value::number(1.0)),
+            )
+            .unwrap()
+        );
+        assert!(
+            heap.define_own_property(
+                array,
+                maximum_index,
+                PropertyDescriptor::value(Value::number(2.0)),
+            )
+            .unwrap()
+        );
+        heap.write_array_element(array, u32::MAX - 1, Value::number(4_294_967_294.0))
+            .unwrap();
+        assert_eq!(heap.array_length(array).unwrap(), u32::MAX);
+        assert_eq!(
+            heap.get_element(array, Value::number(f64::from(u32::MAX - 1)))
+                .unwrap()
+                .as_number(),
+            Some(4_294_967_294.0)
+        );
+        assert_eq!(
+            heap.get_element(array, Value::number(f64::from(u32::MAX)))
+                .unwrap()
+                .as_number(),
+            Some(2.0)
+        );
+
+        let names = |heap: &Heap, keys: &[PropertyKey]| {
+            keys.iter()
+                .map(|key| String::from_utf16(heap.property_key_utf16(*key).unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let keys = heap.own_property_keys(array).unwrap();
+        assert_eq!(
+            names(&heap, &keys),
+            vec![
+                "0",
+                "1",
+                "3",
+                "1024",
+                "4294967294",
+                "length",
+                "01",
+                "4294967295"
+            ]
+        );
+        let (bounded, truncated) = heap.own_property_keys_bounded(array, 3).unwrap();
+        assert_eq!(names(&heap, &bounded), vec!["0", "1", "3"]);
+        assert!(truncated);
+        let (bounded, truncated) = heap.own_property_keys_bounded(array, 5).unwrap();
+        assert_eq!(
+            names(&heap, &bounded),
+            vec!["0", "1", "3", "1024", "4294967294"]
+        );
+        assert!(truncated);
+        let (bounded, truncated) = heap.own_property_keys_bounded(array, 6).unwrap();
+        assert_eq!(
+            names(&heap, &bounded),
+            vec!["0", "1", "3", "1024", "4294967294", "length"]
+        );
+        assert!(truncated);
+        heap.close_scope(roots).unwrap();
+    }
+
+    #[test]
+    fn managed_array_holes_fall_back_to_prototype_and_obey_descriptors() {
+        let mut heap = heap();
+        let prototype = heap.allocate_object().unwrap();
+        let array = heap.allocate_array().unwrap();
+        let roots = heap.open_scope().unwrap();
+        heap.scope_root(roots, prototype).unwrap();
+        heap.scope_root(roots, array).unwrap();
+
+        let inherited = key(&mut heap, "2");
+        assert!(
+            heap.define_own_property(
+                prototype,
+                inherited,
+                PropertyDescriptor::data(Value::number(20.0), true, true, true),
+            )
+            .unwrap()
+        );
+        let blocked = key(&mut heap, "5");
+        assert!(
+            heap.define_own_property(
+                prototype,
+                blocked,
+                PropertyDescriptor::data(Value::number(50.0), false, true, true),
+            )
+            .unwrap()
+        );
+        assert!(heap.set_prototype_of(array, Some(prototype)).unwrap());
+
+        assert_eq!(
+            heap.get_element(array, Value::number(2.0))
+                .unwrap()
+                .as_number(),
+            Some(20.0)
+        );
+        heap.set_element(array, Value::number(2.0), Value::number(22.0))
+            .unwrap();
+        assert_eq!(heap.array_length(array).unwrap(), 3);
+        assert!(heap.has_own_property(array, inherited).unwrap());
+        assert_eq!(
+            heap.get_element(array, Value::number(2.0))
+                .unwrap()
+                .as_number(),
+            Some(22.0)
+        );
+        assert_eq!(
+            heap.get_property(prototype, inherited).unwrap().as_number(),
+            Some(20.0)
+        );
+
+        assert_eq!(
+            heap.set_element(array, Value::number(5.0), Value::number(55.0)),
+            Err(HeapError::ReadOnlyProperty)
+        );
+        assert_eq!(heap.array_length(array).unwrap(), 3);
+        assert!(!heap.has_own_property(array, blocked).unwrap());
+        heap.close_scope(roots).unwrap();
+    }
+
+    #[test]
+    fn element_operations_fall_back_to_ordinary_property_semantics_for_objects() {
+        let mut heap = heap();
+        let prototype = heap.allocate_object().unwrap();
+        let object = heap.allocate_object().unwrap();
+        let roots = heap.open_scope().unwrap();
+        heap.scope_root(roots, prototype).unwrap();
+        heap.scope_root(roots, object).unwrap();
+
+        let element = key(&mut heap, "1");
+        assert!(
+            heap.define_own_property(
+                prototype,
+                element,
+                PropertyDescriptor::data(Value::number(20.0), true, true, true),
+            )
+            .unwrap()
+        );
+        assert!(heap.set_prototype_of(object, Some(prototype)).unwrap());
+
+        assert_eq!(
+            heap.get_element(object, Value::number(1.0))
+                .unwrap()
+                .as_number(),
+            Some(20.0),
+            "non-Array element reads must use ordinary inherited-property lookup"
+        );
+        heap.set_element(object, Value::number(1.0), Value::number(42.0))
+            .unwrap();
+        assert!(heap.has_own_property(object, element).unwrap());
+        assert_eq!(
+            heap.get_element(object, Value::number(1.0))
+                .unwrap()
+                .as_number(),
+            Some(42.0)
+        );
+        assert_eq!(
+            heap.get_property(prototype, element).unwrap().as_number(),
+            Some(20.0),
+            "ordinary object assignment must not mutate its prototype"
+        );
+        heap.close_scope(roots).unwrap();
+    }
+    #[test]
+    fn managed_array_sparse_shrink_deletes_descending_and_stops_at_blocker() {
+        let mut heap = heap();
+        let array = heap.allocate_array().unwrap();
+        let roots = heap.open_scope().unwrap();
+        heap.scope_root(roots, array).unwrap();
+        let dense = key(&mut heap, "3");
+        let sparse_blocker = key(&mut heap, "1024");
+        let sparse_above = key(&mut heap, "2048");
+        let length = key(&mut heap, "length");
+
+        assert!(
+            heap.define_own_property(array, dense, PropertyDescriptor::value(Value::number(3.0)),)
+                .unwrap()
+        );
+        assert!(
+            heap.define_own_property(
+                array,
+                sparse_blocker,
+                PropertyDescriptor::data(Value::number(1024.0), true, true, false),
+            )
+            .unwrap()
+        );
+        assert!(
+            heap.define_own_property(
+                array,
+                sparse_above,
+                PropertyDescriptor::data(Value::number(2048.0), true, true, true),
+            )
+            .unwrap()
+        );
+        assert_eq!(heap.array_length(array).unwrap(), 2049);
+
+        assert!(
+            !heap
+                .define_own_property(
+                    array,
+                    length,
+                    PropertyDescriptor {
+                        value: Some(Value::number(0.0)),
+                        writable: Some(false),
+                        enumerable: None,
+                        configurable: None,
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(heap.array_length(array).unwrap(), 1025);
+        assert!(heap.has_own_property(array, dense).unwrap());
+        assert!(heap.has_own_property(array, sparse_blocker).unwrap());
+        assert!(!heap.has_own_property(array, sparse_above).unwrap());
+        assert!(
+            !heap
+                .get_own_property_descriptor(array, length)
+                .unwrap()
+                .unwrap()
+                .writable
+        );
+        heap.close_scope(roots).unwrap();
+    }
+
+    #[test]
+    fn managed_array_elements_keep_gc_edges_and_release_them_on_delete_and_shrink() {
+        let mut heap = heap();
+        let array = heap.allocate_array().unwrap();
+        let dense_child = heap.allocate_object().unwrap();
+        let sparse_child = heap.allocate_object().unwrap();
+        let roots = heap.open_scope().unwrap();
+        heap.scope_root(roots, array).unwrap();
+
+        heap.write_array_element(array, 0, dense_child).unwrap();
+        let sparse = key(&mut heap, "1024");
+        assert!(
+            heap.define_own_property(
+                array,
+                sparse,
+                PropertyDescriptor::data(sparse_child, true, true, true),
+            )
+            .unwrap()
+        );
+
+        let live = heap.collect().unwrap();
+        assert!(live.marked_objects >= 3);
+        let retained_dense_child = heap.read_array_element(array, 0).unwrap();
+        let retained_sparse_child = heap.read_array_element(array, 1024).unwrap();
+        assert!(
+            heap.strict_equal(retained_dense_child, dense_child)
+                .unwrap()
+        );
+        assert!(
+            heap.strict_equal(retained_sparse_child, sparse_child)
+                .unwrap()
+        );
+
+        let dense = key(&mut heap, "0");
+        assert!(heap.delete_property(array, dense).unwrap());
+        let after_delete = heap.collect().unwrap();
+        assert!(after_delete.reclaimed_objects >= 1);
+        assert_eq!(
+            heap.read_array_element(array, 0).unwrap().value_type(),
+            ValueType::Undefined
+        );
+        let retained_sparse_child = heap.read_array_element(array, 1024).unwrap();
+        assert!(
+            heap.strict_equal(retained_sparse_child, sparse_child)
+                .unwrap()
+        );
+
+        let length = key(&mut heap, "length");
+        assert!(
+            heap.define_own_property(array, length, PropertyDescriptor::value(Value::number(0.0)))
+                .unwrap()
+        );
+        let after_shrink = heap.collect().unwrap();
+        assert!(after_shrink.reclaimed_objects >= 1);
+        assert_eq!(heap.array_length(array).unwrap(), 0);
+        assert_eq!(
+            heap.read_array_element(array, 1024).unwrap().value_type(),
+            ValueType::Undefined
+        );
+        let retained_array_bytes = heap.stats().used_bytes;
+        heap.close_scope(roots).unwrap();
+        let reclaimed_array = heap.collect().unwrap();
+        assert_eq!(reclaimed_array.reclaimed_objects, 1);
+        assert!(heap.stats().used_bytes < retained_array_bytes);
+    }
+
+    #[test]
+    fn managed_array_dense_growth_fails_atomically_under_allocation_limit() {
+        let mut heap = Heap::new(super::super::HeapConfig::new(64 * 1024, 512)).unwrap();
+        let array = heap.allocate_array().unwrap();
+        let index = key(&mut heap, "1023");
+        let before = heap.stats().used_bytes;
+
+        assert!(matches!(
+            heap.define_own_property(array, index, PropertyDescriptor::value(Value::number(1.0)),),
+            Err(HeapError::AllocationTooLarge { .. })
+        ));
+        assert_eq!(heap.stats().used_bytes, before);
+        assert_eq!(heap.array_length(array).unwrap(), 0);
+        assert!(!heap.has_own_property(array, index).unwrap());
     }
 
     #[test]
