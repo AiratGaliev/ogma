@@ -556,8 +556,7 @@ impl HostCallContext<'_> {
 
     /// Reads an indexed element from a managed JavaScript Array.
     pub fn read_array_element(&mut self, array: Value, index: u32) -> Result<Value, HeapError> {
-        let key = self.heap.intern_property_key(&index.to_string())?;
-        self.heap.get_property(array, key)
+        self.heap.read_array_element(array, index)
     }
 
     /// Writes an indexed element to a managed JavaScript Array.
@@ -567,8 +566,7 @@ impl HostCallContext<'_> {
         index: u32,
         value: Value,
     ) -> Result<(), HeapError> {
-        let key = self.heap.intern_property_key(&index.to_string())?;
-        self.heap.set_property_or_throw(array, key, value)
+        self.heap.write_array_element(array, index, value)
     }
 
     /// Appends one value to a managed JavaScript Array.
@@ -2496,7 +2494,7 @@ impl ExecutableModule {
                     back_edge: false,
                 })
             }
-            CallKind::GetProperty | CallKind::GetElement => {
+            CallKind::GetProperty => {
                 let object = read_value(frame, sources[0])?;
                 let key = read_value(frame, sources[1])?;
                 let key = heap.to_property_key(key)?;
@@ -2508,12 +2506,34 @@ impl ExecutableModule {
                     back_edge: false,
                 })
             }
-            CallKind::SetProperty | CallKind::SetElement => {
+            CallKind::GetElement => {
+                let object = read_value(frame, sources[0])?;
+                let key = read_value(frame, sources[1])?;
+                let value = heap.get_element(object, key)?;
+                heap.scope_root(scope, value)?;
+                write_register(frame, destination, RegisterValue::Value(value))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::SetProperty => {
                 let object = read_value(frame, sources[0])?;
                 let key = read_value(frame, sources[1])?;
                 let value = read_value(frame, sources[2])?;
                 let key = heap.to_property_key(key)?;
                 heap.set_property_or_throw(object, key, value)?;
+                write_register(frame, destination, RegisterValue::Value(value))?;
+                Ok(Step::Continue {
+                    next_pc: frame.pc + 1,
+                    back_edge: false,
+                })
+            }
+            CallKind::SetElement => {
+                let object = read_value(frame, sources[0])?;
+                let key = read_value(frame, sources[1])?;
+                let value = read_value(frame, sources[2])?;
+                heap.set_element(object, key, value)?;
                 write_register(frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,

@@ -6,10 +6,9 @@ use ogma_bytecode::{
 };
 use ogma_compiler::{CompileFailure, compile_to_bytecode};
 use ogma_core_ir::SourceLanguage as CoreSourceLanguage;
-use ogma_frontend::{
-    ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse, parse_typescript,
-    parse_with_source_map,
-};
+#[cfg(debug_assertions)]
+use ogma_frontend::{ParseGoal, ParseMode, parse_typescript, parse_with_source_map};
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_interpreter::{
     CancellationToken, ExecutableModule, ExecutionCompletion, ExecutionInterruption,
     ExecutionOptions, Host, HostCallCompletion, HostCallContext, HostError, InstructionLocation,
@@ -17,7 +16,6 @@ use ogma_interpreter::{
 };
 #[cfg(debug_assertions)]
 use ogma_interpreter::{DebuggerEvent, DebuggerPort};
-#[cfg(debug_assertions)]
 use ogma_runtime::PropertyDescriptor;
 use ogma_runtime::{Heap, HeapConfig, Value, ValueType};
 use oxc_allocator::Allocator;
@@ -929,6 +927,216 @@ fn property_operations_use_the_shared_runtime_object_model() {
     }
 }
 
+#[test]
+fn compiled_source_dynamic_array_element_operations_use_managed_array_fast_paths() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "managed-array-indexed-access",
+        "memory:///managed-array-indexed-access.js",
+        None,
+        "function update(array_arg, index) { array_arg[index] = 42; return array_arg[index]; }",
+    )
+    .expect("source metadata");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+        .expect("computed member source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("computed member source compiles to OGMB");
+    let entry = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "update")
+        .expect("compiled update function");
+    let entry_id = entry.id.clone();
+    let artifacts = compiled
+        .functions
+        .into_iter()
+        .map(|function| function.artifact.bytes)
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts)
+        .expect("Runtime verifies compiler-produced OGMB before execution");
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let array = heap.allocate_array().expect("managed Array");
+    heap.write_array_element(array, 1, Value::number(7.0))
+        .expect("initialize indexed element");
+    let report = module
+        .execute_without_host(
+            &mut heap,
+            &entry_id,
+            &[array, Value::number(1.0)],
+            ExecutionOptions::default(),
+        )
+        .expect("compiled dynamic element operations execute");
+
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),
+        completion => panic!("expected computed element result, got {completion:?}"),
+    }
+    assert_eq!(
+        heap.read_array_element(array, 1).unwrap().as_number(),
+        Some(42.0),
+        "compiled assignment must update the managed Array element"
+    );
+}
+#[test]
+fn dynamic_array_element_operations_use_managed_array_fast_paths() {
+    let parameter = json!({
+        "id": "array_arg",
+        "name": "array_arg",
+        "kind": "parameter",
+        "mutable": true,
+        "semantic_type": "object",
+        "representation": "boxed"
+    });
+    let bytes = artifact(
+        "array_elements",
+        "array_elements_env",
+        None,
+        1,
+        6,
+        5,
+        vec![
+            RegisterInstruction {
+                operation: RegisterOperation::Constant {
+                    destination: 1,
+                    constant: 0,
+                    kind: ConstantKind::Number,
+                },
+                may_throw: false,
+            },
+            RegisterInstruction {
+                operation: RegisterOperation::Constant {
+                    destination: 2,
+                    constant: 1,
+                    kind: ConstantKind::Number,
+                },
+                may_throw: false,
+            },
+            RegisterInstruction {
+                operation: RegisterOperation::Call {
+                    destination: 4,
+                    kind: CallKind::SetElement,
+                    sources: vec![0, 1, 2],
+                },
+                may_throw: true,
+            },
+            RegisterInstruction {
+                operation: RegisterOperation::Constant {
+                    destination: 3,
+                    constant: 2,
+                    kind: ConstantKind::String,
+                },
+                may_throw: true,
+            },
+            RegisterInstruction {
+                operation: RegisterOperation::Call {
+                    destination: 5,
+                    kind: CallKind::GetElement,
+                    sources: vec![0, 3],
+                },
+                may_throw: true,
+            },
+            return_register(5),
+        ],
+        vec![json!(1.0), json!(42.0), json!("1")],
+        vec![parameter],
+        Vec::new(),
+        vec![json!({"binding":"array_arg","kind":"register","index":0})],
+    );
+
+    let module = ExecutableModule::load_one(&bytes).expect("verified Array element module");
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let array = heap.allocate_array().expect("managed Array");
+    heap.write_array_element(array, 1, Value::number(7.0))
+        .expect("initialize element");
+
+    let report = module
+        .execute_without_host(
+            &mut heap,
+            "array_elements",
+            &[array],
+            ExecutionOptions::default(),
+        )
+        .expect("Array element operations execute");
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),
+        completion => panic!("expected updated Array element, got {completion:?}"),
+    }
+    assert_eq!(
+        heap.read_array_element(array, 1).unwrap().as_number(),
+        Some(42.0)
+    );
+}
+
+#[test]
+fn compiled_source_dynamic_object_element_operations_use_generic_fallback() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ordinary-object-computed-access",
+        "memory:///ordinary-object-computed-access.js",
+        None,
+        "function update(object_arg, index) { const before = object_arg[index]; object_arg[index] = before + 22; return object_arg[index]; }",
+    )
+    .expect("source metadata");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+        .expect("computed object member source parses");
+    let compiled =
+        compile_to_bytecode(&parsed).expect("computed object member source compiles to OGMB");
+    let entry = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "update")
+        .expect("compiled update function");
+    let entry_id = entry.id.clone();
+    let artifacts = compiled
+        .functions
+        .into_iter()
+        .map(|function| function.artifact.bytes)
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts)
+        .expect("Runtime verifies compiler-produced OGMB before execution");
+
+    let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+    let prototype = heap.allocate_object().expect("prototype object");
+    let object = heap.allocate_object().expect("ordinary object");
+    let roots = heap.open_scope().expect("root scope");
+    heap.scope_root(roots, prototype).unwrap();
+    heap.scope_root(roots, object).unwrap();
+    let index_key = heap.intern_property_key("1").expect("numeric string key");
+    assert!(
+        heap.define_own_property(
+            prototype,
+            index_key,
+            PropertyDescriptor::data(Value::number(20.0), true, true, true),
+        )
+        .unwrap()
+    );
+    assert!(heap.set_prototype_of(object, Some(prototype)).unwrap());
+
+    let report = module
+        .execute_without_host(
+            &mut heap,
+            &entry_id,
+            &[object, Value::number(1.0)],
+            ExecutionOptions::default(),
+        )
+        .expect("ordinary object computed element operations execute");
+    match report.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),
+        completion => panic!("expected generic computed property result, got {completion:?}"),
+    }
+    assert!(heap.has_own_property(object, index_key).unwrap());
+    assert_eq!(
+        heap.get_property(object, index_key).unwrap().as_number(),
+        Some(42.0),
+        "computed assignment on an ordinary object must create an own property"
+    );
+    assert_eq!(
+        heap.get_property(prototype, index_key).unwrap().as_number(),
+        Some(20.0),
+        "computed assignment must not mutate the prototype"
+    );
+    heap.close_scope(roots).unwrap();
+}
 #[test]
 fn closures_capture_immutable_values_by_value() {
     let child = artifact(

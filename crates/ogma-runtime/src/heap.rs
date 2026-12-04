@@ -11,7 +11,7 @@ use crate::value::{Value, ValueRepr};
 mod objects;
 use objects::{
     ArrayData, BindingCellData, EnvironmentBinding, EnvironmentData, FunctionData, ObjectData,
-    OwnProperty,
+    OwnProperty, PropertyDescriptorData, SparseArrayElement,
 };
 pub use objects::{
     BindingDefinition, BindingId, CallActivation, CaptureDefinition, CaptureMode,
@@ -1001,6 +1001,18 @@ impl Heap {
                             .checked_mul(std::mem::size_of::<OwnProperty>())
                             .ok_or(HeapError::SizeOverflow)?,
                     )
+                    .and_then(|bytes| {
+                        data.elements
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<Option<PropertyDescriptorData>>())
+                            .and_then(|elements| bytes.checked_add(elements))
+                    })
+                    .and_then(|bytes| {
+                        data.sparse_elements
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<SparseArrayElement>())
+                            .and_then(|elements| bytes.checked_add(elements))
+                    })
                     .ok_or(HeapError::SizeOverflow)?,
                 CellKind::Function(data) => std::mem::size_of::<FunctionData>()
                     .checked_add(
