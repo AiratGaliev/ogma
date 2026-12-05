@@ -2003,6 +2003,34 @@ fn executes_real_compiler_output_with_lexical_closure_capture() {
     assert!(last_location.source.is_some());
     assert!(!last_location.lexical_scopes.is_empty());
 
+    let report_without_location = module
+        .execute_without_host(
+            &mut heap,
+            &entry_id,
+            &[Value::number(40.0)],
+            ExecutionOptions {
+                capture_last_location: false,
+                ..ExecutionOptions::default()
+            },
+        )
+        .expect("execution remains successful when report location capture is disabled");
+    assert!(
+        report_without_location.last_location.is_none(),
+        "the hot-path report must not materialize source/debug metadata when disabled"
+    );
+    assert_eq!(
+        report_without_location.instructions_executed,
+        report.instructions_executed
+    );
+    assert!(
+        module.source_location(&entry_id, 0).is_some(),
+        "explicit module source-location queries remain available when report capture is disabled"
+    );
+    match report_without_location.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(85.0)),
+        completion => panic!("expected identical normal completion, got {completion:?}"),
+    }
+
     match report.completion {
         ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(85.0)),
         completion => panic!("expected closure-backed compiler result, got {completion:?}"),
@@ -2546,10 +2574,14 @@ fn production_debugger_reports_original_typescript_exception_location() {
             &run_id,
             &[],
             &mut NoHost,
-            ExecutionOptions::default(),
+            ExecutionOptions {
+                capture_last_location: false,
+                ..ExecutionOptions::default()
+            },
             &mut session,
         )
-        .expect("debugger preserves TypeScript throw completion");
+        .expect("debugger preserves TypeScript throw completion without report location capture");
+    assert!(report.last_location.is_none());
     controller
         .join()
         .expect("TypeScript exception debugger controller completes");
@@ -2757,9 +2789,13 @@ fn rust_host_callback_receives_verified_typescript_call_site_metadata() {
             "fn_host_call",
             &[Value::number(31.0)],
             &mut host,
-            ExecutionOptions::default(),
+            ExecutionOptions {
+                capture_last_location: false,
+                ..ExecutionOptions::default()
+            },
         )
-        .expect("source-aware Rust host callback executes");
+        .expect("source-aware Rust host callback executes without report location capture");
+    assert!(report.last_location.is_none());
 
     match report.completion {
         ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),

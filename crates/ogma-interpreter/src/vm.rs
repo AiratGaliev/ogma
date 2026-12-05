@@ -116,6 +116,13 @@ pub struct ExecutionOptions {
     pub time_budget: Option<Duration>,
     /// Global receiver supplied by an embedding host.
     pub global_this: Value,
+    /// Whether the returned report should materialize the last instruction's
+    /// full source/debug metadata.
+    ///
+    /// Disable this for hot production calls when the host does not consume
+    /// source locations. This does not disable debugger events or host callback
+    /// call-site metadata.
+    pub capture_last_location: bool,
 }
 
 impl Default for ExecutionOptions {
@@ -129,6 +136,7 @@ impl Default for ExecutionOptions {
             deadline: None,
             time_budget: None,
             global_this: Value::undefined(),
+            capture_last_location: true,
         }
     }
 }
@@ -3234,6 +3242,7 @@ struct ExecutionState {
     deadline: Option<Instant>,
     poll_interval: u64,
     last_location: Option<(Rc<FunctionImage>, u32)>,
+    capture_last_location: bool,
     active_stack_bytes: usize,
     max_stack_bytes_reached: usize,
 }
@@ -3260,6 +3269,7 @@ impl ExecutionState {
             deadline,
             poll_interval: u64::from(options.interrupt_poll_interval),
             last_location: None,
+            capture_last_location: options.capture_last_location,
             active_stack_bytes: 0,
             max_stack_bytes_reached: 0,
         })
@@ -3302,7 +3312,10 @@ impl ExecutionState {
             fuel_remaining: self.fuel_remaining,
             max_call_depth_reached: self.max_call_depth_reached,
             max_stack_bytes_reached: self.max_stack_bytes_reached,
-            last_location: self.last_location(),
+            last_location: self
+                .capture_last_location
+                .then(|| self.last_location())
+                .flatten(),
         }
     }
 }
