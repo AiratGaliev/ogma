@@ -1271,6 +1271,9 @@ impl Heap {
     }
 
     /// Creates an environment with mutable bindings backed by shared GC cells.
+    ///
+    /// Parent and initial binding values are rooted before quota-retrying
+    /// reservations for the newly allocated environment and mutable cells.
     pub fn create_environment(
         &mut self,
         parent: Option<LexicalEnvironment>,
@@ -1284,6 +1287,24 @@ impl Heap {
                 return Err(HeapError::InvalidFunctionDefinition);
             }
         }
+        let additional_root_slots = bindings.iter().try_fold(1usize, |count, binding| {
+            count
+                .checked_add(usize::from(binding.mutable))
+                .ok_or(HeapError::SizeOverflow)
+        })?;
+        let environment_edge_count =
+            bindings
+                .iter()
+                .try_fold(usize::from(parent.is_some()), |count, binding| {
+                    count
+                        .checked_add(usize::from(
+                            binding.mutable
+                                || binding
+                                    .initial_value
+                                    .is_some_and(|value| value.gc_ref().is_some()),
+                        ))
+                        .ok_or(HeapError::SizeOverflow)
+                })?;
         let scope = self.open_scope()?;
         let result = (|| {
             if let Some(parent) = parent {
@@ -1305,6 +1326,9 @@ impl Heap {
                     self.scope_root(scope, value)?;
                 }
             }
+            // All caller-owned managed inputs are now rooted in this scope, so
+            // the quota retry can safely collect before allocating the environment.
+            self.scope_reserve_roots(scope, additional_root_slots)?;
             let reference = self.allocate_cell_with_retry(|| {
                 CellKind::Environment(Box::new(EnvironmentData {
                     parent: parent.map(|environment| environment.reference),
@@ -1314,6 +1338,7 @@ impl Heap {
             self.scope_root_reference(scope, reference)?;
             let index = self.validate_ref(reference)?;
             self.reserve_environment_bindings(index, bindings.len())?;
+            self.reserve_edge_capacity(reference, environment_edge_count)?;
             if let Some(parent) = parent {
                 self.add_edge_ref(reference, parent.reference)?;
             }
@@ -1328,6 +1353,9 @@ impl Heap {
                         }))
                     })?;
                     self.scope_root_reference(scope, cell)?;
+                    if value.gc_ref().is_some() {
+                        self.reserve_edge_capacity(cell, 1)?;
+                    }
                     let cell_index = self.validate_ref(cell)?;
                     self.add_value_edge(cell_index, value)?;
                     self.add_edge_ref(reference, cell)?;
@@ -1820,6 +1848,12 @@ impl Heap {
 
     /// Prepares a call, binds arguments and roots the complete activation.
     ///
+    /// Any managed input that must survive setup (callee, effective receiver,
+    /// arguments and the callee's closure environment) must already be reachable
+    /// through another root provider until this method publishes activation roots.
+    /// Reserving activation capacity can trigger collection before those roots
+    /// are published.
+    ///
     /// Execution itself belongs to the interpreter/native dispatcher. For
     /// sloppy ordinary calls, nullish this is replaced with global_this;
     /// primitive boxing fails closed until wrappers are part of the profile.
@@ -1869,6 +1903,19 @@ impl Heap {
 
         let frame = self.enter_frame()?;
         let result = (|| {
+            let root_slots = 1usize
+                .checked_add(usize::from(this_value.gc_ref().is_some()))
+                .and_then(|count| {
+                    count.checked_add(
+                        arguments
+                            .iter()
+                            .filter(|argument| argument.gc_ref().is_some())
+                            .count(),
+                    )
+                })
+                .and_then(|count| count.checked_add(1))
+                .ok_or(HeapError::SizeOverflow)?;
+            self.frame_reserve_roots(frame, root_slots)?;
             self.frame_root(frame, callee)?;
             // Only the effective receiver is observable inside this activation.
             // A call-site receiver ignored by an arrow (or globalThis ignored
@@ -1933,6 +1980,11 @@ impl Heap {
     /// Unlike an ordinary function call, module evaluation must not create a
     /// fresh child environment: imported bindings and top-level lexical slots
     /// are instantiated and linked before dependency evaluation begins.
+    ///
+    /// Managed input values that must survive setup (the callee, environment
+    /// and effective receiver) must already be reachable through another root
+    /// provider until this method publishes activation roots. Reserving
+    /// activation capacity can trigger collection before publication.
     pub fn enter_function_call_in_environment(
         &mut self,
         callee: Value,
@@ -1978,6 +2030,8 @@ impl Heap {
         self.validate_value(this_value)?;
         let frame = self.enter_frame()?;
         let result = (|| {
+            let root_slots = 2usize + usize::from(this_value.gc_ref().is_some());
+            self.frame_reserve_roots(frame, root_slots)?;
             self.frame_root(frame, callee)?;
             self.frame_root(frame, this_value)?;
             self.frame_root_environment(frame, environment)?;
@@ -2006,6 +2060,16 @@ impl Heap {
         environment: LexicalEnvironment,
     ) -> Result<(), HeapError> {
         self.scope_root_reference(scope, environment.reference)
+    }
+
+    /// Replaces one pre-reserved VM-frame root slot with a lexical environment.
+    pub fn scope_set_root_environment(
+        &mut self,
+        scope: super::ScopeToken,
+        slot: usize,
+        environment: LexicalEnvironment,
+    ) -> Result<(), HeapError> {
+        self.scope_set_root_ref(scope, slot, Some(environment.reference))
     }
 
     /// Adds an environment to an interpreter frame.
@@ -3286,12 +3350,24 @@ impl Heap {
         Err(HeapError::PrototypeCycle)
     }
 
+    /// Allocates a cell and retries after collection when heap pressure blocks it.
+    ///
+    /// Every managed value captured by the cell factory must already be reachable
+    /// through another root provider: the retry may collect for aggregate quota
+    /// pressure and when the slot table reaches its single-allocation limit.
     fn allocate_cell_with_retry<F>(&mut self, make: F) -> Result<GcRef, HeapError>
     where
         F: Fn() -> CellKind,
     {
         match self.try_allocate_cell(make()) {
             Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                self.try_allocate_cell(make())
+            }
+            Err(HeapError::AllocationTooLarge { .. }) if self.slot_table_needs_growth() => {
+                // A full slot table may have no reusable slots until dead cells
+                // are collected. Do not reject the allocation solely because
+                // growing the backing Vec would exceed max_allocation_bytes.
                 self.collect()?;
                 self.try_allocate_cell(make())
             }
@@ -3312,7 +3388,9 @@ impl Heap {
             .checked_sub(1)
             .ok_or(HeapError::InvalidScope)?;
         reserve_vec(&mut self.budget, &mut self.scopes[index].roots, 1)?;
-        self.scopes[index].roots.push(reference);
+        self.scopes[index]
+            .roots
+            .push(super::ScopeRoot::from_gc_ref(reference));
         Ok(())
     }
 
@@ -3331,6 +3409,36 @@ impl Heap {
         reserve_vec(&mut self.budget, &mut self.frames[index].roots, 1)?;
         self.frames[index].roots.push(reference);
         Ok(())
+    }
+
+    /// Reserves object-edge capacity, collecting once when quota pressure requires it.
+    ///
+    /// The parent and any child values that will be linked must already be
+    /// reachable through another root provider while this method may collect.
+    fn reserve_edge_capacity(&mut self, parent: GcRef, additional: usize) -> Result<(), HeapError> {
+        let index = self.validate_ref(parent)?;
+        let reserve = {
+            let Self { budget, slots, .. } = self;
+            let cell = slots[index]
+                .cell
+                .as_mut()
+                .ok_or(HeapError::StaleReference)?;
+            reserve_vec(budget, &mut cell.edges, additional)
+        };
+        match reserve {
+            Ok(()) => Ok(()),
+            Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                let index = self.validate_ref(parent)?;
+                let Self { budget, slots, .. } = self;
+                let cell = slots[index]
+                    .cell
+                    .as_mut()
+                    .ok_or(HeapError::StaleReference)?;
+                reserve_vec(budget, &mut cell.edges, additional)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn add_edge_ref(&mut self, parent: GcRef, child: GcRef) -> Result<(), HeapError> {
@@ -3774,6 +3882,57 @@ mod tests {
         let reclaimed_array = heap.collect().unwrap();
         assert_eq!(reclaimed_array.reclaimed_objects, 1);
         assert!(heap.stats().used_bytes < retained_array_bytes);
+    }
+
+    #[test]
+    fn allocations_collect_unreachable_cells_before_slot_table_single_allocation_limit() {
+        #[derive(Clone, Copy)]
+        enum AllocationKind {
+            Object,
+            Array,
+            Function,
+            Utf16String,
+            String,
+        }
+
+        for kind in [
+            AllocationKind::Object,
+            AllocationKind::Array,
+            AllocationKind::Function,
+            AllocationKind::Utf16String,
+            AllocationKind::String,
+        ] {
+            // Allow every tested cell payload, but reject growing four slots to five.
+            let slot_limit = std::mem::size_of::<super::super::HeapSlot>() * 5 - 1;
+            let mut heap = Heap::new(super::super::HeapConfig::new(16 * 1024, slot_limit)).unwrap();
+            let roots = heap.open_scope().unwrap();
+
+            let live = heap.allocate_object().unwrap();
+            heap.scope_root(roots, live).unwrap();
+            for _ in 0..3 {
+                heap.allocate_object().unwrap();
+            }
+            assert_eq!(heap.slots.len(), 4);
+            assert_eq!(heap.slots.capacity(), 4);
+            assert_eq!(heap.stats().live_objects, 4);
+
+            let next = match kind {
+                AllocationKind::Object => heap.allocate_object().unwrap(),
+                AllocationKind::Array => heap.allocate_array().unwrap(),
+                AllocationKind::Function => heap.allocate_function().unwrap(),
+                AllocationKind::Utf16String => heap.allocate_string_utf16(&[0x0061]).unwrap(),
+                AllocationKind::String => heap.allocate_string("a").unwrap(),
+            };
+
+            assert_eq!(heap.stats().collections, 1);
+            assert_eq!(heap.stats().reclaimed_objects, 3);
+            assert_eq!(heap.stats().live_objects, 2);
+            assert!(heap.validate_value(live).is_ok());
+            assert!(heap.validate_value(next).is_ok());
+            assert_eq!(heap.slots.len(), 4, "a reclaimed slot is reused");
+
+            heap.close_scope(roots).unwrap();
+        }
     }
 
     #[test]

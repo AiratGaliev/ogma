@@ -184,6 +184,26 @@ pub(crate) struct GcRef {
     pub(crate) generation: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScopeRoot {
+    index: u32,
+    generation: u32,
+}
+
+impl ScopeRoot {
+    const EMPTY: Self = Self {
+        index: u32::MAX,
+        generation: 0,
+    };
+
+    fn from_gc_ref(reference: GcRef) -> Self {
+        Self {
+            index: reference.index,
+            generation: reference.generation,
+        }
+    }
+}
+
 /// Opaque persistent host identity.
 ///
 /// The fields and representation are private. A handle is meaningful only to
@@ -349,7 +369,9 @@ struct RootFrame {
 #[derive(Debug)]
 struct RootScope {
     serial: u64,
-    roots: Vec<GcRef>,
+    /// Fixed VM-frame slots are kept at the front; per-dispatch roots follow.
+    roots: Vec<ScopeRoot>,
+    root_slots: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -525,7 +547,17 @@ impl Heap {
             interpreter_frames: self.frames.len(),
             interpreter_frame_roots: self.frames.iter().map(|frame| frame.roots.len()).sum(),
             temporary_scopes: self.scopes.len(),
-            temporary_scope_roots: self.scopes.iter().map(|scope| scope.roots.len()).sum(),
+            temporary_scope_roots: self
+                .scopes
+                .iter()
+                .map(|scope| {
+                    scope
+                        .roots
+                        .iter()
+                        .filter(|root| **root != ScopeRoot::EMPTY)
+                        .count()
+                })
+                .sum(),
             persistent_host_roots: self
                 .host_slots
                 .iter()
@@ -539,8 +571,17 @@ impl Heap {
     /// If quota pressure prevents the allocation, one collection is attempted
     /// before retrying. An oversized allocation is rejected without collecting.
     pub fn allocate_string_utf16(&mut self, units: &[u16]) -> Result<Value, HeapError> {
+        let payload_bytes = units
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or(HeapError::SizeOverflow)?;
+        self.check_single_allocation(payload_bytes)?;
         match self.try_allocate_string_from_iter(units.len(), units.iter().copied()) {
             Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                self.try_allocate_string_from_iter(units.len(), units.iter().copied())
+            }
+            Err(HeapError::AllocationTooLarge { .. }) if self.slot_table_needs_growth() => {
                 self.collect()?;
                 self.try_allocate_string_from_iter(units.len(), units.iter().copied())
             }
@@ -552,8 +593,16 @@ impl Heap {
     /// intermediate UTF-16 buffer.
     pub fn allocate_string(&mut self, text: &str) -> Result<Value, HeapError> {
         let unit_count = text.encode_utf16().count();
+        let payload_bytes = unit_count
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or(HeapError::SizeOverflow)?;
+        self.check_single_allocation(payload_bytes)?;
         match self.try_allocate_string_from_iter(unit_count, text.encode_utf16()) {
             Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                self.try_allocate_string_from_iter(unit_count, text.encode_utf16())
+            }
+            Err(HeapError::AllocationTooLarge { .. }) if self.slot_table_needs_growth() => {
                 self.collect()?;
                 self.try_allocate_string_from_iter(unit_count, text.encode_utf16())
             }
@@ -569,6 +618,11 @@ impl Heap {
                 self.try_allocate_cell(CellKind::Object(Box::new(ObjectData::new())))
                     .map(Value::from_object)
             }
+            Err(HeapError::AllocationTooLarge { .. }) if self.slot_table_needs_growth() => {
+                self.collect()?;
+                self.try_allocate_cell(CellKind::Object(Box::new(ObjectData::new())))
+                    .map(Value::from_object)
+            }
             result => result.map(Value::from_object),
         }
     }
@@ -577,6 +631,11 @@ impl Heap {
     pub fn allocate_function(&mut self) -> Result<Value, HeapError> {
         match self.try_allocate_cell(CellKind::Function(Box::new(FunctionData::unbound()))) {
             Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                self.try_allocate_cell(CellKind::Function(Box::new(FunctionData::unbound())))
+                    .map(Value::from_function)
+            }
+            Err(HeapError::AllocationTooLarge { .. }) if self.slot_table_needs_growth() => {
                 self.collect()?;
                 self.try_allocate_cell(CellKind::Function(Box::new(FunctionData::unbound())))
                     .map(Value::from_function)
@@ -679,6 +738,39 @@ impl Heap {
         Ok(())
     }
 
+    /// Reserves root slots in the active interpreter frame.
+    ///
+    /// This operation may collect when aggregate heap quota is exhausted.
+    /// Values that must survive that collection must already be reachable
+    /// through another root provider (for example, the caller's frame).
+    pub fn frame_reserve_roots(
+        &mut self,
+        frame: FrameToken,
+        additional: usize,
+    ) -> Result<(), HeapError> {
+        self.check_frame(frame)?;
+        let index = self
+            .frames
+            .len()
+            .checked_sub(1)
+            .ok_or(HeapError::InvalidFrame)?;
+        let reserve = {
+            let Self { budget, frames, .. } = self;
+            reserve_vec(budget, &mut frames[index].roots, additional)
+        };
+        match reserve {
+            Ok(()) => Ok(()),
+            Err(HeapError::QuotaExceeded { .. }) => {
+                // The caller promises that values to be placed in these slots
+                // are already rooted elsewhere before this reservation.
+                self.collect()?;
+                let Self { budget, frames, .. } = self;
+                reserve_vec(budget, &mut frames[index].roots, additional)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Closes the most recently opened interpreter frame.
     pub fn leave_frame(&mut self, frame: FrameToken) -> Result<(), HeapError> {
         self.check_frame(frame)?;
@@ -694,12 +786,139 @@ impl Heap {
         self.scopes.push(RootScope {
             serial,
             roots: Vec::new(),
+            root_slots: 0,
         });
         Ok(ScopeToken {
             heap_id: self.heap_id,
             serial,
             _thread_affinity: PhantomData,
         })
+    }
+
+    /// Reserves additional temporary roots in the active scope.
+    ///
+    /// This operation may collect when quota is exhausted. Values that must
+    /// survive the collection must already be rooted (in this scope or another
+    /// active root provider) before calling it.
+    pub fn scope_reserve_roots(
+        &mut self,
+        scope: ScopeToken,
+        additional: usize,
+    ) -> Result<(), HeapError> {
+        self.check_scope(scope)?;
+        let index = self
+            .scopes
+            .len()
+            .checked_sub(1)
+            .ok_or(HeapError::InvalidScope)?;
+        let reserve = {
+            let Self { budget, scopes, .. } = self;
+            reserve_vec(budget, &mut scopes[index].roots, additional)
+        };
+        match reserve {
+            Ok(()) => Ok(()),
+            Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                let Self { budget, scopes, .. } = self;
+                reserve_vec(budget, &mut scopes[index].roots, additional)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reserves a fixed prefix of root slots and additional dispatch scratch capacity.
+    ///
+    /// The method can collect while reserving. Every managed value that must
+    /// survive must already be rooted by the caller through another provider.
+    pub fn scope_reserve_root_slots(
+        &mut self,
+        scope: ScopeToken,
+        fixed_slots: usize,
+        scratch_slots: usize,
+    ) -> Result<(), HeapError> {
+        self.check_scope(scope)?;
+        let index = self
+            .scopes
+            .len()
+            .checked_sub(1)
+            .ok_or(HeapError::InvalidScope)?;
+        if self.scopes[index].root_slots != 0 || !self.scopes[index].roots.is_empty() {
+            return Err(HeapError::InvalidScope);
+        }
+        let required = fixed_slots
+            .checked_add(scratch_slots)
+            .ok_or(HeapError::SizeOverflow)?;
+        let reserve = {
+            let Self { budget, scopes, .. } = self;
+            reserve_vec(budget, &mut scopes[index].roots, required)
+        };
+        match reserve {
+            Ok(()) => {}
+            Err(HeapError::QuotaExceeded { .. }) => {
+                self.collect()?;
+                let Self { budget, scopes, .. } = self;
+                reserve_vec(budget, &mut scopes[index].roots, required)?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.scopes[index]
+            .roots
+            .resize(fixed_slots, ScopeRoot::EMPTY);
+        self.scopes[index].root_slots = fixed_slots;
+        Ok(())
+    }
+
+    /// Replaces one pre-reserved fixed root slot without allocating or collecting.
+    pub fn scope_set_root(
+        &mut self,
+        scope: ScopeToken,
+        slot: usize,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        self.scope_set_root_ref(scope, slot, value.gc_ref())
+    }
+
+    /// Clears one pre-reserved fixed root slot without allocating or collecting.
+    pub fn scope_clear_root(&mut self, scope: ScopeToken, slot: usize) -> Result<(), HeapError> {
+        self.scope_set_root_ref(scope, slot, None)
+    }
+
+    fn scope_set_root_ref(
+        &mut self,
+        scope: ScopeToken,
+        slot: usize,
+        reference: Option<GcRef>,
+    ) -> Result<(), HeapError> {
+        self.check_scope(scope)?;
+        let index = self
+            .scopes
+            .len()
+            .checked_sub(1)
+            .ok_or(HeapError::InvalidScope)?;
+        if slot >= self.scopes[index].root_slots {
+            return Err(HeapError::InvalidScope);
+        }
+        self.scopes[index].roots[slot] = match reference {
+            Some(reference) => {
+                self.validate_ref(reference)?;
+                ScopeRoot::from_gc_ref(reference)
+            }
+            None => ScopeRoot::EMPTY,
+        };
+        Ok(())
+    }
+
+    /// Removes per-dispatch roots but preserves fixed frame root slots and capacity.
+    pub fn scope_clear(&mut self, scope: ScopeToken) -> Result<(), HeapError> {
+        self.check_scope(scope)?;
+        let index = self
+            .scopes
+            .len()
+            .checked_sub(1)
+            .ok_or(HeapError::InvalidScope)?;
+        let root_slots = self.scopes[index].root_slots;
+        self.scopes[index].roots.truncate(root_slots);
+        Ok(())
     }
 
     /// Adds a value to the active temporary scope.
@@ -712,7 +931,7 @@ impl Heap {
         let Self { budget, scopes, .. } = self;
         let current = scopes.last_mut().ok_or(HeapError::InvalidScope)?;
         reserve_vec(budget, &mut current.roots, 1)?;
-        current.roots.push(reference);
+        current.roots.push(ScopeRoot::from_gc_ref(reference));
         Ok(())
     }
 
@@ -903,9 +1122,15 @@ impl Heap {
         }
         for scope_index in 0..self.scopes.len() {
             for root_index in 0..self.scopes[scope_index].roots.len() {
-                let reference = self.scopes[scope_index].roots[root_index];
-                self.push_mark(reference)?;
-                roots_scanned = roots_scanned.saturating_add(1);
+                let root = self.scopes[scope_index].roots[root_index];
+                if root != ScopeRoot::EMPTY {
+                    self.push_mark(GcRef {
+                        heap_id: self.heap_id,
+                        index: root.index,
+                        generation: root.generation,
+                    })?;
+                    roots_scanned = roots_scanned.saturating_add(1);
+                }
             }
         }
         for host_index in 0..self.host_slots.len() {
@@ -1204,6 +1429,10 @@ impl Heap {
         self.ensure_slot_capacity()?;
         self.check_publish_slot()?;
         self.publish_cell(kind)
+    }
+
+    fn slot_table_needs_growth(&self) -> bool {
+        self.free_slot_head.is_none() && self.slots.len() >= self.slots.capacity()
     }
 
     fn ensure_slot_capacity(&mut self) -> Result<(), HeapError> {
@@ -1936,6 +2165,82 @@ mod tests {
         heap.release_host_handle(host).unwrap();
         heap.leave_frame(frame).unwrap();
         assert_eq!(heap.collect().unwrap().reclaimed_objects, 3);
+    }
+
+    #[test]
+    fn temporary_scope_clear_reuses_preallocated_root_capacity() {
+        let mut heap = heap(16 * 1024, 4096);
+        let scope = heap.open_scope().unwrap();
+        heap.scope_reserve_roots(scope, 3).unwrap();
+
+        let first = heap.allocate_object().unwrap();
+        let before_first_root = heap.stats().used_bytes;
+        heap.scope_root(scope, first).unwrap();
+        assert_eq!(heap.stats().used_bytes, before_first_root);
+        assert_eq!(heap.root_snapshot().temporary_scope_roots, 1);
+
+        heap.scope_clear(scope).unwrap();
+        assert_eq!(heap.root_snapshot().temporary_scope_roots, 0);
+        assert_eq!(heap.stats().used_bytes, before_first_root);
+
+        let second = heap.allocate_object().unwrap();
+        let before_second_root = heap.stats().used_bytes;
+        heap.scope_root(scope, second).unwrap();
+        assert_eq!(heap.stats().used_bytes, before_second_root);
+        heap.scope_clear(scope).unwrap();
+        assert_eq!(heap.root_snapshot().temporary_scope_roots, 0);
+
+        heap.close_scope(scope).unwrap();
+        assert_eq!(heap.root_snapshot().temporary_scopes, 0);
+        assert!(heap.stats().used_bytes < before_second_root);
+    }
+
+    #[test]
+    fn fixed_temporary_scope_roots_survive_scratch_clear_and_collection() {
+        let mut heap = heap(16 * 1024, 4096);
+        let scope = heap.open_scope().unwrap();
+        heap.scope_reserve_root_slots(scope, 2, 3).unwrap();
+
+        let fixed = heap.allocate_object().unwrap();
+        heap.scope_set_root(scope, 0, fixed).unwrap();
+        let scratch = heap.allocate_object().unwrap();
+        heap.scope_root(scope, scratch).unwrap();
+        assert_eq!(heap.root_snapshot().temporary_scope_roots, 2);
+
+        heap.scope_clear(scope).unwrap();
+        assert_eq!(heap.root_snapshot().temporary_scope_roots, 1);
+        let report = heap.collect().unwrap();
+        assert_eq!(report.marked_objects, 1);
+        assert_eq!(report.reclaimed_objects, 1);
+        assert!(heap.validate_value(fixed).is_ok());
+        assert!(heap.validate_value(scratch).is_err());
+
+        heap.scope_clear_root(scope, 0).unwrap();
+        assert_eq!(heap.collect().unwrap().reclaimed_objects, 1);
+        heap.close_scope(scope).unwrap();
+    }
+
+    #[test]
+    fn interpreter_frame_reservation_collects_only_externally_unrooted_values() {
+        let mut heap = heap(1600, 2048);
+        let frame = heap.enter_frame().unwrap();
+        let scope = heap.open_scope().unwrap();
+        let live = heap.allocate_object().unwrap();
+        heap.scope_root(scope, live).unwrap();
+        let garbage = heap.allocate_string_utf16(&[0x0061; 400]).unwrap();
+        assert_eq!(heap.stats().live_objects, 2);
+
+        let collections_before = heap.stats().collections;
+        heap.frame_reserve_roots(frame, 64).unwrap();
+
+        assert_eq!(heap.stats().collections, collections_before + 1);
+        assert_eq!(heap.stats().reclaimed_objects, 1);
+        assert!(heap.validate_value(live).is_ok());
+        assert!(heap.validate_value(garbage).is_err());
+        assert!(heap.frames.last().unwrap().roots.capacity() >= 64);
+
+        heap.close_scope(scope).unwrap();
+        heap.leave_frame(frame).unwrap();
     }
 
     #[test]

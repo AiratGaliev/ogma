@@ -224,6 +224,49 @@ fn deterministic_source_arithmetic_executes_through_the_verified_ogmb_pipeline()
 }
 
 #[test]
+fn repeated_entry_invocations_reuse_frame_roots_and_collect_under_default_heap_quota() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm109-repeated-entry",
+        "memory:///ogm109-repeated-entry.js",
+        None,
+        "function noop() {}",
+    )
+    .expect("source metadata");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("source compiles to OGMB");
+    let entry_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "noop")
+        .expect("noop function")
+        .id
+        .clone();
+    let artifacts = compiled
+        .functions
+        .into_iter()
+        .map(|function| function.artifact.bytes)
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts).expect("verified module");
+    let mut heap = Heap::new(HeapConfig::default()).expect("default Runtime heap");
+
+    for _ in 0..100_000 {
+        let report = module
+            .execute_without_host(&mut heap, &entry_id, &[], ExecutionOptions::default())
+            .expect("entry invocation remains within the default heap quota");
+        assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    }
+
+    assert!(
+        heap.stats().collections > 0,
+        "repeated calls exercise GC retry"
+    );
+    let roots = heap.root_snapshot();
+    assert_eq!(roots.interpreter_frames, 0);
+    assert_eq!(roots.temporary_scopes, 0);
+}
+
+#[test]
 fn compiler_rejects_arrow_functions_until_ogmb_preserves_function_kind() {
     let allocator = Allocator::default();
     let source = SourceFile::new(

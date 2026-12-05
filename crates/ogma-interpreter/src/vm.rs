@@ -1761,7 +1761,7 @@ impl ExecutableModule {
                     return Err(InterpreterError::InvalidControlFlow(offset));
                 }
             };
-            state.last_location = frame.image.location(instruction.offset);
+            state.last_location = Some((Rc::clone(&frame.image), instruction.offset));
             let force_poll = operation_needs_interrupt(&instruction.operation)
                 || state.instructions_executed == 0
                 || state
@@ -1775,36 +1775,24 @@ impl ExecutableModule {
 
             state.fuel_remaining -= 1;
             state.instructions_executed = state.instructions_executed.saturating_add(1);
-            let scope = match heap.open_scope() {
-                Ok(scope) => scope,
-                Err(error) => {
-                    frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
-                    return Err(error.into());
-                }
-            };
-            if let Err(error) = root_frame_values(heap, scope, &frame) {
-                let _ = heap.close_scope(scope);
+            let scope = frame.root_scope;
+            if let Err(error) = heap.scope_clear(scope) {
                 frames.push(frame);
                 self.unwind_frames(heap, &mut frames)?;
-                return Err(error);
+                return Err(error.into());
             }
-
             #[cfg(any(debug_assertions, feature = "debugger"))]
             {
                 frame.last_offset = Some(instruction.offset);
-                if let Some(session) = debugger.as_deref_mut()
-                    && let Err(error) = session.before_instruction(
-                        heap,
-                        &frames,
-                        &frame,
-                        state.last_location.as_ref(),
-                    )
-                {
-                    let _ = heap.close_scope(scope);
-                    frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
-                    return Err(InterpreterError::Debugger(error.to_string()));
+                if let Some(session) = debugger.as_deref_mut() {
+                    let last_location = state.last_location();
+                    if let Err(error) =
+                        session.before_instruction(heap, &frames, &frame, last_location.as_ref())
+                    {
+                        frames.push(frame);
+                        self.unwind_frames(heap, &mut frames)?;
+                        return Err(InterpreterError::Debugger(error.to_string()));
+                    }
                 }
             }
 
@@ -1813,26 +1801,18 @@ impl ExecutableModule {
             #[cfg(any(debug_assertions, feature = "debugger"))]
             if let Ok(Step::Complete(ExecutionCompletion::Throw(value))) = &step
                 && let Some(session) = debugger.as_deref_mut()
-                && let Err(error) = session.on_exception(
-                    heap,
-                    &frames,
-                    &frame,
-                    state.last_location.as_ref(),
-                    *value,
-                )
             {
-                let _ = heap.close_scope(scope);
-                frames.push(frame);
-                self.unwind_frames(heap, &mut frames)?;
-                return Err(InterpreterError::Debugger(error.to_string()));
+                let last_location = state.last_location();
+                if let Err(error) =
+                    session.on_exception(heap, &frames, &frame, last_location.as_ref(), *value)
+                {
+                    frames.push(frame);
+                    self.unwind_frames(heap, &mut frames)?;
+                    return Err(InterpreterError::Debugger(error.to_string()));
+                }
             }
             match step {
                 Ok(Step::Continue { next_pc, back_edge }) => {
-                    if let Err(error) = heap.close_scope(scope) {
-                        frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
-                        return Err(error.into());
-                    }
                     frame.pc = next_pc;
                     // Runtime helpers and host callbacks are cooperative
                     // interrupt boundaries on both entry and return. Polling
@@ -1855,7 +1835,6 @@ impl ExecutableModule {
                 }) => {
                     frame.pc += 1;
                     frame.pending_call = Some(PendingCall {
-                        scope,
                         destination,
                         kind: pending_kind,
                     });
@@ -1863,6 +1842,7 @@ impl ExecutableModule {
                     let requested_stack_bytes =
                         state.active_stack_bytes.saturating_add(child.stack_bytes);
                     if requested_stack_bytes > options.max_stack_bytes {
+                        heap.close_scope(child.root_scope)?;
                         heap.leave_function_call(child.activation)?;
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
@@ -1885,16 +1865,11 @@ impl ExecutableModule {
                     if !matches!(completion, ExecutionCompletion::Interrupted(_))
                         && let Some(reason) = state.poll(true)
                     {
-                        if let Err(error) = heap.close_scope(scope) {
-                            frames.push(frame);
-                            self.unwind_frames(heap, &mut frames)?;
-                            return Err(error.into());
-                        }
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
                         return Ok(ExecutionCompletion::Interrupted(reason));
                     }
-                    if let Err(error) = heap.close_scope(scope) {
+                    if let Err(error) = heap.close_scope(frame.root_scope) {
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
                         return Err(error.into());
@@ -1921,11 +1896,6 @@ impl ExecutableModule {
                                     instruction.offset,
                                 ));
                             };
-                            if let Err(error) = heap.close_scope(pending.scope) {
-                                frames.push(caller);
-                                self.unwind_frames(heap, &mut frames)?;
-                                return Err(error.into());
-                            }
                             let result = match pending.kind {
                                 PendingKind::Call => value,
                                 PendingKind::Construct(instance) => {
@@ -1940,6 +1910,7 @@ impl ExecutableModule {
                                 }
                             };
                             if let Err(error) = write_register(
+                                heap,
                                 &mut caller,
                                 pending.destination,
                                 RegisterValue::Value(result),
@@ -1961,7 +1932,6 @@ impl ExecutableModule {
                     }
                 }
                 Err(error) => {
-                    let _ = heap.close_scope(scope);
                     frames.push(frame);
                     self.unwind_frames(heap, &mut frames)?;
                     return Err(error);
@@ -1989,7 +1959,7 @@ impl ExecutableModule {
                 kind,
             } => {
                 let value = materialize_constant(heap, &frame.image.artifact, *constant, *kind)?;
-                write_register(frame, *destination, value)?;
+                write_register(heap, frame, *destination, value)?;
                 Ok(Step::Continue {
                     next_pc,
                     back_edge: false,
@@ -2055,7 +2025,7 @@ impl ExecutableModule {
                     heap.initialize_binding(frame.activation.environment(), *binding, value)?;
                     frame.initialized_bindings.insert(*binding);
                 }
-                write_register(frame, *destination, result)?;
+                write_register(heap, frame, *destination, result)?;
                 Ok(Step::Continue {
                     next_pc,
                     back_edge: false,
@@ -2093,7 +2063,7 @@ impl ExecutableModule {
                         abstract_relational_compare_inclusive(heap, left, right, true, true)?,
                     )),
                 };
-                write_register(frame, *destination, result)?;
+                write_register(heap, frame, *destination, result)?;
                 Ok(Step::Continue {
                     next_pc,
                     back_edge: false,
@@ -2176,7 +2146,7 @@ impl ExecutableModule {
             CallKind::GlobalThis => {
                 let value = options.global_this;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2185,7 +2155,7 @@ impl ExecutableModule {
             CallKind::ObjectCreate => {
                 let value = heap.allocate_object()?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2194,7 +2164,7 @@ impl ExecutableModule {
             CallKind::ArrayCreate => {
                 let value = heap.allocate_array()?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2219,7 +2189,7 @@ impl ExecutableModule {
                     let value = heap.get_property(source, key)?;
                     heap.set_property_or_throw(snapshot, key, value)?;
                 }
-                write_register(frame, destination, RegisterValue::Value(snapshot))?;
+                write_register(heap, frame, destination, RegisterValue::Value(snapshot))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2237,7 +2207,7 @@ impl ExecutableModule {
                         heap.set_property_or_throw(target, key, descriptor.value)?;
                     }
                 }
-                write_register(frame, destination, RegisterValue::Value(target))?;
+                write_register(heap, frame, destination, RegisterValue::Value(target))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2246,7 +2216,7 @@ impl ExecutableModule {
             CallKind::This => {
                 let value = frame.activation.this_value();
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2271,7 +2241,7 @@ impl ExecutableModule {
                     match host.call_registered_with_context(&mut call_context, token, &arguments) {
                         Ok(HostCallCompletion::Normal(value)) => {
                             call_context.heap.scope_root(scope, value)?;
-                            write_register(frame, destination, RegisterValue::Value(value))?;
+                            write_register(heap, frame, destination, RegisterValue::Value(value))?;
                             Ok(Step::Continue {
                                 next_pc: frame.pc + 1,
                                 back_edge: false,
@@ -2353,7 +2323,7 @@ impl ExecutableModule {
                                 instance
                             };
                             call_context.heap.scope_root(scope, result)?;
-                            write_register(frame, destination, RegisterValue::Value(result))?;
+                            write_register(heap, frame, destination, RegisterValue::Value(result))?;
                             Ok(Step::Continue {
                                 next_pc: frame.pc + 1,
                                 back_edge: false,
@@ -2413,7 +2383,7 @@ impl ExecutableModule {
                 match host.call_with_context(&mut call_context, &capability, &arguments) {
                     Ok(HostCallCompletion::Normal(value)) => {
                         call_context.heap.scope_root(scope, value)?;
-                        write_register(frame, destination, RegisterValue::Value(value))?;
+                        write_register(heap, frame, destination, RegisterValue::Value(value))?;
                         Ok(Step::Continue {
                             next_pc: frame.pc + 1,
                             back_edge: false,
@@ -2442,7 +2412,7 @@ impl ExecutableModule {
                 let value = read_value(frame, sources[0])?;
                 let promise = heap.promise_resolve(value)?;
                 heap.scope_root(scope, promise)?;
-                write_register(frame, destination, RegisterValue::Value(promise))?;
+                write_register(heap, frame, destination, RegisterValue::Value(promise))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2452,7 +2422,7 @@ impl ExecutableModule {
                 let reason = read_value(frame, sources[0])?;
                 let promise = heap.promise_reject(reason)?;
                 heap.scope_root(scope, promise)?;
-                write_register(frame, destination, RegisterValue::Value(promise))?;
+                write_register(heap, frame, destination, RegisterValue::Value(promise))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2488,7 +2458,7 @@ impl ExecutableModule {
                             HostError::InvalidCompletion => InterpreterError::InvalidHostCompletion,
                         })?;
                 }
-                write_register(frame, destination, RegisterValue::Value(child))?;
+                write_register(heap, frame, destination, RegisterValue::Value(child))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2500,7 +2470,7 @@ impl ExecutableModule {
                 let key = heap.to_property_key(key)?;
                 let value = heap.get_property(object, key)?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2511,7 +2481,7 @@ impl ExecutableModule {
                 let key = read_value(frame, sources[1])?;
                 let value = heap.get_element(object, key)?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2523,7 +2493,7 @@ impl ExecutableModule {
                 let value = read_value(frame, sources[2])?;
                 let key = heap.to_property_key(key)?;
                 heap.set_property_or_throw(object, key, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2534,7 +2504,7 @@ impl ExecutableModule {
                 let key = read_value(frame, sources[1])?;
                 let value = read_value(frame, sources[2])?;
                 heap.set_element(object, key, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2583,7 +2553,7 @@ impl ExecutableModule {
                     frame.activation.this_value(),
                 )?;
                 heap.scope_root(scope, closure)?;
-                write_register(frame, destination, RegisterValue::Value(closure))?;
+                write_register(heap, frame, destination, RegisterValue::Value(closure))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2595,7 +2565,7 @@ impl ExecutableModule {
                 };
                 let value = heap.load_binding(frame.activation.environment(), *binding)?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2617,7 +2587,7 @@ impl ExecutableModule {
                 } else {
                     heap.store_binding(frame.activation.environment(), binding, value)?;
                 }
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2634,7 +2604,7 @@ impl ExecutableModule {
                     return Err(InterpreterError::InvalidRegister(destination));
                 }
                 // Runtime has already allocated the traced cell in the activation environment.
-                write_register(frame, destination, RegisterValue::Cell(binding))?;
+                write_register(heap, frame, destination, RegisterValue::Cell(binding))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2666,8 +2636,8 @@ impl ExecutableModule {
                     heap.initialize_binding(frame.activation.environment(), binding, value)?;
                     frame.initialized_bindings.insert(binding);
                 }
-                write_register(frame, binding_register, RegisterValue::Value(value))?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, binding_register, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2754,10 +2724,8 @@ impl ExecutableModule {
         heap: &mut Heap,
         frames: &mut Vec<VmFrame>,
     ) -> Result<(), InterpreterError> {
-        while let Some(mut frame) = frames.pop() {
-            if let Some(pending) = frame.pending_call.take() {
-                heap.close_scope(pending.scope)?;
-            }
+        while let Some(frame) = frames.pop() {
+            heap.close_scope(frame.root_scope)?;
             heap.leave_function_call(frame.activation)?;
         }
         Ok(())
@@ -3265,7 +3233,7 @@ struct ExecutionState {
     cancellation: Option<CancellationToken>,
     deadline: Option<Instant>,
     poll_interval: u64,
-    last_location: Option<InstructionLocation>,
+    last_location: Option<(Rc<FunctionImage>, u32)>,
     active_stack_bytes: usize,
     max_stack_bytes_reached: usize,
 }
@@ -3321,6 +3289,12 @@ impl ExecutionState {
         None
     }
 
+    fn last_location(&self) -> Option<InstructionLocation> {
+        self.last_location
+            .as_ref()
+            .and_then(|(image, offset)| image.location(*offset))
+    }
+
     fn report(&self, completion: ExecutionCompletion) -> ExecutionReport {
         ExecutionReport {
             completion,
@@ -3328,7 +3302,7 @@ impl ExecutionState {
             fuel_remaining: self.fuel_remaining,
             max_call_depth_reached: self.max_call_depth_reached,
             max_stack_bytes_reached: self.max_stack_bytes_reached,
-            last_location: self.last_location.clone(),
+            last_location: self.last_location(),
         }
     }
 }
@@ -3341,6 +3315,12 @@ enum RegisterValue {
     Cell(BindingId),
 }
 
+const VM_FRAME_ENVIRONMENT_ROOT_SLOT: usize = 0;
+const VM_FRAME_THIS_ROOT_SLOT: usize = 1;
+const VM_FRAME_FUNCTION_ROOT_SLOT: usize = 2;
+const VM_FRAME_REGISTER_ROOT_START: usize = 3;
+const VM_FRAME_SCRATCH_ROOT_SLOTS: usize = 8;
+
 struct VmFrame {
     #[cfg(any(debug_assertions, feature = "debugger"))]
     id: u64,
@@ -3348,13 +3328,13 @@ struct VmFrame {
     last_offset: Option<u32>,
     image: Rc<FunctionImage>,
     activation: CallActivation,
-    function_value: Value,
     registers: Vec<RegisterValue>,
     initialized_bindings: HashSet<BindingId>,
     pc: usize,
     depth: u32,
     call_depth_limit: u32,
     entry_poll: bool,
+    root_scope: ScopeToken,
     pending_call: Option<PendingCall>,
     stack_bytes: usize,
 }
@@ -3424,6 +3404,50 @@ impl VmFrame {
             };
             write_register_slot(&mut registers, register, value)?;
         }
+        // The activation already roots callee, receiver, arguments and
+        // environment, so collecting to reserve this VM-owned scope is safe.
+        let root_slot_count = registers
+            .len()
+            .checked_add(VM_FRAME_REGISTER_ROOT_START)
+            .ok_or(HeapError::SizeOverflow)?;
+        let root_scope = match heap.open_scope() {
+            Ok(scope) => scope,
+            Err(HeapError::QuotaExceeded { .. }) => {
+                heap.collect()?;
+                heap.open_scope()?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // The activation roots callee, receiver, arguments and environment
+        // while we reserve the VM frame's persistent register-root slots.
+        let root_setup = (|| {
+            heap.scope_reserve_root_slots(
+                root_scope,
+                root_slot_count,
+                VM_FRAME_SCRATCH_ROOT_SLOTS,
+            )?;
+            heap.scope_set_root_environment(
+                root_scope,
+                VM_FRAME_ENVIRONMENT_ROOT_SLOT,
+                activation.environment(),
+            )?;
+            heap.scope_set_root(root_scope, VM_FRAME_THIS_ROOT_SLOT, activation.this_value())?;
+            heap.scope_set_root(root_scope, VM_FRAME_FUNCTION_ROOT_SLOT, function_value)?;
+            for (index, register) in registers.iter().enumerate() {
+                let slot = VM_FRAME_REGISTER_ROOT_START + index;
+                match register {
+                    RegisterValue::Value(value) => heap.scope_set_root(root_scope, slot, *value)?,
+                    RegisterValue::Uninitialized
+                    | RegisterValue::Token { .. }
+                    | RegisterValue::Cell(_) => heap.scope_clear_root(root_scope, slot)?,
+                }
+            }
+            Ok::<(), HeapError>(())
+        })();
+        if let Err(error) = root_setup {
+            let _ = heap.close_scope(root_scope);
+            return Err(error.into());
+        }
         Ok(Self {
             #[cfg(any(debug_assertions, feature = "debugger"))]
             id: NEXT_VM_FRAME_ID.fetch_add(1, Ordering::Relaxed),
@@ -3432,20 +3456,19 @@ impl VmFrame {
             stack_bytes: Self::estimated_stack_bytes(&image),
             image: image.clone(),
             activation,
-            function_value,
             registers,
             initialized_bindings: image.var_binding_ids.clone(),
             pc: 0,
             depth,
             call_depth_limit,
             entry_poll: true,
+            root_scope,
             pending_call: None,
         })
     }
 }
 
 struct PendingCall {
-    scope: ScopeToken,
     destination: u16,
     kind: PendingKind,
 }
@@ -3466,22 +3489,6 @@ enum Step {
         destination: u16,
     },
     Complete(ExecutionCompletion),
-}
-
-fn root_frame_values(
-    heap: &mut Heap,
-    scope: ScopeToken,
-    frame: &VmFrame,
-) -> Result<(), InterpreterError> {
-    heap.scope_root_environment(scope, frame.activation.environment())?;
-    heap.scope_root(scope, frame.activation.this_value())?;
-    heap.scope_root(scope, frame.function_value)?;
-    for value in &frame.registers {
-        if let RegisterValue::Value(value) = value {
-            heap.scope_root(scope, *value)?;
-        }
-    }
-    Ok(())
 }
 
 fn read_register(frame: &VmFrame, register: u16) -> Result<&RegisterValue, InterpreterError> {
@@ -3519,10 +3526,23 @@ fn read_token(
 }
 
 fn write_register(
+    heap: &mut Heap,
     frame: &mut VmFrame,
     register: u16,
     value: RegisterValue,
 ) -> Result<(), InterpreterError> {
+    if frame.registers.get(register as usize).is_none() {
+        return Err(InterpreterError::InvalidRegister(register));
+    }
+    let root_slot = VM_FRAME_REGISTER_ROOT_START + register as usize;
+    match &value {
+        RegisterValue::Value(rooted) => {
+            heap.scope_set_root(frame.root_scope, root_slot, *rooted)?;
+        }
+        RegisterValue::Uninitialized | RegisterValue::Token { .. } | RegisterValue::Cell(_) => {
+            heap.scope_clear_root(frame.root_scope, root_slot)?;
+        }
+    }
     write_register_slot(&mut frame.registers, register, value)
 }
 
