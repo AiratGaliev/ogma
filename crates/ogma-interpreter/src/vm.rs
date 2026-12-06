@@ -3,6 +3,7 @@
 //! The interpreter consumes verifier-produced decoded instructions and the
 //! shared Runtime. It deliberately has no parser, compiler or Core IR dependency.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -273,7 +274,8 @@ pub struct HostCallContext<'a> {
     options: &'a ExecutionOptions,
     parent_depth: u32,
     this_value: Value,
-    call_site: Option<InstructionLocation>,
+    call_site: Option<(&'a FunctionImage, u32)>,
+    call_site_cache: OnceCell<Option<InstructionLocation>>,
 }
 
 /// Opaque temporary Runtime root created by a synchronous host callback.
@@ -440,7 +442,11 @@ impl HostCallContext<'_> {
     /// execution, including asynchronous completion contexts.
     #[must_use]
     pub fn call_site(&self) -> Option<&InstructionLocation> {
-        self.call_site.as_ref()
+        self.call_site.as_ref().and_then(|(image, offset)| {
+            self.call_site_cache
+                .get_or_init(|| image.location(*offset))
+                .as_ref()
+        })
     }
 
     /// Runs a short-lived owner-thread conversion context for an asynchronous host completion.
@@ -466,6 +472,7 @@ impl HostCallContext<'_> {
             parent_depth: 0,
             this_value: Value::undefined(),
             call_site: None,
+            call_site_cache: OnceCell::new(),
         };
         operation(&mut context)
     }
@@ -1368,6 +1375,7 @@ impl ExecutableModule {
                 parent_depth: 1,
                 this_value: Value::undefined(),
                 call_site: None,
+                call_site_cache: OnceCell::new(),
             };
             match host.call_registered_with_context(&mut call_context, token, arguments) {
                 Ok(HostCallCompletion::Normal(value)) => {
@@ -2244,7 +2252,8 @@ impl ExecutableModule {
                         options,
                         parent_depth: frame.depth,
                         this_value: this_arg,
-                        call_site: frame.image.location(offset),
+                        call_site: Some((frame.image.as_ref(), offset)),
+                        call_site_cache: OnceCell::new(),
                     };
                     match host.call_registered_with_context(&mut call_context, token, &arguments) {
                         Ok(HostCallCompletion::Normal(value)) => {
@@ -2318,7 +2327,8 @@ impl ExecutableModule {
                         options,
                         parent_depth: frame.depth,
                         this_value: instance,
-                        call_site: frame.image.location(offset),
+                        call_site: Some((frame.image.as_ref(), offset)),
+                        call_site_cache: OnceCell::new(),
                     };
                     match host.call_registered_with_context(&mut call_context, token, &arguments) {
                         Ok(HostCallCompletion::Normal(value)) => {
@@ -2386,7 +2396,8 @@ impl ExecutableModule {
                     options,
                     parent_depth: frame.depth,
                     this_value: Value::undefined(),
-                    call_site: frame.image.location(offset),
+                    call_site: Some((frame.image.as_ref(), offset)),
+                    call_site_cache: OnceCell::new(),
                 };
                 match host.call_with_context(&mut call_context, &capability, &arguments) {
                     Ok(HostCallCompletion::Normal(value)) => {

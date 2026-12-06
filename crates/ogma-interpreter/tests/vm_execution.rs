@@ -2756,7 +2756,17 @@ impl Host for SourceAwareHost {
         if capability != "benchmark.host.echo" || arguments.len() != 1 {
             return Err(HostError::Denied);
         }
-        self.call_site = context.call_site().cloned();
+        let first_call_site = context
+            .call_site()
+            .expect("active host callback has source metadata");
+        let second_call_site = context
+            .call_site()
+            .expect("cached source metadata remains available");
+        assert!(
+            std::ptr::eq(first_call_site, second_call_site),
+            "repeated call_site() queries reuse the lazily materialized metadata"
+        );
+        self.call_site = Some(first_call_site.clone());
         let Some(value) = arguments[0].as_number() else {
             return Err(HostError::Denied);
         };
