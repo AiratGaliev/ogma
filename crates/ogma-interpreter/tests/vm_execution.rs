@@ -2039,6 +2039,125 @@ fn executes_real_compiler_output_with_lexical_closure_capture() {
     assert_eq!(report.max_call_depth_reached, 2);
 }
 
+#[test]
+fn source_location_lookup_handles_permuted_source_map_records() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm109-permuted-source-map",
+        "memory:///ogm109-permuted-source-map.js",
+        None,
+        "function add(left, right) { const result = left + right; return result; }",
+    )
+    .expect("source metadata");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("source compiles");
+    let function = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "add")
+        .expect("compiled entry function");
+    let function_id = function.id.clone();
+    let artifact = function.artifact.clone();
+    let original_source_map = artifact.source_map.clone().expect("compiler source map");
+    let original_locations = original_source_map["locations"]
+        .as_array()
+        .expect("source locations")
+        .clone();
+    assert!(
+        original_locations.len() > 1,
+        "fixture must exercise nontrivial instruction-location indexing"
+    );
+
+    let mut reordered_source_map = original_source_map.clone();
+    reordered_source_map["locations"]
+        .as_array_mut()
+        .expect("mutable source locations")
+        .reverse();
+    let reordered_bytes = build_ogmb_v1(
+        artifact.manifest.clone(),
+        &artifact.code,
+        &artifact.constants,
+        &artifact.exceptions,
+        Some(&reordered_source_map),
+    )
+    .expect("permuted but complete source map remains valid OGMB v1");
+    let artifacts = compiled
+        .functions
+        .iter()
+        .map(|function| {
+            if function.id == function_id {
+                reordered_bytes.clone()
+            } else {
+                function.artifact.bytes.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts)
+        .expect("interpreter re-verifies the complete module with reordered source map");
+
+    let files = original_source_map["files"]
+        .as_array()
+        .expect("source files");
+    let lexical_scopes = original_source_map["lexical_scopes"]
+        .as_array()
+        .expect("lexical scopes");
+    let variable_locations = original_source_map["variable_locations"]
+        .as_array()
+        .expect("variable locations");
+
+    for record in &original_locations {
+        let offset = u32::try_from(
+            record["offset"]
+                .as_u64()
+                .expect("source location byte offset"),
+        )
+        .expect("instruction offset fits u32");
+        let source = record.get("source").cloned().expect("source provenance");
+        let source_file = source
+            .get("file")
+            .and_then(JsonValue::as_str)
+            .and_then(|file_id| {
+                files
+                    .iter()
+                    .find(|file| file.get("id").and_then(JsonValue::as_str) == Some(file_id))
+            })
+            .cloned();
+        let contains_offset = |item: &&JsonValue| {
+            let start = item.get("start_offset").and_then(JsonValue::as_u64);
+            let end = item.get("end_offset").and_then(JsonValue::as_u64);
+            matches!(
+                (start, end),
+                (Some(start), Some(end))
+                    if start <= u64::from(offset) && u64::from(offset) < end
+            )
+        };
+        let expected_scopes = lexical_scopes
+            .iter()
+            .filter(contains_offset)
+            .cloned()
+            .collect::<Vec<_>>();
+        let expected_variables = variable_locations
+            .iter()
+            .filter(contains_offset)
+            .cloned()
+            .collect::<Vec<_>>();
+        let actual = module
+            .source_location(&function_id, offset)
+            .expect("every verified instruction offset resolves");
+
+        assert_eq!(actual.byte_offset, offset);
+        assert_eq!(actual.source, Some(source));
+        assert_eq!(actual.source_file, source_file);
+        assert_eq!(actual.lexical_scopes, expected_scopes);
+        assert_eq!(actual.variable_locations, expected_variables);
+    }
+
+    assert!(
+        module.source_location(&function_id, u32::MAX).is_none(),
+        "non-instruction offsets remain unresolved"
+    );
+}
+
 #[cfg(debug_assertions)]
 fn compile_debugger_module(source_id: &str, source_text: &str) -> (ExecutableModule, String) {
     let allocator = Allocator::default();

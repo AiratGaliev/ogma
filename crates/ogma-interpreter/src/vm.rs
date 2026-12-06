@@ -2964,6 +2964,157 @@ impl RawFunction {
     }
 }
 
+const NO_SOURCE_MAP_INDEX: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct IndexedSourceLocation {
+    record_index: u32,
+    file_index: u32,
+}
+
+struct SourceMapRangeGroup {
+    start_offset: u64,
+    end_offset: u64,
+    start_index: usize,
+    end_index: usize,
+}
+
+struct FunctionSourceMapIndex {
+    locations_by_instruction: Vec<IndexedSourceLocation>,
+    lexical_scope_groups: Vec<SourceMapRangeGroup>,
+    variable_location_groups: Vec<SourceMapRangeGroup>,
+    code_generation_id: Option<String>,
+    code_generation_version: Option<String>,
+}
+
+impl FunctionSourceMapIndex {
+    fn build(artifact: &VerifiedArtifact, offset_to_index: &HashMap<u32, usize>) -> Self {
+        let source_map = artifact.source_map.as_ref();
+        let mut locations_by_instruction = if source_map.is_some() {
+            vec![
+                IndexedSourceLocation {
+                    record_index: NO_SOURCE_MAP_INDEX,
+                    file_index: NO_SOURCE_MAP_INDEX,
+                };
+                offset_to_index.len()
+            ]
+        } else {
+            Vec::new()
+        };
+        let files = source_map
+            .and_then(|map| map.get("files"))
+            .and_then(JsonValue::as_array);
+        let file_indices = files.map(|files| {
+            files
+                .iter()
+                .enumerate()
+                .filter_map(|(index, file)| {
+                    Some((file.get("id")?.as_str()?, u32::try_from(index).ok()?))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        if let Some(locations) = source_map
+            .and_then(|map| map.get("locations"))
+            .and_then(JsonValue::as_array)
+        {
+            for (record_index, record) in locations.iter().enumerate() {
+                let Some(offset) = record
+                    .get("offset")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|offset| u32::try_from(offset).ok())
+                else {
+                    continue;
+                };
+                let Some(instruction_index) = offset_to_index.get(&offset).copied() else {
+                    continue;
+                };
+                let file_index = record
+                    .get("source")
+                    .and_then(|source| source.get("file"))
+                    .and_then(JsonValue::as_str)
+                    .and_then(|file_id| file_indices.as_ref()?.get(file_id).copied())
+                    .unwrap_or(NO_SOURCE_MAP_INDEX);
+                locations_by_instruction[instruction_index] = IndexedSourceLocation {
+                    record_index: u32::try_from(record_index).unwrap_or(NO_SOURCE_MAP_INDEX),
+                    file_index,
+                };
+            }
+        }
+
+        let lexical_scope_groups = source_map
+            .and_then(|map| map.get("lexical_scopes"))
+            .and_then(JsonValue::as_array)
+            .map_or_else(Vec::new, |records| build_source_map_range_groups(records));
+        let variable_location_groups = source_map
+            .and_then(|map| map.get("variable_locations"))
+            .and_then(JsonValue::as_array)
+            .map_or_else(Vec::new, |records| build_source_map_range_groups(records));
+        let metadata = artifact.manifest.get("metadata");
+
+        Self {
+            locations_by_instruction,
+            lexical_scope_groups,
+            variable_location_groups,
+            code_generation_id: metadata
+                .and_then(|metadata| metadata.pointer("/code_generation/id"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+            code_generation_version: metadata
+                .and_then(|metadata| metadata.pointer("/code_generation/version"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+        }
+    }
+}
+
+fn build_source_map_range_groups(records: &[JsonValue]) -> Vec<SourceMapRangeGroup> {
+    let mut groups = Vec::<SourceMapRangeGroup>::new();
+    for (index, record) in records.iter().enumerate() {
+        let Some(start_offset) = record.get("start_offset").and_then(JsonValue::as_u64) else {
+            continue;
+        };
+        let Some(end_offset) = record.get("end_offset").and_then(JsonValue::as_u64) else {
+            continue;
+        };
+        if let Some(previous) = groups.last_mut()
+            && previous.end_index == index
+            && previous.start_offset == start_offset
+            && previous.end_offset == end_offset
+        {
+            previous.end_index = index + 1;
+        } else {
+            groups.push(SourceMapRangeGroup {
+                start_offset,
+                end_offset,
+                start_index: index,
+                end_index: index + 1,
+            });
+        }
+    }
+    groups
+}
+
+fn materialize_source_map_ranges(
+    records: Option<&Vec<JsonValue>>,
+    groups: &[SourceMapRangeGroup],
+    byte_offset: u32,
+) -> Vec<JsonValue> {
+    let Some(records) = records else {
+        return Vec::new();
+    };
+    let offset = u64::from(byte_offset);
+    let mut output = Vec::new();
+    for group in groups {
+        if group.start_offset <= offset
+            && offset < group.end_offset
+            && let Some(matches) = records.get(group.start_index..group.end_index)
+        {
+            output.extend(matches.iter().cloned());
+        }
+    }
+    output
+}
+
 struct FunctionImage {
     artifact: VerifiedArtifact,
     id: String,
@@ -2978,6 +3129,7 @@ struct FunctionImage {
     var_binding_ids: HashSet<BindingId>,
     const_binding_ids: HashSet<BindingId>,
     offset_to_index: HashMap<u32, usize>,
+    source_map_index: OnceCell<FunctionSourceMapIndex>,
     definition: FunctionDefinition,
 }
 
@@ -3090,7 +3242,7 @@ impl FunctionImage {
             .iter()
             .enumerate()
             .map(|(index, instruction)| (instruction.offset, index))
-            .collect();
+            .collect::<HashMap<_, _>>();
 
         Ok(Self {
             artifact: raw.artifact,
@@ -3106,89 +3258,63 @@ impl FunctionImage {
             var_binding_ids,
             const_binding_ids,
             offset_to_index,
+            source_map_index: OnceCell::new(),
             definition,
         })
     }
 
     fn location(&self, byte_offset: u32) -> Option<InstructionLocation> {
-        // A source-map record is meaningful only for an actual verified
-        // instruction boundary, never for an arbitrary byte inside the code.
-        if !self.offset_to_index.contains_key(&byte_offset) {
-            return None;
-        }
-        let metadata = self.artifact.manifest.get("metadata")?;
+        let instruction_index = self.offset_to_index.get(&byte_offset).copied()?;
+        self.artifact.manifest.get("metadata")?;
+        let source_map_index = self
+            .source_map_index
+            .get_or_init(|| FunctionSourceMapIndex::build(&self.artifact, &self.offset_to_index));
         let source_map = self.artifact.source_map.as_ref();
-        let source = source_map
+        let source_record = source_map_index
+            .locations_by_instruction
+            .get(instruction_index)
+            .copied();
+        let source_locations = source_map
             .and_then(|map| map.get("locations"))
-            .and_then(JsonValue::as_array)
-            .and_then(|locations| {
-                locations.iter().find(|item| {
-                    item.get("offset").and_then(JsonValue::as_u64) == Some(u64::from(byte_offset))
-                })
-            })
-            .and_then(|item| item.get("source"))
+            .and_then(JsonValue::as_array);
+        let source = source_record
+            .filter(|index| index.record_index != NO_SOURCE_MAP_INDEX)
+            .and_then(|index| source_locations?.get(index.record_index as usize))
+            .and_then(|record| record.get("source"))
             .cloned();
-        let source_file = source
-            .as_ref()
-            .and_then(|item| item.get("file"))
-            .and_then(JsonValue::as_str)
-            .and_then(|file_id| {
-                source_map
-                    .and_then(|map| map.get("files"))
-                    .and_then(JsonValue::as_array)
-                    .and_then(|files| {
-                        files.iter().find(|file| {
-                            file.get("id").and_then(JsonValue::as_str) == Some(file_id)
-                        })
-                    })
-            })
+        let source_files = source_map
+            .and_then(|map| map.get("files"))
+            .and_then(JsonValue::as_array);
+        let source_file = source_record
+            .filter(|index| index.file_index != NO_SOURCE_MAP_INDEX)
+            .and_then(|index| source_files?.get(index.file_index as usize))
             .cloned();
-        let lexical_scopes = source_map
-            .and_then(|map| map.get("lexical_scopes"))
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| range_contains(item, byte_offset))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let variable_locations = source_map
-            .and_then(|map| map.get("variable_locations"))
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| range_contains(item, byte_offset))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let lexical_scopes = materialize_source_map_ranges(
+            source_map
+                .and_then(|map| map.get("lexical_scopes"))
+                .and_then(JsonValue::as_array),
+            &source_map_index.lexical_scope_groups,
+            byte_offset,
+        );
+        let variable_locations = materialize_source_map_ranges(
+            source_map
+                .and_then(|map| map.get("variable_locations"))
+                .and_then(JsonValue::as_array),
+            &source_map_index.variable_location_groups,
+            byte_offset,
+        );
         Some(InstructionLocation {
             function_id: self.id.clone(),
             function_name: self.name.clone(),
             byte_offset,
-            code_generation_id: metadata
-                .pointer("/code_generation/id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned),
-            code_generation_version: metadata
-                .pointer("/code_generation/version")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned),
+            code_generation_id: source_map_index.code_generation_id.clone(),
+            code_generation_version: source_map_index.code_generation_version.clone(),
             source,
             source_file,
             lexical_scopes,
             variable_locations,
         })
     }
-}
-
-fn range_contains(record: &JsonValue, offset: u32) -> bool {
-    let start = record.get("start_offset").and_then(JsonValue::as_u64);
-    let end = record.get("end_offset").and_then(JsonValue::as_u64);
-    matches!((start, end), (Some(start), Some(end)) if start <= u64::from(offset) && u64::from(offset) < end)
 }
 
 fn closure_environment_key(function_id: &str) -> String {
