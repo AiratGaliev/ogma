@@ -828,8 +828,10 @@ impl Heap {
 
     /// Reserves a fixed prefix of root slots and additional dispatch scratch capacity.
     ///
-    /// The method can collect while reserving. Every managed value that must
-    /// survive must already be rooted by the caller through another provider.
+    /// Every new fixed slot is initialized empty and does not root a managed
+    /// value until it is populated with `scope_set_root`. The method can collect
+    /// while reserving. Every managed value that must survive must already be
+    /// rooted by the caller through another provider.
     pub fn scope_reserve_root_slots(
         &mut self,
         scope: ScopeToken,
@@ -2200,6 +2202,7 @@ mod tests {
         let mut heap = heap(16 * 1024, 4096);
         let scope = heap.open_scope().unwrap();
         heap.scope_reserve_root_slots(scope, 2, 3).unwrap();
+        assert_eq!(heap.root_snapshot().temporary_scope_roots, 0);
 
         let fixed = heap.allocate_object().unwrap();
         heap.scope_set_root(scope, 0, fixed).unwrap();

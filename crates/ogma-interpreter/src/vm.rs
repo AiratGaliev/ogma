@@ -3457,14 +3457,23 @@ impl VmFrame {
             )?;
             heap.scope_set_root(root_scope, VM_FRAME_THIS_ROOT_SLOT, activation.this_value())?;
             heap.scope_set_root(root_scope, VM_FRAME_FUNCTION_ROOT_SLOT, function_value)?;
-            for (index, register) in registers.iter().enumerate() {
-                let slot = VM_FRAME_REGISTER_ROOT_START + index;
-                match register {
-                    RegisterValue::Value(value) => heap.scope_set_root(root_scope, slot, *value)?,
-                    RegisterValue::Uninitialized
-                    | RegisterValue::Token { .. }
-                    | RegisterValue::Cell(_) => heap.scope_clear_root(root_scope, slot)?,
-                }
+            // scope_reserve_root_slots initializes every fixed slot to EMPTY.
+            // Only parameters and value captures are initialized before dispatch;
+            // all other registers stay uninitialized until write_register updates
+            // their root slot. Avoid clearing every unused register on frame entry.
+            let entry_register_count = image.parameter_count + image.captures.len();
+            for register in image
+                .artifact
+                .entry_registers
+                .iter()
+                .take(entry_register_count)
+            {
+                let Some(RegisterValue::Value(value)) = registers.get(usize::from(*register))
+                else {
+                    continue;
+                };
+                let slot = VM_FRAME_REGISTER_ROOT_START + usize::from(*register);
+                heap.scope_set_root(root_scope, slot, *value)?;
             }
             Ok::<(), HeapError>(())
         })();
