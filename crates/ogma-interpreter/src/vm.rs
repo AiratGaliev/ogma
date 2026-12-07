@@ -3,6 +3,7 @@
 //! The interpreter consumes verifier-produced decoded instructions and the
 //! shared Runtime. It deliberately has no parser, compiler or Core IR dependency.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -116,6 +117,13 @@ pub struct ExecutionOptions {
     pub time_budget: Option<Duration>,
     /// Global receiver supplied by an embedding host.
     pub global_this: Value,
+    /// Whether the returned report should materialize the last instruction's
+    /// full source/debug metadata.
+    ///
+    /// Disable this for hot production calls when the host does not consume
+    /// source locations. This does not disable debugger events or host callback
+    /// call-site metadata.
+    pub capture_last_location: bool,
 }
 
 impl Default for ExecutionOptions {
@@ -129,6 +137,7 @@ impl Default for ExecutionOptions {
             deadline: None,
             time_budget: None,
             global_this: Value::undefined(),
+            capture_last_location: true,
         }
     }
 }
@@ -265,7 +274,8 @@ pub struct HostCallContext<'a> {
     options: &'a ExecutionOptions,
     parent_depth: u32,
     this_value: Value,
-    call_site: Option<InstructionLocation>,
+    call_site: Option<(&'a FunctionImage, u32)>,
+    call_site_cache: OnceCell<Option<InstructionLocation>>,
 }
 
 /// Opaque temporary Runtime root created by a synchronous host callback.
@@ -432,7 +442,11 @@ impl HostCallContext<'_> {
     /// execution, including asynchronous completion contexts.
     #[must_use]
     pub fn call_site(&self) -> Option<&InstructionLocation> {
-        self.call_site.as_ref()
+        self.call_site.as_ref().and_then(|(image, offset)| {
+            self.call_site_cache
+                .get_or_init(|| image.location(*offset))
+                .as_ref()
+        })
     }
 
     /// Runs a short-lived owner-thread conversion context for an asynchronous host completion.
@@ -458,6 +472,7 @@ impl HostCallContext<'_> {
             parent_depth: 0,
             this_value: Value::undefined(),
             call_site: None,
+            call_site_cache: OnceCell::new(),
         };
         operation(&mut context)
     }
@@ -1360,6 +1375,7 @@ impl ExecutableModule {
                 parent_depth: 1,
                 this_value: Value::undefined(),
                 call_site: None,
+                call_site_cache: OnceCell::new(),
             };
             match host.call_registered_with_context(&mut call_context, token, arguments) {
                 Ok(HostCallCompletion::Normal(value)) => {
@@ -1761,7 +1777,7 @@ impl ExecutableModule {
                     return Err(InterpreterError::InvalidControlFlow(offset));
                 }
             };
-            state.last_location = frame.image.location(instruction.offset);
+            state.last_location = Some((Rc::clone(&frame.image), instruction.offset));
             let force_poll = operation_needs_interrupt(&instruction.operation)
                 || state.instructions_executed == 0
                 || state
@@ -1775,36 +1791,24 @@ impl ExecutableModule {
 
             state.fuel_remaining -= 1;
             state.instructions_executed = state.instructions_executed.saturating_add(1);
-            let scope = match heap.open_scope() {
-                Ok(scope) => scope,
-                Err(error) => {
-                    frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
-                    return Err(error.into());
-                }
-            };
-            if let Err(error) = root_frame_values(heap, scope, &frame) {
-                let _ = heap.close_scope(scope);
+            let scope = frame.root_scope;
+            if let Err(error) = heap.scope_clear(scope) {
                 frames.push(frame);
                 self.unwind_frames(heap, &mut frames)?;
-                return Err(error);
+                return Err(error.into());
             }
-
             #[cfg(any(debug_assertions, feature = "debugger"))]
             {
                 frame.last_offset = Some(instruction.offset);
-                if let Some(session) = debugger.as_deref_mut()
-                    && let Err(error) = session.before_instruction(
-                        heap,
-                        &frames,
-                        &frame,
-                        state.last_location.as_ref(),
-                    )
-                {
-                    let _ = heap.close_scope(scope);
-                    frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
-                    return Err(InterpreterError::Debugger(error.to_string()));
+                if let Some(session) = debugger.as_deref_mut() {
+                    let last_location = state.last_location();
+                    if let Err(error) =
+                        session.before_instruction(heap, &frames, &frame, last_location.as_ref())
+                    {
+                        frames.push(frame);
+                        self.unwind_frames(heap, &mut frames)?;
+                        return Err(InterpreterError::Debugger(error.to_string()));
+                    }
                 }
             }
 
@@ -1813,26 +1817,18 @@ impl ExecutableModule {
             #[cfg(any(debug_assertions, feature = "debugger"))]
             if let Ok(Step::Complete(ExecutionCompletion::Throw(value))) = &step
                 && let Some(session) = debugger.as_deref_mut()
-                && let Err(error) = session.on_exception(
-                    heap,
-                    &frames,
-                    &frame,
-                    state.last_location.as_ref(),
-                    *value,
-                )
             {
-                let _ = heap.close_scope(scope);
-                frames.push(frame);
-                self.unwind_frames(heap, &mut frames)?;
-                return Err(InterpreterError::Debugger(error.to_string()));
+                let last_location = state.last_location();
+                if let Err(error) =
+                    session.on_exception(heap, &frames, &frame, last_location.as_ref(), *value)
+                {
+                    frames.push(frame);
+                    self.unwind_frames(heap, &mut frames)?;
+                    return Err(InterpreterError::Debugger(error.to_string()));
+                }
             }
             match step {
                 Ok(Step::Continue { next_pc, back_edge }) => {
-                    if let Err(error) = heap.close_scope(scope) {
-                        frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
-                        return Err(error.into());
-                    }
                     frame.pc = next_pc;
                     // Runtime helpers and host callbacks are cooperative
                     // interrupt boundaries on both entry and return. Polling
@@ -1855,7 +1851,6 @@ impl ExecutableModule {
                 }) => {
                     frame.pc += 1;
                     frame.pending_call = Some(PendingCall {
-                        scope,
                         destination,
                         kind: pending_kind,
                     });
@@ -1863,6 +1858,7 @@ impl ExecutableModule {
                     let requested_stack_bytes =
                         state.active_stack_bytes.saturating_add(child.stack_bytes);
                     if requested_stack_bytes > options.max_stack_bytes {
+                        heap.close_scope(child.root_scope)?;
                         heap.leave_function_call(child.activation)?;
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
@@ -1885,16 +1881,11 @@ impl ExecutableModule {
                     if !matches!(completion, ExecutionCompletion::Interrupted(_))
                         && let Some(reason) = state.poll(true)
                     {
-                        if let Err(error) = heap.close_scope(scope) {
-                            frames.push(frame);
-                            self.unwind_frames(heap, &mut frames)?;
-                            return Err(error.into());
-                        }
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
                         return Ok(ExecutionCompletion::Interrupted(reason));
                     }
-                    if let Err(error) = heap.close_scope(scope) {
+                    if let Err(error) = heap.close_scope(frame.root_scope) {
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
                         return Err(error.into());
@@ -1921,11 +1912,6 @@ impl ExecutableModule {
                                     instruction.offset,
                                 ));
                             };
-                            if let Err(error) = heap.close_scope(pending.scope) {
-                                frames.push(caller);
-                                self.unwind_frames(heap, &mut frames)?;
-                                return Err(error.into());
-                            }
                             let result = match pending.kind {
                                 PendingKind::Call => value,
                                 PendingKind::Construct(instance) => {
@@ -1940,6 +1926,7 @@ impl ExecutableModule {
                                 }
                             };
                             if let Err(error) = write_register(
+                                heap,
                                 &mut caller,
                                 pending.destination,
                                 RegisterValue::Value(result),
@@ -1961,7 +1948,6 @@ impl ExecutableModule {
                     }
                 }
                 Err(error) => {
-                    let _ = heap.close_scope(scope);
                     frames.push(frame);
                     self.unwind_frames(heap, &mut frames)?;
                     return Err(error);
@@ -1989,7 +1975,7 @@ impl ExecutableModule {
                 kind,
             } => {
                 let value = materialize_constant(heap, &frame.image.artifact, *constant, *kind)?;
-                write_register(frame, *destination, value)?;
+                write_register(heap, frame, *destination, value)?;
                 Ok(Step::Continue {
                     next_pc,
                     back_edge: false,
@@ -2055,7 +2041,7 @@ impl ExecutableModule {
                     heap.initialize_binding(frame.activation.environment(), *binding, value)?;
                     frame.initialized_bindings.insert(*binding);
                 }
-                write_register(frame, *destination, result)?;
+                write_register(heap, frame, *destination, result)?;
                 Ok(Step::Continue {
                     next_pc,
                     back_edge: false,
@@ -2093,7 +2079,7 @@ impl ExecutableModule {
                         abstract_relational_compare_inclusive(heap, left, right, true, true)?,
                     )),
                 };
-                write_register(frame, *destination, result)?;
+                write_register(heap, frame, *destination, result)?;
                 Ok(Step::Continue {
                     next_pc,
                     back_edge: false,
@@ -2176,7 +2162,7 @@ impl ExecutableModule {
             CallKind::GlobalThis => {
                 let value = options.global_this;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2185,7 +2171,7 @@ impl ExecutableModule {
             CallKind::ObjectCreate => {
                 let value = heap.allocate_object()?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2194,7 +2180,7 @@ impl ExecutableModule {
             CallKind::ArrayCreate => {
                 let value = heap.allocate_array()?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2219,7 +2205,7 @@ impl ExecutableModule {
                     let value = heap.get_property(source, key)?;
                     heap.set_property_or_throw(snapshot, key, value)?;
                 }
-                write_register(frame, destination, RegisterValue::Value(snapshot))?;
+                write_register(heap, frame, destination, RegisterValue::Value(snapshot))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2237,7 +2223,7 @@ impl ExecutableModule {
                         heap.set_property_or_throw(target, key, descriptor.value)?;
                     }
                 }
-                write_register(frame, destination, RegisterValue::Value(target))?;
+                write_register(heap, frame, destination, RegisterValue::Value(target))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2246,7 +2232,7 @@ impl ExecutableModule {
             CallKind::This => {
                 let value = frame.activation.this_value();
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2266,12 +2252,13 @@ impl ExecutableModule {
                         options,
                         parent_depth: frame.depth,
                         this_value: this_arg,
-                        call_site: frame.image.location(offset),
+                        call_site: Some((frame.image.as_ref(), offset)),
+                        call_site_cache: OnceCell::new(),
                     };
                     match host.call_registered_with_context(&mut call_context, token, &arguments) {
                         Ok(HostCallCompletion::Normal(value)) => {
                             call_context.heap.scope_root(scope, value)?;
-                            write_register(frame, destination, RegisterValue::Value(value))?;
+                            write_register(heap, frame, destination, RegisterValue::Value(value))?;
                             Ok(Step::Continue {
                                 next_pc: frame.pc + 1,
                                 back_edge: false,
@@ -2340,7 +2327,8 @@ impl ExecutableModule {
                         options,
                         parent_depth: frame.depth,
                         this_value: instance,
-                        call_site: frame.image.location(offset),
+                        call_site: Some((frame.image.as_ref(), offset)),
+                        call_site_cache: OnceCell::new(),
                     };
                     match host.call_registered_with_context(&mut call_context, token, &arguments) {
                         Ok(HostCallCompletion::Normal(value)) => {
@@ -2353,7 +2341,7 @@ impl ExecutableModule {
                                 instance
                             };
                             call_context.heap.scope_root(scope, result)?;
-                            write_register(frame, destination, RegisterValue::Value(result))?;
+                            write_register(heap, frame, destination, RegisterValue::Value(result))?;
                             Ok(Step::Continue {
                                 next_pc: frame.pc + 1,
                                 back_edge: false,
@@ -2408,12 +2396,13 @@ impl ExecutableModule {
                     options,
                     parent_depth: frame.depth,
                     this_value: Value::undefined(),
-                    call_site: frame.image.location(offset),
+                    call_site: Some((frame.image.as_ref(), offset)),
+                    call_site_cache: OnceCell::new(),
                 };
                 match host.call_with_context(&mut call_context, &capability, &arguments) {
                     Ok(HostCallCompletion::Normal(value)) => {
                         call_context.heap.scope_root(scope, value)?;
-                        write_register(frame, destination, RegisterValue::Value(value))?;
+                        write_register(heap, frame, destination, RegisterValue::Value(value))?;
                         Ok(Step::Continue {
                             next_pc: frame.pc + 1,
                             back_edge: false,
@@ -2442,7 +2431,7 @@ impl ExecutableModule {
                 let value = read_value(frame, sources[0])?;
                 let promise = heap.promise_resolve(value)?;
                 heap.scope_root(scope, promise)?;
-                write_register(frame, destination, RegisterValue::Value(promise))?;
+                write_register(heap, frame, destination, RegisterValue::Value(promise))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2452,7 +2441,7 @@ impl ExecutableModule {
                 let reason = read_value(frame, sources[0])?;
                 let promise = heap.promise_reject(reason)?;
                 heap.scope_root(scope, promise)?;
-                write_register(frame, destination, RegisterValue::Value(promise))?;
+                write_register(heap, frame, destination, RegisterValue::Value(promise))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2488,7 +2477,7 @@ impl ExecutableModule {
                             HostError::InvalidCompletion => InterpreterError::InvalidHostCompletion,
                         })?;
                 }
-                write_register(frame, destination, RegisterValue::Value(child))?;
+                write_register(heap, frame, destination, RegisterValue::Value(child))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2500,7 +2489,7 @@ impl ExecutableModule {
                 let key = heap.to_property_key(key)?;
                 let value = heap.get_property(object, key)?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2511,7 +2500,7 @@ impl ExecutableModule {
                 let key = read_value(frame, sources[1])?;
                 let value = heap.get_element(object, key)?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2523,7 +2512,7 @@ impl ExecutableModule {
                 let value = read_value(frame, sources[2])?;
                 let key = heap.to_property_key(key)?;
                 heap.set_property_or_throw(object, key, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2534,7 +2523,7 @@ impl ExecutableModule {
                 let key = read_value(frame, sources[1])?;
                 let value = read_value(frame, sources[2])?;
                 heap.set_element(object, key, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2583,7 +2572,7 @@ impl ExecutableModule {
                     frame.activation.this_value(),
                 )?;
                 heap.scope_root(scope, closure)?;
-                write_register(frame, destination, RegisterValue::Value(closure))?;
+                write_register(heap, frame, destination, RegisterValue::Value(closure))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2595,7 +2584,7 @@ impl ExecutableModule {
                 };
                 let value = heap.load_binding(frame.activation.environment(), *binding)?;
                 heap.scope_root(scope, value)?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2617,7 +2606,7 @@ impl ExecutableModule {
                 } else {
                     heap.store_binding(frame.activation.environment(), binding, value)?;
                 }
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2634,7 +2623,7 @@ impl ExecutableModule {
                     return Err(InterpreterError::InvalidRegister(destination));
                 }
                 // Runtime has already allocated the traced cell in the activation environment.
-                write_register(frame, destination, RegisterValue::Cell(binding))?;
+                write_register(heap, frame, destination, RegisterValue::Cell(binding))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2666,8 +2655,8 @@ impl ExecutableModule {
                     heap.initialize_binding(frame.activation.environment(), binding, value)?;
                     frame.initialized_bindings.insert(binding);
                 }
-                write_register(frame, binding_register, RegisterValue::Value(value))?;
-                write_register(frame, destination, RegisterValue::Value(value))?;
+                write_register(heap, frame, binding_register, RegisterValue::Value(value))?;
+                write_register(heap, frame, destination, RegisterValue::Value(value))?;
                 Ok(Step::Continue {
                     next_pc: frame.pc + 1,
                     back_edge: false,
@@ -2754,10 +2743,8 @@ impl ExecutableModule {
         heap: &mut Heap,
         frames: &mut Vec<VmFrame>,
     ) -> Result<(), InterpreterError> {
-        while let Some(mut frame) = frames.pop() {
-            if let Some(pending) = frame.pending_call.take() {
-                heap.close_scope(pending.scope)?;
-            }
+        while let Some(frame) = frames.pop() {
+            heap.close_scope(frame.root_scope)?;
             heap.leave_function_call(frame.activation)?;
         }
         Ok(())
@@ -2977,6 +2964,157 @@ impl RawFunction {
     }
 }
 
+const NO_SOURCE_MAP_INDEX: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct IndexedSourceLocation {
+    record_index: u32,
+    file_index: u32,
+}
+
+struct SourceMapRangeGroup {
+    start_offset: u64,
+    end_offset: u64,
+    start_index: usize,
+    end_index: usize,
+}
+
+struct FunctionSourceMapIndex {
+    locations_by_instruction: Vec<IndexedSourceLocation>,
+    lexical_scope_groups: Vec<SourceMapRangeGroup>,
+    variable_location_groups: Vec<SourceMapRangeGroup>,
+    code_generation_id: Option<String>,
+    code_generation_version: Option<String>,
+}
+
+impl FunctionSourceMapIndex {
+    fn build(artifact: &VerifiedArtifact, offset_to_index: &HashMap<u32, usize>) -> Self {
+        let source_map = artifact.source_map.as_ref();
+        let mut locations_by_instruction = if source_map.is_some() {
+            vec![
+                IndexedSourceLocation {
+                    record_index: NO_SOURCE_MAP_INDEX,
+                    file_index: NO_SOURCE_MAP_INDEX,
+                };
+                offset_to_index.len()
+            ]
+        } else {
+            Vec::new()
+        };
+        let files = source_map
+            .and_then(|map| map.get("files"))
+            .and_then(JsonValue::as_array);
+        let file_indices = files.map(|files| {
+            files
+                .iter()
+                .enumerate()
+                .filter_map(|(index, file)| {
+                    Some((file.get("id")?.as_str()?, u32::try_from(index).ok()?))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        if let Some(locations) = source_map
+            .and_then(|map| map.get("locations"))
+            .and_then(JsonValue::as_array)
+        {
+            for (record_index, record) in locations.iter().enumerate() {
+                let Some(offset) = record
+                    .get("offset")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|offset| u32::try_from(offset).ok())
+                else {
+                    continue;
+                };
+                let Some(instruction_index) = offset_to_index.get(&offset).copied() else {
+                    continue;
+                };
+                let file_index = record
+                    .get("source")
+                    .and_then(|source| source.get("file"))
+                    .and_then(JsonValue::as_str)
+                    .and_then(|file_id| file_indices.as_ref()?.get(file_id).copied())
+                    .unwrap_or(NO_SOURCE_MAP_INDEX);
+                locations_by_instruction[instruction_index] = IndexedSourceLocation {
+                    record_index: u32::try_from(record_index).unwrap_or(NO_SOURCE_MAP_INDEX),
+                    file_index,
+                };
+            }
+        }
+
+        let lexical_scope_groups = source_map
+            .and_then(|map| map.get("lexical_scopes"))
+            .and_then(JsonValue::as_array)
+            .map_or_else(Vec::new, |records| build_source_map_range_groups(records));
+        let variable_location_groups = source_map
+            .and_then(|map| map.get("variable_locations"))
+            .and_then(JsonValue::as_array)
+            .map_or_else(Vec::new, |records| build_source_map_range_groups(records));
+        let metadata = artifact.manifest.get("metadata");
+
+        Self {
+            locations_by_instruction,
+            lexical_scope_groups,
+            variable_location_groups,
+            code_generation_id: metadata
+                .and_then(|metadata| metadata.pointer("/code_generation/id"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+            code_generation_version: metadata
+                .and_then(|metadata| metadata.pointer("/code_generation/version"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
+        }
+    }
+}
+
+fn build_source_map_range_groups(records: &[JsonValue]) -> Vec<SourceMapRangeGroup> {
+    let mut groups = Vec::<SourceMapRangeGroup>::new();
+    for (index, record) in records.iter().enumerate() {
+        let Some(start_offset) = record.get("start_offset").and_then(JsonValue::as_u64) else {
+            continue;
+        };
+        let Some(end_offset) = record.get("end_offset").and_then(JsonValue::as_u64) else {
+            continue;
+        };
+        if let Some(previous) = groups.last_mut()
+            && previous.end_index == index
+            && previous.start_offset == start_offset
+            && previous.end_offset == end_offset
+        {
+            previous.end_index = index + 1;
+        } else {
+            groups.push(SourceMapRangeGroup {
+                start_offset,
+                end_offset,
+                start_index: index,
+                end_index: index + 1,
+            });
+        }
+    }
+    groups
+}
+
+fn materialize_source_map_ranges(
+    records: Option<&Vec<JsonValue>>,
+    groups: &[SourceMapRangeGroup],
+    byte_offset: u32,
+) -> Vec<JsonValue> {
+    let Some(records) = records else {
+        return Vec::new();
+    };
+    let offset = u64::from(byte_offset);
+    let mut output = Vec::new();
+    for group in groups {
+        if group.start_offset <= offset
+            && offset < group.end_offset
+            && let Some(matches) = records.get(group.start_index..group.end_index)
+        {
+            output.extend(matches.iter().cloned());
+        }
+    }
+    output
+}
+
 struct FunctionImage {
     artifact: VerifiedArtifact,
     id: String,
@@ -2991,6 +3129,7 @@ struct FunctionImage {
     var_binding_ids: HashSet<BindingId>,
     const_binding_ids: HashSet<BindingId>,
     offset_to_index: HashMap<u32, usize>,
+    source_map_index: OnceCell<FunctionSourceMapIndex>,
     definition: FunctionDefinition,
 }
 
@@ -3103,7 +3242,7 @@ impl FunctionImage {
             .iter()
             .enumerate()
             .map(|(index, instruction)| (instruction.offset, index))
-            .collect();
+            .collect::<HashMap<_, _>>();
 
         Ok(Self {
             artifact: raw.artifact,
@@ -3119,89 +3258,63 @@ impl FunctionImage {
             var_binding_ids,
             const_binding_ids,
             offset_to_index,
+            source_map_index: OnceCell::new(),
             definition,
         })
     }
 
     fn location(&self, byte_offset: u32) -> Option<InstructionLocation> {
-        // A source-map record is meaningful only for an actual verified
-        // instruction boundary, never for an arbitrary byte inside the code.
-        if !self.offset_to_index.contains_key(&byte_offset) {
-            return None;
-        }
-        let metadata = self.artifact.manifest.get("metadata")?;
+        let instruction_index = self.offset_to_index.get(&byte_offset).copied()?;
+        self.artifact.manifest.get("metadata")?;
+        let source_map_index = self
+            .source_map_index
+            .get_or_init(|| FunctionSourceMapIndex::build(&self.artifact, &self.offset_to_index));
         let source_map = self.artifact.source_map.as_ref();
-        let source = source_map
+        let source_record = source_map_index
+            .locations_by_instruction
+            .get(instruction_index)
+            .copied();
+        let source_locations = source_map
             .and_then(|map| map.get("locations"))
-            .and_then(JsonValue::as_array)
-            .and_then(|locations| {
-                locations.iter().find(|item| {
-                    item.get("offset").and_then(JsonValue::as_u64) == Some(u64::from(byte_offset))
-                })
-            })
-            .and_then(|item| item.get("source"))
+            .and_then(JsonValue::as_array);
+        let source = source_record
+            .filter(|index| index.record_index != NO_SOURCE_MAP_INDEX)
+            .and_then(|index| source_locations?.get(index.record_index as usize))
+            .and_then(|record| record.get("source"))
             .cloned();
-        let source_file = source
-            .as_ref()
-            .and_then(|item| item.get("file"))
-            .and_then(JsonValue::as_str)
-            .and_then(|file_id| {
-                source_map
-                    .and_then(|map| map.get("files"))
-                    .and_then(JsonValue::as_array)
-                    .and_then(|files| {
-                        files.iter().find(|file| {
-                            file.get("id").and_then(JsonValue::as_str) == Some(file_id)
-                        })
-                    })
-            })
+        let source_files = source_map
+            .and_then(|map| map.get("files"))
+            .and_then(JsonValue::as_array);
+        let source_file = source_record
+            .filter(|index| index.file_index != NO_SOURCE_MAP_INDEX)
+            .and_then(|index| source_files?.get(index.file_index as usize))
             .cloned();
-        let lexical_scopes = source_map
-            .and_then(|map| map.get("lexical_scopes"))
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| range_contains(item, byte_offset))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let variable_locations = source_map
-            .and_then(|map| map.get("variable_locations"))
-            .and_then(JsonValue::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| range_contains(item, byte_offset))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let lexical_scopes = materialize_source_map_ranges(
+            source_map
+                .and_then(|map| map.get("lexical_scopes"))
+                .and_then(JsonValue::as_array),
+            &source_map_index.lexical_scope_groups,
+            byte_offset,
+        );
+        let variable_locations = materialize_source_map_ranges(
+            source_map
+                .and_then(|map| map.get("variable_locations"))
+                .and_then(JsonValue::as_array),
+            &source_map_index.variable_location_groups,
+            byte_offset,
+        );
         Some(InstructionLocation {
             function_id: self.id.clone(),
             function_name: self.name.clone(),
             byte_offset,
-            code_generation_id: metadata
-                .pointer("/code_generation/id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned),
-            code_generation_version: metadata
-                .pointer("/code_generation/version")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned),
+            code_generation_id: source_map_index.code_generation_id.clone(),
+            code_generation_version: source_map_index.code_generation_version.clone(),
             source,
             source_file,
             lexical_scopes,
             variable_locations,
         })
     }
-}
-
-fn range_contains(record: &JsonValue, offset: u32) -> bool {
-    let start = record.get("start_offset").and_then(JsonValue::as_u64);
-    let end = record.get("end_offset").and_then(JsonValue::as_u64);
-    matches!((start, end), (Some(start), Some(end)) if start <= u64::from(offset) && u64::from(offset) < end)
 }
 
 fn closure_environment_key(function_id: &str) -> String {
@@ -3265,7 +3378,8 @@ struct ExecutionState {
     cancellation: Option<CancellationToken>,
     deadline: Option<Instant>,
     poll_interval: u64,
-    last_location: Option<InstructionLocation>,
+    last_location: Option<(Rc<FunctionImage>, u32)>,
+    capture_last_location: bool,
     active_stack_bytes: usize,
     max_stack_bytes_reached: usize,
 }
@@ -3292,6 +3406,7 @@ impl ExecutionState {
             deadline,
             poll_interval: u64::from(options.interrupt_poll_interval),
             last_location: None,
+            capture_last_location: options.capture_last_location,
             active_stack_bytes: 0,
             max_stack_bytes_reached: 0,
         })
@@ -3321,6 +3436,12 @@ impl ExecutionState {
         None
     }
 
+    fn last_location(&self) -> Option<InstructionLocation> {
+        self.last_location
+            .as_ref()
+            .and_then(|(image, offset)| image.location(*offset))
+    }
+
     fn report(&self, completion: ExecutionCompletion) -> ExecutionReport {
         ExecutionReport {
             completion,
@@ -3328,7 +3449,10 @@ impl ExecutionState {
             fuel_remaining: self.fuel_remaining,
             max_call_depth_reached: self.max_call_depth_reached,
             max_stack_bytes_reached: self.max_stack_bytes_reached,
-            last_location: self.last_location.clone(),
+            last_location: self
+                .capture_last_location
+                .then(|| self.last_location())
+                .flatten(),
         }
     }
 }
@@ -3341,6 +3465,12 @@ enum RegisterValue {
     Cell(BindingId),
 }
 
+const VM_FRAME_ENVIRONMENT_ROOT_SLOT: usize = 0;
+const VM_FRAME_THIS_ROOT_SLOT: usize = 1;
+const VM_FRAME_FUNCTION_ROOT_SLOT: usize = 2;
+const VM_FRAME_REGISTER_ROOT_START: usize = 3;
+const VM_FRAME_SCRATCH_ROOT_SLOTS: usize = 8;
+
 struct VmFrame {
     #[cfg(any(debug_assertions, feature = "debugger"))]
     id: u64,
@@ -3348,13 +3478,13 @@ struct VmFrame {
     last_offset: Option<u32>,
     image: Rc<FunctionImage>,
     activation: CallActivation,
-    function_value: Value,
     registers: Vec<RegisterValue>,
     initialized_bindings: HashSet<BindingId>,
     pc: usize,
     depth: u32,
     call_depth_limit: u32,
     entry_poll: bool,
+    root_scope: ScopeToken,
     pending_call: Option<PendingCall>,
     stack_bytes: usize,
 }
@@ -3424,6 +3554,59 @@ impl VmFrame {
             };
             write_register_slot(&mut registers, register, value)?;
         }
+        // The activation already roots callee, receiver, arguments and
+        // environment, so collecting to reserve this VM-owned scope is safe.
+        let root_slot_count = registers
+            .len()
+            .checked_add(VM_FRAME_REGISTER_ROOT_START)
+            .ok_or(HeapError::SizeOverflow)?;
+        let root_scope = match heap.open_scope() {
+            Ok(scope) => scope,
+            Err(HeapError::QuotaExceeded { .. }) => {
+                heap.collect()?;
+                heap.open_scope()?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // The activation roots callee, receiver, arguments and environment
+        // while we reserve the VM frame's persistent register-root slots.
+        let root_setup = (|| {
+            heap.scope_reserve_root_slots(
+                root_scope,
+                root_slot_count,
+                VM_FRAME_SCRATCH_ROOT_SLOTS,
+            )?;
+            heap.scope_set_root_environment(
+                root_scope,
+                VM_FRAME_ENVIRONMENT_ROOT_SLOT,
+                activation.environment(),
+            )?;
+            heap.scope_set_root(root_scope, VM_FRAME_THIS_ROOT_SLOT, activation.this_value())?;
+            heap.scope_set_root(root_scope, VM_FRAME_FUNCTION_ROOT_SLOT, function_value)?;
+            // scope_reserve_root_slots initializes every fixed slot to EMPTY.
+            // Only parameters and value captures are initialized before dispatch;
+            // all other registers stay uninitialized until write_register updates
+            // their root slot. Avoid clearing every unused register on frame entry.
+            let entry_register_count = image.parameter_count + image.captures.len();
+            for register in image
+                .artifact
+                .entry_registers
+                .iter()
+                .take(entry_register_count)
+            {
+                let Some(RegisterValue::Value(value)) = registers.get(usize::from(*register))
+                else {
+                    continue;
+                };
+                let slot = VM_FRAME_REGISTER_ROOT_START + usize::from(*register);
+                heap.scope_set_root(root_scope, slot, *value)?;
+            }
+            Ok::<(), HeapError>(())
+        })();
+        if let Err(error) = root_setup {
+            let _ = heap.close_scope(root_scope);
+            return Err(error.into());
+        }
         Ok(Self {
             #[cfg(any(debug_assertions, feature = "debugger"))]
             id: NEXT_VM_FRAME_ID.fetch_add(1, Ordering::Relaxed),
@@ -3432,20 +3615,19 @@ impl VmFrame {
             stack_bytes: Self::estimated_stack_bytes(&image),
             image: image.clone(),
             activation,
-            function_value,
             registers,
             initialized_bindings: image.var_binding_ids.clone(),
             pc: 0,
             depth,
             call_depth_limit,
             entry_poll: true,
+            root_scope,
             pending_call: None,
         })
     }
 }
 
 struct PendingCall {
-    scope: ScopeToken,
     destination: u16,
     kind: PendingKind,
 }
@@ -3466,22 +3648,6 @@ enum Step {
         destination: u16,
     },
     Complete(ExecutionCompletion),
-}
-
-fn root_frame_values(
-    heap: &mut Heap,
-    scope: ScopeToken,
-    frame: &VmFrame,
-) -> Result<(), InterpreterError> {
-    heap.scope_root_environment(scope, frame.activation.environment())?;
-    heap.scope_root(scope, frame.activation.this_value())?;
-    heap.scope_root(scope, frame.function_value)?;
-    for value in &frame.registers {
-        if let RegisterValue::Value(value) = value {
-            heap.scope_root(scope, *value)?;
-        }
-    }
-    Ok(())
 }
 
 fn read_register(frame: &VmFrame, register: u16) -> Result<&RegisterValue, InterpreterError> {
@@ -3519,10 +3685,23 @@ fn read_token(
 }
 
 fn write_register(
+    heap: &mut Heap,
     frame: &mut VmFrame,
     register: u16,
     value: RegisterValue,
 ) -> Result<(), InterpreterError> {
+    if frame.registers.get(register as usize).is_none() {
+        return Err(InterpreterError::InvalidRegister(register));
+    }
+    let root_slot = VM_FRAME_REGISTER_ROOT_START + register as usize;
+    match &value {
+        RegisterValue::Value(rooted) => {
+            heap.scope_set_root(frame.root_scope, root_slot, *rooted)?;
+        }
+        RegisterValue::Uninitialized | RegisterValue::Token { .. } | RegisterValue::Cell(_) => {
+            heap.scope_clear_root(frame.root_scope, root_slot)?;
+        }
+    }
     write_register_slot(&mut frame.registers, register, value)
 }
 

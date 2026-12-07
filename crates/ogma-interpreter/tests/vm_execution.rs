@@ -224,6 +224,49 @@ fn deterministic_source_arithmetic_executes_through_the_verified_ogmb_pipeline()
 }
 
 #[test]
+fn repeated_entry_invocations_reuse_frame_roots_and_collect_under_default_heap_quota() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm109-repeated-entry",
+        "memory:///ogm109-repeated-entry.js",
+        None,
+        "function noop() {}",
+    )
+    .expect("source metadata");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("source compiles to OGMB");
+    let entry_id = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "noop")
+        .expect("noop function")
+        .id
+        .clone();
+    let artifacts = compiled
+        .functions
+        .into_iter()
+        .map(|function| function.artifact.bytes)
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts).expect("verified module");
+    let mut heap = Heap::new(HeapConfig::default()).expect("default Runtime heap");
+
+    for _ in 0..100_000 {
+        let report = module
+            .execute_without_host(&mut heap, &entry_id, &[], ExecutionOptions::default())
+            .expect("entry invocation remains within the default heap quota");
+        assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    }
+
+    assert!(
+        heap.stats().collections > 0,
+        "repeated calls exercise GC retry"
+    );
+    let roots = heap.root_snapshot();
+    assert_eq!(roots.interpreter_frames, 0);
+    assert_eq!(roots.temporary_scopes, 0);
+}
+
+#[test]
 fn compiler_rejects_arrow_functions_until_ogmb_preserves_function_kind() {
     let allocator = Allocator::default();
     let source = SourceFile::new(
@@ -1960,12 +2003,159 @@ fn executes_real_compiler_output_with_lexical_closure_capture() {
     assert!(last_location.source.is_some());
     assert!(!last_location.lexical_scopes.is_empty());
 
+    let report_without_location = module
+        .execute_without_host(
+            &mut heap,
+            &entry_id,
+            &[Value::number(40.0)],
+            ExecutionOptions {
+                capture_last_location: false,
+                ..ExecutionOptions::default()
+            },
+        )
+        .expect("execution remains successful when report location capture is disabled");
+    assert!(
+        report_without_location.last_location.is_none(),
+        "the hot-path report must not materialize source/debug metadata when disabled"
+    );
+    assert_eq!(
+        report_without_location.instructions_executed,
+        report.instructions_executed
+    );
+    assert!(
+        module.source_location(&entry_id, 0).is_some(),
+        "explicit module source-location queries remain available when report capture is disabled"
+    );
+    match report_without_location.completion {
+        ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(85.0)),
+        completion => panic!("expected identical normal completion, got {completion:?}"),
+    }
+
     match report.completion {
         ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(85.0)),
         completion => panic!("expected closure-backed compiler result, got {completion:?}"),
     }
     assert!(report.instructions_executed > 0);
     assert_eq!(report.max_call_depth_reached, 2);
+}
+
+#[test]
+fn source_location_lookup_handles_permuted_source_map_records() {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm109-permuted-source-map",
+        "memory:///ogm109-permuted-source-map.js",
+        None,
+        "function add(left, right) { const result = left + right; return result; }",
+    )
+    .expect("source metadata");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+    let compiled = compile_to_bytecode(&parsed).expect("source compiles");
+    let function = compiled
+        .functions
+        .iter()
+        .find(|function| function.name == "add")
+        .expect("compiled entry function");
+    let function_id = function.id.clone();
+    let artifact = function.artifact.clone();
+    let original_source_map = artifact.source_map.clone().expect("compiler source map");
+    let original_locations = original_source_map["locations"]
+        .as_array()
+        .expect("source locations")
+        .clone();
+    assert!(
+        original_locations.len() > 1,
+        "fixture must exercise nontrivial instruction-location indexing"
+    );
+
+    let mut reordered_source_map = original_source_map.clone();
+    reordered_source_map["locations"]
+        .as_array_mut()
+        .expect("mutable source locations")
+        .reverse();
+    let reordered_bytes = build_ogmb_v1(
+        artifact.manifest.clone(),
+        &artifact.code,
+        &artifact.constants,
+        &artifact.exceptions,
+        Some(&reordered_source_map),
+    )
+    .expect("permuted but complete source map remains valid OGMB v1");
+    let artifacts = compiled
+        .functions
+        .iter()
+        .map(|function| {
+            if function.id == function_id {
+                reordered_bytes.clone()
+            } else {
+                function.artifact.bytes.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts)
+        .expect("interpreter re-verifies the complete module with reordered source map");
+
+    let files = original_source_map["files"]
+        .as_array()
+        .expect("source files");
+    let lexical_scopes = original_source_map["lexical_scopes"]
+        .as_array()
+        .expect("lexical scopes");
+    let variable_locations = original_source_map["variable_locations"]
+        .as_array()
+        .expect("variable locations");
+
+    for record in &original_locations {
+        let offset = u32::try_from(
+            record["offset"]
+                .as_u64()
+                .expect("source location byte offset"),
+        )
+        .expect("instruction offset fits u32");
+        let source = record.get("source").cloned().expect("source provenance");
+        let source_file = source
+            .get("file")
+            .and_then(JsonValue::as_str)
+            .and_then(|file_id| {
+                files
+                    .iter()
+                    .find(|file| file.get("id").and_then(JsonValue::as_str) == Some(file_id))
+            })
+            .cloned();
+        let contains_offset = |item: &&JsonValue| {
+            let start = item.get("start_offset").and_then(JsonValue::as_u64);
+            let end = item.get("end_offset").and_then(JsonValue::as_u64);
+            matches!(
+                (start, end),
+                (Some(start), Some(end))
+                    if start <= u64::from(offset) && u64::from(offset) < end
+            )
+        };
+        let expected_scopes = lexical_scopes
+            .iter()
+            .filter(contains_offset)
+            .cloned()
+            .collect::<Vec<_>>();
+        let expected_variables = variable_locations
+            .iter()
+            .filter(contains_offset)
+            .cloned()
+            .collect::<Vec<_>>();
+        let actual = module
+            .source_location(&function_id, offset)
+            .expect("every verified instruction offset resolves");
+
+        assert_eq!(actual.byte_offset, offset);
+        assert_eq!(actual.source, Some(source));
+        assert_eq!(actual.source_file, source_file);
+        assert_eq!(actual.lexical_scopes, expected_scopes);
+        assert_eq!(actual.variable_locations, expected_variables);
+    }
+
+    assert!(
+        module.source_location(&function_id, u32::MAX).is_none(),
+        "non-instruction offsets remain unresolved"
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -2503,10 +2693,14 @@ fn production_debugger_reports_original_typescript_exception_location() {
             &run_id,
             &[],
             &mut NoHost,
-            ExecutionOptions::default(),
+            ExecutionOptions {
+                capture_last_location: false,
+                ..ExecutionOptions::default()
+            },
             &mut session,
         )
-        .expect("debugger preserves TypeScript throw completion");
+        .expect("debugger preserves TypeScript throw completion without report location capture");
+    assert!(report.last_location.is_none());
     controller
         .join()
         .expect("TypeScript exception debugger controller completes");
@@ -2681,7 +2875,17 @@ impl Host for SourceAwareHost {
         if capability != "benchmark.host.echo" || arguments.len() != 1 {
             return Err(HostError::Denied);
         }
-        self.call_site = context.call_site().cloned();
+        let first_call_site = context
+            .call_site()
+            .expect("active host callback has source metadata");
+        let second_call_site = context
+            .call_site()
+            .expect("cached source metadata remains available");
+        assert!(
+            std::ptr::eq(first_call_site, second_call_site),
+            "repeated call_site() queries reuse the lazily materialized metadata"
+        );
+        self.call_site = Some(first_call_site.clone());
         let Some(value) = arguments[0].as_number() else {
             return Err(HostError::Denied);
         };
@@ -2714,9 +2918,13 @@ fn rust_host_callback_receives_verified_typescript_call_site_metadata() {
             "fn_host_call",
             &[Value::number(31.0)],
             &mut host,
-            ExecutionOptions::default(),
+            ExecutionOptions {
+                capture_last_location: false,
+                ..ExecutionOptions::default()
+            },
         )
-        .expect("source-aware Rust host callback executes");
+        .expect("source-aware Rust host callback executes without report location capture");
+    assert!(report.last_location.is_none());
 
     match report.completion {
         ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(42.0)),

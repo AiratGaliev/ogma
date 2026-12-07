@@ -567,7 +567,7 @@ pub enum RuntimeError {
 }
 
 /// Per-execution overrides. Unspecified limits inherit Engine configuration.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ExecutionRequest {
     /// Optional per-call instruction budget override.
     pub instruction_budget: Option<u64>,
@@ -583,6 +583,27 @@ pub struct ExecutionRequest {
     pub time_budget: Option<Duration>,
     /// Host-supplied global object for the invocation.
     pub global_this: Option<Value>,
+    /// Whether to include the last instruction's full source/debug metadata
+    /// in the returned execution report. Defaults to `true`.
+    ///
+    /// Set to `false` for hot calls whose host does not consume source locations.
+    /// Debugger events and host callback call-site metadata remain available.
+    pub capture_last_location: bool,
+}
+
+impl Default for ExecutionRequest {
+    fn default() -> Self {
+        Self {
+            instruction_budget: None,
+            max_stack_bytes: None,
+            max_call_depth: None,
+            cancellation: None,
+            deadline: None,
+            time_budget: None,
+            global_this: None,
+            capture_last_location: true,
+        }
+    }
 }
 
 impl ExecutionRequest {
@@ -605,6 +626,7 @@ impl ExecutionRequest {
             deadline: self.deadline,
             time_budget: self.time_budget,
             global_this: self.global_this.unwrap_or_else(Value::undefined),
+            capture_last_location: self.capture_last_location,
         })
     }
 }
@@ -5594,6 +5616,10 @@ mod tests {
                 ExecutionRequest::default(),
             )
             .expect("compiled JavaScript executes");
+        assert!(
+            report.last_location.is_some(),
+            "ExecutionRequest defaults to preserving report source locations"
+        );
         let PersistentCompletion::Return(result) = report.completion else {
             panic!("expected persistent Return completion");
         };
@@ -5601,6 +5627,33 @@ mod tests {
             context.resolve(result).expect("live root").as_number(),
             Some(42.0)
         );
+
+        let report_without_location = context
+            .execute_persistent(
+                &add_id,
+                &[Value::number(19.0), Value::number(23.0)],
+                ExecutionRequest {
+                    capture_last_location: false,
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("embedding request disables only report location materialization");
+        assert!(report_without_location.last_location.is_none());
+        let PersistentCompletion::Return(without_location_result) =
+            report_without_location.completion
+        else {
+            panic!("expected persistent Return without report source location");
+        };
+        assert_eq!(
+            context
+                .resolve(without_location_result)
+                .expect("second live root")
+                .as_number(),
+            Some(42.0)
+        );
+        context
+            .release(without_location_result)
+            .expect("release second root");
         context.collect().expect("forced mark-sweep collection");
         assert_eq!(
             context

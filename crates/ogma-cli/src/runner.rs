@@ -160,6 +160,7 @@ pub(crate) fn run_artifact(path: &Path, options: &RunOptions) -> Result<(), RunF
         deadline: timeout,
         time_budget: None,
         global_this: None,
+        capture_last_location: true,
     };
 
     if let Some(unit) = unit {
