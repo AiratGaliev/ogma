@@ -2220,15 +2220,16 @@ mod tests {
         let initialized_events = messages
             .iter()
             .enumerate()
-            .filter(|(_, message)| {
-                message["type"] == "event" && message["event"] == "initialized"
-            })
+            .filter(|(_, message)| message["type"] == "event" && message["event"] == "initialized")
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        assert_eq!(initialized_events.len(), 1, "one initialized event per launch");
+        assert_eq!(
+            initialized_events.len(),
+            1,
+            "one initialized event per launch"
+        );
         assert!(
-            initialize_response < launch_response
-                && launch_response < initialized_events[0],
+            initialize_response < launch_response && launch_response < initialized_events[0],
             "DAP initialized must follow the successful launch response: {messages:?}"
         );
         assert!(
