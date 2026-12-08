@@ -2338,6 +2338,67 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_completes_pending_launch_with_error_after_configuration_done() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut session = TestSession::new(None, Arc::clone(&disconnected));
+        session.fail_start = true;
+        let provider = TestProvider {
+            session: Some(session),
+        };
+
+        let mut input = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(2, "launch", json!({})),
+            request(3, "configurationDone", json!({})),
+        ] {
+            write_message(&mut input, &message).expect("encode DAP request");
+        }
+
+        let mut output = Vec::new();
+        DapServer::new(provider)
+            .serve(Cursor::new(input), &mut output)
+            .expect("serve DAP session with a failing start");
+
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 3
+                    && message["success"] == true
+            })
+            .expect("configurationDone acknowledgement");
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 2
+                    && message["success"] == false
+            })
+            .expect("failed launch response");
+        assert!(
+            configuration_response < launch_response,
+            "launch failure must complete after configurationDone: {messages:?}"
+        );
+        assert_eq!(
+            messages[launch_response]["message"],
+            "test session start failed"
+        );
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "failed debuggee startup must release the session"
+        );
+    }
+
+    #[test]
     fn server_streams_exception_events_and_uses_monotonic_wire_sequences_on_shutdown() {
         let disconnected = Arc::new(AtomicBool::new(false));
         let exception = DebuggerEvent::Exception(ExceptionEvent {
