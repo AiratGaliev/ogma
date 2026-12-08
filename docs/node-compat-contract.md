@@ -174,7 +174,4 @@ project lockfile (schema 9.0), then installs with
 settings from `pnpm-workspace.yaml`; the legacy `package.json#pnpm` field is
 intentionally absent. The adjacent `.npmrc` retains the originally selected
 `node-linker=isolated` fixture declaration for earlier consumers, while the
-workspace file is the effective pnpm 12 configuration. The public Node Base
-API package execution remains follow-on work tracked in OGM-101. Full
-browser/runtime acceptance is performed only on the integrated promotion
-candidate, not on a feature PR.
+workspace file is the effective pnpm 12 configuration. The initial Node Base facade implementation and direct Runtime/host-ABI API tests are tracked in M2 OGM-101. End-to-end execution of the debug and strip-ansi package sources is a separate M4 consumer acceptance in OGM-79, gated by the ECMAScript semantics owned by OGM-74. Full browser/runtime acceptance is performed only on the integrated promotion candidate, not on a feature PR.
