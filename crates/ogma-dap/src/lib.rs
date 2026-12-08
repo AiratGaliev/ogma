@@ -712,9 +712,9 @@ impl RequestAdapter {
                     Ok((json!({}), ServerCommand::Initialized))
                 }
                 "configurationDone" => {
-                    let active = session
-                        .as_mut()
-                        .ok_or_else(|| DapError::new("no debug session is attached"))?;
+                    if session.is_none() {
+                        return Err(DapError::new("no debug session is attached"));
+                    }
                     if *configured {
                         return Err(DapError::new("configurationDone was already received"));
                     }
