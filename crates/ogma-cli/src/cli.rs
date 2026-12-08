@@ -1,7 +1,7 @@
 //! Command parsing and stable process exit-code handling.
 
 use crate::artifact::{artifact_report, read_artifact, read_unit, verify_artifact};
-use crate::compiler::{CompileOptions, SourceGoal, SourceLanguage, compile_file};
+use crate::compiler::{CompileOptions, EmitFormat, SourceGoal, SourceLanguage, compile_file};
 use crate::runner::{RunOptions, run_artifact};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ pub(crate) const EXIT_INTERRUPTED: u8 = 7;
 const HELP: &str = r#"Ogma command-line tool
 
 USAGE:
-  ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script]
+  ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script] [--emit ogmb|rust]
   ogma inspect <program.ogmb>
   ogma run <program.ogmb> [resource options]
   ogma dap [--stdio]             Start the optional Debug Adapter Protocol server.
@@ -32,6 +32,7 @@ COMPILE OPTIONS:
   -o, --output <file>   Output portable bytecode artifact (required).
   --module              Parse source using the ECMAScript Module goal.
   --script              Parse source using the Script goal.
+  --emit <format>        Emit ogmb (default) or a Rust embedding module plus OGMB artifacts.
   .mjs/.ts/.tsx default to --module; .js defaults to --script.
   TypeScript types are erased; TSX JSX must be lowered by the consumer build tool first.
 
@@ -90,7 +91,7 @@ pub(crate) fn run(args: Vec<String>) -> u8 {
 fn compile_command(args: &[String]) -> u8 {
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script]"
+            "ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script] [--emit ogmb|rust]"
         );
         return EXIT_SUCCESS;
     }
@@ -111,6 +112,7 @@ fn compile_command(args: &[String]) -> u8 {
                 json!({
                     "command": "compile",
                     "output": summary.output,
+                    "rust_sources": summary.rust_sources,
                     "functions": summary.function_count,
                     "module": summary.module,
                 })
@@ -131,13 +133,14 @@ fn compile_command(args: &[String]) -> u8 {
 fn parse_compile_args(args: &[String]) -> Result<CompileOptions, String> {
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script]"
+            "ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script] [--emit ogmb|rust]"
         );
         return Err(String::new());
     }
     let mut source = None;
     let mut output = None;
     let mut goal = None;
+    let mut emit = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -158,6 +161,24 @@ fn parse_compile_args(args: &[String]) -> Result<CompileOptions, String> {
             "--script" => {
                 if goal.replace(SourceGoal::Script).is_some() {
                     return Err("choose only one of --module and --script".to_owned());
+                }
+            }
+            "--emit" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "missing format after --emit".to_owned())?;
+                let format = match value.as_str() {
+                    "ogmb" => EmitFormat::Ogmb,
+                    "rust" => EmitFormat::Rust,
+                    _ => {
+                        return Err(format!(
+                            "unsupported emit format {value:?}; expected ogmb or rust"
+                        ));
+                    }
+                };
+                if emit.replace(format).is_some() {
+                    return Err("--emit may be specified only once".to_owned());
                 }
             }
             option if option.starts_with('-') => {
@@ -198,6 +219,7 @@ fn parse_compile_args(args: &[String]) -> Result<CompileOptions, String> {
         output,
         goal: goal.unwrap_or(inferred_goal),
         language,
+        emit: emit.unwrap_or_default(),
     })
 }
 
@@ -424,6 +446,7 @@ mod tests {
         ])
         .expect("module defaults");
         assert_eq!(base.goal, SourceGoal::Module);
+        assert_eq!(base.emit, EmitFormat::Ogmb);
         let override_goal = parse_compile_args(&[
             "sample.mjs".to_owned(),
             "-o".to_owned(),
@@ -444,6 +467,38 @@ mod tests {
         .expect("TypeScript input");
         assert_eq!(ts.goal, SourceGoal::Module);
         assert_eq!(ts.language, SourceLanguage::TypeScript);
+
+        let rust = parse_compile_args(&[
+            "sample.ts".to_owned(),
+            "-o".to_owned(),
+            "out.ogmb".to_owned(),
+            "--emit".to_owned(),
+            "rust".to_owned(),
+        ])
+        .expect("Rust embedding emission");
+        assert_eq!(rust.emit, EmitFormat::Rust);
+        assert!(
+            parse_compile_args(&[
+                "sample.ts".to_owned(),
+                "-o".to_owned(),
+                "out.ogmb".to_owned(),
+                "--emit".to_owned(),
+                "native".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_compile_args(&[
+                "sample.ts".to_owned(),
+                "-o".to_owned(),
+                "out.ogmb".to_owned(),
+                "--emit".to_owned(),
+                "rust".to_owned(),
+                "--emit".to_owned(),
+                "ogmb".to_owned(),
+            ])
+            .is_err()
+        );
 
         let tsx = parse_compile_args(&[
             "sample.tsx".to_owned(),

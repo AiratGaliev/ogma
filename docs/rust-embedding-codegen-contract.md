@@ -1,6 +1,6 @@
 # Rust embedding code generation for portable OGMB
 
-- **Status:** planned M2 capability; not implemented.
+- **Status:** implemented in the OGM-106 topic branch; see the CLI/output contract and automated consumer evidence below.
 - **Owner:** [OGM-106 — Generate Rust embedding modules from portable OGMB artifacts](https://linear.app/ogma-engine/issue/OGM-106/generate-rust-embedding-modules-from-portable-ogmb-artifacts).
 - **Architecture authority:** Ogma Notion specification, sections 4, 8, 12 and 13.
 - **Related contracts:** [Portable bytecode container](portable-bytecode-contract.md), [Rust embedding ABI proof](rust-abi-contract.md).
@@ -25,12 +25,31 @@ The Rust module uses compile-time inclusion, normally `include_bytes!`, to expos
 Illustrative generated surface (not a frozen API or an existing implementation):
 
 ~~~rust
-pub const MODULE_ID: &str = "game";
-pub const OGMB_FORMAT_VERSION: (u16, u16) = (1, 0);
-pub static MODULE_BYTES: &[u8] = include_bytes!("game.ogmb");
+pub const OGMB_FORMAT_VERSION: u16 = 1;
+pub const SOURCE_ID: &str = "source_...";
+pub const MODULE_ID: Option<&str> = Some("game");
+pub const FUNCTION_ID: &str = "...";
+pub const FUNCTION_NAME: &str = "<program>";
+pub static ARTIFACT_BYTES: &[u8] = include_bytes!("game.ogmb");
 ~~~
 
-The exact naming, module shape and path expression are implementation details for OGM-106. The generator must ensure the inclusion path resolves reliably for the selected output location, including Cargo's build output directory.
+The implemented module exposes `OGMB_FORMAT_VERSION`, `SOURCE_ID`, optional `MODULE_ID`, `FUNCTION_ID`, `FUNCTION_NAME` and `ARTIFACT_BYTES`. `OGMB_FORMAT_VERSION` is generated from the bytecode crate's canonical format-version constant, so the metadata cannot drift independently from the encoder. The last constant is a byte slice backed by `include_bytes!`; it does not decode or validate the file. These are stable artifact identifiers/metadata, not Runtime object or ABI layouts. The inclusion path is relative to the generated Rust source file, so it also works when the pair is written below Cargo's `OUT_DIR`.
+
+### CLI contract
+
+Use the existing command and preserve the canonical OGMB output path:
+
+```text
+ogma compile scripts/game.ts -o "$OUT_DIR/game.ogmb" --emit rust
+```
+
+- `--emit ogmb` is the default and preserves the existing compile behavior.
+- `--emit rust` writes the canonical `game.ogmb` plus `game.rs` beside it.
+- Every additional function artifact in the compilation unit receives its own `.rs` wrapper beside its `.ogmb` file in the existing `game.ogmb.d` sidecar tree. Dependency-module artifacts are treated the same way. The command JSON reports all generated paths in `rust_sources`.
+- Each wrapper embeds only its matching sibling artifact. For a script with multiple function artifacts, the host explicitly includes the required generated wrappers and passes their byte slices together to the public `Context::load_module` API. This is not a synthesized umbrella module or graph bundle.
+- The generator refuses to replace a pre-existing non-generated Rust source or a symlink. Generated files carry a stable marker and may be regenerated deterministically.
+
+Rust emission does not alter source parsing, semantic diagnostics, compiler options, OGMB bytes or the normal compile exit-code contract. The `.ogmb` file remains a compile-time input to Rust, not a runtime file.
 
 ## 3. Required compilation and execution path
 
@@ -54,9 +73,45 @@ The generated module only supplies bytes and stable metadata. Loading, module re
 
 ## 4. Cargo integration
 
-A Rust application can include the generated module as ordinary Rust source. A Cargo `build.rs` may invoke the same `ogma compile --emit rust` command and write both generated files into `OUT_DIR`, with `cargo:rerun-if-changed` directives for every source/configuration input that affects the result.
+A Rust application can include the generated module as ordinary Rust source. A Cargo `build.rs` may invoke the same `ogma compile --emit rust` command and write the pair into `OUT_DIR`. For example:
 
-This is an invocation pattern for the same compiler capability, not a separate compiler or code-generation implementation. OGM-106 must document and test one minimal consumer workflow. A dedicated `ogma-build` crate is not a prerequisite; extract a reusable helper only if an actual stable API/dependency boundary is demonstrated.
+```rust
+// build.rs
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    let source = "scripts/game.js";
+    println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-env-changed=OGMA_CLI");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let artifact = out.join("game.ogmb");
+    let cli = env::var_os("OGMA_CLI").unwrap_or_else(|| "ogma".into());
+    let status = Command::new(cli)
+        .args(["compile", source, "-o"])
+        .arg(&artifact)
+        .args(["--emit", "rust"])
+        .status()
+        .expect("run ogma compiler");
+    assert!(status.success(), "ogma compile --emit rust failed");
+}
+```
+
+Include the generated module from the consumer crate and load its bytes through the public API:
+
+```rust
+mod game {
+    include!(concat!(env!("OUT_DIR"), "/game.rs"));
+}
+
+let engine = ogma_embedding::Engine::new(ogma_embedding::EngineConfig::default())?;
+let mut runtime = engine.create_runtime()?;
+let mut context = runtime.create_context()?;
+context.load_module([game::ARTIFACT_BYTES])?;
+```
+
+The build script must also print `cargo:rerun-if-changed` for every imported source and configuration input in the compilation graph; the example above is a self-contained Script input. The compiler CLI is a build-time tool and must be available to the build environment (through `OGMA_CLI` or `PATH`).
+
+This is an invocation pattern for the same compiler capability, not a separate compiler or code-generation implementation. A dedicated `ogma-build` crate is not a prerequisite; extract a reusable helper only if an actual stable API/dependency boundary is demonstrated.
 
 Compile-time dependencies (Ogma CLI/compiler, TypeScript frontend tooling and any build helper) must not leak into the final application's runtime dependency graph. The linked consumer needs only the generated embedding module and the public Ogma Runtime/embedding crates. The source JS/TS and companion `.ogmb` are build inputs, not files that must be distributed beside the finished executable.
 
@@ -94,4 +149,4 @@ OGM-106 must provide focused automated evidence for:
 - verifier rejection of malformed/unsupported embedded artifacts;
 - absence of compiler/CLI dependencies from the final runtime dependency graph.
 
-These are planned acceptance requirements. The current M1 workspace, parser and M0 contracts do not establish that the production compiler, Runtime or Rust embedding generator already implements this capability.
+OGM-106 verification covers the generator and a minimal standalone Cargo consumer through the public embedding API. The consumer dependency-tree check must remain limited to normal dependencies so the compiler/CLI stay out of the executable runtime graph. ESM module-graph execution, automatic sidecar discovery/registration and application bundling remain outside the per-artifact wrapper contract; those require the owning module/build integration.
