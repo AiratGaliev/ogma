@@ -637,7 +637,8 @@ impl RequestAdapter {
                                 "supportsDelayedStackTraceLoading": false
                             }
                         }),
-                        ServerCommand::Initialized,
+                        // DAP's initialized event is emitted only after launch/attach succeeds.
+                        ServerCommand::None,
                     ))
                 }
                 "launch" | "attach" => {
@@ -658,7 +659,7 @@ impl RequestAdapter {
                     };
                     *session = Some(created);
                     *configured = false;
-                    Ok((json!({}), ServerCommand::None))
+                    Ok((json!({}), ServerCommand::Initialized))
                 }
                 "configurationDone" => {
                     let active = session
@@ -1898,7 +1899,11 @@ mod tests {
             &mut configured,
         );
         assert_eq!(response["success"], true);
-        assert_eq!(status, ServerCommand::Initialized);
+        assert_eq!(
+            status,
+            ServerCommand::None,
+            "initialize returns capabilities but must not emit the initialized event"
+        );
         let (response, status) = adapter.handle_request(
             &mut provider,
             &request(2, "launch", json!({})),
@@ -1907,7 +1912,11 @@ mod tests {
             &mut configured,
         );
         assert_eq!(response["success"], true);
-        assert_eq!(status, ServerCommand::None);
+        assert_eq!(
+            status,
+            ServerCommand::Initialized,
+            "initialized is emitted only after launch has created the debug session"
+        );
 
         let (response, _) = adapter.handle_request(
             &mut provider,
@@ -2192,6 +2201,36 @@ mod tests {
         while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
             messages.push(message);
         }
+        let initialize_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "initialize"
+                    && message["request_seq"] == 1
+            })
+            .expect("initialize response");
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 2
+            })
+            .expect("launch response");
+        let initialized_events = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                message["type"] == "event" && message["event"] == "initialized"
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(initialized_events.len(), 1, "one initialized event per launch");
+        assert!(
+            initialize_response < launch_response
+                && launch_response < initialized_events[0],
+            "DAP initialized must follow the successful launch response: {messages:?}"
+        );
         assert!(
             messages.iter().any(|message| {
                 message["type"] == "event"
