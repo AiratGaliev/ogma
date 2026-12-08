@@ -1,9 +1,9 @@
 # Ogma Compatibility Profile
 
 - **Profile ID:** ogma-compatibility-profile
-- **Profile version:** 1.2.0
+- **Profile version:** 1.2.1
 - **Status:** target compatibility contract with implementation status for delivered M1 features and the bounded OGM-100 consumer pilot
-- **Baseline captured:** 2026-12-03
+- **Baseline captured:** 2026-12-08
 - **Normative owner:** this document. Architecture rationale remains in the [Ogma architecture specification](https://app.notion.com/p/4167ef18f18181bd9b34f9dda764c92d#b5ca462a10c841279d724b74c44b239a).
 
 This profile defines the language, frontend, Node.js host APIs, module behaviours and consumer workloads Ogma intends to support. It separates the target contract from implementation status. The Rust workspace, Oxc frontend, synchronous interpreter, Runtime and embedding API now exist. OGM-48 adds a deliberately partial static ESM graph loader and a minimal Promise/PromiseJobs path. OGM-50 adds a production source-execution adapter, but its Test262 claim is restricted to the exact raw-test allowlist in `conformance/profile.json`. OGM-59 adds a deliberately partial, feature-gated Node package-resolution and CommonJS host-primitives layer; it does not imply full ECMAScript or Node.js conformance.
@@ -221,17 +221,17 @@ Node stability is attached to individual public symbols, not uniformly to an ent
 | node:assert, node:assert/strict | Assertion functions and documented strict-mode behaviour used by consumer tests | none | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-assert*.js | deferred |
 | node:buffer | Buffer construction, encoding/decoding, comparison, slicing/copying and ArrayBuffer/TypedArray interop | none; memory quotas remain Runtime policy | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-buffer*.js | deferred |
 | node:events | EventEmitter core: on/once/off, emit, listener removal/order and error event behaviour | none | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-event-emitter*.js | deferred |
-| node:util | M2: formatWithOptions(), inspect() and deprecate() only (debug@4.4.3; default warn-once path); M4: other explicitly selected exports, potentially promisify()/callbackify() | process.stderr.write for selected deprecation warnings; no arbitrary OS access | Windows, Linux, macOS; x86_64 and ARM64 | selected test/parallel/test-util*.js cases plus OGM-101 package fixture | deferred |
+| node:util | M2: formatWithOptions(), inspect() and deprecate() only (debug@4.4.3; default warn-once path); M4: other explicitly selected exports, potentially promisify()/callbackify() | process.stderr.write for selected deprecation warnings; no arbitrary OS access | Windows, Linux, macOS; x86_64 and ARM64 | selected test/parallel/test-util*.js cases plus OGM-101 direct Runtime/host-ABI API tests; package execution in OGM-79 | deferred |
 | node:path | posix and win32 string semantics: normalize, join, resolve, relative, parse/format and separators | none | Windows, Linux, macOS; both variants tested on every target | test/parallel/test-path*.js | deferred |
 | node:url | URL/URLSearchParams and file URL conversion helpers in the declared subset | none; file conversion does not grant file access | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-url*.js | deferred |
 | node:module | createRequire() bound to an explicit parent URL/path, isBuiltin() and read-only builtinModules in the declared resolver profile | none; resolution remains constrained to the selected package graph and builtin registry | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-module-create-require*.js, test/parallel/test-module-isBuiltin.js, test/parallel/test-module-builtin.js | deferred |
-| node:tty | M2: isatty(fd) only, backed by host-provided terminal metadata; no TTY streams, raw mode or terminal-control APIs | terminal.isatty | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-tty-isatty.js and OGM-101 package fixture | deferred |
+| node:tty | M2: isatty(fd) only, backed by host-provided terminal metadata; no TTY streams, raw mode or terminal-control APIs | terminal.isatty | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-tty-isatty.js and OGM-101 direct Runtime/host-ABI API tests; package execution in OGM-79 | deferred |
 | node:querystring | parse/stringify and documented escaping semantics | none | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-querystring*.js | deferred |
 | node:string_decoder | StringDecoder and encoding-boundary behaviour | none | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-string-decoder*.js | deferred |
 | node:stream | Readable, Writable, Duplex, Transform, PassThrough and selected pipeline/backpressure contracts | none for in-memory streams; external I/O requires a Host adapter | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-stream*.js, test/parallel/test-readable*.js | deferred |
 | node:timers and timer globals | setTimeout/setInterval/setImmediate with clearTimeout/clearInterval/clearImmediate cancellation and observable callback ordering | scheduler.timers | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-timers*.js, test/parallel/test-timers-clearImmediate.js, test/parallel/test-microtask-queue-run-immediate.js | deferred |
 | console global | log/info/warn/error and selected formatting behaviour | console.write | Windows, Linux, macOS; x86_64 and ARM64 | test/parallel/test-console*.js | deferred |
-| process facade | M2: Runtime/Realm-scoped allowlisted process.env string map (DEBUG/DEBUG_* only; local write/delete) and logical stderr fd=2/write; M4: other selected metadata/cwd/nextTick surface | process.env.read, process.stderr.write; process.metadata/process.cwd.read/scheduler.next_tick remain separately gated | Windows, Linux, macOS; x86_64 and ARM64 | selected test-process cases, test/parallel/test-process-next-tick.js and OGM-101 | deferred |
+| process facade | M2: Runtime/Realm-scoped allowlisted process.env string map (DEBUG/DEBUG_* only; local write/delete) and logical stderr fd=2/write; M4: other selected metadata/cwd/nextTick surface | process.env.read, process.stderr.write; process.metadata/process.cwd.read/scheduler.next_tick remain separately gated | Windows, Linux, macOS; x86_64 and ARM64 | selected process API cases and OGM-101 direct Runtime/host-ABI API tests; nextTick in OGM-95 and package execution in OGM-79 | deferred |
 
 ### 4.4. Node Host API matrix
 
@@ -451,7 +451,7 @@ The baseline was captured from the current `main` after all changes previously d
 | Reference runtime | `rquickjs 0.14.0`, QuickJS-NG commit `0fdea21ff1090084e91dad812b343d92e79ba9d9` |
 | Consumer build/test toolchain | Rust 1.97.0, Node.js 22.x, TypeScript 5.9.3; these are consumer prerequisites, not Ogma's normative TypeScript 7.0.2 / Node.js 26.13.0 references |
 
-The package-lock is retained solely as part of the pre-existing cge-experiments toolchain baseline. It does not select npm as Ogma's package manager or imply npm lockfile support; the separate M2 package/API micro-corpus uses the pinned pnpm baseline in OGM-101.
+The package-lock is retained solely as part of the pre-existing cge-experiments toolchain baseline. It does not select npm as Ogma's package manager or imply npm lockfile support; the materialized pnpm 12.18.0 / lockfile v9 resolver fixture is owned by OGM-59; OGM-101 owns direct Node Base API facade tests, not package-manager or package-runtime acceptance.
 
 The M2 experiment must preserve the current game design: gameplay state, collision reactions, score, lives, victory/game-over and restart stay in the TypeScript game. Rust continues to provide the native host services. QuickJS-NG remains a selectable reference backend until parity and performance evidence has been reviewed.
 
@@ -463,14 +463,16 @@ The expected outcome is an evidence-based Go / Conditional Go / No-Go decision f
 
 **Evidence state at this profile revision:** baseline and measurement method are pinned; only the QuickJS-NG consumer path and its existing benchmark harness are present. No Ogma execution, parity result or side-by-side Ogma performance result has been produced. The local preflight and exact compile blockers are recorded in the [OGM-100 readiness assessment](ogm-100-readiness-assessment.md).
 
-### M2 pnpm-backed package and Node Base API proof
+### M2 Node Base API slice and M4 package-runtime proof
 
-This planned micro-corpus is owned by [OGM-101](https://linear.app/ogma-engine/issue/OGM-101/run-a-pnpm-backed-package-corpus-with-the-initial-node-base-api-slice). It is a narrow consumer-backed check, not a supported npm ecosystem claim. API rows above remain **deferred** until Ogma implements them and passes the pinned tests.
+OGM-59 owns the frozen pnpm 12.18.0 / lockfile v9 isolated-linker fixture and package resolver checks. OGM-101 owns only the narrow M2 Node Base facade implementation and direct Runtime/host-ABI tests. The packages below are pinned requirement/reference inputs; materializing or resolving them does not prove that their JavaScript source executes.
 
-| Item | M2 baseline |
+End-to-end execution of the exact CommonJS and ESM package sources belongs to M4 OGM-79. It is gated by OGM-74 for the ECMAScript semantics required by those packages and reuses the resolver from OGM-59 and facade implementations from OGM-101. This is an exact, small compatibility corpus, not a general npm ecosystem claim.
+
+| Item | Frozen package/resolver baseline for M2 and M4 |
 |---|---|
 | External package manager | pnpm 12.18.0; pinned to match the SolidJS Native baseline |
-| Lockfile | pnpm-lock.yaml, lockfileVersion 9.0; fixture must commit the exact lockfile and integrity values |
+| Lockfile | pnpm-lock.yaml, lockfileVersion 9.0; exact lockfile and integrity values are committed in the OGM-59 fixture |
 | Install layout | .npmrc: node-linker=isolated; local node_modules/.pnpm virtual store plus symlinked package/dependency entries |
 | Staging command | pnpm install --frozen-lockfile --ignore-scripts |
 | CJS / Node Base package | debug@4.4.3; runtime dependency ms@2.1.3 is resolved and pinned by the fixture lockfile; optional supports-color is intentionally absent in the first test |
@@ -479,7 +481,7 @@ This planned micro-corpus is owned by [OGM-101](https://linear.app/ogma-engine/i
 
 Do not substitute p-limit@7.3.3/yocto-queue for this initial ESM control: yocto-queue uses private class fields and generator methods, which are not a reason to silently widen the M2 language contract. Add such a package only after those ECMAScript features are explicitly accepted and tested.
 
-The primary debug@4.4.3 scenario must exercise:
+The M4 OGM-79 end-to-end debug@4.4.3 package run must exercise:
 
 - node:util.formatWithOptions(), inspect() and deprecate() only, with the exact formatting/inspection options and default warn-once behaviour exercised by the package and selected Node reference fixtures; other util exports remain deferred.
 - node:tty.isatty(fd) only, returning the Node-compatible result from host-provided terminal metadata; no TTY streams, raw mode or terminal control.
@@ -487,7 +489,7 @@ The primary debug@4.4.3 scenario must exercise:
 - process.stderr.fd === 2 as a logical stream id and write(string) to a host-provided sink gated by process.stderr.write; return the Node-style boolean acceptance/backpressure result. It is not an OS file descriptor or filesystem capability.
 - Bare util/tty and node:util/node:tty aliases resolving to the same registered builtin identities/cache entries; missing optional supports-color must produce a normal missing-package error that the package catches.
 
-Node process.nextTick(), timers/immediates, broader Base APIs and Node Host I/O are not part of this M2 proof; they remain with OGM-95/96/98 in M4. PromiseJobs are not being claimed by this package set.
+Node-specific process.nextTick(), timers/immediates, broader Base APIs and Node Host I/O are not part of the M2 Node Base API slice; they remain with OGM-95/96/98 in M4. The generic ECMAScript PromiseJobs queue remains part of the M1 Runtime contract; this package corpus does not claim Node scheduler compatibility.
 
 **Package-manager boundary:** pnpm runs only in the developer/CI staging environment. OGM-59 resolves the materialized isolated layout, including validated symlinks and nested dependencies, within the host-authorized package graph. M2 does not read or implement pnpm lockfile resolution. M3 OGM-94 imports lockfile v9, validates resolved package metadata and builds the canonical application dependency graph. A packaged app must not need pnpm, Node, Corepack, registry access or the original node_modules tree at startup.
 For SolidJS Native, keep these categories separate:
@@ -514,9 +516,9 @@ Do not claim universal npm compatibility. A package becomes part of the supporte
 
 ### JoltPhysics.js staged consumer probes
 
-This is a separate, staged package consumer entry for **`jolt-physics@1.1.2`** from the official [JoltPhysics.js repository](https://github.com/jrouwe/JoltPhysics.js). It is distinct from the native Rust-host Jolt Physics integration used by cge-experiments and from OGM-23's FrameSnapshot/batch host benchmark. The npm package is ESM, declares MIT licensing, exposes explicit `asm`, single-thread WASM and multithreaded subpaths, and has no runtime npm dependency graph. Therefore it does not replace the `strip-ansi@7.1.0 → ansi-regex@6.2.2` transitive-dependency control in OGM-101.
+This is a separate, staged package consumer entry for **`jolt-physics@1.1.2`** from the official [JoltPhysics.js repository](https://github.com/jrouwe/JoltPhysics.js). It is distinct from the native Rust-host Jolt Physics integration used by cge-experiments and from OGM-23's FrameSnapshot/batch host benchmark. The npm package is ESM, declares MIT licensing, exposes explicit `asm`, single-thread WASM and multithreaded subpaths, and has no runtime npm dependency graph. Therefore it does not replace the `strip-ansi@7.1.0 → ansi-regex@6.2.2` transitive-dependency control in the OGM-59 resolver fixture; end-to-end strip-ansi execution is tracked by M4 OGM-79.
 
-**Pin/fixture state:** `1.1.2` is the selected package version, but it is **not yet installed in the shared pnpm fixture**. OGM-102 must add this exact version and its npm tarball integrity to the OGM-101 pnpm 12.18.0 / lockfile v9 fixture, retaining `node-linker=isolated`, frozen installation and disabled lifecycle scripts. Until that fixture change is committed, the Jolt package is planned but not staged or runtime-tested; compatibility status remains **deferred**.
+**Pin/fixture state:** `1.1.2` is the selected package version, but it is **not yet installed in the shared pnpm fixture**. OGM-102 must add this exact version and its npm tarball integrity to the OGM-59 pnpm 12.18.0 / lockfile v9 fixture, retaining `node-linker=isolated`, frozen installation and disabled lifecycle scripts. Until that fixture change is committed, the Jolt package is planned but not staged or runtime-tested; compatibility status remains **deferred**.
 
 | Stage | Tracked task | Package entrypoints | Required proof and boundary |
 |---|---|---|---|
