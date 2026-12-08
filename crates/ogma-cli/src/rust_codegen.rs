@@ -71,8 +71,8 @@ pub(crate) fn render(module: &ArtifactModule) -> Result<String, String> {
     Ok(format!(
         concat!(
             "{marker}",
-            "//! Embedded Ogma portable bytecode artifact.\n",
-            "//! The public Ogma Runtime must verify these bytes before execution.\n\n",
+            "// Embedded Ogma portable bytecode artifact.\n",
+            "// The public Ogma Runtime must verify these bytes before execution.\n\n",
             "/// Canonical OGMB container format version.\n",
             "pub const OGMB_FORMAT_VERSION: u16 = {format_version};\n",
             "/// Stable source identity recorded by the compiler.\n",

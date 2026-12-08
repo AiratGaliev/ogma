@@ -961,11 +961,17 @@ export const result = answer + 1;
         let rust_source = String::from_utf8(first_source).expect("generated Rust is UTF-8");
         assert!(rust_source.contains("include_bytes!("));
         assert!(rust_source.contains("pub static ARTIFACT_BYTES: &[u8]"));
+        let first_artifact =
+            fs::read(first_path.with_extension("ogmb")).expect("read first companion artifact");
+        let second_artifact =
+            fs::read(second_path.with_extension("ogmb")).expect("read repeated companion artifact");
+        assert_eq!(
+            first_artifact, second_artifact,
+            "every companion OGMB artifact is deterministic"
+        );
         assert!(
-            fs::read(first_path.with_extension("ogmb"))
-                .expect("read companion artifact")
-                .len()
-                > 48
+            first_artifact.len() > 48,
+            "companion artifact is non-empty and valid-sized"
         );
     }
 }
@@ -1042,7 +1048,11 @@ fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_i
     let artifact = consumer.join("program.ogmb");
     let rust_source = consumer.join("program.rs");
 
-    fs::write(&source, "globalThis.result = 40 + 2;\n").expect("write JavaScript source");
+    fs::write(
+        &source,
+        "function addOne(value) { return value + 1; }\nglobalThis.result = addOne(41);\n",
+    )
+    .expect("write JavaScript source");
     let emitted = compile_with_rust_emission(&source, &artifact);
     assert!(
         emitted.status.success(),
@@ -1051,6 +1061,23 @@ fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_i
     );
     assert!(rust_source.is_file());
     assert!(artifact.is_file());
+    let emitted_json: serde_json::Value =
+        serde_json::from_slice(&emitted.stdout).expect("Rust compile JSON");
+    let rust_sources = emitted_json["rust_sources"]
+        .as_array()
+        .expect("generated Rust source paths")
+        .iter()
+        .map(|path| PathBuf::from(path.as_str().expect("generated Rust path")))
+        .collect::<Vec<_>>();
+    assert!(
+        rust_sources.len() >= 2,
+        "the entry and addOne helper must both have Rust wrappers"
+    );
+    assert_eq!(
+        fs::canonicalize(&rust_sources[0]).expect("canonicalize generated entry wrapper"),
+        fs::canonicalize(&rust_source).expect("canonicalize expected entry wrapper"),
+        "the entry wrapper is emitted first"
+    );
 
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -1071,46 +1098,66 @@ fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_i
     .expect("write consumer Cargo manifest");
     let consumer_src = consumer.join("src");
     fs::create_dir_all(&consumer_src).expect("create consumer source directory");
-    fs::write(
-        consumer_src.join("main.rs"),
-        r#"#[path = "../program.rs"]
-mod program;
-
-use ogma_embedding::{Engine, EngineConfig, ExecutionRequest};
-
-fn main() {
-    assert_eq!(program::OGMB_FORMAT_VERSION, 1);
-    assert!(!program::SOURCE_ID.is_empty());
-    assert!(program::MODULE_ID.is_none());
-
-    let engine = Engine::new(EngineConfig::default()).expect("Engine");
-    let mut runtime = engine.create_runtime().expect("Runtime");
-    let mut context = runtime.create_context().expect("Context");
-    context
-        .load_module([program::ARTIFACT_BYTES])
-        .expect("load and verify embedded OGMB");
-    let function = context
-        .functions()
-        .expect("functions")
-        .into_iter()
-        .find(|function| function.id == program::FUNCTION_ID)
-        .expect("embedded entry function");
-    assert_eq!(function.name, program::FUNCTION_NAME);
-    context
-        .execute(&program::FUNCTION_ID, &[], ExecutionRequest::default())
-        .expect("execute using the public Runtime API");
-
-    let global = context.global_this().expect("global object");
-    let result = context
-        .get_property(global, "result")
-        .expect("read observable side effect");
-    let result = result.as_number().expect("numeric result");
-    assert_eq!(result, 42.0);
-    println!("embedded-result={result}");
-}
-"#,
-    )
-    .expect("write consumer source");
+    let mut consumer_main = String::from(
+        "use ogma_embedding::{Engine, EngineConfig, ExecutionRequest};\n\nfn main() {\n",
+    );
+    for (index, path) in rust_sources.iter().enumerate() {
+        let include_path = serde_json::to_string(&path.to_string_lossy())
+            .expect("quote generated Rust include path");
+        consumer_main.push_str(&format!(
+            "mod artifact_{index} {{ include!({include_path}); }}\n"
+        ));
+    }
+    consumer_main.push_str("\n    assert_eq!(artifact_0::OGMB_FORMAT_VERSION, 1);\n");
+    consumer_main.push_str("    assert!(!artifact_0::SOURCE_ID.is_empty());\n");
+    consumer_main.push_str("    assert!(artifact_0::MODULE_ID.is_none());\n");
+    consumer_main
+        .push_str("    let engine = Engine::new(EngineConfig::default()).expect(\"Engine\");\n");
+    consumer_main.push_str("    let mut runtime = engine.create_runtime().expect(\"Runtime\");\n");
+    consumer_main
+        .push_str("    let mut context = runtime.create_context().expect(\"embedded Context\");\n");
+    let embedded_artifacts = rust_sources
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!("artifact_{index}::ARTIFACT_BYTES"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    consumer_main.push_str(&format!(
+        "    context.load_module([{embedded_artifacts}]).expect(\"load and verify all embedded OGMB artifacts\");\n"
+    ));
+    consumer_main.push_str("    let entry_id = artifact_0::FUNCTION_ID;\n");
+    consumer_main.push_str("    let entry = context.functions().expect(\"embedded functions\").into_iter().find(|item| item.id == entry_id).expect(\"embedded entry function\");\n");
+    consumer_main.push_str("    assert_eq!(entry.name, artifact_0::FUNCTION_NAME);\n");
+    consumer_main.push_str("    context.execute(entry_id, &[], ExecutionRequest::default()).expect(\"execute embedded artifacts\");\n");
+    consumer_main
+        .push_str("    let global = context.global_this().expect(\"embedded global object\");\n");
+    consumer_main.push_str("    let embedded_result = context.get_property(global, \"result\").expect(\"read embedded side effect\").as_number().expect(\"embedded numeric result\");\n");
+    consumer_main.push_str("    assert_eq!(embedded_result, 42.0);\n");
+    consumer_main.push_str("    if std::env::args().any(|arg| arg == \"--compare-direct\") {\n");
+    let direct_paths = rust_sources
+        .iter()
+        .map(|path| {
+            serde_json::to_string(&path.with_extension("ogmb").to_string_lossy())
+                .expect("quote direct OGMB path")
+        })
+        .map(|path| format!("std::fs::read({path}).expect(\"read direct OGMB artifact\")"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    consumer_main.push_str(&format!(
+        "        let direct_artifacts = vec![{direct_paths}];\n"
+    ));
+    consumer_main.push_str(
+        "        let mut direct_context = runtime.create_context().expect(\"direct Context\");\n",
+    );
+    consumer_main.push_str("        direct_context.load_module(direct_artifacts.iter().map(Vec::as_slice)).expect(\"load companion OGMB files directly\");\n");
+    consumer_main.push_str("        direct_context.execute(entry_id, &[], ExecutionRequest::default()).expect(\"execute direct OGMB artifacts\");\n");
+    consumer_main.push_str("        let direct_global = direct_context.global_this().expect(\"direct global object\");\n");
+    consumer_main.push_str("        let direct_result = direct_context.get_property(direct_global, \"result\").expect(\"read direct side effect\").as_number().expect(\"direct numeric result\");\n");
+    consumer_main.push_str("        assert_eq!(embedded_result, direct_result, \"embedded and directly loaded OGMB execution must have identical observable results\");\n");
+    consumer_main.push_str("        println!(\"direct-result={direct_result}\");\n");
+    consumer_main.push_str("    }\n");
+    consumer_main.push_str("    println!(\"embedded-result={embedded_result}\");\n}\n");
+    fs::write(consumer_src.join("main.rs"), consumer_main).expect("write consumer source");
     fs::copy(
         repository.join("rust-toolchain.toml"),
         consumer.join("rust-toolchain.toml"),
@@ -1182,18 +1229,42 @@ fn main() {
         );
     }
 
+    let executable = target.join("debug").join(format!(
+        "ogma-embedding-consumer{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let compared = Command::new(&executable)
+        .arg("--compare-direct")
+        .current_dir(&consumer)
+        .output()
+        .expect("launch consumer to compare embedded and direct OGMB loading");
+    assert!(
+        compared.status.success(),
+        "embedded/direct comparison failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&compared.stdout),
+        String::from_utf8_lossy(&compared.stderr)
+    );
+    let compared_stdout = String::from_utf8_lossy(&compared.stdout);
+    assert!(
+        compared_stdout.contains("direct-result=42"),
+        "consumer did not report the directly loaded result: {compared_stdout}"
+    );
+    assert!(
+        compared_stdout.contains("embedded-result=42"),
+        "consumer did not report the embedded result: {compared_stdout}"
+    );
+
     fs::remove_file(&source).expect("remove original JS source");
-    fs::remove_file(&artifact).expect("remove companion OGMB");
-    fs::remove_file(&rust_source).expect("remove generated Rust source");
+    for rust_source in &rust_sources {
+        fs::remove_file(rust_source).expect("remove generated Rust source");
+        fs::remove_file(rust_source.with_extension("ogmb"))
+            .expect("remove companion OGMB artifact");
+    }
     let sidecar = artifact.with_file_name("program.ogmb.d");
     if sidecar.exists() {
         fs::remove_dir_all(&sidecar).expect("remove compilation sidecar");
     }
 
-    let executable = target.join("debug").join(format!(
-        "ogma-embedding-consumer{}",
-        std::env::consts::EXE_SUFFIX
-    ));
     let launched = Command::new(&executable)
         .current_dir(&consumer)
         .output()
