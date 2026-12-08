@@ -1845,6 +1845,7 @@ mod tests {
         root: PathBuf,
         disconnected: Arc<AtomicBool>,
         termination_requested: Arc<AtomicBool>,
+        fail_start: bool,
     }
 
     impl TestSession {
@@ -1862,6 +1863,7 @@ mod tests {
                 root: test_source_root(),
                 disconnected,
                 termination_requested: Arc::new(AtomicBool::new(false)),
+                fail_start: false,
             }
         }
     }
@@ -1893,7 +1895,11 @@ mod tests {
                 .map_err(Into::into)
         }
         fn start(&mut self) -> Result<(), DapError> {
-            Ok(())
+            if self.fail_start {
+                Err(DapError::new("test session start failed"))
+            } else {
+                Ok(())
+            }
         }
         fn disconnect(&mut self, _terminate_debuggee: bool) -> Result<(), DapError> {
             self.disconnected.store(true, Ordering::Release);
