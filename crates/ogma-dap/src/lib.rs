@@ -306,6 +306,7 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
         let mut configured = false;
         let mut disconnected = false;
         let mut event_stream_closed = false;
+        let mut pending_start_response: Option<Value> = None;
         let mut adapter = RequestAdapter::new();
 
         let result = (|| -> io::Result<()> {
@@ -319,18 +320,65 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
                             &mut initialized,
                             &mut configured,
                         );
-                        connection.write_response(&response)?;
-                        if command == ServerCommand::Initialized {
-                            connection.write_event("initialized", json!({}))?;
-                        }
-                        if command == ServerCommand::Continued {
-                            connection.write_event(
-                                "continued",
-                                json!({"threadId":1,"allThreadsContinued":true}),
-                            )?;
-                        }
-                        if command == ServerCommand::Disconnected {
-                            disconnected = true;
+                        match command {
+                            ServerCommand::Initialized => {
+                                // The client configures breakpoints after this event. Keep the
+                                // launch/attach response pending until configurationDone.
+                                connection.write_event("initialized", json!({}))?;
+                                pending_start_response = Some(response);
+                            }
+                            ServerCommand::Configured => {
+                                // Acknowledge configuration before starting execution and
+                                // completing the original launch/attach request.
+                                connection.write_response(&response)?;
+                                let start_result = session
+                                    .as_mut()
+                                    .ok_or_else(|| {
+                                        io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "configured DAP session disappeared before start",
+                                        )
+                                    })?
+                                    .start();
+                                if let Some(mut start_response) = pending_start_response.take() {
+                                    match start_result {
+                                        Ok(()) => connection.write_response(&start_response)?,
+                                        Err(error) => {
+                                            start_response["success"] = json!(false);
+                                            start_response["message"] = json!(error.to_string());
+                                            if let Some(object) = start_response.as_object_mut() {
+                                                object.remove("body");
+                                            }
+                                            if let Some(active) = session.as_mut() {
+                                                let _ = active.disconnect(true);
+                                            }
+                                            session.take();
+                                            connection.write_response(&start_response)?;
+                                        }
+                                    }
+                                }
+                            }
+                            ServerCommand::Continued => {
+                                connection.write_response(&response)?;
+                                connection.write_event(
+                                    "continued",
+                                    json!({"threadId":1,"allThreadsContinued":true}),
+                                )?;
+                            }
+                            ServerCommand::Disconnected => {
+                                if let Some(mut start_response) = pending_start_response.take() {
+                                    start_response["success"] = json!(false);
+                                    start_response["message"] =
+                                        json!("debug session disconnected before configurationDone");
+                                    if let Some(object) = start_response.as_object_mut() {
+                                        object.remove("body");
+                                    }
+                                    connection.write_response(&start_response)?;
+                                }
+                                connection.write_response(&response)?;
+                                disconnected = true;
+                            }
+                            ServerCommand::None => connection.write_response(&response)?,
                         }
                     }
                     Ok(Input::Failure(message)) => {
@@ -421,6 +469,7 @@ pub fn serve_attached_stdio(
 enum ServerCommand {
     None,
     Initialized,
+    Configured,
     Continued,
     Disconnected,
 }
@@ -668,9 +717,8 @@ impl RequestAdapter {
                     if *configured {
                         return Err(DapError::new("configurationDone was already received"));
                     }
-                    active.start()?;
                     *configured = true;
-                    Ok((json!({}), ServerCommand::None))
+                    Ok((json!({}), ServerCommand::Configured))
                 }
                 "threads" => {
                     require_session(session)?;
@@ -1936,7 +1984,7 @@ mod tests {
         assert_eq!(response["body"]["breakpoints"][0]["line"], 4);
         assert_eq!(response["body"]["breakpoints"][0]["column"], 3);
 
-        let (response, _) = adapter.handle_request(
+        let (response, status) = adapter.handle_request(
             &mut provider,
             &request(4, "configurationDone", json!({})),
             &mut active,
@@ -1944,6 +1992,7 @@ mod tests {
             &mut configured,
         );
         assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Configured);
 
         let (response, _) = adapter.handle_request(
             &mut provider,
@@ -2120,7 +2169,7 @@ mod tests {
             let output = self.output.lock().expect("shared DAP output lock");
             let output = String::from_utf8_lossy(&output);
             if self.configured.is_some()
-                && output.contains("\"request_seq\":3")
+                && output.contains("\"request_seq\":4")
                 && output.contains("\"command\":\"configurationDone\"")
             {
                 let _ = self.configured.take().expect("configured signal").send(());
@@ -2146,13 +2195,21 @@ mod tests {
         for message in [
             request(1, "initialize", json!({})),
             request(2, "launch", json!({})),
-            request(3, "configurationDone", json!({})),
+            request(
+                3,
+                "setBreakpoints",
+                json!({
+                    "source":{"path":test_source_path().to_string_lossy().into_owned()},
+                    "breakpoints":[{"line":4,"column":3}]
+                }),
+            ),
+            request(4, "configurationDone", json!({})),
         ] {
             write_message(&mut initial_requests, &message).expect("encode initial DAP request");
         }
         input_sender
             .send(initial_requests)
-            .expect("send initialize/launch/configurationDone");
+            .expect("send initialize/launch/breakpoints/configurationDone");
 
         let output = Arc::new(Mutex::new(Vec::new()));
         let (configured_sender, configured_receiver) = mpsc::sync_channel(1);
@@ -2182,7 +2239,7 @@ mod tests {
             let mut disconnect = Vec::new();
             write_message(
                 &mut disconnect,
-                &request(4, "disconnect", json!({"terminateDebuggee":false})),
+                &request(5, "disconnect", json!({"terminateDebuggee":false})),
             )
             .expect("encode client shutdown");
             input_sender
@@ -2209,14 +2266,6 @@ mod tests {
                     && message["request_seq"] == 1
             })
             .expect("initialize response");
-        let launch_response = messages
-            .iter()
-            .position(|message| {
-                message["type"] == "response"
-                    && message["command"] == "launch"
-                    && message["request_seq"] == 2
-            })
-            .expect("launch response");
         let initialized_events = messages
             .iter()
             .enumerate()
@@ -2228,9 +2277,40 @@ mod tests {
             1,
             "one initialized event per launch"
         );
+        let breakpoints_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "setBreakpoints"
+                    && message["request_seq"] == 3
+                    && message["success"] == true
+            })
+            .expect("breakpoints response");
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 4
+                    && message["success"] == true
+            })
+            .expect("configurationDone response");
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 2
+                    && message["success"] == true
+            })
+            .expect("successful launch response");
         assert!(
-            initialize_response < launch_response && launch_response < initialized_events[0],
-            "DAP initialized must follow the successful launch response: {messages:?}"
+            initialize_response
+                < initialized_events[0]
+                && initialized_events[0] < breakpoints_response
+                && breakpoints_response < configuration_response
+                && configuration_response < launch_response,
+            "launch response must follow initialized, breakpoint configuration and configurationDone: {messages:?}"
         );
         assert!(
             messages.iter().any(|message| {
