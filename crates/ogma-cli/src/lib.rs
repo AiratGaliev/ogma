@@ -7,6 +7,7 @@ mod compiler;
 mod dap;
 mod module_source;
 mod runner;
+mod rust_codegen;
 
 /// Runs the `ogma` command and returns its stable process exit code.
 pub fn run_cli(args: Vec<String>) -> u8 {

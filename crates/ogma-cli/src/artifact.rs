@@ -829,6 +829,39 @@ pub(crate) fn write_compilation_unit(
     Ok(())
 }
 
+pub(crate) fn write_generated_rust(path: &Path, source: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(format!(
+                    "refusing to replace non-regular generated Rust output {}",
+                    path.display()
+                ));
+            }
+            let existing = fs::read_to_string(path).map_err(|error| {
+                format!(
+                    "cannot inspect existing Rust output {}: {error}",
+                    path.display()
+                )
+            })?;
+            if !existing.starts_with(crate::rust_codegen::GENERATED_MARKER) {
+                return Err(format!(
+                    "refusing to overwrite existing non-generated Rust source {}",
+                    path.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect generated Rust output {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    write_atomic(path, source.as_bytes())
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()

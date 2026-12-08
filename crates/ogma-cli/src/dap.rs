@@ -594,6 +594,7 @@ mod tests {
             output: artifact_path.clone(),
             goal: SourceGoal::Script,
             language: SourceLanguage::TypeScript,
+            emit: Default::default(),
         })
         .expect("compile TypeScript termination fixture");
 
@@ -672,6 +673,7 @@ mod tests {
             output: artifact_path.clone(),
             goal: SourceGoal::Script,
             language: SourceLanguage::TypeScript,
+            emit: Default::default(),
         })
         .expect("compile real TypeScript fixture");
 

@@ -865,3 +865,389 @@ fn declaration_files_are_not_executable_compile_inputs() {
         );
     }
 }
+
+fn compile_with_rust_emission(source: &Path, output: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "compile",
+            source.to_str().expect("UTF-8 source path"),
+            "-o",
+            output.to_str().expect("UTF-8 output path"),
+            "--emit",
+            "rust",
+        ])
+        .output()
+        .expect("run ogma Rust emission")
+}
+
+#[test]
+fn rust_emission_generates_deterministic_wrappers_for_every_compilation_unit_artifact() {
+    let directory = TestDirectory::new();
+    let source = directory.path().join("entry.mjs");
+    let first_output = directory.path().join("first").join("program.ogmb");
+    let second_output = directory.path().join("second").join("program.ogmb");
+    fs::write(
+        &source,
+        r#"import { answer } from "./dependency.mjs";
+export const result = answer + 1;
+"#,
+    )
+    .expect("write ESM entry");
+    fs::write(
+        directory.path().join("dependency.mjs"),
+        "export const answer = 41;\n",
+    )
+    .expect("write ESM dependency");
+
+    let first = compile_with_rust_emission(&source, &first_output);
+    assert!(
+        first.status.success(),
+        "Rust emission failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = compile_with_rust_emission(&source, &second_output);
+    assert!(
+        second.status.success(),
+        "repeated Rust emission failed: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let first_json: serde_json::Value =
+        serde_json::from_slice(&first.stdout).expect("first compile JSON");
+    let second_json: serde_json::Value =
+        serde_json::from_slice(&second.stdout).expect("second compile JSON");
+    let first_sources = first_json["rust_sources"]
+        .as_array()
+        .expect("Rust source output list");
+    let second_sources = second_json["rust_sources"]
+        .as_array()
+        .expect("repeated Rust source output list");
+    assert!(
+        first_sources.len() >= 2,
+        "entry and dependency wrappers emitted"
+    );
+    assert_eq!(first_sources.len(), second_sources.len());
+    assert_eq!(
+        first_json["functions"], second_json["functions"],
+        "compilation-unit function count is stable"
+    );
+
+    let first_bytes = fs::read(&first_output).expect("first canonical OGMB");
+    let second_bytes = fs::read(&second_output).expect("second canonical OGMB");
+    assert_eq!(first_bytes, second_bytes, "OGMB bytes are deterministic");
+
+    let first_root = fs::canonicalize(first_output.parent().expect("first output directory"))
+        .expect("canonicalize first output directory");
+    let second_root = fs::canonicalize(second_output.parent().expect("second output directory"))
+        .expect("canonicalize second output directory");
+    for (first_path, second_path) in first_sources.iter().zip(second_sources) {
+        let first_path =
+            fs::canonicalize(PathBuf::from(first_path.as_str().expect("first Rust path")))
+                .expect("canonicalize first Rust source");
+        let second_path = fs::canonicalize(PathBuf::from(
+            second_path.as_str().expect("second Rust path"),
+        ))
+        .expect("canonicalize second Rust source");
+        let first_relative = first_path
+            .strip_prefix(&first_root)
+            .expect("first Rust module is inside its output directory");
+        let second_relative = second_path
+            .strip_prefix(&second_root)
+            .expect("second Rust module is inside its output directory");
+        assert_eq!(first_relative, second_relative);
+        let first_source = fs::read(&first_path).expect("read generated Rust source");
+        let second_source = fs::read(&second_path).expect("read repeated Rust source");
+        assert_eq!(first_source, second_source, "Rust source is deterministic");
+        let rust_source = String::from_utf8(first_source).expect("generated Rust is UTF-8");
+        assert!(rust_source.contains("include_bytes!("));
+        assert!(rust_source.contains("pub static ARTIFACT_BYTES: &[u8]"));
+        assert!(
+            fs::read(first_path.with_extension("ogmb"))
+                .expect("read companion artifact")
+                .len()
+                > 48
+        );
+    }
+}
+
+#[test]
+fn typescript_rust_emission_reuses_the_canonical_compile_result_and_preserves_diagnostics() {
+    let directory = TestDirectory::new();
+    let source = directory.path().join("main.ts");
+    let rust_artifact = directory.path().join("rust").join("program.ogmb");
+    let normal_artifact = directory.path().join("normal").join("program.ogmb");
+    fs::write(&source, "export const answer: number = 40 + 2;\n").expect("write TypeScript source");
+
+    let emitted = compile_with_rust_emission(&source, &rust_artifact);
+    assert!(
+        emitted.status.success(),
+        "TypeScript Rust emission failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let normal = compile(&source, &normal_artifact, None);
+    assert!(
+        normal.status.success(),
+        "ordinary TypeScript compile failed: {}",
+        String::from_utf8_lossy(&normal.stderr)
+    );
+    assert_eq!(
+        fs::read(&rust_artifact).expect("Rust-mode OGMB"),
+        fs::read(&normal_artifact).expect("ordinary OGMB"),
+        "Rust mode must preserve the canonical compiler artifact"
+    );
+    assert!(rust_artifact.with_extension("rs").is_file());
+
+    let unsupported_source = directory.path().join("unsupported.ts");
+    let normal_rejected = directory.path().join("normal-rejected.ogmb");
+    let rust_rejected = directory.path().join("rust-rejected.ogmb");
+    fs::write(&unsupported_source, "enum Mode { Fast, Safe }\n")
+        .expect("write unsupported TypeScript source");
+    let normal_failure = compile(&unsupported_source, &normal_rejected, None);
+    let rust_failure = compile_with_rust_emission(&unsupported_source, &rust_rejected);
+    assert_eq!(normal_failure.status.code(), Some(4));
+    assert_eq!(rust_failure.status.code(), Some(4));
+    assert_eq!(normal_failure.stderr, rust_failure.stderr);
+    assert!(!normal_rejected.exists());
+    assert!(!rust_rejected.exists());
+    assert!(!rust_rejected.with_extension("rs").exists());
+}
+
+#[test]
+fn rust_emission_refuses_to_overwrite_user_authored_rust_source() {
+    let directory = TestDirectory::new();
+    let source = directory.path().join("program.js");
+    let output = directory.path().join("program.ogmb");
+    let rust_source = output.with_extension("rs");
+    let original = "// user-owned Rust source\nfn main() {}\n";
+    fs::write(&source, "globalThis.result = 42;\n").expect("write JavaScript source");
+    fs::write(&rust_source, original).expect("write user Rust source");
+
+    let result = compile_with_rust_emission(&source, &output);
+    assert_eq!(result.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("non-generated Rust source"),
+        "unexpected diagnostic: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(fs::read_to_string(&rust_source).unwrap(), original);
+    assert!(!output.exists(), "preflight prevents partial OGMB output");
+}
+
+#[test]
+fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_inputs() {
+    let directory = TestDirectory::new();
+    let source = directory.path().join("program.js");
+    let consumer = directory.path().join("consumer");
+    fs::create_dir_all(&consumer).expect("create Rust consumer");
+    let artifact = consumer.join("program.ogmb");
+    let rust_source = consumer.join("program.rs");
+
+    fs::write(&source, "globalThis.result = 40 + 2;\n").expect("write JavaScript source");
+    let emitted = compile_with_rust_emission(&source, &artifact);
+    assert!(
+        emitted.status.success(),
+        "Rust embedding generation failed: {}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    assert!(rust_source.is_file());
+    assert!(artifact.is_file());
+
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve repository root");
+    let embedding_crate = repository
+        .join("crates/ogma-embedding")
+        .canonicalize()
+        .expect("resolve public embedding crate");
+    let embedding_path =
+        serde_json::to_string(&embedding_crate.to_string_lossy()).expect("quote Cargo path");
+    fs::write(
+        consumer.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"ogma-embedding-consumer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nogma-embedding = {{ path = {embedding_path} }}\n"
+        ),
+    )
+    .expect("write consumer Cargo manifest");
+    let consumer_src = consumer.join("src");
+    fs::create_dir_all(&consumer_src).expect("create consumer source directory");
+    fs::write(
+        consumer_src.join("main.rs"),
+        r#"#[path = "../program.rs"]
+mod program;
+
+use ogma_embedding::{Engine, EngineConfig, ExecutionRequest};
+
+fn main() {
+    assert_eq!(program::OGMB_FORMAT_VERSION, 1);
+    assert!(!program::SOURCE_ID.is_empty());
+    assert!(program::MODULE_ID.is_none());
+
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module([program::ARTIFACT_BYTES])
+        .expect("load and verify embedded OGMB");
+    let function = context
+        .functions()
+        .expect("functions")
+        .into_iter()
+        .find(|function| function.id == program::FUNCTION_ID)
+        .expect("embedded entry function");
+    assert_eq!(function.name, program::FUNCTION_NAME);
+    context
+        .execute(&program::FUNCTION_ID, &[], ExecutionRequest::default())
+        .expect("execute using the public Runtime API");
+
+    let global = context.global_this().expect("global object");
+    let result = context
+        .get_property(global, "result")
+        .expect("read observable side effect");
+    let result = result.as_number().expect("numeric result");
+    assert_eq!(result, 42.0);
+    println!("embedded-result={result}");
+}
+"#,
+    )
+    .expect("write consumer source");
+    fs::copy(
+        repository.join("rust-toolchain.toml"),
+        consumer.join("rust-toolchain.toml"),
+    )
+    .expect("copy pinned Rust toolchain");
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target = consumer.join("target");
+    let generate_lock = Command::new(&cargo)
+        .args(["generate-lockfile", "--offline", "--manifest-path"])
+        .arg(consumer.join("Cargo.toml"))
+        .current_dir(&consumer)
+        .output()
+        .expect("generate consumer lockfile");
+    assert!(
+        generate_lock.status.success(),
+        "consumer lockfile generation failed: {}",
+        String::from_utf8_lossy(&generate_lock.stderr)
+    );
+
+    let build = Command::new(&cargo)
+        .args(["build", "--locked", "--offline", "--manifest-path"])
+        .arg(consumer.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target)
+        .current_dir(&consumer)
+        .output()
+        .expect("build real Rust consumer");
+    assert!(
+        build.status.success(),
+        "real Cargo consumer build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let tree = Command::new(&cargo)
+        .args([
+            "tree",
+            "--locked",
+            "--offline",
+            "--edges",
+            "normal",
+            "--manifest-path",
+        ])
+        .arg(consumer.join("Cargo.toml"))
+        .current_dir(&consumer)
+        .output()
+        .expect("inspect consumer runtime dependencies");
+    assert!(
+        tree.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let tree = String::from_utf8_lossy(&tree.stdout);
+    let package_names = tree
+        .lines()
+        .filter_map(|line| {
+            line.split("──")
+                .last()
+                .unwrap_or(line)
+                .split_whitespace()
+                .next()
+        })
+        .collect::<Vec<_>>();
+    for forbidden in ["ogma-cli", "ogma-compiler", "oxc_allocator"] {
+        assert!(
+            !package_names.contains(&forbidden),
+            "{forbidden} leaked into the consumer normal dependency graph:\n{tree}"
+        );
+    }
+
+    fs::remove_file(&source).expect("remove original JS source");
+    fs::remove_file(&artifact).expect("remove companion OGMB");
+    fs::remove_file(&rust_source).expect("remove generated Rust source");
+    let sidecar = artifact.with_file_name("program.ogmb.d");
+    if sidecar.exists() {
+        fs::remove_dir_all(&sidecar).expect("remove compilation sidecar");
+    }
+
+    let executable = target.join("debug").join(format!(
+        "ogma-embedding-consumer{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let launched = Command::new(&executable)
+        .current_dir(&consumer)
+        .output()
+        .expect("launch embedded consumer without build inputs");
+    assert!(
+        launched.status.success(),
+        "embedded consumer failed after deleting source/artifacts:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&launched.stdout),
+        String::from_utf8_lossy(&launched.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&launched.stdout).contains("embedded-result=42"),
+        "consumer did not report expected embedded result: {}",
+        String::from_utf8_lossy(&launched.stdout)
+    );
+}
+
+#[test]
+fn embedded_artifacts_remain_subject_to_the_public_runtime_verifier() {
+    let directory = TestDirectory::new();
+    let source = directory.path().join("program.js");
+    let artifact = directory.path().join("program.ogmb");
+    fs::write(&source, "globalThis.result = 42;\n").expect("write source");
+    let compiled = compile(&source, &artifact, None);
+    assert!(compiled.status.success());
+    let valid = fs::read(&artifact).expect("read OGMB");
+    assert!(valid.len() > 48);
+
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+
+    let mut truncated = valid.clone();
+    truncated.truncate(47);
+    assert!(context.load_module([truncated.as_slice()]).is_err());
+
+    let mut unsupported_version = valid.clone();
+    unsupported_version[4] = 2;
+    assert!(
+        context
+            .load_module([unsupported_version.as_slice()])
+            .is_err()
+    );
+
+    let mut unsupported_features = valid.clone();
+    unsupported_features[12] = 1;
+    assert!(
+        context
+            .load_module([unsupported_features.as_slice()])
+            .is_err()
+    );
+
+    let mut corrupted = valid;
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0x01;
+    assert!(context.load_module([corrupted.as_slice()]).is_err());
+}

@@ -1,10 +1,13 @@
 //! Source-to-OGMB compilation through the production frontend/compiler.
 
 use crate::artifact::{
-    ArtifactEntry, ModuleDescriptorData, SourceInfo, UnitManifest, sha256, source_id,
-    source_relative_path, source_uri, write_compilation_unit,
+    ArtifactEntry, ModuleDescriptorData, SourceInfo, UnitManifest, sha256, sidecar_path, source_id,
+    source_relative_path, source_uri, write_compilation_unit, write_generated_rust,
 };
 use crate::module_source::compile_dependency_graph;
+use crate::rust_codegen::{
+    ArtifactModule, render as render_rust_module, rust_source_path, validate_output,
+};
 use ogma_compiler::{CompileFailure, compile_to_bytecode};
 use ogma_frontend::{
     DiagnosticSeverity, ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse,
@@ -22,6 +25,14 @@ pub(crate) enum SourceGoal {
     Module,
 }
 
+/// Additional build artifact emitted by the existing compiler pipeline.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum EmitFormat {
+    #[default]
+    Ogmb,
+    Rust,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SourceLanguage {
     JavaScript,
@@ -34,10 +45,12 @@ pub(crate) struct CompileOptions {
     pub(crate) output: PathBuf,
     pub(crate) goal: SourceGoal,
     pub(crate) language: SourceLanguage,
+    pub(crate) emit: EmitFormat,
 }
 
 pub(crate) struct CompileSummary {
     pub(crate) output: PathBuf,
+    pub(crate) rust_sources: Vec<PathBuf>,
     pub(crate) function_count: usize,
     pub(crate) module: bool,
 }
@@ -195,9 +208,68 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
         resolved_requests,
     };
     let output = absolute_output_path(&options.output)?;
+    let mut rust_modules = Vec::new();
+    if options.emit == EmitFormat::Rust {
+        let sidecar = sidecar_path(&output);
+        let entry = manifest
+            .functions
+            .iter()
+            .find(|function| function.file.is_none())
+            .ok_or_else(|| "compilation-unit has no root function for Rust emission".to_owned())?;
+        rust_modules.push(ArtifactModule {
+            artifact_path: output.clone(),
+            source_id: manifest.source.id.clone(),
+            module_id: manifest.module.as_ref().map(|module| module.id.clone()),
+            function_id: entry.id.clone(),
+            function_name: entry.name.clone(),
+        });
+        for function in manifest
+            .functions
+            .iter()
+            .filter(|function| function.file.is_some())
+        {
+            let file = function.file.as_deref().expect("filtered helper path");
+            rust_modules.push(ArtifactModule {
+                artifact_path: sidecar.join(file),
+                source_id: manifest.source.id.clone(),
+                module_id: manifest.module.as_ref().map(|module| module.id.clone()),
+                function_id: function.id.clone(),
+                function_name: function.name.clone(),
+            });
+        }
+        for dependency in &manifest.dependencies {
+            for function in &dependency.functions {
+                let file = function.file.as_deref().ok_or_else(|| {
+                    format!(
+                        "dependency function {:?} has no canonical OGMB sidecar path",
+                        function.id
+                    )
+                })?;
+                rust_modules.push(ArtifactModule {
+                    artifact_path: sidecar.join(file),
+                    source_id: dependency.source.id.clone(),
+                    module_id: Some(dependency.descriptor.id.clone()),
+                    function_id: function.id.clone(),
+                    function_name: function.name.clone(),
+                });
+            }
+        }
+        for module in &rust_modules {
+            validate_output(module)?;
+        }
+    }
+
     write_compilation_unit(&output, &entry_bytes, &all_helpers, &manifest)?;
+    let mut rust_sources = Vec::with_capacity(rust_modules.len());
+    for module in &rust_modules {
+        let rust_path = rust_source_path(&module.artifact_path);
+        let source = render_rust_module(module)?;
+        write_generated_rust(&rust_path, &source)?;
+        rust_sources.push(rust_path);
+    }
     Ok(CompileSummary {
         output,
+        rust_sources,
         function_count: compiled.functions.len() + dependency_function_count,
         module: manifest.module.is_some(),
     })
