@@ -368,8 +368,9 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
                             ServerCommand::Disconnected => {
                                 if let Some(mut start_response) = pending_start_response.take() {
                                     start_response["success"] = json!(false);
-                                    start_response["message"] =
-                                        json!("debug session disconnected before configurationDone");
+                                    start_response["message"] = json!(
+                                        "debug session disconnected before configurationDone"
+                                    );
                                     if let Some(object) = start_response.as_object_mut() {
                                         object.remove("body");
                                     }
@@ -2311,8 +2312,7 @@ mod tests {
             })
             .expect("successful launch response");
         assert!(
-            initialize_response
-                < initialized_events[0]
+            initialize_response < initialized_events[0]
                 && initialized_events[0] < breakpoints_response
                 && breakpoints_response < configuration_response
                 && configuration_response < launch_response,
