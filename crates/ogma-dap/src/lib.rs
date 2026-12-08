@@ -304,7 +304,10 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
         let mut session: Option<Box<dyn DebuggeeSession>> = None;
         let mut initialized = false;
         let mut configured = false;
+        let mut started = false;
+        let mut pending_start_response: Option<Value> = None;
         let mut disconnected = false;
+        let mut session_ended = false;
         let mut event_stream_closed = false;
         let mut adapter = RequestAdapter::new();
 
@@ -312,25 +315,91 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
             while !disconnected {
                 match input_rx.recv_timeout(INPUT_POLL_INTERVAL) {
                     Ok(Input::Message(message)) => {
-                        let (response, command) = adapter.handle_request(
-                            &mut self.provider,
-                            &message,
-                            &mut session,
-                            &mut initialized,
-                            &mut configured,
-                        );
-                        connection.write_response(&response)?;
-                        if command == ServerCommand::Initialized {
-                            connection.write_event("initialized", json!({}))?;
-                        }
-                        if command == ServerCommand::Continued {
-                            connection.write_event(
-                                "continued",
-                                json!({"threadId":1,"allThreadsContinued":true}),
-                            )?;
-                        }
-                        if command == ServerCommand::Disconnected {
-                            disconnected = true;
+                        let request_command =
+                            message.get("command").and_then(Value::as_str).unwrap_or("");
+                        let (response, command) = if session_ended
+                            && request_command != "disconnect"
+                        {
+                            let mut response = json!({
+                                "seq":0,
+                                "type":"response",
+                                "request_seq":message.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                                "success":false,
+                                "command":request_command
+                            });
+                            response["message"] = json!("debug session has terminated");
+                            (response, ServerCommand::None)
+                        } else {
+                            adapter.handle_request(
+                                &mut self.provider,
+                                &message,
+                                &mut session,
+                                &mut initialized,
+                                &mut configured,
+                            )
+                        };
+                        match command {
+                            ServerCommand::Initialized => {
+                                connection.write_response(&response)?;
+                                connection.write_event("initialized", json!({}))?;
+                            }
+                            ServerCommand::Launched => {
+                                if configured {
+                                    let started_successfully = complete_start_response(
+                                        response,
+                                        &mut session,
+                                        &mut connection,
+                                        &mut started,
+                                    )?;
+                                    if started_successfully {
+                                        write_pending_breakpoint_events(
+                                            &mut adapter,
+                                            &mut connection,
+                                        )?;
+                                    }
+                                } else {
+                                    pending_start_response = Some(response);
+                                }
+                            }
+                            ServerCommand::Configured => {
+                                connection.write_response(&response)?;
+                                if let Some(start_response) = pending_start_response.take() {
+                                    let started_successfully = complete_start_response(
+                                        start_response,
+                                        &mut session,
+                                        &mut connection,
+                                        &mut started,
+                                    )?;
+                                    if started_successfully {
+                                        write_pending_breakpoint_events(
+                                            &mut adapter,
+                                            &mut connection,
+                                        )?;
+                                    }
+                                }
+                            }
+                            ServerCommand::Continued => {
+                                connection.write_response(&response)?;
+                                connection.write_event(
+                                    "continued",
+                                    json!({"threadId":1,"allThreadsContinued":true}),
+                                )?;
+                            }
+                            ServerCommand::Disconnected => {
+                                if let Some(mut start_response) = pending_start_response.take() {
+                                    start_response["success"] = json!(false);
+                                    start_response["message"] = json!(
+                                        "debug session disconnected before configurationDone"
+                                    );
+                                    if let Some(object) = start_response.as_object_mut() {
+                                        object.remove("body");
+                                    }
+                                    connection.write_response(&start_response)?;
+                                }
+                                connection.write_response(&response)?;
+                                disconnected = true;
+                            }
+                            ServerCommand::None => connection.write_response(&response)?,
                         }
                     }
                     Ok(Input::Failure(message)) => {
@@ -353,7 +422,8 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
 
-                if let Some(active) = session.as_mut() {
+                let mut debuggee_ended = false;
+                if started && let Some(active) = session.as_mut() {
                     let debugger_active = active
                         .debugger()
                         .backend_capabilities()
@@ -384,12 +454,20 @@ impl<P: DebuggeeProvider + 'static> DapServer<P> {
                         }
                         connection.write_event("exited", json!({"exitCode":exit.exit_code}))?;
                         connection.write_event("terminated", json!({}))?;
-                        disconnected = true;
+                        debuggee_ended = true;
                     } else if !debugger_active && active.is_finished() {
-                        adapter.clear_exception();
                         connection.write_event("terminated", json!({}))?;
-                        disconnected = true;
+                        debuggee_ended = true;
                     }
+                }
+                if debuggee_ended {
+                    if let Some(active) = session.as_mut() {
+                        let _ = active.disconnect(false);
+                    }
+                    session.take();
+                    adapter.clear_references();
+                    adapter.clear_exception();
+                    session_ended = true;
                 }
             }
             Ok(())
@@ -421,6 +499,8 @@ pub fn serve_attached_stdio(
 enum ServerCommand {
     None,
     Initialized,
+    Launched,
+    Configured,
     Continued,
     Disconnected,
 }
@@ -463,6 +543,54 @@ impl<W: Write> Connection<W> {
     }
 }
 
+fn complete_start_response<W: Write>(
+    mut response: Value,
+    session: &mut Option<Box<dyn DebuggeeSession>>,
+    connection: &mut Connection<W>,
+    started: &mut bool,
+) -> io::Result<bool> {
+    if *started {
+        connection.write_response(&response)?;
+        return Ok(true);
+    }
+
+    let start_result = session
+        .as_mut()
+        .ok_or_else(|| DapError::new("debug session disappeared before configuration completed"))
+        .and_then(|active| active.start());
+
+    match start_result {
+        Ok(()) => {
+            *started = true;
+            connection.write_response(&response)?;
+            Ok(true)
+        }
+        Err(error) => {
+            response["success"] = json!(false);
+            response["message"] = json!(error.to_string());
+            if let Some(object) = response.as_object_mut() {
+                object.remove("body");
+            }
+            if let Some(active) = session.as_mut() {
+                let _ = active.disconnect(true);
+            }
+            session.take();
+            connection.write_response(&response)?;
+            Ok(false)
+        }
+    }
+}
+
+fn write_pending_breakpoint_events<W: Write>(
+    adapter: &mut RequestAdapter,
+    connection: &mut Connection<W>,
+) -> io::Result<()> {
+    for event in std::mem::take(&mut adapter.pending_breakpoint_events) {
+        connection.write_event("breakpoint", event)?;
+    }
+    Ok(())
+}
+
 struct RequestAdapter {
     next_reference_id: u64,
     next_breakpoint_id: u64,
@@ -470,6 +598,9 @@ struct RequestAdapter {
     references: HashMap<u64, VariableReference>,
     breakpoint_ids: BTreeMap<String, i64>,
     source_breakpoints: BTreeMap<String, Vec<Breakpoint>>,
+    pending_source_breakpoints: BTreeMap<String, Value>,
+    pending_breakpoint_ids: BTreeMap<String, Vec<i64>>,
+    pending_breakpoint_events: Vec<Value>,
     next_exception_id: u64,
     last_exception: Option<(u64, ExceptionEvent)>,
 }
@@ -483,6 +614,9 @@ impl RequestAdapter {
             references: HashMap::new(),
             breakpoint_ids: BTreeMap::new(),
             source_breakpoints: BTreeMap::new(),
+            pending_source_breakpoints: BTreeMap::new(),
+            pending_breakpoint_ids: BTreeMap::new(),
+            pending_breakpoint_events: Vec::new(),
             next_exception_id: 1,
             last_exception: None,
         }
@@ -586,6 +720,64 @@ impl RequestAdapter {
         }))
     }
 
+    fn activate_pending_breakpoints(
+        &mut self,
+        provider: &mut dyn DebuggeeProvider,
+        session: &mut Option<Box<dyn DebuggeeSession>>,
+        initialized: &mut bool,
+        configured: &mut bool,
+    ) {
+        let pending = std::mem::take(&mut self.pending_source_breakpoints);
+        for (path, arguments) in pending {
+            let request = json!({
+                "seq":1,
+                "type":"request",
+                "command":"setBreakpoints",
+                "arguments":arguments.clone()
+            });
+            let (response, _) =
+                self.handle_request(provider, &request, session, initialized, configured);
+            if response["success"] == true {
+                if let Some(breakpoints) = response["body"]["breakpoints"].as_array() {
+                    for breakpoint in breakpoints {
+                        self.pending_breakpoint_events.push(json!({
+                            "reason":"changed",
+                            "breakpoint":breakpoint
+                        }));
+                    }
+                }
+                continue;
+            }
+
+            let ids = self
+                .pending_breakpoint_ids
+                .remove(&path)
+                .unwrap_or_default();
+            let message = response["message"]
+                .as_str()
+                .unwrap_or("source breakpoint could not be resolved after launch");
+            let requested = arguments["breakpoints"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for (index, breakpoint) in requested.iter().enumerate() {
+                if let Ok((line, column)) = parse_breakpoint(breakpoint) {
+                    let id = ids.get(index).copied().unwrap_or_default();
+                    self.pending_breakpoint_events.push(json!({
+                        "reason":"changed",
+                        "breakpoint":{
+                            "id":id,
+                            "verified":false,
+                            "line":line,
+                            "column":column.map(|value| value.saturating_add(1)),
+                            "message":message
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
     fn handle_request(
         &mut self,
         provider: &mut dyn DebuggeeProvider,
@@ -620,23 +812,23 @@ impl RequestAdapter {
                     *initialized = true;
                     Ok((
                         json!({
-                            "capabilities": {
-                                "supportsConfigurationDoneRequest": true,
-                                "supportsFunctionBreakpoints": false,
-                                "supportsConditionalBreakpoints": false,
-                                "supportsHitConditionalBreakpoints": false,
-                                "supportsLogPoints": false,
-                                "supportsStepBack": false,
-                                "supportsPauseRequest": true,
-                                "supportsEvaluateForHovers": false,
-                                "supportsExceptionInfoRequest": true,
-                                "supportsSetVariable": false,
-                                "supportsTerminateRequest": true,
-                                "supportsLoadedSourcesRequest": true,
-                                "supportsVariablePaging": false,
-                                "supportsDelayedStackTraceLoading": false
-                            }
+                            "supportsConfigurationDoneRequest": true,
+                            "supportsFunctionBreakpoints": false,
+                            "supportsConditionalBreakpoints": false,
+                            "supportsHitConditionalBreakpoints": false,
+                            "supportsLogPoints": false,
+                            "supportsStepBack": false,
+                            "supportsPauseRequest": true,
+                            "supportsEvaluateForHovers": false,
+                            "supportsExceptionInfoRequest": true,
+                            "supportsSetVariable": false,
+                            "supportsTerminateRequest": true,
+                            "supportsLoadedSourcesRequest": true,
+                            "supportsVariablePaging": false,
+                            "supportsDelayedStackTraceLoading": false
                         }),
+                        // initialized opens the configuration phase. IDE clients may send
+                        // launch before or after configurationDone; both orders are supported.
                         ServerCommand::Initialized,
                     ))
                 }
@@ -657,19 +849,20 @@ impl RequestAdapter {
                         provider.attach(&arguments)?
                     };
                     *session = Some(created);
-                    *configured = false;
-                    Ok((json!({}), ServerCommand::None))
+                    self.activate_pending_breakpoints(provider, session, initialized, configured);
+                    Ok((json!({}), ServerCommand::Launched))
                 }
                 "configurationDone" => {
-                    let active = session
-                        .as_mut()
-                        .ok_or_else(|| DapError::new("no debug session is attached"))?;
+                    if !*initialized {
+                        return Err(DapError::new(
+                            "initialize must complete before configurationDone",
+                        ));
+                    }
                     if *configured {
                         return Err(DapError::new("configurationDone was already received"));
                     }
-                    active.start()?;
                     *configured = true;
-                    Ok((json!({}), ServerCommand::None))
+                    Ok((json!({}), ServerCommand::Configured))
                 }
                 "threads" => {
                     require_session(session)?;
@@ -679,9 +872,11 @@ impl RequestAdapter {
                     ))
                 }
                 "setBreakpoints" => {
-                    let active = session
-                        .as_mut()
-                        .ok_or_else(|| DapError::new("no debug session is attached"))?;
+                    if !*initialized {
+                        return Err(DapError::new(
+                            "initialize must complete before setBreakpoints",
+                        ));
+                    }
                     let source = arguments
                         .get("source")
                         .and_then(Value::as_object)
@@ -689,8 +884,8 @@ impl RequestAdapter {
                     let path = source
                         .get("path")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| DapError::new("source.path must be a string"))?;
-                    let file = resolve_source(active.as_ref(), path)?.clone();
+                        .filter(|path| !path.is_empty() && path.len() <= 4096)
+                        .ok_or_else(|| DapError::new("source.path must contain 1..=4096 bytes"))?;
                     let digest = source_digest(source)?;
                     let requested = arguments
                         .get("breakpoints")
@@ -700,6 +895,32 @@ impl RequestAdapter {
                         .iter()
                         .map(parse_breakpoint)
                         .collect::<Result<Vec<_>, _>>()?;
+
+                    if session.is_none() {
+                        let mut entries = Vec::with_capacity(parsed.len());
+                        let mut ids = Vec::with_capacity(parsed.len());
+                        for (line, column) in parsed {
+                            let id = self.next_breakpoint_id as i64;
+                            self.next_breakpoint_id = self.next_breakpoint_id.saturating_add(1);
+                            ids.push(id);
+                            entries.push(json!({
+                                "id":id,
+                                "verified":false,
+                                "line":line,
+                                "column":column.map(|value| value.saturating_add(1)),
+                                "message":"waiting for launch metadata"
+                            }));
+                        }
+                        self.pending_source_breakpoints
+                            .insert(path.to_owned(), Value::Object(arguments.clone()));
+                        self.pending_breakpoint_ids.insert(path.to_owned(), ids);
+                        return Ok((json!({"breakpoints":entries}), ServerCommand::None));
+                    }
+
+                    let active = session
+                        .as_mut()
+                        .ok_or_else(|| DapError::new("no debug session is attached"))?;
+                    let file = resolve_source(active.as_ref(), path)?.clone();
                     // Track DAP-owned breakpoints locally. A CLI launch session may still
                     // be in its startup handshake, when the Runtime owner thread is not
                     // polling the DebuggerHandle command queue.
@@ -803,9 +1024,13 @@ impl RequestAdapter {
                     self.source_breakpoints
                         .insert(file.source_id.clone(), created.clone());
                     let mut entries = Vec::with_capacity(created.len());
-                    for item in created {
-                        let dap_id = self.next_breakpoint_id as i64;
-                        self.next_breakpoint_id = self.next_breakpoint_id.saturating_add(1);
+                    let pending_ids = self.pending_breakpoint_ids.remove(path).unwrap_or_default();
+                    for (index, item) in created.into_iter().enumerate() {
+                        let dap_id = pending_ids.get(index).copied().unwrap_or_else(|| {
+                            let id = self.next_breakpoint_id as i64;
+                            self.next_breakpoint_id = self.next_breakpoint_id.saturating_add(1);
+                            id
+                        });
                         self.breakpoint_ids.insert(item.id.clone(), dap_id);
                         entries.push(json!({
                             "id": dap_id,
@@ -844,10 +1069,13 @@ impl RequestAdapter {
                         non_negative_usize(arguments.get("startFrame"), "startFrame")?.unwrap_or(0);
                     let levels = non_negative_usize(arguments.get("levels"), "levels")?
                         .unwrap_or(frames.len());
-                    self.frame_refs.clear();
                     let mut page = Vec::new();
                     for frame in frames.iter().skip(start).take(levels) {
-                        let id = self.next_reference();
+                        let id = self
+                            .frame_refs
+                            .iter()
+                            .find_map(|(id, internal)| (internal == &frame.id).then_some(*id))
+                            .unwrap_or_else(|| self.next_reference());
                         self.frame_refs.insert(id, frame.id.clone());
                         page.push(frame_to_dap(active.as_ref(), frame, id));
                     }
@@ -1178,12 +1406,20 @@ fn resolve_source<'a>(
     }
     let root = session.source_root();
     let path = Path::new(requested_path);
-    let relative = if path.is_absolute() {
-        path.strip_prefix(root).unwrap_or(path)
+    let normalized = if path.is_absolute() {
+        #[cfg(windows)]
+        {
+            normalize_windows_absolute_relative_path(path, root)
+        }
+        #[cfg(not(windows))]
+        {
+            path.strip_prefix(root)
+                .ok()
+                .and_then(normalize_relative_path)
+        }
     } else {
-        path
+        normalize_relative_path(path)
     };
-    let normalized = normalize_relative_path(relative);
     let exact = normalized.as_deref();
     let matches = session
         .source_files()
@@ -1213,8 +1449,49 @@ fn normalize_relative_path(path: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+#[cfg(windows)]
+fn normalize_windows_absolute_path(path: &Path) -> Option<String> {
+    let path = path.to_str()?.replace('/', "\\");
+    let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    };
+    let normalized = path.trim_end_matches('\\').to_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+#[cfg(windows)]
+fn normalize_windows_absolute_relative_path(path: &Path, root: &Path) -> Option<String> {
+    let path = normalize_windows_absolute_path(path)?;
+    let root = normalize_windows_absolute_path(root)?;
+    let relative = path.strip_prefix(&root)?.strip_prefix('\\')?;
+    normalize_relative_path(Path::new(relative))
+}
+
+fn source_path_for_ide(root: &Path, relative: &str) -> PathBuf {
+    let path = root.join(relative);
+    #[cfg(windows)]
+    {
+        let path_text = path.to_string_lossy();
+        let normalized = if let Some(unc) = path_text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{}", unc)
+        } else {
+            path_text
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&path_text)
+                .to_owned()
+        };
+        PathBuf::from(normalized)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 fn source_to_dap(session: &dyn DebuggeeSession, file: &DebugSourceFile) -> Value {
-    let path = session.source_root().join(&file.path);
+    let path = source_path_for_ide(session.source_root(), &file.path);
     json!({
         "name":Path::new(&file.path).file_name().and_then(|name| name.to_str()).unwrap_or(&file.path),
         "path":path,
@@ -1231,7 +1508,7 @@ fn frame_to_dap(session: &dyn DebuggeeSession, frame: &StackFrameSnapshot, dap_i
             .iter()
             .find(|file| &file.source_id == id)
     });
-    let path = source.map(|file| session.source_root().join(&file.path));
+    let path = source.map(|file| source_path_for_ide(session.source_root(), &file.path));
     let name = source.map(|file| {
         Path::new(&file.path)
             .file_name()
@@ -1532,6 +1809,32 @@ mod tests {
         assert!(resolve_source(&session, &inside.to_string_lossy()).is_ok());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn source_lookup_accepts_windows_verbatim_roots_and_case_insensitive_paths() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut session = TestSession::new(None, disconnected);
+        std::fs::create_dir_all(session.source_root()).expect("create test source root");
+        session.root =
+            std::fs::canonicalize(session.source_root()).expect("canonicalize test source root");
+
+        let requested = test_source_path().to_string_lossy().to_lowercase();
+        assert!(
+            resolve_source(&session, &requested).is_ok(),
+            "VS Code path {requested:?} should resolve below canonical root {:?}",
+            session.source_root()
+        );
+
+        let dap_source = source_to_dap(&session, &session.sources[0]);
+        let dap_path = dap_source["path"]
+            .as_str()
+            .expect("DAP source path is a string");
+        assert!(
+            !dap_path.starts_with(r"\\?\"),
+            "DAP source paths must not expose Windows verbatim prefixes: {dap_path}"
+        );
+    }
+
     #[test]
     fn source_paths_are_normalized_without_parent_traversal() {
         assert_eq!(
@@ -1796,6 +2099,9 @@ mod tests {
         root: PathBuf,
         disconnected: Arc<AtomicBool>,
         termination_requested: Arc<AtomicBool>,
+        fail_start: bool,
+        started: bool,
+        exit: Option<DebuggeeExit>,
     }
 
     impl TestSession {
@@ -1813,6 +2119,9 @@ mod tests {
                 root: test_source_root(),
                 disconnected,
                 termination_requested: Arc::new(AtomicBool::new(false)),
+                fail_start: false,
+                started: false,
+                exit: None,
             }
         }
     }
@@ -1844,7 +2153,12 @@ mod tests {
                 .map_err(Into::into)
         }
         fn start(&mut self) -> Result<(), DapError> {
-            Ok(())
+            if self.fail_start {
+                Err(DapError::new("test session start failed"))
+            } else {
+                self.started = true;
+                Ok(())
+            }
         }
         fn disconnect(&mut self, _terminate_debuggee: bool) -> Result<(), DapError> {
             self.disconnected.store(true, Ordering::Release);
@@ -1853,6 +2167,9 @@ mod tests {
         fn terminate(&mut self) -> Result<(), DapError> {
             self.termination_requested.store(true, Ordering::Release);
             Ok(())
+        }
+        fn take_exit(&mut self) -> Option<DebuggeeExit> {
+            if self.started { self.exit.take() } else { None }
         }
     }
 
@@ -1898,16 +2215,30 @@ mod tests {
             &mut configured,
         );
         assert_eq!(response["success"], true);
-        assert_eq!(status, ServerCommand::Initialized);
+        assert_eq!(response["body"]["supportsConfigurationDoneRequest"], true);
+        assert!(
+            response["body"].get("capabilities").is_none(),
+            "DAP InitializeResponse exposes capabilities directly in its body"
+        );
+        assert_eq!(
+            status,
+            ServerCommand::Initialized,
+            "initialized is emitted immediately after initialize completes"
+        );
+
         let (response, status) = adapter.handle_request(
             &mut provider,
-            &request(2, "launch", json!({})),
+            &request(2, "setExceptionBreakpoints", json!({"filters":[]})),
             &mut active,
             &mut initialized,
             &mut configured,
         );
         assert_eq!(response["success"], true);
-        assert_eq!(status, ServerCommand::None);
+        assert_eq!(
+            status,
+            ServerCommand::None,
+            "empty exception breakpoint configuration is accepted before launch"
+        );
 
         let (response, _) = adapter.handle_request(
             &mut provider,
@@ -1923,18 +2254,53 @@ mod tests {
             &mut initialized,
             &mut configured,
         );
-        assert_eq!(response["body"]["breakpoints"][0]["verified"], true);
+        assert_eq!(response["body"]["breakpoints"][0]["verified"], false);
         assert_eq!(response["body"]["breakpoints"][0]["line"], 4);
         assert_eq!(response["body"]["breakpoints"][0]["column"], 3);
+        let provisional_id = response["body"]["breakpoints"][0]["id"]
+            .as_i64()
+            .expect("provisional DAP breakpoint id");
 
-        let (response, _) = adapter.handle_request(
+        let (response, status) = adapter.handle_request(
             &mut provider,
-            &request(4, "configurationDone", json!({})),
+            &request(3, "configurationDone", json!({})),
             &mut active,
             &mut initialized,
             &mut configured,
         );
         assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Configured);
+        assert!(
+            active.is_none(),
+            "configurationDone must not start a missing session"
+        );
+
+        let (response, status) = adapter.handle_request(
+            &mut provider,
+            &request(4, "launch", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(response["success"], true);
+        assert_eq!(status, ServerCommand::Launched);
+        assert_eq!(adapter.pending_breakpoint_events.len(), 1);
+        assert_eq!(
+            adapter.pending_breakpoint_events[0]["breakpoint"]["id"], provisional_id,
+            "verified breakpoint event preserves the provisional DAP identity"
+        );
+        assert_eq!(
+            adapter.pending_breakpoint_events[0]["breakpoint"]["verified"],
+            true
+        );
+        assert_eq!(
+            adapter.pending_breakpoint_events[0]["breakpoint"]["line"],
+            4
+        );
+        assert_eq!(
+            adapter.pending_breakpoint_events[0]["breakpoint"]["column"],
+            3
+        );
 
         let (response, _) = adapter.handle_request(
             &mut provider,
@@ -1951,6 +2317,17 @@ mod tests {
         assert_eq!(
             response["body"]["stackFrames"][0]["source"]["path"],
             test_source_path().to_string_lossy().as_ref()
+        );
+        let (second_stack, _) = adapter.handle_request(
+            &mut provider,
+            &request(50, "stackTrace", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(
+            second_stack["body"]["stackFrames"][0]["id"], frame_id,
+            "repeated stackTrace requests preserve frame ids for the current stop"
         );
 
         let (response, _) = adapter.handle_request(
@@ -2111,7 +2488,7 @@ mod tests {
             let output = self.output.lock().expect("shared DAP output lock");
             let output = String::from_utf8_lossy(&output);
             if self.configured.is_some()
-                && output.contains("\"request_seq\":3")
+                && output.contains("\"request_seq\":4")
                 && output.contains("\"command\":\"configurationDone\"")
             {
                 let _ = self.configured.take().expect("configured signal").send(());
@@ -2137,13 +2514,21 @@ mod tests {
         for message in [
             request(1, "initialize", json!({})),
             request(2, "launch", json!({})),
-            request(3, "configurationDone", json!({})),
+            request(
+                3,
+                "setBreakpoints",
+                json!({
+                    "source":{"path":test_source_path().to_string_lossy().into_owned()},
+                    "breakpoints":[{"line":4,"column":3}]
+                }),
+            ),
+            request(4, "configurationDone", json!({})),
         ] {
             write_message(&mut initial_requests, &message).expect("encode initial DAP request");
         }
         input_sender
             .send(initial_requests)
-            .expect("send initialize/launch/configurationDone");
+            .expect("send initialize/launch/breakpoints/configurationDone");
 
         let output = Arc::new(Mutex::new(Vec::new()));
         let (configured_sender, configured_receiver) = mpsc::sync_channel(1);
@@ -2173,7 +2558,7 @@ mod tests {
             let mut disconnect = Vec::new();
             write_message(
                 &mut disconnect,
-                &request(4, "disconnect", json!({"terminateDebuggee":false})),
+                &request(5, "disconnect", json!({"terminateDebuggee":false})),
             )
             .expect("encode client shutdown");
             input_sender
@@ -2192,6 +2577,63 @@ mod tests {
         while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
             messages.push(message);
         }
+        let initialize_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "initialize"
+                    && message["request_seq"] == 1
+            })
+            .expect("initialize response");
+        let initialized_events = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message["type"] == "event" && message["event"] == "initialized")
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            initialized_events.len(),
+            1,
+            "one initialized event per launch"
+        );
+        let breakpoints_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "setBreakpoints"
+                    && message["request_seq"] == 3
+                    && message["success"] == true
+            })
+            .expect("breakpoints response");
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 4
+                    && message["success"] == true
+            })
+            .expect("configurationDone response");
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 2
+                    && message["success"] == true
+            })
+            .expect("successful launch response");
+        assert_eq!(
+            messages[breakpoints_response]["body"]["breakpoints"][0]["verified"], true,
+            "VS Code must receive an immediately verified breakpoint after launch metadata is loaded"
+        );
+        assert!(
+            initialize_response < initialized_events[0]
+                && initialized_events[0] < breakpoints_response
+                && breakpoints_response < configuration_response
+                && configuration_response < launch_response,
+            "launch response must remain pending until VS Code completes configuration: {messages:?}"
+        );
         assert!(
             messages.iter().any(|message| {
                 message["type"] == "event"
@@ -2209,6 +2651,368 @@ mod tests {
             "client shutdown received a successful response: {messages:?}"
         );
         assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn prelaunch_breakpoints_are_verified_after_configuration_and_launch_response() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let provider = TestProvider {
+            session: Some(TestSession::new(None, Arc::clone(&disconnected))),
+        };
+        let mut input = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(
+                2,
+                "setBreakpoints",
+                json!({
+                    "source":{"path":test_source_path().to_string_lossy().into_owned()},
+                    "breakpoints":[{"line":4,"column":3}]
+                }),
+            ),
+            request(3, "configurationDone", json!({})),
+            request(4, "launch", json!({})),
+            request(5, "disconnect", json!({"terminateDebuggee":false})),
+        ] {
+            write_message(&mut input, &message).expect("encode DAP request");
+        }
+
+        let mut output = Vec::new();
+        DapServer::new(provider)
+            .serve(Cursor::new(input), &mut output)
+            .expect("serve DAP client that configures before launch");
+
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+        let breakpoint_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "setBreakpoints"
+                    && message["request_seq"] == 2
+            })
+            .expect("provisional breakpoint response");
+        let provisional = &messages[breakpoint_response]["body"]["breakpoints"][0];
+        assert_eq!(provisional["verified"], false);
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 3
+            })
+            .expect("configurationDone response");
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 4
+                    && message["success"] == true
+            })
+            .expect("launch response");
+        let changed_breakpoint = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "event"
+                    && message["event"] == "breakpoint"
+                    && message["body"]["breakpoint"]["verified"] == true
+            })
+            .expect("breakpoint changed event");
+        assert_eq!(
+            messages[changed_breakpoint]["body"]["breakpoint"]["id"], provisional["id"],
+            "the verified breakpoint event must preserve the provisional ID"
+        );
+        assert!(
+            breakpoint_response < configuration_response
+                && configuration_response < launch_response
+                && launch_response < changed_breakpoint,
+            "the alternate configuration-first launch order must be reflected on the DAP wire: {messages:?}"
+        );
+        assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn attach_waits_for_configuration_before_forwarding_existing_stop_events() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let stopped_event = DebuggerEvent::Stopped(StoppedEvent {
+            reason: "breakpoint".to_owned(),
+            frame_id: "frame-internal".to_owned(),
+            location: None,
+            description: None,
+        });
+        let provider = TestProvider {
+            session: Some(TestSession::new(
+                Some(stopped_event),
+                Arc::clone(&disconnected),
+            )),
+        };
+        let mut input = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(2, "attach", json!({})),
+            request(3, "configurationDone", json!({})),
+            request(4, "disconnect", json!({"terminateDebuggee":false})),
+        ] {
+            write_message(&mut input, &message).expect("encode DAP request");
+        }
+
+        let mut output = Vec::new();
+        DapServer::new(provider)
+            .serve(Cursor::new(input), &mut output)
+            .expect("serve attached debuggee");
+
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 3
+                    && message["success"] == true
+            })
+            .expect("configurationDone response");
+        let attach_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "attach"
+                    && message["request_seq"] == 2
+                    && message["success"] == true
+            })
+            .expect("attach response");
+        let stopped_event = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "event"
+                    && message["event"] == "stopped"
+                    && message["body"]["reason"] == "breakpoint"
+            })
+            .expect("existing stopped event");
+        assert!(
+            configuration_response < attach_response && attach_response < stopped_event,
+            "an already-stopped attached debuggee must not emit its stop before DAP configuration completes: {messages:?}"
+        );
+        assert!(disconnected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn debuggee_exit_keeps_transport_open_until_client_disconnects() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut session = TestSession::new(None, Arc::clone(&disconnected));
+        session.exit = Some(DebuggeeExit {
+            exit_code: 0,
+            message: None,
+        });
+        let provider = TestProvider {
+            session: Some(session),
+        };
+
+        let mut input = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(2, "launch", json!({})),
+            request(3, "configurationDone", json!({})),
+            request(4, "disconnect", json!({"terminateDebuggee":false})),
+        ] {
+            write_message(&mut input, &message).expect("encode DAP request");
+        }
+
+        let mut output = Vec::new();
+        DapServer::new(provider)
+            .serve(Cursor::new(input), &mut output)
+            .expect("serve DAP session through client disconnect");
+
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 3
+                    && message["success"] == true
+            })
+            .expect("configurationDone response");
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 2
+                    && message["success"] == true
+            })
+            .expect("launch response");
+        let exited_event = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "event"
+                    && message["event"] == "exited"
+                    && message["body"]["exitCode"] == 0
+            })
+            .expect("debuggee exited event");
+        let terminated_event = messages
+            .iter()
+            .position(|message| message["type"] == "event" && message["event"] == "terminated")
+            .expect("terminated event");
+        let disconnect_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "disconnect"
+                    && message["request_seq"] == 4
+                    && message["success"] == true
+            })
+            .expect("client disconnect response");
+
+        assert!(
+            configuration_response < launch_response
+                && launch_response < exited_event
+                && exited_event < terminated_event
+                && terminated_event < disconnect_response,
+            "the adapter must keep the DAP transport alive through the client's disconnect: {messages:?}"
+        );
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "the completed debug session must release its debugger controller"
+        );
+    }
+
+    #[test]
+    fn failed_start_reports_termination_after_configuration_done() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut session = TestSession::new(None, Arc::clone(&disconnected));
+        session.fail_start = true;
+        let provider = TestProvider {
+            session: Some(session),
+        };
+
+        let mut input = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(2, "configurationDone", json!({})),
+            request(3, "launch", json!({})),
+        ] {
+            write_message(&mut input, &message).expect("encode DAP request");
+        }
+
+        let mut output = Vec::new();
+        DapServer::new(provider)
+            .serve(Cursor::new(input), &mut output)
+            .expect("serve DAP session with a failing start");
+
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 3
+                    && message["success"] == false
+            })
+            .expect("failed launch acknowledgement");
+        let configuration_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "configurationDone"
+                    && message["request_seq"] == 2
+                    && message["success"] == true
+            })
+            .expect("configurationDone acknowledgement");
+        assert_eq!(
+            messages[launch_response]["message"],
+            "test session start failed"
+        );
+        assert!(
+            configuration_response < launch_response,
+            "a failed launch response must follow the configurationDone acknowledgement: {messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| { message["type"] == "event" && message["event"] == "stopped" }),
+            "a debuggee that failed to start must never report a stopped event"
+        );
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "failed debuggee startup must release the session"
+        );
+    }
+
+    #[test]
+    fn disconnect_before_configuration_done_completes_the_pending_launch_request() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let provider = TestProvider {
+            session: Some(TestSession::new(None, Arc::clone(&disconnected))),
+        };
+        let mut input = Vec::new();
+        for message in [
+            request(1, "initialize", json!({})),
+            request(2, "launch", json!({})),
+            request(3, "disconnect", json!({"terminateDebuggee":false})),
+        ] {
+            write_message(&mut input, &message).expect("encode DAP request");
+        }
+
+        let mut output = Vec::new();
+        DapServer::new(provider)
+            .serve(Cursor::new(input), &mut output)
+            .expect("serve DAP session disconnected during configuration");
+
+        let mut reader = Cursor::new(output);
+        let mut messages = Vec::new();
+        while let Some(message) = read_message(&mut reader).expect("decode DAP output") {
+            messages.push(message);
+        }
+
+        let launch_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "launch"
+                    && message["request_seq"] == 2
+                    && message["success"] == false
+            })
+            .expect("pending launch receives an unsuccessful response");
+        let disconnect_response = messages
+            .iter()
+            .position(|message| {
+                message["type"] == "response"
+                    && message["command"] == "disconnect"
+                    && message["request_seq"] == 3
+                    && message["success"] == true
+            })
+            .expect("disconnect receives a successful response");
+        assert!(
+            launch_response < disconnect_response,
+            "the pending launch response must be written before the disconnect response: {messages:?}"
+        );
+        assert_eq!(
+            messages[launch_response]["message"],
+            "debug session disconnected before configurationDone"
+        );
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "disconnect must release the debug session"
+        );
     }
 
     #[test]
