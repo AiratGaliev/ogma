@@ -777,8 +777,11 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
         .map_err(|error| anyhow!("OGM-62 production frontend rejected source workload: {error:?}"))?;
     let compiled = ogma_compiler::compile(&parsed)
         .map_err(|error| anyhow!("OGM-62 production compiler rejected source workload: {error:?}"))?;
-    let document = compiled.functions.into_iter()
+    let source_documents = compiled.functions;
+    let document = source_documents
+        .iter()
         .find(|document| document.function.name == "ogm62_source_branch")
+        .cloned()
         .context("production compiler did not emit ogm62_source_branch")?;
     let diagnostics = verify_document(&document);
     if !diagnostics.is_empty() {
@@ -846,10 +849,14 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
 
     // Use the same canonical FunctionDocument to create portable OGMB and
     // establish the production interpreter's observable result.
-    let portable = ogma_compiler::bytecode::compile_function(&document)
-        .map_err(|errors| anyhow!("source-generated Core IR did not compile to OGMB: {errors:?}"))?;
-    let executable = ExecutableModule::load([portable.artifact.bytes.as_slice()])
-        .map_err(|error| anyhow!("load source-generated OGMB into production interpreter: {error:?}"))?;
+    // Preserve the complete Program/function compilation unit. The selected
+    // child function refers to its lexical parent environment, so compiling
+    // only that child as a standalone artifact would discard required metadata.
+    let portable = ogma_compiler::bytecode::compile_functions(&source_documents)
+        .map_err(|errors| anyhow!("source-generated Core IR module did not compile to OGMB: {errors:?}"))?;
+    let executable = ExecutableModule::load(
+        portable.iter().map(|function| function.artifact.bytes.as_slice()),
+    ).map_err(|error| anyhow!("load source-generated OGMB module into production interpreter: {error:?}"))?;
     let function_id = executable.functions().into_iter()
         .find(|function| function.name == "ogm62_source_branch")
         .context("portable interpreter did not expose source-generated function")?
