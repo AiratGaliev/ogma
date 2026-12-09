@@ -754,7 +754,10 @@ fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
             );
         }
     }
-    if report["functions"].as_array().is_none_or(|functions| functions.len() != 16) {
+    if report["functions"]
+        .as_array()
+        .is_none_or(|functions| functions.len() != 16)
+    {
         bail!("pinned OGM-100 Brick Breaker audit did not report all 16 function documents");
     }
     if report["native_probe"]["selection_status"] != "not_assessed"
@@ -762,7 +765,9 @@ fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
             .as_array()
             .is_none_or(|functions| !functions.is_empty())
     {
-        bail!("pinned OGM-100 Brick Breaker functions must remain unpromoted by the bounded native probe");
+        bail!(
+            "pinned OGM-100 Brick Breaker functions must remain unpromoted by the bounded native probe"
+        );
     }
     if report["execution"]["game_lifecycle_executed"] != false
         || report["fallback"]["verified_portable_artifact_count"].as_u64() != Some(16)
