@@ -23,6 +23,13 @@ use libloading::Library;
 use ogma_native_runtime_boundary_proof as boundary;
 use ogma_rust_abi_proof as abi;
 use ogma_typed_host_dispatch_proof::HostFunctionRegistry;
+use ogma_core_ir::{
+    FunctionDocument, Representation, SemanticType, Terminator, verify_document,
+};
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
+use ogma_runtime::{Heap, HeapConfig};
+use oxc_allocator::Allocator;
 
 mod aot_host_abi;
 use aot_host_abi::{
@@ -690,9 +697,21 @@ struct CoreFixture {
     exception_edge: bool,
     host_symbol: Option<String>,
 }
+struct SourceBranchWorkload {
+    document: FunctionDocument,
+    source_path: &'static str,
+    source_sha256: String,
+    left: f64,
+    right: f64,
+    then_value: f64,
+    else_value: f64,
+    expected: f64,
+}
+
 struct CoreCorpus {
     fixtures: Vec<CoreFixture>,
     native_exports: BTreeMap<String, String>,
+    source_branch: SourceBranchWorkload,
 }
 impl CoreCorpus {
     fn get(&self, label: &str) -> Result<&CoreFixture> {
@@ -711,6 +730,160 @@ impl CoreCorpus {
             .ok_or_else(|| anyhow!("missing native export {label}"))
     }
 }
+fn source_number_constant(instruction: &ogma_core_ir::Instruction, context: &str) -> Result<f64> {
+    if instruction.op != "js.constant"
+        || !instruction.operands.is_empty()
+        || instruction.effects.is_effectful()
+        || instruction.effect_in.is_some()
+        || instruction.effect_out.is_some()
+        || instruction.exception.is_some()
+        || instruction.attributes.get("literal").and_then(JsonValue::as_str) != Some("number")
+    {
+        bail!("{context}: expected a pure numeric js.constant from production Core IR");
+    }
+    let result = instruction.result.as_ref().context("numeric constant result missing")?;
+    if result.semantic_type != SemanticType::Number || result.representation != Representation::F64 {
+        bail!("{context}: numeric constant must have Number/F64 representation");
+    }
+    instruction.attributes.get("value")
+        .and_then(JsonValue::as_f64)
+        .context("numeric constant payload is not a finite JSON number")
+}
+
+fn source_return_constant(block: &ogma_core_ir::BasicBlock, context: &str) -> Result<f64> {
+    if !block.parameters.is_empty() || block.exception_parameter.is_some() || block.instructions.len() != 1 {
+        bail!("{context}: source branch return block is outside the bounded profile");
+    }
+    let value = source_number_constant(&block.instructions[0], context)?;
+    match &block.terminator {
+        Terminator::Return { value: Some(returned), .. }
+            if block.instructions[0].result.as_ref().is_some_and(|result| result.id.as_str() == returned.as_str()) => {}
+        _ => bail!("{context}: return terminator does not return its numeric constant"),
+    }
+    Ok(value)
+}
+
+fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
+    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-source-branch.js";
+    let source_text = include_str!("../sources/ogm62-source-branch.js");
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm62-source-branch",
+        SOURCE_PATH,
+        None,
+        source_text,
+    ).context("construct OGM-62 source workload")?;
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+        .map_err(|error| anyhow!("OGM-62 production frontend rejected source workload: {error:?}"))?;
+    let compiled = ogma_compiler::compile(&parsed)
+        .map_err(|error| anyhow!("OGM-62 production compiler rejected source workload: {error:?}"))?;
+    let document = compiled.functions.into_iter()
+        .find(|document| document.function.name == "ogm62_source_branch")
+        .context("production compiler did not emit ogm62_source_branch")?;
+    let diagnostics = verify_document(&document);
+    if !diagnostics.is_empty() {
+        bail!("production compiler emitted invalid OGM-62 Core IR: {diagnostics:?}");
+    }
+
+    let function = &document.function;
+    if !function.parameters.is_empty()
+        || function.effect_entry.is_some()
+        || function.return_signature.as_ref().is_none_or(|signature|
+            signature.semantic_type != SemanticType::Number
+                || signature.representation != Representation::F64)
+        || function.blocks.len() != 3
+    {
+        bail!("ogm62_source_branch does not match the bounded no-argument Number/F64 profile");
+    }
+    let entry = function.blocks.iter()
+        .find(|block| block.id == function.entry_block)
+        .context("source branch entry block missing")?;
+    if !entry.parameters.is_empty() || entry.exception_parameter.is_some() || entry.instructions.len() != 3 {
+        bail!("source branch entry block has unsupported parameters or instruction shape");
+    }
+    let left = source_number_constant(&entry.instructions[0], "source branch left")?;
+    let right = source_number_constant(&entry.instructions[1], "source branch right")?;
+    let comparison = &entry.instructions[2];
+    let comparison_result = comparison.result.as_ref().context("source strict-equality result missing")?;
+    let left_id = entry.instructions[0].result.as_ref().context("left constant result missing")?.id.as_str();
+    let right_id = entry.instructions[1].result.as_ref().context("right constant result missing")?.id.as_str();
+    if comparison.op != "js.strict_equal"
+        || comparison.operands.len() != 2
+        || comparison.operands[0] != left_id
+        || comparison.operands[1] != right_id
+        || comparison_result.semantic_type != SemanticType::Boolean
+        || comparison_result.representation != Representation::I1
+        || comparison.effects.is_effectful()
+        || comparison.effect_in.is_some()
+        || comparison.effect_out.is_some()
+        || comparison.exception.is_some()
+    {
+        bail!("source strict-equality operation is outside the pure Boolean/I1 profile");
+    }
+    let (then_target, else_target) = match &entry.terminator {
+        Terminator::Branch { condition, then_edge, else_edge, .. }
+            if condition == &comparison_result.id
+                && then_edge.arguments.is_empty()
+                && else_edge.arguments.is_empty() =>
+        {
+            (then_edge.target.as_str(), else_edge.target.as_str())
+        }
+        _ => bail!("source strict-equality block does not branch to two argument-free successors"),
+    };
+    let then_block = function.blocks.iter().find(|block| block.id == then_target)
+        .context("source branch then block missing")?;
+    let else_block = function.blocks.iter().find(|block| block.id == else_target)
+        .context("source branch else block missing")?;
+    let then_value = source_return_constant(then_block, "source branch then")?;
+    let else_value = source_return_constant(else_block, "source branch else")?;
+    if function.blocks.iter().any(|block| block.id != entry.id && block.id != then_target && block.id != else_target) {
+        bail!("source branch contains an unexpected basic block");
+    }
+    let source_sha256 = function.source_files.iter()
+        .find(|file| file.path == SOURCE_PATH)
+        .and_then(|file| file.sha256.clone())
+        .context("source-generated Core IR has no SHA-256 source identity")?;
+
+    // Use the same canonical FunctionDocument to create portable OGMB and
+    // establish the production interpreter's observable result.
+    let portable = ogma_compiler::bytecode::compile_function(&document)
+        .map_err(|errors| anyhow!("source-generated Core IR did not compile to OGMB: {errors:?}"))?;
+    let executable = ExecutableModule::load([portable.artifact.bytes.as_slice()])
+        .map_err(|error| anyhow!("load source-generated OGMB into production interpreter: {error:?}"))?;
+    let function_id = executable.functions().into_iter()
+        .find(|function| function.name == "ogm62_source_branch")
+        .context("portable interpreter did not expose source-generated function")?
+        .id;
+    let mut heap = Heap::new(HeapConfig::default()).context("create source workload oracle heap")?;
+    let report = executable.execute_without_host(
+        &mut heap,
+        &function_id,
+        &[],
+        ExecutionOptions::default(),
+    ).map_err(|error| anyhow!("execute source-generated OGMB in production interpreter: {error:?}"))?;
+    let interpreter_value = match report.completion {
+        ExecutionCompletion::Return(value) => value.as_number()
+            .context("source branch interpreter returned a non-number")?,
+        ExecutionCompletion::Throw(_) => bail!("source branch interpreter unexpectedly threw"),
+        ExecutionCompletion::Interrupted(reason) => bail!("source branch interpreter was interrupted: {reason:?}"),
+    };
+    let expected = if left == right { then_value } else { else_value };
+    if interpreter_value.to_bits() != expected.to_bits() {
+        bail!("source Core IR and portable interpreter disagree: expected {expected}, got {interpreter_value}");
+    }
+
+    Ok(SourceBranchWorkload {
+        document,
+        source_path: SOURCE_PATH,
+        source_sha256,
+        left,
+        right,
+        then_value,
+        else_value,
+        expected: interpreter_value,
+    })
+}
+
 fn parse_fixture(label: &'static str, raw: &str) -> Result<CoreFixture> {
     let doc: JsonValue = serde_json::from_str(raw)?;
     if doc["contract"] != "ogma.core-ir" || doc["version"] != "1.0.0" {
@@ -1164,9 +1337,11 @@ fn load_corpus() -> Result<CoreCorpus> {
     {
         bail!("workload manifest must declare each OGM-32 generated native export exactly once");
     }
+    let source_branch = compile_source_branch_workload()?;
     let c = CoreCorpus {
         fixtures,
         native_exports: native_export_symbols,
+        source_branch,
     };
     expect_signature(&c, "branch", &["f64", "f64"], "f64")?;
     expect_signature(&c, "loop", &["f64", "f64", "f64"], "f64")?;
@@ -1278,6 +1453,13 @@ fn compile_cranelift(path: &Path, c: &CoreCorpus) -> Result<u64> {
         .finish(settings::Flags::new(flags))?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "ogma-30", default_libcall_names())?);
     let branch_sig = binary_f64_sig(&mut m);
+    let mut source_branch_sig = m.make_signature();
+    source_branch_sig.returns.push(AbiParam::new(types::F64));
+    let source_branch = m.declare_function(
+        "ogma_ogm62_source_branch",
+        Linkage::Export,
+        &source_branch_sig,
+    )?;
     let loop_sig = ternary_f64_sig(&mut m);
     let exception_sig = binary_i64_sig(&mut m);
     let host_sig = unary_i64_sig(&mut m);
@@ -1384,6 +1566,24 @@ fn compile_cranelift(path: &Path, c: &CoreCorpus) -> Result<u64> {
         b.ins().return_(&[p[0]]);
         b.switch_to_block(no);
         b.ins().return_(&[p[1]]);
+        Ok(())
+    })?;
+    // This bounded function is emitted from the FunctionDocument produced by
+    // the production frontend/compiler above, not from a handwritten fixture.
+    let source_profile = &c.source_branch;
+    define_clif(&mut m, source_branch, source_branch_sig, |_m, b, _p| {
+        let left = b.ins().f64const(source_profile.left);
+        let right = b.ins().f64const(source_profile.right);
+        let comparison = b.ins().fcmp(FloatCC::Equal, left, right);
+        let then_block = b.create_block();
+        let else_block = b.create_block();
+        b.ins().brif(comparison, then_block, &[], else_block, &[]);
+        b.switch_to_block(then_block);
+        let then_value = b.ins().f64const(source_profile.then_value);
+        b.ins().return_(&[then_value]);
+        b.switch_to_block(else_block);
+        let else_value = b.ins().f64const(source_profile.else_value);
+        b.ins().return_(&[else_value]);
         Ok(())
     })?;
     define_clif(&mut m, loop_fn, loop_sig, |m, b, p| {
@@ -1606,6 +1806,29 @@ fn compile_llvm(path: &Path, c: &CoreCorpus) -> Result<u64> {
     );
 
     let branch = module.add_function(&c.symbol("branch")?, branch_type, None);
+    let source_profile = &c.source_branch;
+    let source_branch_type = f64t.fn_type(&[], false);
+    let source_branch = module.add_function("ogma_ogm62_source_branch", source_branch_type, None);
+    let source_entry = cx.append_basic_block(source_branch, "entry");
+    let source_then = cx.append_basic_block(source_branch, "then");
+    let source_else = cx.append_basic_block(source_branch, "else");
+    b.position_at_end(source_entry);
+    let source_left = f64t.const_float(source_profile.left);
+    let source_right = f64t.const_float(source_profile.right);
+    let source_condition = b.build_float_compare(
+        FloatPredicate::OEQ,
+        source_left,
+        source_right,
+        "source_strict_equal",
+    )?;
+    b.build_conditional_branch(source_condition, source_then, source_else)?;
+    b.position_at_end(source_then);
+    let source_then_value = f64t.const_float(source_profile.then_value);
+    b.build_return(Some(&source_then_value))?;
+    b.position_at_end(source_else);
+    let source_else_value = f64t.const_float(source_profile.else_value);
+    b.build_return(Some(&source_else_value))?;
+
     let entry = cx.append_basic_block(branch, "entry");
     let yes = cx.append_basic_block(branch, "equal");
     let no = cx.append_basic_block(branch, "not_equal");
@@ -2373,6 +2596,17 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
     let (first_link_ns, link_samples) = link_rounds(&object, &shared, &helper, o)?;
     let lib = unsafe { Library::new(&shared)? };
 
+    type SourceBranch = unsafe extern "C" fn() -> f64;
+    let source_branch: SourceBranch = unsafe { *lib.get(b"ogma_ogm62_source_branch\\0")? };
+    let source_branch_result = unsafe { source_branch() };
+    if source_branch_result.to_bits() != c.source_branch.expected.to_bits() {
+        bail!(
+            "{name}: production-source Core IR native result {} differs from interpreter oracle {}",
+            source_branch_result,
+            c.source_branch.expected
+        );
+    }
+
     type ResetCounters = unsafe extern "C" fn();
     type CountHelper = unsafe extern "C" fn(u32) -> u64;
     type LastCallReceiver = unsafe extern "C" fn() -> i64;
@@ -2868,6 +3102,13 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
     }
 
     let semantic_observations = serde_json::json!({
+        "source_compiled_if_branch": {
+            "return": source_branch_result,
+            "portable_interpreter_reference": c.source_branch.expected,
+            "source_sha256": c.source_branch.source_sha256,
+            "source_path": c.source_branch.source_path,
+            "core_ir_function": c.source_branch.document.function.id
+        },
         "branch_equal": {"return": branch_equal, "host_trace": []},
         "branch_unequal": {"return": branch_unequal, "host_trace": []},
         "loop_integer": {"return": loop_integer, "host_trace": []},
@@ -2911,6 +3152,7 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
 
     let workloads = serde_json::json!({
       "core_ir_ssa_branch":bench(o,|n|{black_box(unsafe{branch((n%17)as f64,(n%13)as f64)});}),
+      "source_core_ir_numeric_branch":bench(o,|_|{black_box(unsafe{source_branch()});}),
       "core_ir_loop_js_add_to_number":bench(o,|_|{black_box(unsafe{loop_fn(0.0,5.0,1.0)});}),
       "core_ir_dynamic_add_normal_completion":bench(o,|n|{black_box(unsafe{exception((n%100)as i64,7)});}),
       "core_ir_dynamic_add_throw_completion":bench(o,|_|{black_box(unsafe{exception(i64::MIN,7)});}),
@@ -3412,7 +3654,16 @@ fn main() -> Result<()> {
         cranelift_build_artifact_bytes: cranelift_artifacts.bytes,
         llvm_binding_build_artifact_bytes: llvm_artifacts.bytes,
         integration_notes: serde_json::json!({
-            "core_ir":"both backends lower the same canonical ogma.core-ir/1.0.0 fixture inputs",
+            "core_ir":"both legacy adapters consume the same canonical ogma.core-ir/1.0.0 fixture inputs",
+            "source_driven_profile":{
+                "source_path":c.source_branch.source_path,
+                "source_sha256":c.source_branch.source_sha256,
+                "core_ir_function":c.source_branch.document.function.id,
+                "pipeline":"production ogma-frontend::parse -> ogma-compiler::compile -> canonical FunctionDocument -> both native backend adapters",
+                "oracle":"the same FunctionDocument is compiled to OGMB and executed by the production ogma-interpreter",
+                "profile":"one no-argument Number/F64 branch using numeric constants and strict equality only",
+                "limitation":"bounded source-derived profile recognition, not general Core IR lowering"
+            },
             "cranelift":"Rust crates and in-process ObjectModule; no external LLVM toolchain",
             "llvm":"Inkwell/llvm-sys and system LLVM 18 development toolchain; in-process target-machine emission",
             "ogm19":"dynamic addition and host echo call through the versioned mock C ABI function table, opaque handles, registered Rust callbacks, root scopes and explicit completions",
@@ -3434,6 +3685,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_workload_uses_production_frontend_compiler_and_interpreter() {
+        let source = compile_source_branch_workload().unwrap();
+        assert_eq!(source.source_path, "benchmarks/backend-codegen/sources/ogm62-source-branch.js");
+        assert_eq!(source.source_sha256.len(), 64);
+        assert_eq!(source.document.function.name, "ogm62_source_branch");
+        assert_eq!(source.document.function.parameters.len(), 0);
+        assert_eq!(source.expected, 11.0);
+        assert_eq!(source.left, source.right);
+        assert_eq!(source.then_value, 11.0);
+        assert_eq!(source.else_value, 13.0);
+    }
+
     #[test]
     fn aggregate_proof_budget_covers_all_warmups_and_samples() {
         let options = Options {

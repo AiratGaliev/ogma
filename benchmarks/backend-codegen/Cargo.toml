@@ -3,7 +3,7 @@ name = "ogma-backend-codegen-benchmark"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "M0 comparison of Cranelift ObjectModule and LLVM over canonical Ogma Core IR fixtures"
+description = "Bounded Cranelift/LLVM comparison over canonical Ogma Core IR fixtures and one production-source-derived profile"
 
 [dependencies]
 anyhow = "=1.0.104"
@@ -24,6 +24,12 @@ ogma-typed-host-dispatch-proof = { path = "../typed-host-dispatch" }
 ogma-gc-comparison-proof = { path = "../gc-comparison" }
 ogma-isolate-allocator-proof = { path = "../isolate-allocator" }
 regalloc2 = "=0.15.3"
+ogma-compiler = { path = "../../crates/ogma-compiler" }
+ogma-core-ir = { path = "../../crates/ogma-core-ir" }
+ogma-frontend = { path = "../../crates/ogma-frontend" }
+ogma-interpreter = { path = "../../crates/ogma-interpreter" }
+ogma-runtime = { path = "../../crates/ogma-runtime" }
+oxc_allocator = "=0.158.0"
 
 [profile.release]
 panic = "unwind"

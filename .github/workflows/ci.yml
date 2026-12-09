@@ -1333,7 +1333,12 @@ jobs:
       - name: Resolve and capture dependency lock
         run: |
           set -euo pipefail
-          if [ ! -f benchmarks/backend-codegen/Cargo.lock ]; then
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+            # Seed the standalone evidence crate with the workspace-pinned graph,
+            # then let Cargo add the benchmark package and its source-oracle deps.
+            cp Cargo.lock benchmarks/backend-codegen/Cargo.lock
+            cargo metadata --manifest-path benchmarks/backend-codegen/Cargo.toml --format-version 1 > /dev/null
+          elif [ ! -f benchmarks/backend-codegen/Cargo.lock ]; then
             cargo generate-lockfile --manifest-path benchmarks/backend-codegen/Cargo.toml
           fi
           cp benchmarks/backend-codegen/Cargo.lock "$RUNNER_TEMP/ogm30-Cargo.lock"
@@ -1412,7 +1417,10 @@ jobs:
           for crate in rust-abi host-execution-scope typed-host-dispatch native-runtime-boundary backend-codegen; do
             manifest="benchmarks/$crate/Cargo.toml"
             lockfile="benchmarks/$crate/Cargo.lock"
-            if [ ! -f "$lockfile" ]; then
+            if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" && "$crate" == "backend-codegen" ]]; then
+              cp Cargo.lock "$lockfile"
+              cargo metadata --manifest-path "$manifest" --format-version 1 > /dev/null
+            elif [ ! -f "$lockfile" ]; then
               cargo generate-lockfile --manifest-path "$manifest"
             fi
             cp "$lockfile" "$RUNNER_TEMP/ogm31-$crate-Cargo.lock"
