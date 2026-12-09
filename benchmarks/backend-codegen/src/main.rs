@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
-        AbiParam, InstBuilder, Signature, UserFuncName, Value,
+        AbiParam, InstBuilder, MemFlags, Signature, UserFuncName, Value,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -2883,6 +2883,543 @@ fn link_rounds(
     }
     Ok((first_link_ns, samples))
 }
+type SimdKernel = unsafe extern "C" fn(
+    *const f64,
+    *const f64,
+    *mut f64,
+    u64,
+    f64,
+) -> u64;
+
+fn define_clif_scale_add(
+    module: &mut ObjectModule,
+    function: FuncId,
+    signature: Signature,
+    vector_lanes: u64,
+) -> Result<()> {
+    define_clif(module, function, signature, |_module, builder, params| {
+        let vector_loop = builder.create_block();
+        let vector_body = builder.create_block();
+        let scalar_tail = builder.create_block();
+        let scalar_tail_body = builder.create_block();
+        let done = builder.create_block();
+
+        let index = builder.append_block_param(vector_loop, types::I64);
+        let tail_index = builder.append_block_param(scalar_tail, types::I64);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let step = builder.ins().iconst(types::I64, vector_lanes as i64);
+        let vector_end = if vector_lanes == 1 {
+            params[3]
+        } else {
+            let mask = builder
+                .ins()
+                .iconst(types::I64, -(vector_lanes as i64));
+            builder.ins().band(params[3], mask)
+        };
+        let byte_shift = builder.ins().iconst(types::I64, 3);
+
+        builder.ins().jump(vector_loop, &[BlockArg::Value(zero)]);
+        builder.switch_to_block(vector_loop);
+        let has_vector_work =
+            builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, index, vector_end);
+        builder.ins().brif(
+            has_vector_work,
+            vector_body,
+            &[],
+            scalar_tail,
+            &[BlockArg::Value(index)],
+        );
+
+        builder.switch_to_block(vector_body);
+        let byte_offset = builder.ins().ishl(index, byte_shift);
+        let left_address = builder.ins().iadd(params[0], byte_offset);
+        let right_address = builder.ins().iadd(params[1], byte_offset);
+        let output_address = builder.ins().iadd(params[2], byte_offset);
+        let memory_type = if vector_lanes == 1 {
+            types::F64
+        } else {
+            types::F64X4
+        };
+        let left = builder
+            .ins()
+            .load(memory_type, MemFlags::new(), left_address, 0);
+        let right = builder
+            .ins()
+            .load(memory_type, MemFlags::new(), right_address, 0);
+        let scale = if vector_lanes == 1 {
+            params[4]
+        } else {
+            builder.ins().splat(memory_type, params[4])
+        };
+        let scaled = builder.ins().fmul(left, scale);
+        let result = builder.ins().fadd(scaled, right);
+        builder
+            .ins()
+            .store(MemFlags::new(), result, output_address, 0);
+        let next_index = builder.ins().iadd(index, step);
+        builder
+            .ins()
+            .jump(vector_loop, &[BlockArg::Value(next_index)]);
+
+        builder.switch_to_block(scalar_tail);
+        let has_tail = builder.ins().icmp(
+            IntCC::UnsignedLessThan,
+            tail_index,
+            params[3],
+        );
+        builder
+            .ins()
+            .brif(has_tail, scalar_tail_body, &[], done, &[]);
+
+        builder.switch_to_block(scalar_tail_body);
+        let tail_byte_offset = builder.ins().ishl(tail_index, byte_shift);
+        let tail_left_address = builder.ins().iadd(params[0], tail_byte_offset);
+        let tail_right_address = builder.ins().iadd(params[1], tail_byte_offset);
+        let tail_output_address = builder.ins().iadd(params[2], tail_byte_offset);
+        let tail_left = builder
+            .ins()
+            .load(types::F64, MemFlags::new(), tail_left_address, 0);
+        let tail_right = builder
+            .ins()
+            .load(types::F64, MemFlags::new(), tail_right_address, 0);
+        let tail_scaled = builder.ins().fmul(tail_left, params[4]);
+        let tail_result = builder.ins().fadd(tail_scaled, tail_right);
+        builder
+            .ins()
+            .store(MemFlags::new(), tail_result, tail_output_address, 0);
+        let tail_next = builder.ins().iadd(
+            tail_index,
+            builder.ins().iconst(types::I64, 1),
+        );
+        builder
+            .ins()
+            .jump(scalar_tail, &[BlockArg::Value(tail_next)]);
+
+        builder.switch_to_block(done);
+        builder.ins().return_(&[params[3]]);
+        Ok(())
+    })
+}
+
+fn compile_cranelift_simd_probe(object_path: &Path) -> Result<()> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed")?;
+    let isa = cranelift_native::builder()
+        .map_err(|error| anyhow!(error))?
+        .finish(settings::Flags::new(flags))?;
+    let mut module = ObjectModule::new(ObjectBuilder::new(
+        isa,
+        "ogma-62-simd-probe",
+        default_libcall_names(),
+    )?);
+    let mut signature = module.make_signature();
+    signature.params.extend(
+        [types::I64, types::I64, types::I64, types::I64, types::F64]
+            .into_iter()
+            .map(AbiParam::new),
+    );
+    signature.returns.push(AbiParam::new(types::I64));
+    let scalar = module.declare_function(
+        "ogma_clif_simd_scalar",
+        Linkage::Export,
+        &signature,
+    )?;
+    let explicit_vector = module.declare_function(
+        "ogma_clif_simd_vector4",
+        Linkage::Export,
+        &signature,
+    )?;
+    define_clif_scale_add(&mut module, scalar, signature.clone(), 1)?;
+    define_clif_scale_add(&mut module, explicit_vector, signature, 4)?;
+    fs::write(object_path, module.finish().emit()?)?;
+    Ok(())
+}
+
+fn run_clang(args: &[&str]) -> Result<std::process::Output> {
+    let output = Command::new("clang-18")
+        .args(args)
+        .output()
+        .context("run pinned Clang 18 SIMD probe")?;
+    if !output.status.success() {
+        bail!(
+            "Clang SIMD probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output)
+}
+
+fn function_assembly(text: &str, symbol: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let marker_angle = format!("<{symbol}>:");
+    let marker_plain = format!("{symbol}:");
+    let Some(start) = lines.iter().position(|line| {
+        line.trim().ends_with(&marker_angle) || line.trim() == marker_plain
+    }) else {
+        return String::new();
+    };
+    let mut selected = Vec::new();
+    for line in lines.iter().skip(start + 1) {
+        let trimmed = line.trim();
+        if selected.len() >= max_lines
+            || (trimmed.is_empty() && !selected.is_empty())
+            || trimmed.starts_with(".Lfunc_end")
+            || trimmed.starts_with(".size")
+        {
+            break;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with(".cfi") && !trimmed.starts_with(".p2align") {
+            selected.push(*line);
+        }
+    }
+    selected.join("\n")
+}
+
+fn has_packed_f64_instructions(assembly: &str) -> bool {
+    assembly.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        ["mulpd", "addpd", "subpd", "divpd", "fmadd", "fmsub"]
+            .iter()
+            .any(|mnemonic| line.contains(mnemonic))
+    })
+}
+
+fn verify_simd_kernel(kernel: SimdKernel, name: &str, scale: f64) -> Result<JsonValue> {
+    let lengths = [0_usize, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257];
+    for length in lengths {
+        let left: Vec<f64> = (0..length)
+            .map(|index| index as f64 * 1.125 - 17.5)
+            .collect();
+        let right: Vec<f64> = (0..length)
+            .map(|index| index as f64 * -0.375 + 3.25)
+            .collect();
+        let mut output = vec![f64::NAN; length];
+        let written = unsafe {
+            kernel(
+                left.as_ptr(),
+                right.as_ptr(),
+                output.as_mut_ptr(),
+                length as u64,
+                scale,
+            )
+        };
+        if written != length as u64 {
+            bail!("{name}: SIMD probe returned {written} elements for length {length}");
+        }
+        for index in 0..length {
+            let expected = left[index] * scale + right[index];
+            if output[index].to_bits() != expected.to_bits() {
+                bail!(
+                    "{name}: SIMD probe mismatch at length {length}, index {index}: {} != {expected}",
+                    output[index]
+                );
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "passed": true,
+        "lengths": lengths,
+        "checks": lengths.len(),
+        "compares_f64_bits": true
+    }))
+}
+
+fn measure_simd_kernel(
+    kernel: SimdKernel,
+    name: &str,
+    left: &[f64],
+    right: &[f64],
+    output: &mut [f64],
+    scale: f64,
+) -> Result<JsonValue> {
+    const WARMUPS: usize = 3;
+    const SAMPLES: usize = 101;
+    const ITERATIONS_PER_SAMPLE: usize = 64;
+    let length = left.len();
+    if length == 0 || right.len() != length || output.len() != length {
+        bail!("{name}: invalid SIMD benchmark buffer lengths");
+    }
+    let invoke = || {
+        let written = unsafe {
+            kernel(
+                black_box(left.as_ptr()),
+                black_box(right.as_ptr()),
+                black_box(output.as_mut_ptr()),
+                length as u64,
+                scale,
+            )
+        };
+        black_box(written);
+    };
+    for _ in 0..WARMUPS {
+        for _ in 0..ITERATIONS_PER_SAMPLE {
+            invoke();
+        }
+    }
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        for _ in 0..ITERATIONS_PER_SAMPLE {
+            invoke();
+        }
+        let elements = (ITERATIONS_PER_SAMPLE as u128) * (length as u128);
+        samples.push(start.elapsed().as_nanos() as f64 / elements as f64);
+    }
+    let distribution = latency_distribution(samples);
+    let elements_per_second = 1.0e9 / distribution.p50_ns;
+    Ok(serde_json::json!({
+        "name": name,
+        "elements": length,
+        "warmups": WARMUPS,
+        "iterations_per_sample": ITERATIONS_PER_SAMPLE,
+        "measurement_samples": SAMPLES,
+        "ns_per_element": distribution,
+        "elements_per_second": elements_per_second,
+        "effective_gb_per_second": elements_per_second * 24.0 / 1.0e9
+    }))
+}
+
+fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Result<JsonValue> {
+    const SCALE: f64 = -0.625;
+    const ELEMENTS: usize = 65_536;
+    let source_path = root.join("ogma-62-simd-scale-add.c");
+    let llvm_auto_library = root.join("llvm-simd-auto.so");
+    let llvm_scalar_library = root.join("llvm-simd-scalar.so");
+    let llvm_auto_assembly_path = root.join("llvm-simd-auto.s");
+    let clif_object = root.join("cranelift-simd.o");
+    let clif_library = root.join("cranelift-simd.so");
+    fs::write(
+        &source_path,
+        include_str!("../sources/ogm62-simd-scale-add.c"),
+    )?;
+
+    let auto_output = run_clang(&[
+        "-std=c11",
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-Rpass=loop-vectorize",
+        "-Rpass-missed=loop-vectorize",
+        "-Rpass-analysis=loop-vectorize",
+        source_path.to_str().context("SIMD source path is not UTF-8")?,
+        "-o",
+        llvm_auto_library.to_str().context("LLVM SIMD library path is not UTF-8")?,
+    ])?;
+    let llvm_remarks = String::from_utf8_lossy(&auto_output.stderr).into_owned();
+    if !llvm_remarks.contains("vectorized loop") {
+        bail!("LLVM 18 loop vectorizer did not report vectorizing the scalar scale/add loop: {llvm_remarks}");
+    }
+    let _scalar_output = run_clang(&[
+        "-std=c11",
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-fno-vectorize",
+        "-fno-slp-vectorize",
+        "-fPIC",
+        "-shared",
+        source_path.to_str().context("SIMD source path is not UTF-8")?,
+        "-o",
+        llvm_scalar_library.to_str().context("LLVM scalar library path is not UTF-8")?,
+    ])?;
+    let _assembly_output = run_clang(&[
+        "-std=c11",
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-Rpass=loop-vectorize",
+        "-Rpass-missed=loop-vectorize",
+        "-Rpass-analysis=loop-vectorize",
+        "-S",
+        source_path.to_str().context("SIMD source path is not UTF-8")?,
+        "-o",
+        llvm_auto_assembly_path.to_str().context("LLVM SIMD assembly path is not UTF-8")?,
+    ])?;
+    let llvm_auto_assembly = fs::read_to_string(&llvm_auto_assembly_path)?;
+
+    compile_cranelift_simd_probe(&clif_object)?;
+    let link_output = Command::new("clang-18")
+        .args(["-shared", "-fPIC"])
+        .arg(&clif_object)
+        .arg("-o")
+        .arg(&clif_library)
+        .output()
+        .context("link Cranelift SIMD object with Clang 18")?;
+    if !link_output.status.success() {
+        bail!(
+            "link Cranelift SIMD probe failed: {}",
+            String::from_utf8_lossy(&link_output.stderr)
+        );
+    }
+
+    let llvm_disassembly_output = Command::new("objdump")
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(&llvm_auto_library)
+        .output()
+        .context("disassemble LLVM SIMD library")?;
+    if !llvm_disassembly_output.status.success() {
+        bail!(
+            "disassemble LLVM SIMD library failed: {}",
+            String::from_utf8_lossy(&llvm_disassembly_output.stderr)
+        );
+    }
+    let clif_disassembly_output = Command::new("objdump")
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(&clif_object)
+        .output()
+        .context("disassemble Cranelift SIMD object")?;
+    if !clif_disassembly_output.status.success() {
+        bail!(
+            "disassemble Cranelift SIMD object failed: {}",
+            String::from_utf8_lossy(&clif_disassembly_output.stderr)
+        );
+    }
+    let llvm_disassembly = String::from_utf8_lossy(&llvm_disassembly_output.stdout).into_owned();
+    let clif_disassembly = String::from_utf8_lossy(&clif_disassembly_output.stdout).into_owned();
+    let llvm_auto_excerpt = function_assembly(&llvm_auto_assembly, "ogma_simd_scale_add", 80);
+    let llvm_auto_disassembly = function_assembly(&llvm_disassembly, "ogma_simd_scale_add", 80);
+    let llvm_scalar_disassembly_output = Command::new("objdump")
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(&llvm_scalar_library)
+        .output()
+        .context("disassemble LLVM scalar baseline")?;
+    if !llvm_scalar_disassembly_output.status.success() {
+        bail!("disassemble LLVM scalar baseline failed");
+    }
+    let llvm_scalar_disassembly = String::from_utf8_lossy(&llvm_scalar_disassembly_output.stdout);
+    let llvm_scalar_excerpt =
+        function_assembly(&llvm_scalar_disassembly, "ogma_simd_scale_add", 80);
+    let clif_scalar_excerpt =
+        function_assembly(&clif_disassembly, "ogma_clif_simd_scalar", 80);
+    let clif_vector_excerpt =
+        function_assembly(&clif_disassembly, "ogma_clif_simd_vector4", 80);
+    let llvm_auto_vectorized = has_packed_f64_instructions(&llvm_auto_disassembly);
+    let llvm_scalar_vectorized = has_packed_f64_instructions(&llvm_scalar_excerpt);
+    let clif_scalar_vectorized = has_packed_f64_instructions(&clif_scalar_excerpt);
+    let clif_explicit_vectorized = has_packed_f64_instructions(&clif_vector_excerpt);
+    if !llvm_auto_vectorized || llvm_scalar_vectorized || clif_scalar_vectorized || !clif_explicit_vectorized {
+        bail!(
+            "SIMD codegen assertions failed: llvm_auto={llvm_auto_vectorized}, llvm_scalar={llvm_scalar_vectorized}, clif_scalar={clif_scalar_vectorized}, clif_explicit={clif_explicit_vectorized}; llvm remarks={llvm_remarks}"
+        );
+    }
+
+    let llvm_auto_lib = unsafe { Library::new(&llvm_auto_library)? };
+    let llvm_scalar_lib = unsafe { Library::new(&llvm_scalar_library)? };
+    let clif_lib = unsafe { Library::new(&clif_library)? };
+    let llvm_auto: SimdKernel =
+        unsafe { *llvm_auto_lib.get(b"ogma_simd_scale_add\0")? };
+    let llvm_scalar: SimdKernel =
+        unsafe { *llvm_scalar_lib.get(b"ogma_simd_scale_add\0")? };
+    let clif_scalar: SimdKernel =
+        unsafe { *clif_lib.get(b"ogma_clif_simd_scalar\0")? };
+    let clif_vector: SimdKernel =
+        unsafe { *clif_lib.get(b"ogma_clif_simd_vector4\0")? };
+
+    let correct = serde_json::json!({
+        "llvm_auto": verify_simd_kernel(llvm_auto, "LLVM auto-vectorized", SCALE)?,
+        "llvm_scalar": verify_simd_kernel(llvm_scalar, "LLVM scalar baseline", SCALE)?,
+        "cranelift_scalar": verify_simd_kernel(clif_scalar, "Cranelift scalar", SCALE)?,
+        "cranelift_explicit_vector4": verify_simd_kernel(clif_vector, "Cranelift F64X4", SCALE)?
+    });
+    let left: Vec<f64> = (0..ELEMENTS)
+        .map(|index| (index as f64 * 0.125).sin() + (index % 17) as f64)
+        .collect();
+    let right: Vec<f64> = (0..ELEMENTS)
+        .map(|index| (index as f64 * 0.0625).cos() - (index % 31) as f64)
+        .collect();
+    let mut output = vec![0.0_f64; ELEMENTS];
+    let benchmark = serde_json::json!({
+        "llvm_auto": measure_simd_kernel(llvm_auto, "LLVM auto-vectorized", &left, &right, &mut output, SCALE)?,
+        "llvm_scalar": measure_simd_kernel(llvm_scalar, "LLVM vectorization disabled", &left, &right, &mut output, SCALE)?,
+        "cranelift_scalar": measure_simd_kernel(clif_scalar, "Cranelift scalar CLIF", &left, &right, &mut output, SCALE)?,
+        "cranelift_explicit_vector4": measure_simd_kernel(clif_vector, "Cranelift explicit F64X4 CLIF", &left, &right, &mut output, SCALE)?
+    });
+    let vector_width = llvm_remarks
+        .split("vectorization width:")
+        .nth(1)
+        .and_then(|text| text.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok());
+    let mut artifacts = serde_json::json!({
+        "cranelift_object_bytes": fs::metadata(&clif_object)?.len(),
+        "cranelift_shared_library_bytes": fs::metadata(&clif_library)?.len(),
+        "llvm_auto_shared_library_bytes": fs::metadata(&llvm_auto_library)?.len(),
+        "llvm_scalar_shared_library_bytes": fs::metadata(&llvm_scalar_library)?.len(),
+        "llvm_vectorizer_remarks": llvm_remarks,
+        "llvm_auto_assembly": llvm_auto_excerpt,
+        "llvm_auto_disassembly": llvm_auto_disassembly,
+        "llvm_scalar_disassembly": llvm_scalar_excerpt,
+        "cranelift_scalar_disassembly": clif_scalar_excerpt,
+        "cranelift_explicit_vector4_disassembly": clif_vector_excerpt,
+        "llvm_auto_packed_fp_instructions": llvm_auto_vectorized,
+        "llvm_scalar_packed_fp_instructions": llvm_scalar_vectorized,
+        "cranelift_scalar_packed_fp_instructions": clif_scalar_vectorized,
+        "cranelift_explicit_packed_fp_instructions": clif_explicit_vectorized
+    });
+    if let Some(vector_width) = vector_width {
+        artifacts["llvm_vectorization_width"] = serde_json::json!(vector_width);
+    }
+    let copies = [
+        (&clif_object, "cranelift-simd.o"),
+        (&clif_library, "cranelift-simd.so"),
+        (&llvm_auto_library, "llvm-simd-auto.so"),
+        (&llvm_scalar_library, "llvm-simd-scalar.so"),
+        (&llvm_auto_assembly_path, "llvm-simd-auto.s"),
+        (&source_path, "ogma-62-simd-scale-add.c")
+    ];
+    let mut committed_artifacts = Vec::new();
+    if let Some(directory) = artifact_dir {
+        fs::create_dir_all(directory)?;
+        for (source, name) in copies {
+            let destination = directory.join(name);
+            fs::copy(source, &destination)?;
+            committed_artifacts.push(destination.display().to_string());
+        }
+    }
+    Ok(serde_json::json!({
+        "status": "passed",
+        "profile": "isolated codegen feasibility probe; not canonical Core IR and not JavaScript/TypedArray semantics",
+        "operation": "dst[i] = a[i] * scale + b[i]",
+        "alias_contract": "a, b and dst are disjoint buffers; LLVM C source expresses restrict; Cranelift receives the same proven-disjoint caller contract without noalias metadata",
+        "alignment": "no alignment assumption is attached to the Cranelift loads; LLVM is compiled without an assume-aligned contract",
+        "tails": "Cranelift uses an explicit F64 scalar epilogue for 0-3 remainder elements; LLVM loop vectorizer handles its own scalar epilogue",
+        "guards": "no runtime overlap guards are emitted because the probe contract requires disjoint buffers; a production JS caller must prove disjointness or add guards and a portable fallback",
+        "auto_vectorizer": {
+            "llvm_clang": "Clang 18 -O3 -march=native; LLVM loop vectorizer enabled with Rpass diagnostics",
+            "vectorized": llvm_auto_vectorized,
+            "vectorization_width": vector_width,
+            "cranelift": "not used; Cranelift probe deliberately compares scalar CLIF against explicit F64X4 vector instructions"
+        },
+        "explicit_vector_lowering": {
+            "backend": "Cranelift 0.137.2",
+            "type": "F64X4",
+            "vectorized": clif_explicit_vectorized,
+            "automatic_vectorization_claim": false
+        },
+        "correctness": correct,
+        "benchmark": benchmark,
+        "codegen_artifacts": artifacts,
+        "artifact_paths": committed_artifacts,
+        "measurement_limits": {
+            "samples": 101,
+            "warmups": 3,
+            "iterations_per_sample": 64,
+            "elements_per_iteration": ELEMENTS,
+            "peak_rss_measured": false,
+            "per_target_measured": "only the current x86-64 CI host"
+        },
+        "production_integration": {
+            "canonical_core_ir_changed": false,
+            "general_js_lowering_added": false,
+            "native_eligible_js_functions": [],
+            "production_runtime_executed": false,
+            "production_fallback": "portable interpreter remains the only production execution path"
+        }
+    }))
+}
+
 fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<BackendReport> {
     let (first_compile_ns, compile, object) = compile_rounds(name, root, c, o)?;
     let shared = root.join(format!("{name}.so"));
@@ -3713,6 +4250,7 @@ struct Report {
     llvm_binding_build_artifact_bytes: u64,
     integration_notes: JsonValue,
     brick_breaker_consumer_audit: JsonValue,
+    simd_vectorization_probe: JsonValue,
     cranelift: BackendReport,
     llvm_backend: BackendReport,
 }
@@ -3921,6 +4459,10 @@ fn main() -> Result<()> {
     let llvm_artifacts = cargo_artifact_summary(&cargo_target_directory, &["inkwell", "llvm_sys"]);
     let brick_breaker_consumer_audit = audit_brick_breaker_consumer();
     validate_brick_breaker_consumer_audit(&brick_breaker_consumer_audit)?;
+    let simd_vectorization_probe = run_simd_vectorization_probe(
+        &root,
+        o.artifact_dir.as_deref(),
+    )?;
     let report = Report {
         schema_version: 1,
         task: "OGM-30",
@@ -3976,6 +4518,7 @@ fn main() -> Result<()> {
             "status":"M0 fixture proof; not a production source compiler, Runtime, ABI implementation or machine-register stack-map encoder"
         }),
         brick_breaker_consumer_audit,
+        simd_vectorization_probe,
         cranelift,
         llvm_backend,
     };
