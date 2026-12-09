@@ -1096,6 +1096,8 @@ fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_i
         ),
     )
     .expect("write consumer Cargo manifest");
+    // The temp consumer is outside the workspace; preserve its lock graph so
+    // offline resolution does not need registry metadata for already-locked yanked versions.
     fs::copy(repository.join("Cargo.lock"), consumer.join("Cargo.lock"))
         .expect("seed consumer with the workspace's pinned dependency graph");
     let consumer_src = consumer.join("src");
