@@ -2,10 +2,10 @@
   "schema_version": 2,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
-  "final_verified_head": "87416437b898cd5fcb13ee5bb3f10eb13ab1b4b0",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48354062354",
+  "audited_revision": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
+  "final_verified_head": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -15,23 +15,25 @@
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
-      "runner": "Linux x86_64, Intel Xeon Platinum 8573C",
+      "tested_revision": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
+      "runner": "Linux x86_64, AMD EPYC 7763",
       "rust": "1.100.0",
       "llvm": "18.1.3",
       "clang": "18.1.3",
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605/artifacts/16307409255"
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672/artifacts/16325671151",
+      "artifact_id": 16325671151
     },
     "ogm31": {
-      "tested_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
+      "tested_revision": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605/artifacts/16306849769"
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672/artifacts/16324521534",
+      "artifact_id": 16324521534
     },
     "source_branch": {
       "function": "fn_1",

@@ -4,8 +4,8 @@
 **Decision date:** 2026-12-09
 **Repository:** AiratGaliev/ogma
 **Baseline revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
-**Measured/evidence revision:** d5a4bc18e81907aa2127a8e58085b0a627678190
-**Final verification revision before evidence documentation:** 87416437b898cd5fcb13ee5bb3f10eb13ab1b4b0
+**Measured/evidence revision:** a88ee1042d0eb5266355e9064c54eaad52f0af89
+**Final verified CI run:** 48381924672 (Fast CI, OGM-30 and OGM-31 all successful)
 **Working branch:** feat/ogm-62-select-production-native-backend
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
@@ -60,14 +60,14 @@ The PR added production-source evidence without changing the M0 fixture semantic
 - Both native adapters recognize and lower only the exact no-argument Number/F64 branch profile. The same compilation unit is emitted as OGMB and executed by the production register interpreter. The native and interpreter results are all `11.0`.
 - This is one source-derived control-flow case. The adapters still emit a handwritten profile lowering after validating the production Core IR shape; they are not general Core IR lowerers.
 
-The OGM-30 run is pinned to `d5a4bc18e81907aa2127a8e58085b0a627678190`: Rust 1.100.0, LLVM/Clang 18.1.3, Linux x86-64, Intel Xeon Platinum 8573C, 50,000 iterations/sample, 3 warmups and 101 samples. The benchmark measured the following steady-state backend costs:
+The final OGM-30 run is pinned to `a88ee1042d0eb5266355e9064c54eaad52f0af89` and is preserved in [Actions run 48381924672](https://github.com/AiratGaliev/ogma/actions/runs/48381924672). Environment: Rust 1.100.0, LLVM/Clang 18.1.3, Linux x86-64, AMD EPYC 7763, LLVM host target `znver3`, 50,000 iterations/sample, 3 warmups and 101 samples. Fast CI, OGM-30 and OGM-31 all passed on this revision. The benchmark measured the following steady-state backend costs:
 
 | Metric | Cranelift | LLVM 18 | Reading |
 |---|---:|---:|---|
-| Native compile p50 | 513,870 ns | 5,639,461 ns | Cranelift ~10.97x lower |
-| Native compile p95 | 555,614 ns | 6,085,279 ns | Same direction |
-| Native link p50 | 53,261,768 ns | 54,320,663 ns | Nearly equal |
-| Native link p95 | 55,243,604 ns | 56,253,889 ns | Nearly equal |
+| Native compile p50 | 698,019 ns | 6,420,333 ns | Cranelift ~9.20x lower |
+| Native compile p95 | 716,374 ns | 6,613,966 ns | Same direction |
+| Native link p50 | 67,984,481 ns | 68,228,011 ns | Nearly equal |
+| Native link p95 | 70,204,684 ns | 70,340,663 ns | Nearly equal |
 | Object size | 3,104 B | 3,368 B | Cranelift 7.8% smaller |
 | Linked shared library | 30,632 B | 26,624 B | Cranelift 15.1% larger |
 
@@ -75,19 +75,19 @@ Runtime p50 per-call measurements are mixed:
 
 | Workload | Cranelift | LLVM 18 | Lower p50 |
 |---|---:|---:|---|
-| Dynamic add, normal completion | 1,698 ns | 1,696 ns | LLVM |
-| Dynamic add, Throw completion | 1,852 ns | 1,854 ns | Cranelift |
-| Host call | 1,544 ns | 1,535 ns | LLVM |
-| JS add/call boundary | 491 ns | 494 ns | Cranelift |
-| Loop-carried JS add/to-number | 721 ns | 744 ns | Cranelift |
-| SSA branch | 113 ns | 118 ns | Cranelift |
-| Source-derived constant branch | 2.29 ns | 1.88 ns | LLVM |
+| Dynamic add, normal completion | 2,009 ns | 2,005 ns | LLVM |
+| Dynamic add, Throw completion | 2,240 ns | 2,261 ns | Cranelift |
+| Host call | 1,874 ns | 1,860 ns | LLVM |
+| JS add/call boundary | 609 ns | 616 ns | Cranelift |
+| Loop-carried JS add/to-number | 892 ns | 899 ns | Cranelift |
+| SSA branch | 143 ns | 143 ns | Effectively equal |
+| Source-derived constant branch | 3.09 ns | 2.47 ns | LLVM |
 
-The source-derived branch is constant and can be optimized aggressively; it is evidence that the bounded native and portable observations agree, not a representative JavaScript throughput result. The full report contains p50/p95/p99 and all raw samples. Important asymmetries remain: Cranelift uses speed optimization and LLVM uses its default optimization; the samples run sequentially rather than interleaved; no size-oriented paired build, peak compiler RSS, SIMD/vectorizer audit, whole-game lifecycle or full package measurement exists. Cold first invocation is also mixed: LLVM shows a much larger one-time compile initialization sample, while Cranelift's one-time link sample is larger. These one-off samples must not be conflated with steady-state medians.
+The source-derived branch is constant and can be optimized aggressively; it is evidence that the bounded native and portable observations agree, not a representative JavaScript throughput result. The full report contains p50/p95/p99 and all raw samples. Important asymmetries remain: Cranelift uses speed optimization and LLVM uses its default optimization; the samples run sequentially rather than interleaved; no size-oriented paired build, peak compiler RSS, SIMD/vectorizer audit, whole-game lifecycle or full package measurement exists. Cold first invocation is also mixed: LLVM shows a much larger one-time compile initialization sample (146 ms vs 1.13 ms), while Cranelift's one-time link sample is larger (91 ms vs 66 ms). These one-off samples must not be conflated with steady-state medians. Runtime medians are mixed and the source constant branch is ~20% faster on LLVM; that isolated constant-folded profile must not be generalized to real consumer code.
 
 ### OGM-31 result on the same evidence revision
 
-The repeat OGM-31 proof completed with `all_equal=true` for eight observable cases across portable register, portable stack, Cranelift and LLVM. Normal/Throw completions and host-call traces match; all ten proof acceptance flags are true. The proof emitted and executed separate Linux x86-64 ELF relocatable objects (Cranelift 3,104 B; LLVM 3,368 B), with OGMB artifacts kept separate and verified before execution.
+The final verification run is [48381924672](https://github.com/AiratGaliev/ogma/actions/runs/48381924672); its OGM-31 artifact is `ogm31-dual-backend-execution-proof` (artifact 16324521534). The repeat OGM-31 proof completed with `all_equal=true` for eight observable cases across portable register, portable stack, Cranelift and LLVM. Normal/Throw completions and host-call traces match; all ten proof acceptance flags are true. The proof emitted and executed separate Linux x86-64 ELF relocatable objects (Cranelift 3,104 B; LLVM 3,368 B), with OGMB artifacts kept separate and verified before execution.
 
 This remains the OGM-19/27/32 mock C ABI/value-store and modeled shadow-frame proof. It does not execute generated code through the production embedding Runtime or production collector and does not establish production machine-register stack maps.
 
@@ -97,7 +97,7 @@ The exact pinned TypeScript source at `cge-experiments` revision `91dfa48300f6ba
 
 The Brick Breaker game lifecycle is not executed because the benchmark does not provide its EngineApi host implementation for entities, physics, input, audio and time. The bounded native probe reports `selection_status=not_assessed` and no eligible game functions; all 16 functions remain on portable OGMB/interpreter fallback. This is evidence of current source-to-portable coverage, not native eligibility or whole-game parity.
 
-The full machine-readable summary is committed at `results/ogm62-evidence-summary.json`. The full OGM-30 raw JSON, generated Cargo lock, formatted source snapshot, OGM-31 report, native objects and portable artifacts are preserved in the Actions run [48351953605](https://github.com/AiratGaliev/ogma/actions/runs/48351953605) as downloadable artifacts (90-day CI retention).
+The full machine-readable summary is committed at `results/ogm62-evidence-summary.json`. The full OGM-30 raw JSON, generated Cargo lock, OGM-31 report, native objects and portable artifacts are preserved in Actions run [48381924672](https://github.com/AiratGaliev/ogma/actions/runs/48381924672) as downloadable artifacts (90-day CI retention).
 
 
 ### OGM-31/32 integration proof
