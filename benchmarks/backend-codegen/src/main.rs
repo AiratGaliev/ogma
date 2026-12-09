@@ -20,15 +20,13 @@ use inkwell::{
     values::{FloatValue, IntValue},
 };
 use libloading::Library;
-use ogma_native_runtime_boundary_proof as boundary;
-use ogma_rust_abi_proof as abi;
-use ogma_typed_host_dispatch_proof::HostFunctionRegistry;
-use ogma_core_ir::{
-    FunctionDocument, Representation, SemanticType, Terminator, verify_document,
-};
+use ogma_core_ir::{FunctionDocument, Representation, SemanticType, Terminator, verify_document};
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
+use ogma_native_runtime_boundary_proof as boundary;
 use ogma_runtime::{Heap, HeapConfig};
+use ogma_rust_abi_proof as abi;
+use ogma_typed_host_dispatch_proof::HostFunctionRegistry;
 use oxc_allocator::Allocator;
 
 mod aot_host_abi;
@@ -731,7 +729,8 @@ impl CoreCorpus {
     }
 }
 fn audit_brick_breaker_consumer() -> JsonValue {
-    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
+    const SOURCE_PATH: &str =
+        "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
     const UPSTREAM_REPOSITORY: &str = "AiratGaliev/cge-experiments";
     const UPSTREAM_REVISION: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
     const UPSTREAM_PATH: &str = "rust-brick-breaker/scripts/game.ts";
@@ -743,46 +742,53 @@ fn audit_brick_breaker_consumer() -> JsonValue {
         source_text,
     ) {
         Ok(source) => source,
-        Err(error) => return serde_json::json!({
-            "upstream_repository": UPSTREAM_REPOSITORY,
-            "upstream_revision": UPSTREAM_REVISION,
-            "upstream_path": UPSTREAM_PATH,
-            "vendored_path": SOURCE_PATH,
-            "source_sha256": null,
-            "frontend_accepted": false,
-            "failure_stage": "source_file",
-            "diagnostic": format!("{error:?}")
-        }),
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": null,
+                "frontend_accepted": false,
+                "failure_stage": "source_file",
+                "diagnostic": format!("{error:?}")
+            });
+        }
     };
     let source_sha256 = source.content_sha256().to_owned();
     let allocator = Allocator::default();
-    let parsed = match parse_typescript(&allocator, &source, ParseRequestOptions::default(), false) {
+    let parsed = match parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+    {
         Ok(parsed) => parsed,
-        Err(error) => return serde_json::json!({
-            "upstream_repository": UPSTREAM_REPOSITORY,
-            "upstream_revision": UPSTREAM_REVISION,
-            "upstream_path": UPSTREAM_PATH,
-            "vendored_path": SOURCE_PATH,
-            "source_sha256": source_sha256,
-            "frontend_accepted": false,
-            "failure_stage": "typescript_frontend",
-            "diagnostic": format!("{error:?}")
-        }),
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": false,
+                "failure_stage": "typescript_frontend",
+                "diagnostic": format!("{error:?}")
+            });
+        }
     };
     let compiled = match ogma_compiler::compile(&parsed) {
         Ok(compiled) => compiled,
-        Err(error) => return serde_json::json!({
-            "upstream_repository": UPSTREAM_REPOSITORY,
-            "upstream_revision": UPSTREAM_REVISION,
-            "upstream_path": UPSTREAM_PATH,
-            "vendored_path": SOURCE_PATH,
-            "source_sha256": source_sha256,
-            "frontend_accepted": true,
-            "core_ir_compilation_accepted": false,
-            "failure_stage": "core_ir_lowering",
-            "diagnostic": format!("{error:?}"),
-            "claim_boundary": "A Core IR compilation failure is not evidence that a future production AOT backend cannot support this consumer; it records the current M1 frontend/compiler boundary."
-        }),
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": true,
+                "core_ir_compilation_accepted": false,
+                "failure_stage": "core_ir_lowering",
+                "diagnostic": format!("{error:?}"),
+                "claim_boundary": "A Core IR compilation failure is not evidence that a future production AOT backend cannot support this consumer; it records the current M1 frontend/compiler boundary."
+            });
+        }
     };
 
     let mut operation_histogram = BTreeMap::<String, u64>::new();
@@ -791,8 +797,12 @@ fn audit_brick_breaker_consumer() -> JsonValue {
         let mut function_operations = BTreeMap::<String, u64>::new();
         for block in &document.function.blocks {
             for instruction in &block.instructions {
-                *operation_histogram.entry(instruction.op.clone()).or_default() += 1;
-                *function_operations.entry(instruction.op.clone()).or_default() += 1;
+                *operation_histogram
+                    .entry(instruction.op.clone())
+                    .or_default() += 1;
+                *function_operations
+                    .entry(instruction.op.clone())
+                    .or_default() += 1;
             }
         }
         function_summaries.push(serde_json::json!({
@@ -807,43 +817,49 @@ fn audit_brick_breaker_consumer() -> JsonValue {
 
     let portable = match ogma_compiler::bytecode::compile_functions(&compiled.functions) {
         Ok(portable) => portable,
-        Err(errors) => return serde_json::json!({
-            "upstream_repository": UPSTREAM_REPOSITORY,
-            "upstream_revision": UPSTREAM_REVISION,
-            "upstream_path": UPSTREAM_PATH,
-            "vendored_path": SOURCE_PATH,
-            "source_sha256": source_sha256,
-            "frontend_accepted": true,
-            "core_ir_compilation_accepted": true,
-            "core_ir_function_count": compiled.functions.len(),
-            "functions": function_summaries,
-            "operation_histogram": operation_histogram,
-            "portable_ogmb_compilation_accepted": false,
-            "failure_stage": "core_ir_to_ogmb",
-            "diagnostic": format!("{errors:?}")
-        }),
+        Err(errors) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": true,
+                "core_ir_compilation_accepted": true,
+                "core_ir_function_count": compiled.functions.len(),
+                "functions": function_summaries,
+                "operation_histogram": operation_histogram,
+                "portable_ogmb_compilation_accepted": false,
+                "failure_stage": "core_ir_to_ogmb",
+                "diagnostic": format!("{errors:?}")
+            });
+        }
     };
     let executable = match ExecutableModule::load(
-        portable.iter().map(|function| function.artifact.bytes.as_slice()),
+        portable
+            .iter()
+            .map(|function| function.artifact.bytes.as_slice()),
     ) {
         Ok(executable) => executable,
-        Err(error) => return serde_json::json!({
-            "upstream_repository": UPSTREAM_REPOSITORY,
-            "upstream_revision": UPSTREAM_REVISION,
-            "upstream_path": UPSTREAM_PATH,
-            "vendored_path": SOURCE_PATH,
-            "source_sha256": source_sha256,
-            "frontend_accepted": true,
-            "core_ir_compilation_accepted": true,
-            "core_ir_function_count": compiled.functions.len(),
-            "portable_ogmb_compilation_accepted": true,
-            "portable_ogmb_function_count": portable.len(),
-            "functions": function_summaries,
-            "operation_histogram": operation_histogram,
-            "portable_interpreter_loadable": false,
-            "failure_stage": "portable_interpreter_load",
-            "diagnostic": format!("{error:?}")
-        }),
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": true,
+                "core_ir_compilation_accepted": true,
+                "core_ir_function_count": compiled.functions.len(),
+                "portable_ogmb_compilation_accepted": true,
+                "portable_ogmb_function_count": portable.len(),
+                "functions": function_summaries,
+                "operation_histogram": operation_histogram,
+                "portable_interpreter_loadable": false,
+                "failure_stage": "portable_interpreter_load",
+                "diagnostic": format!("{error:?}")
+            });
+        }
     };
     let interpreter_functions = executable.functions();
     let _ = parsed;
@@ -886,27 +902,45 @@ fn source_number_constant(instruction: &ogma_core_ir::Instruction, context: &str
         || instruction.effect_in.is_some()
         || instruction.effect_out.is_some()
         || instruction.exception.is_some()
-        || instruction.attributes.get("literal").and_then(JsonValue::as_str) != Some("number")
+        || instruction
+            .attributes
+            .get("literal")
+            .and_then(JsonValue::as_str)
+            != Some("number")
     {
         bail!("{context}: expected a pure numeric js.constant from production Core IR");
     }
-    let result = instruction.result.as_ref().context("numeric constant result missing")?;
-    if result.semantic_type != SemanticType::Number || result.representation != Representation::F64 {
+    let result = instruction
+        .result
+        .as_ref()
+        .context("numeric constant result missing")?;
+    if result.semantic_type != SemanticType::Number || result.representation != Representation::F64
+    {
         bail!("{context}: numeric constant must have Number/F64 representation");
     }
-    instruction.attributes.get("value")
+    instruction
+        .attributes
+        .get("value")
         .and_then(JsonValue::as_f64)
         .context("numeric constant payload is not a finite JSON number")
 }
 
 fn source_return_constant(block: &ogma_core_ir::BasicBlock, context: &str) -> Result<f64> {
-    if !block.parameters.is_empty() || block.exception_parameter.is_some() || block.instructions.len() != 1 {
+    if !block.parameters.is_empty()
+        || block.exception_parameter.is_some()
+        || block.instructions.len() != 1
+    {
         bail!("{context}: source branch return block is outside the bounded profile");
     }
     let value = source_number_constant(&block.instructions[0], context)?;
     match &block.terminator {
-        Terminator::Return { value: Some(returned), .. }
-            if block.instructions[0].result.as_ref().is_some_and(|result| result.id.as_str() == returned.as_str()) => {}
+        Terminator::Return {
+            value: Some(returned),
+            ..
+        } if block.instructions[0]
+            .result
+            .as_ref()
+            .is_some_and(|result| result.id.as_str() == returned.as_str()) => {}
         _ => bail!("{context}: return terminator does not return its numeric constant"),
     }
     Ok(value)
@@ -916,16 +950,14 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
     const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-source-branch.js";
     let source_text = include_str!("../sources/ogm62-source-branch.js");
     let allocator = Allocator::default();
-    let source = SourceFile::new(
-        "ogm62-source-branch",
-        SOURCE_PATH,
-        None,
-        source_text,
-    ).context("construct OGM-62 source workload")?;
-    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
-        .map_err(|error| anyhow!("OGM-62 production frontend rejected source workload: {error:?}"))?;
-    let compiled = ogma_compiler::compile(&parsed)
-        .map_err(|error| anyhow!("OGM-62 production compiler rejected source workload: {error:?}"))?;
+    let source = SourceFile::new("ogm62-source-branch", SOURCE_PATH, None, source_text)
+        .context("construct OGM-62 source workload")?;
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).map_err(|error| {
+        anyhow!("OGM-62 production frontend rejected source workload: {error:?}")
+    })?;
+    let compiled = ogma_compiler::compile(&parsed).map_err(|error| {
+        anyhow!("OGM-62 production compiler rejected source workload: {error:?}")
+    })?;
     let source_documents = compiled.functions;
     let document = source_documents
         .iter()
@@ -940,25 +972,44 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
     let function = &document.function;
     if !function.parameters.is_empty()
         || function.effect_entry.is_some()
-        || function.return_signature.as_ref().is_none_or(|signature|
+        || function.return_signature.as_ref().is_none_or(|signature| {
             signature.semantic_type != SemanticType::Number
-                || signature.representation != Representation::F64)
+                || signature.representation != Representation::F64
+        })
         || function.blocks.len() != 3
     {
         bail!("ogm62_source_branch does not match the bounded no-argument Number/F64 profile");
     }
-    let entry = function.blocks.iter()
+    let entry = function
+        .blocks
+        .iter()
         .find(|block| block.id == function.entry_block)
         .context("source branch entry block missing")?;
-    if !entry.parameters.is_empty() || entry.exception_parameter.is_some() || entry.instructions.len() != 3 {
+    if !entry.parameters.is_empty()
+        || entry.exception_parameter.is_some()
+        || entry.instructions.len() != 3
+    {
         bail!("source branch entry block has unsupported parameters or instruction shape");
     }
     let left = source_number_constant(&entry.instructions[0], "source branch left")?;
     let right = source_number_constant(&entry.instructions[1], "source branch right")?;
     let comparison = &entry.instructions[2];
-    let comparison_result = comparison.result.as_ref().context("source strict-equality result missing")?;
-    let left_id = entry.instructions[0].result.as_ref().context("left constant result missing")?.id.as_str();
-    let right_id = entry.instructions[1].result.as_ref().context("right constant result missing")?.id.as_str();
+    let comparison_result = comparison
+        .result
+        .as_ref()
+        .context("source strict-equality result missing")?;
+    let left_id = entry.instructions[0]
+        .result
+        .as_ref()
+        .context("left constant result missing")?
+        .id
+        .as_str();
+    let right_id = entry.instructions[1]
+        .result
+        .as_ref()
+        .context("right constant result missing")?
+        .id
+        .as_str();
     if comparison.op != "js.strict_equal"
         || comparison.operands.len() != 2
         || comparison.operands[0] != left_id
@@ -973,25 +1024,41 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
         bail!("source strict-equality operation is outside the pure Boolean/I1 profile");
     }
     let (then_target, else_target) = match &entry.terminator {
-        Terminator::Branch { condition, then_edge, else_edge, .. }
-            if condition == &comparison_result.id
-                && then_edge.arguments.is_empty()
-                && else_edge.arguments.is_empty() =>
+        Terminator::Branch {
+            condition,
+            then_edge,
+            else_edge,
+            ..
+        } if condition == &comparison_result.id
+            && then_edge.arguments.is_empty()
+            && else_edge.arguments.is_empty() =>
         {
             (then_edge.target.as_str(), else_edge.target.as_str())
         }
         _ => bail!("source strict-equality block does not branch to two argument-free successors"),
     };
-    let then_block = function.blocks.iter().find(|block| block.id == then_target)
+    let then_block = function
+        .blocks
+        .iter()
+        .find(|block| block.id == then_target)
         .context("source branch then block missing")?;
-    let else_block = function.blocks.iter().find(|block| block.id == else_target)
+    let else_block = function
+        .blocks
+        .iter()
+        .find(|block| block.id == else_target)
         .context("source branch else block missing")?;
     let then_value = source_return_constant(then_block, "source branch then")?;
     let else_value = source_return_constant(else_block, "source branch else")?;
-    if function.blocks.iter().any(|block| block.id != entry.id && block.id != then_target && block.id != else_target) {
+    if function
+        .blocks
+        .iter()
+        .any(|block| block.id != entry.id && block.id != then_target && block.id != else_target)
+    {
         bail!("source branch contains an unexpected basic block");
     }
-    let source_sha256 = function.source_files.iter()
+    let source_sha256 = function
+        .source_files
+        .iter()
         .find(|file| file.path == SOURCE_PATH)
         .and_then(|file| file.sha256.clone())
         .context("source-generated Core IR has no SHA-256 source identity")?;
@@ -1001,31 +1068,49 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
     // Preserve the complete Program/function compilation unit. The selected
     // child function refers to its lexical parent environment, so compiling
     // only that child as a standalone artifact would discard required metadata.
-    let portable = ogma_compiler::bytecode::compile_functions(&source_documents)
-        .map_err(|errors| anyhow!("source-generated Core IR module did not compile to OGMB: {errors:?}"))?;
+    let portable =
+        ogma_compiler::bytecode::compile_functions(&source_documents).map_err(|errors| {
+            anyhow!("source-generated Core IR module did not compile to OGMB: {errors:?}")
+        })?;
     let executable = ExecutableModule::load(
-        portable.iter().map(|function| function.artifact.bytes.as_slice()),
-    ).map_err(|error| anyhow!("load source-generated OGMB module into production interpreter: {error:?}"))?;
-    let function_id = executable.functions().into_iter()
+        portable
+            .iter()
+            .map(|function| function.artifact.bytes.as_slice()),
+    )
+    .map_err(|error| {
+        anyhow!("load source-generated OGMB module into production interpreter: {error:?}")
+    })?;
+    let function_id = executable
+        .functions()
+        .into_iter()
         .find(|function| function.name == "ogm62_source_branch")
         .context("portable interpreter did not expose source-generated function")?
         .id;
-    let mut heap = Heap::new(HeapConfig::default()).context("create source workload oracle heap")?;
-    let report = executable.execute_without_host(
-        &mut heap,
-        &function_id,
-        &[],
-        ExecutionOptions::default(),
-    ).map_err(|error| anyhow!("execute source-generated OGMB in production interpreter: {error:?}"))?;
+    let mut heap =
+        Heap::new(HeapConfig::default()).context("create source workload oracle heap")?;
+    let report = executable
+        .execute_without_host(&mut heap, &function_id, &[], ExecutionOptions::default())
+        .map_err(|error| {
+            anyhow!("execute source-generated OGMB in production interpreter: {error:?}")
+        })?;
     let interpreter_value = match report.completion {
-        ExecutionCompletion::Return(value) => value.as_number()
+        ExecutionCompletion::Return(value) => value
+            .as_number()
             .context("source branch interpreter returned a non-number")?,
         ExecutionCompletion::Throw(_) => bail!("source branch interpreter unexpectedly threw"),
-        ExecutionCompletion::Interrupted(reason) => bail!("source branch interpreter was interrupted: {reason:?}"),
+        ExecutionCompletion::Interrupted(reason) => {
+            bail!("source branch interpreter was interrupted: {reason:?}")
+        }
     };
-    let expected = if left == right { then_value } else { else_value };
+    let expected = if left == right {
+        then_value
+    } else {
+        else_value
+    };
     if interpreter_value.to_bits() != expected.to_bits() {
-        bail!("source Core IR and portable interpreter disagree: expected {expected}, got {interpreter_value}");
+        bail!(
+            "source Core IR and portable interpreter disagree: expected {expected}, got {interpreter_value}"
+        );
     }
 
     Ok(SourceBranchWorkload {
@@ -3859,21 +3944,38 @@ mod tests {
     fn brick_breaker_consumer_audit_is_provenance_pinned_and_fail_closed() {
         let report = audit_brick_breaker_consumer();
         assert_eq!(report["upstream_repository"], "AiratGaliev/cge-experiments");
-        assert_eq!(report["upstream_revision"], "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c");
-        assert_eq!(report["upstream_path"], "rust-brick-breaker/scripts/game.ts");
+        assert_eq!(
+            report["upstream_revision"],
+            "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c"
+        );
+        assert_eq!(
+            report["upstream_path"],
+            "rust-brick-breaker/scripts/game.ts"
+        );
         assert_eq!(report["source_sha256"].as_str().map(str::len), Some(64));
         assert!(report["frontend_accepted"].is_boolean());
         if report["frontend_accepted"] == true && report["core_ir_compilation_accepted"] == true {
             assert!(report["core_ir_function_count"].as_u64().unwrap_or(0) > 0);
-            assert!(report["functions"].as_array().is_some_and(|items| !items.is_empty()));
-            assert!(report["native_probe"]["eligible_functions"].as_array().is_some());
+            assert!(
+                report["functions"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            );
+            assert!(
+                report["native_probe"]["eligible_functions"]
+                    .as_array()
+                    .is_some()
+            );
         }
     }
 
     #[test]
     fn source_workload_uses_production_frontend_compiler_and_interpreter() {
         let source = compile_source_branch_workload().unwrap();
-        assert_eq!(source.source_path, "benchmarks/backend-codegen/sources/ogm62-source-branch.js");
+        assert_eq!(
+            source.source_path,
+            "benchmarks/backend-codegen/sources/ogm62-source-branch.js"
+        );
         assert_eq!(source.source_sha256.len(), 64);
         assert_eq!(source.document.function.name, "ogm62_source_branch");
         assert_eq!(source.document.function.parameters.len(), 0);
