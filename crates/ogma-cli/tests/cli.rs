@@ -1096,6 +1096,8 @@ fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_i
         ),
     )
     .expect("write consumer Cargo manifest");
+    fs::copy(repository.join("Cargo.lock"), consumer.join("Cargo.lock"))
+        .expect("seed consumer with the workspace's pinned dependency graph");
     let consumer_src = consumer.join("src");
     fs::create_dir_all(&consumer_src).expect("create consumer source directory");
     let mut consumer_main = String::from(
