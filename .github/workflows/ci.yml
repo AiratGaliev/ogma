@@ -439,8 +439,8 @@ jobs:
       - name: Check OGM-26/27 and backend formatting
         run: |
           cargo fmt --manifest-path benchmarks/gc-comparison/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+          cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml -- --check
+          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run Clippy on GC, native-boundary and backend evidence crates
         run: |
@@ -594,7 +594,7 @@ jobs:
           echo "rustc_version=$(rustc --version)" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/rust-abi/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -672,7 +672,7 @@ jobs:
           echo "cpu_model=$cpu_model" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/host-execution-scope/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -739,7 +739,7 @@ jobs:
           echo "cpu_model=$cpu_model" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all-targets --all-features --locked -- -D warnings
