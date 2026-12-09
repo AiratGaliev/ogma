@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "task": "OGM-62",
+  "decision": "NO_GO",
+  "source_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
+  "workflow_run": {
+    "id": 48351953605,
+    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605",
+    "conclusion": "success",
+    "artifacts": {
+      "ogm30": {
+        "name": "ogm30-backend-comparison-evidence",
+        "id": 16307409255,
+        "url": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605/artifacts/16307409255"
+      },
+      "ogm31": {
+        "name": "ogm31-dual-backend-execution-proof",
+        "id": 16306849769,
+        "url": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605/artifacts/16306849769"
+      }
+    },
+    "retention_days": 90
+  },
+  "environment": {
+    "rustc": "1.100.0",
+    "llvm": "18.1.3",
+    "clang": "18.1.3",
+    "os": "Linux 7.0.0-1020-azure",
+    "target": "x86_64-unknown-linux-gnu",
+    "cpu": "Intel Xeon Platinum 8573C",
+    "build": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; same host CPU/features; PIC",
+    "iterations_per_sample": 50000,
+    "warmup_rounds": 3,
+    "measurement_samples": 101
+  },
+  "benchmark": {
+    "compile_ns": {
+      "cranelift": {
+        "p50": 513870,
+        "p95": 555614,
+        "p99": 568961
+      },
+      "llvm": {
+        "p50": 5639461,
+        "p95": 6085279,
+        "p99": 6190620
+      },
+      "p50_ratio_llvm_over_cranelift": 10.974
+    },
+    "link_ns": {
+      "cranelift": {
+        "p50": 53261768,
+        "p95": 55243604,
+        "p99": 57402517
+      },
+      "llvm": {
+        "p50": 54320663,
+        "p95": 56253889,
+        "p99": 58312792
+      }
+    },
+    "object_bytes": {
+      "cranelift": 3104,
+      "llvm": 3368
+    },
+    "shared_library_bytes": {
+      "cranelift": 30632,
+      "llvm": 26624
+    },
+    "cold_first_invocation_ns": {
+      "cranelift": {
+        "compile": 1047690,
+        "link": 348665522
+      },
+      "llvm": {
+        "compile": 793271482,
+        "link": 55523928
+      }
+    },
+    "workload_p50_ns_per_call": {
+      "dynamic_add_normal": {
+        "cranelift": 1698.46284,
+        "llvm": 1695.91612
+      },
+      "dynamic_add_throw": {
+        "cranelift": 1851.65714,
+        "llvm": 1853.56304
+      },
+      "host_call": {
+        "cranelift": 1544.0907,
+        "llvm": 1534.79864
+      },
+      "js_add_call_boundary": {
+        "cranelift": 491.37684,
+        "llvm": 494.33726
+      },
+      "loop_js_add_to_number": {
+        "cranelift": 720.66408,
+        "llvm": 743.66972
+      },
+      "ssa_branch": {
+        "cranelift": 112.53888,
+        "llvm": 118.49804
+      },
+      "source_core_ir_numeric_branch": {
+        "cranelift": 2.29128,
+        "llvm": 1.87926
+      }
+    },
+    "interpretation": "Cranelift has a roughly 11x lower measured steady-state backend compile p50 and a 7.8% smaller object. Link medians are nearly equal. Runtime medians are mixed and mostly within about 1%; Cranelift is faster on the loop/fixture branch, LLVM is slightly faster on dynamic normal/host-call and the source constant branch. The shared library is 15.1% larger for Cranelift. This is not a production JS performance conclusion.",
+    "comparability_limits": [
+      "Only one Linux x86-64 runner/CPU was measured.",
+      "Cranelift used speed optimization while LLVM used its default optimization level; there is no paired size-oriented profile.",
+      "Compile and link samples were run sequentially, not interleaved; CPU governor/thermal state were not controlled.",
+      "No compiler peak RSS, complete application package, whole-game runtime, SIMD/vectorizer diagnostic or emitted machine-code quality audit was recorded.",
+      "The five fixture workloads still use exact-profile adapters and mock helper ABI."
+    ]
+  },
+  "source_derived_profile": {
+    "source": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
+    "source_sha256": "228418fc27c31ef40b9bbf80e616ef7aad85777f5276dee3d34ba03e702f533d",
+    "core_ir_function": "fn_1",
+    "profile": "no-argument Number/F64 branch; numeric constants; strict equality; two numeric return blocks",
+    "production_interpreter_reference": 11,
+    "cranelift_return": 11,
+    "llvm_return": 11,
+    "both_native_match_interpreter": true,
+    "general_core_ir_lowering": false
+  },
+  "brick_breaker_audit": {
+    "upstream_repository": "AiratGaliev/cge-experiments",
+    "upstream_revision": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+    "upstream_path": "rust-brick-breaker/scripts/game.ts",
+    "source_sha256": "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2",
+    "production_typescript_frontend_accepted": true,
+    "production_core_ir_compile_accepted": true,
+    "core_ir_function_count": 16,
+    "ogmb_artifact_count": 16,
+    "production_interpreter_loadable": true,
+    "interpreter_function_count": 16,
+    "game_lifecycle_executed": false,
+    "native_eligibility": "not_assessed",
+    "native_eligible_functions": [],
+    "current_fallback": "all 16 functions remain on portable OGMB/interpreter",
+    "reason": "The EngineApi host implementation is not part of this benchmark; no arbitrary Brick Breaker function was promoted by the bounded native profile recognizer."
+  },
+  "ogm31": {
+    "all_equal": true,
+    "observations": 8,
+    "portable_models": [
+      "register",
+      "stack"
+    ],
+    "native_backends": [
+      "Cranelift",
+      "LLVM"
+    ],
+    "acceptance_checks_passed": 10,
+    "acceptance_checks_total": 10,
+    "native_objects": {
+      "cranelift_bytes": 3104,
+      "llvm_bytes": 3368
+    },
+    "limitations": "OGM-19/27/32 proof uses mock C ABI/value store and modeled shadow frames, not the production embedding Runtime, production collector or machine-register stack-map encoder."
+  },
+  "hard_gates_unmet": [
+    "General semantics-preserving Core IR native lowering (OGM-63).",
+    "Execution through the production Ogma Runtime and real embedding host ABI.",
+    "SIMD/vectorization comparison on identical scalar Core IR kernels.",
+    "Matched throughput- and size-oriented Release configurations.",
+    "Paired/interleaved sampling, peak compiler RSS and full consumer/package cost model.",
+    "Real cross-target object emission, relocation, linking and execution beyond Linux x86-64.",
+    "Physical low-/mid-range ARM64 execution.",
+    "Production native roots/stack maps, exception transitions and debug metadata (OGM-64/65/69/70/71)."
+  ]
+}

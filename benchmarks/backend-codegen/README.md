@@ -1,6 +1,6 @@
 # OGM-30 — Cranelift ObjectModule vs LLVM
 
-This is an M0 backend-selection benchmark. It consumes the project's canonical
+This benchmark crate retains the M0 exact-fixture comparison and now also hosts the OGM-62 bounded source/compiler/interpreter evidence extension. The five canonical fixture adapters remain the M0 corpus; the additional source-derived/consumer audit is explicitly reported separately and must not be interpreted as general Core IR lowering. It consumes the project's canonical
 `ogma.core-ir/1.0.0` positive fixtures rather than inventing a second IR schema.
 The backend recommendation and its re-evaluation criteria are recorded in
 [decision-record.md](decision-record.md). The workload manifest points to exact fixtures under `tests/core-ir/fixtures`.
@@ -75,6 +75,17 @@ and argument counts, rejects unsupported suspension and unknown effects, and kee
 internal registry slots behind opaque host-owned bindings. The C helper is linked
 only into the M0 proof harness.
 
+## OGM-62 source-derived and consumer audit
+
+The OGM-62 extension adds two deliberately separate checks:
+
+- `sources/ogm62-source-branch.js` is parsed by the production `ogma-frontend::parse` and compiled by `ogma-compiler::compile`. The resulting verified `FunctionDocument` must match a strict profile (no parameters, Number/F64 return, numeric constants, strict equality, one branch and two numeric return blocks). Each native adapter emits that bounded profile and is checked against the result of compiling the same compilation unit to OGMB and executing it with the production `ogma-interpreter`. The expected and observed value is `11.0`. This is profile recognition and a shape-specific lowering, not general Core IR lowering.
+- The exact pinned OGM-100 TypeScript source is vendored at `sources/cge-experiments-brick-breaker-game.ts`. The audit records its upstream revision and SHA-256, parses TypeScript, runs production Core IR compilation, compiles all emitted function documents to portable OGMB and verifies that the production interpreter can load the complete module. On the measured revision: 16 function documents, 16 OGMB artifacts, 16 interpreter-loadable functions. The game lifecycle is not executed because its EngineApi host implementation is outside this benchmark. Native eligibility is `not_assessed`; all functions are retained on portable fallback.
+
+The consumer's operation histogram and function inventory are embedded in the OGM-30 machine-readable report. The audit intentionally fails closed on source/compiler/OGMB errors and never promotes a function to native based on a superficial opcode allowlist.
+
+The OGM-62 report is separate from the OGM-30 M0 fixture metrics. It records the production source pipeline boundary, source hash and production interpreter oracle. It does not change the OGM-31 semantic observation map; that map remains byte-for-byte compatible with the portable interpreter baseline.
+
 ## Reproduction
 
 The focused CI job pins Rust 1.100.0, Cranelift 0.137.2, Inkwell 0.11.0 and LLVM 18.1.
@@ -115,6 +126,4 @@ The CI artifact also retains the resolved `Cargo.lock` used for the run.
 
 ## Decision policy
 
-The [M0 decision record](decision-record.md) selects the current primary backend,
-records the measured trade-offs and preserves explicit fallback/re-evaluation triggers.
-The benchmark does not itself implement a production compiler or Runtime.
+The [M0 decision record](decision-record.md) records historical candidate-screening evidence. The OGM-62 decision is a separate explicit NO-GO; neither Cranelift nor LLVM is selected for production. The benchmark does not implement a general production native compiler or route generated code through the production Ogma Runtime.

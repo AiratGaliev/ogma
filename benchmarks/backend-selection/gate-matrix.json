@@ -1,140 +1,137 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "9a2f1ccbd45ed4e29eda01809de4a667ac572dfa",
+  "audited_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
+  "final_verified_head": "87416437b898cd5fcb13ee5bb3f10eb13ab1b4b0",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48354062354",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
   "candidates": {
-    "cranelift": "M0-leading-candidate-only",
-    "llvm": "benchmark-reference-only"
+    "cranelift": "M0-leading-candidate; ~11x lower measured adapter compile p50 on the recorded x86-64 runner, mixed runtime and packaging costs",
+    "llvm": "benchmark-reference; slightly better shared-library size and several runtime medians; no production selection"
+  },
+  "evidence": {
+    "ogm30": {
+      "tested_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
+      "runner": "Linux x86_64, Intel Xeon Platinum 8573C",
+      "rust": "1.100.0",
+      "llvm": "18.1.3",
+      "clang": "18.1.3",
+      "iterations_per_sample": 50000,
+      "warmups": 3,
+      "samples": 101,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605/artifacts/16307409255"
+    },
+    "ogm31": {
+      "tested_revision": "d5a4bc18e81907aa2127a8e58085b0a627678190",
+      "all_equal": true,
+      "observation_cases": 8,
+      "acceptance_checks_passed": 10,
+      "acceptance_checks_total": 10,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48351953605/artifacts/16306849769"
+    },
+    "source_branch": {
+      "function": "fn_1",
+      "production_frontend_compiler": true,
+      "native_backends_match_production_interpreter": true,
+      "return_value": 11,
+      "general_core_ir_lowering": false
+    },
+    "brick_breaker": {
+      "upstream_revision": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+      "core_ir_functions": 16,
+      "ogmb_artifacts": 16,
+      "interpreter_loadable": true,
+      "game_lifecycle_executed": false,
+      "native_eligibility": "not_assessed",
+      "native_eligible_functions": 0,
+      "portable_fallback_functions": 16
+    }
   },
   "gates": [
     {
       "id": "m0-evidence-review",
-      "status": "partial",
+      "status": "verified",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/backend-codegen/decision-record.md",
-        "benchmarks/backend-codegen/results/ogm30-report.json.gz"
-      ],
-      "reason": "Five exact-fixture profile results; limitations retained."
+      "reason": "Historical OGM-30/31 evidence and limitations reconciled; new repeat run stored separately."
     },
     {
-      "id": "production-core-ir-input",
-      "status": "not_met",
+      "id": "production-source-core-ir",
+      "status": "partial",
       "required_for_go": true,
-      "evidence": [
-        "crates/ogma-compiler/src/lib.rs",
-        "benchmarks/backend-codegen/src/main.rs"
-      ],
-      "reason": "Existing adapters consume pre-authored JSON fixtures, not compiler-produced FunctionDocument values."
+      "reason": "One source-produced FunctionDocument is shape-checked and compared through two bounded profile adapters against the production interpreter; other backend workloads remain pre-authored fixtures."
     },
     {
       "id": "production-runtime-host-abi",
       "status": "not_met",
       "required_for_go": true,
-      "evidence": [
-        "crates/ogma-embedding/src/lib.rs",
-        "benchmarks/dual-backend/README.md"
-      ],
-      "reason": "Native proof uses mock helpers/table; generated code is not invoked through production embedding Runtime."
+      "reason": "Native execution uses OGM-19/32 mock ABI/value-store, not production embedding Runtime/Context."
     },
     {
-      "id": "brick-breaker-aot-eligibility",
-      "status": "not_met",
+      "id": "brick-breaker-consumer-source-and-fallback",
+      "status": "partial",
       "required_for_go": true,
-      "evidence": [
-        "OGM-100",
-        "https://github.com/AiratGaliev/cge-experiments/tree/91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c/rust-brick-breaker"
-      ],
-      "reason": "Pinned consumer experiment is interpreter-only and excludes Native AOT; per-function fallback report absent."
+      "reason": "Pinned TS consumer compiles into 16 Core IR docs and 16 loadable OGMB modules; game lifecycle and native eligibility are not assessed; all functions stay portable."
     },
     {
       "id": "calls-dynamic-operations-exceptions-effects",
       "status": "partial",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/backend-codegen/README.md",
-        "benchmarks/dual-backend/README.md"
-      ],
-      "reason": "Selected fixed fixture cases only; not production-semantic general coverage."
+      "reason": "Selected fixed profiles and inventory only; no general native lowering for the full operation set."
     },
     {
       "id": "simd-vectorization",
       "status": "not_met",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/backend-codegen/src/main.rs"
-      ],
-      "reason": "No matched scalar production IR kernels, vectorizer diagnostics or emitted-code analysis."
+      "reason": "No matched scalar-kernel vectorization diagnostics, native instruction inspection or per-target vector performance evidence."
     },
     {
       "id": "matched-throughput-and-size-profiles",
       "status": "not_met",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/backend-codegen/README.md",
-        "benchmarks/backend-codegen/decision-record.md"
-      ],
-      "reason": "M0 uses Cranelift speed vs LLVM default; size-oriented paired profile absent."
+      "reason": "Cranelift speed vs LLVM default; no paired size-oriented Release profile."
     },
     {
       "id": "paired-cost-model-and-rss",
       "status": "partial",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/backend-codegen/decision-record.md"
-      ],
-      "reason": "Prototype repeated samples exist, but production costs, peak compiler RSS and comparable deployment package are absent."
+      "reason": "101 samples per metric on one host; sequential execution, no peak compiler RSS or complete consumer/runtime/package costs."
     },
     {
       "id": "target-object-link-execution",
       "status": "not_met",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/backend-codegen/README.md",
-        "benchmarks/backend-codegen/decision-record.md"
-      ],
-      "reason": "Non-host targets were looked up only; no cross-target object/link/run proof."
+      "reason": "Native object/link/execute is x86-64 Linux only."
     },
     {
       "id": "physical-low-mid-range-arm64",
       "status": "not_met",
       "required_for_go": true,
-      "evidence": [],
-      "reason": "No physical device measurements; ARM64 remains conditional."
+      "reason": "No physical ARM64 measurements; low-end support remains conditional."
     },
     {
       "id": "abi-roots-safepoints-exceptions-debug",
       "status": "partial",
       "required_for_go": true,
-      "evidence": [
-        "benchmarks/dual-backend/README.md",
-        "crates/ogma-embedding/src/lib.rs"
-      ],
-      "reason": "Prototype/model evidence exists, but production native transitions and machine-code roots are unverified."
+      "reason": "Mock ABI/root/safepoint and cancellation proofs pass; production stack maps/collector/exception/debug transitions remain unverified."
     },
     {
       "id": "interpreter-only-dependency-isolation",
       "status": "verified",
       "required_for_go": true,
-      "evidence": [
-        "crates/ogma-interpreter/Cargo.toml",
-        "crates/ogma-embedding/Cargo.toml",
-        ".github/workflows/ci.yml"
-      ],
-      "reason": "Normal runtime dependency paths exclude compiler/Core IR/native backend crates; CI regression guard added."
+      "reason": "Fast CI asserts normal interpreter/embedding dependencies exclude compiler/Core IR/native backend; proof deps stay in isolated benchmark crate."
     }
   ],
   "reopen_when": [
-    "Both adapters consume byte-identical production-produced Core IR.",
-    "Both candidates execute the compared subset against the production Runtime and host ABI, with interpreter equivalence.",
-    "Pinned Brick Breaker AOT eligibility and portable fallback are reported per function.",
-    "Matched throughput- and size-oriented configurations, paired samples and complete cost model are recorded.",
-    "Scalar-loop vectorization is inspected separately from explicit vector instruction lowering.",
-    "Every claimed target has real object emission, relocation, linking and execution evidence; low-end ARM64 remains conditional without physical measurements.",
-    "Production roots/safepoints, exceptions, debug metadata, licensing/MSRV and toolchain risks are reviewed."
+    "General production-produced Core IR lowering for both candidates, not only one exact source profile.",
+    "Execution through the real production Runtime and embedding host ABI with interpreter equivalence.",
+    "Per-function AOT eligibility and portable fallback decision for pinned Brick Breaker, plus a host-backed consumer execution path.",
+    "SIMD/vectorization comparison on identical scalar Core IR kernels and generated machine-code evidence.",
+    "Matched throughput- and size-oriented optimization goals with paired/interleaved samples, peak RSS and full cost model.",
+    "Real object emission, relocation, linking and execution for every claimed supported target; physical low-/mid-range ARM64 evidence or explicit conditional support.",
+    "Production roots/stack maps, exceptions, debug metadata, dependency/license/MSRV and toolchain risks reviewed against owning M3 tasks."
   ]
 }

@@ -10,24 +10,29 @@ This is not a claim that the candidates are equivalent or unusable. It means the
 
 ## Evidence sources
 
-- OGM-30: five canonical Core IR fixture-profile adapters, fixed helper shims and a Linux x86-64 run. Raw samples are in ../backend-codegen/results/ogm30-report.json.gz; the M0 interpretation and caveats are in ../backend-codegen/decision-record.md.
-- OGM-31/32: portable/native fixture execution and a versioned mock AOT host-call table. The implementation is documented in ../../benchmarks/dual-backend/README.md. It is not the production Ogma Runtime or a general Core IR lowerer.
-- Production source pipeline: ogma-frontend parses source; ogma-compiler::compile emits verified FunctionDocument Core IR; ogma-compiler::bytecode::compile_functions emits portable artifacts.
+- OGM-30 M0: historical five-fixture screening run; its original raw report and caveats remain in ../backend-codegen/results/ogm30-report.json.gz and ../backend-codegen/decision-record.md.
+- OGM-30/31 OGM-62 rerun: pinned to source revision `d5a4bc18e81907aa2127a8e58085b0a627678190`; 101 steady-state samples, three warmups, Rust 1.100.0, LLVM/Clang 18.1.3, Ubuntu Azure x86-64 / Xeon Platinum 8573C. The compact committed summary is in results/ogm62-evidence-summary.json. Full raw OGM-30 and OGM-31 JSON, generated lockfiles, and native object/OGMB artifacts are preserved in the [GitHub Actions evidence run](https://github.com/AiratGaliev/ogma/actions/runs/48351953605) (artifacts `ogm30-backend-comparison-evidence` and `ogm31-dual-backend-execution-proof`).
+- OGM-31/32: portable/native fixture execution and a versioned mock AOT host-call table. `all_equal=true` for eight observable cases across portable register, portable stack, Cranelift and LLVM; all ten OGM-31 acceptance flags are true. This remains a bounded M0 mock-ABI proof, not the production Ogma embedding Runtime or a general Core IR lowerer.
+- Production source pipeline: `ogma-frontend::parse` and `ogma-compiler::compile` now feed one narrow source-derived Number/F64 branch into both profile adapters. The same Core IR is also compiled to OGMB and executed by the production `ogma-interpreter`; the native result and portable result both equal `11.0`. This is explicitly one shape-checked profile, not general native lowering.
+- Pinned OGM-100 consumer audit: `cge-experiments/rust-brick-breaker/scripts/game.ts` at `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` passes the TypeScript frontend and Core IR compiler; 16 Core IR function documents compile into and load as 16 OGMB artifacts. The consumer was not run through its EngineApi host lifecycle and no per-function native eligibility is claimed; all 16 functions remain on portable fallback in this decision.
 - Production execution boundary: Engine -> Runtime -> Context::load_module -> Context::execute runs verified OGMB through the register interpreter and shared Runtime.
 - OGM-100: cge-experiments Brick Breaker is pinned at commit 91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c. Its OGM-100 acceptance explicitly scoped the consumer to interpreter-only execution and excluded Native AOT.
 
-The gate-by-gate audit, including the distinction between existing evidence and missing evidence, is in decision-record.md and gate-matrix.json.
+The gate-by-gate audit, including the distinction between bounded evidence and missing production gates, is in decision-record.md and gate-matrix.json. The decision remains **NO-GO**: the current evidence is not sufficient to choose a production backend.
 
 ## Reproduction of existing prototype evidence
 
 From the repository root, on the pinned Rust toolchain and an Ubuntu 24.04 x86-64 runner with LLVM 18 and Clang 18 installed:
 
-    cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+    # Recreate the isolated benchmark lock from the workspace-pinned graph (same as CI):
+    cp Cargo.lock benchmarks/backend-codegen/Cargo.lock
+    cargo metadata --manifest-path benchmarks/backend-codegen/Cargo.toml --format-version 1 > /dev/null
+    cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
     cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
     cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
     cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release -- --iterations 50000 --warmups 3 --samples 101 --revision "$(git rev-parse HEAD)" --output /tmp/ogm30-report.json
 
-The OGM-31 portable/native fixture proof is reproduced using the commands in ../dual-backend/README.md. These commands reproduce the bounded M0 prototypes only; they do not close the OGM-62 production decision gates.
+The OGM-31 portable/native fixture proof is reproduced using the commands in ../dual-backend/README.md. The exact generated Cargo lock is included in the OGM-30/31 Actions artifacts for the measured revision. The source-derived profile and pinned Brick Breaker audit run as part of `ogma-backend-codegen-benchmark`; both are bounded evidence only and do not close the production Runtime, SIMD, target-matrix or matched-optimization gates.
 
 ## Reopening the decision
 
