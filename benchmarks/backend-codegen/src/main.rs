@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
-        AbiParam, InstBuilder, MemFlags, Signature, UserFuncName, Value,
+        AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName, Value,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -2883,13 +2883,7 @@ fn link_rounds(
     }
     Ok((first_link_ns, samples))
 }
-type SimdKernel = unsafe extern "C" fn(
-    *const f64,
-    *const f64,
-    *mut f64,
-    u64,
-    f64,
-) -> u64;
+type SimdKernel = unsafe extern "C" fn(*const f64, *const f64, *mut f64, u64, f64) -> u64;
 
 fn define_clif_scale_add(
     module: &mut ObjectModule,
@@ -2898,6 +2892,13 @@ fn define_clif_scale_add(
     vector_lanes: u64,
 ) -> Result<()> {
     define_clif(module, function, signature, |_module, builder, params| {
+        // Default memory semantics: no alignment, no-trap, noalias or motion assumptions.
+        let mem_flags = builder
+            .func
+            .dfg
+            .mem_flags
+            .insert(MemFlagsData::new())
+            .map_err(|_| anyhow!("Cranelift SIMD memory flag set overflow"))?;
         let vector_loop = builder.create_block();
         let vector_body = builder.create_block();
         let scalar_tail = builder.create_block();
@@ -2911,19 +2912,16 @@ fn define_clif_scale_add(
         let vector_end = if vector_lanes == 1 {
             params[3]
         } else {
-            let mask = builder
-                .ins()
-                .iconst(types::I64, -(vector_lanes as i64));
+            let mask = builder.ins().iconst(types::I64, -(vector_lanes as i64));
             builder.ins().band(params[3], mask)
         };
         let byte_shift = builder.ins().iconst(types::I64, 3);
 
         builder.ins().jump(vector_loop, &[BlockArg::Value(zero)]);
         builder.switch_to_block(vector_loop);
-        let has_vector_work =
-            builder
-                .ins()
-                .icmp(IntCC::UnsignedLessThan, index, vector_end);
+        let has_vector_work = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, vector_end);
         builder.ins().brif(
             has_vector_work,
             vector_body,
@@ -2944,10 +2942,10 @@ fn define_clif_scale_add(
         };
         let left = builder
             .ins()
-            .load(memory_type, MemFlags::new(), left_address, 0);
+            .load(memory_type, mem_flags, left_address, 0);
         let right = builder
             .ins()
-            .load(memory_type, MemFlags::new(), right_address, 0);
+            .load(memory_type, mem_flags, right_address, 0);
         let scale = if vector_lanes == 1 {
             params[4]
         } else {
@@ -2957,18 +2955,16 @@ fn define_clif_scale_add(
         let result = builder.ins().fadd(scaled, right);
         builder
             .ins()
-            .store(MemFlags::new(), result, output_address, 0);
+            .store(mem_flags, result, output_address, 0);
         let next_index = builder.ins().iadd(index, step);
         builder
             .ins()
             .jump(vector_loop, &[BlockArg::Value(next_index)]);
 
         builder.switch_to_block(scalar_tail);
-        let has_tail = builder.ins().icmp(
-            IntCC::UnsignedLessThan,
-            tail_index,
-            params[3],
-        );
+        let has_tail = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, tail_index, params[3]);
         builder
             .ins()
             .brif(has_tail, scalar_tail_body, &[], done, &[]);
@@ -2980,19 +2976,18 @@ fn define_clif_scale_add(
         let tail_output_address = builder.ins().iadd(params[2], tail_byte_offset);
         let tail_left = builder
             .ins()
-            .load(types::F64, MemFlags::new(), tail_left_address, 0);
+            .load(types::F64, mem_flags, tail_left_address, 0);
         let tail_right = builder
             .ins()
-            .load(types::F64, MemFlags::new(), tail_right_address, 0);
+            .load(types::F64, mem_flags, tail_right_address, 0);
         let tail_scaled = builder.ins().fmul(tail_left, params[4]);
         let tail_result = builder.ins().fadd(tail_scaled, tail_right);
         builder
             .ins()
-            .store(MemFlags::new(), tail_result, tail_output_address, 0);
-        let tail_next = builder.ins().iadd(
-            tail_index,
-            builder.ins().iconst(types::I64, 1),
-        );
+            .store(mem_flags, tail_result, tail_output_address, 0);
+        let tail_next = builder
+            .ins()
+            .iadd(tail_index, builder.ins().iconst(types::I64, 1));
         builder
             .ins()
             .jump(scalar_tail, &[BlockArg::Value(tail_next)]);
@@ -3021,16 +3016,9 @@ fn compile_cranelift_simd_probe(object_path: &Path) -> Result<()> {
             .map(AbiParam::new),
     );
     signature.returns.push(AbiParam::new(types::I64));
-    let scalar = module.declare_function(
-        "ogma_clif_simd_scalar",
-        Linkage::Export,
-        &signature,
-    )?;
-    let explicit_vector = module.declare_function(
-        "ogma_clif_simd_vector4",
-        Linkage::Export,
-        &signature,
-    )?;
+    let scalar = module.declare_function("ogma_clif_simd_scalar", Linkage::Export, &signature)?;
+    let explicit_vector =
+        module.declare_function("ogma_clif_simd_vector4", Linkage::Export, &signature)?;
     define_clif_scale_add(&mut module, scalar, signature.clone(), 1)?;
     define_clif_scale_add(&mut module, explicit_vector, signature, 4)?;
     fs::write(object_path, module.finish().emit()?)?;
@@ -3055,9 +3043,10 @@ fn function_assembly(text: &str, symbol: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let marker_angle = format!("<{symbol}>:");
     let marker_plain = format!("{symbol}:");
-    let Some(start) = lines.iter().position(|line| {
-        line.trim().ends_with(&marker_angle) || line.trim() == marker_plain
-    }) else {
+    let Some(start) = lines
+        .iter()
+        .position(|line| line.trim().ends_with(&marker_angle) || line.trim() == marker_plain)
+    else {
         return String::new();
     };
     let mut selected = Vec::new();
@@ -3141,7 +3130,7 @@ fn measure_simd_kernel(
     if length == 0 || right.len() != length || output.len() != length {
         bail!("{name}: invalid SIMD benchmark buffer lengths");
     }
-    let invoke = || {
+    let mut invoke = || {
         let written = unsafe {
             kernel(
                 black_box(left.as_ptr()),
@@ -3205,13 +3194,19 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         "-Rpass=loop-vectorize",
         "-Rpass-missed=loop-vectorize",
         "-Rpass-analysis=loop-vectorize",
-        source_path.to_str().context("SIMD source path is not UTF-8")?,
+        source_path
+            .to_str()
+            .context("SIMD source path is not UTF-8")?,
         "-o",
-        llvm_auto_library.to_str().context("LLVM SIMD library path is not UTF-8")?,
+        llvm_auto_library
+            .to_str()
+            .context("LLVM SIMD library path is not UTF-8")?,
     ])?;
     let llvm_remarks = String::from_utf8_lossy(&auto_output.stderr).into_owned();
     if !llvm_remarks.contains("vectorized loop") {
-        bail!("LLVM 18 loop vectorizer did not report vectorizing the scalar scale/add loop: {llvm_remarks}");
+        bail!(
+            "LLVM 18 loop vectorizer did not report vectorizing the scalar scale/add loop: {llvm_remarks}"
+        );
     }
     let _scalar_output = run_clang(&[
         "-std=c11",
@@ -3222,9 +3217,13 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         "-fno-slp-vectorize",
         "-fPIC",
         "-shared",
-        source_path.to_str().context("SIMD source path is not UTF-8")?,
+        source_path
+            .to_str()
+            .context("SIMD source path is not UTF-8")?,
         "-o",
-        llvm_scalar_library.to_str().context("LLVM scalar library path is not UTF-8")?,
+        llvm_scalar_library
+            .to_str()
+            .context("LLVM scalar library path is not UTF-8")?,
     ])?;
     let _assembly_output = run_clang(&[
         "-std=c11",
@@ -3235,9 +3234,13 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         "-Rpass-missed=loop-vectorize",
         "-Rpass-analysis=loop-vectorize",
         "-S",
-        source_path.to_str().context("SIMD source path is not UTF-8")?,
+        source_path
+            .to_str()
+            .context("SIMD source path is not UTF-8")?,
         "-o",
-        llvm_auto_assembly_path.to_str().context("LLVM SIMD assembly path is not UTF-8")?,
+        llvm_auto_assembly_path
+            .to_str()
+            .context("LLVM SIMD assembly path is not UTF-8")?,
     ])?;
     let llvm_auto_assembly = fs::read_to_string(&llvm_auto_assembly_path)?;
 
@@ -3293,15 +3296,17 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     let llvm_scalar_disassembly = String::from_utf8_lossy(&llvm_scalar_disassembly_output.stdout);
     let llvm_scalar_excerpt =
         function_assembly(&llvm_scalar_disassembly, "ogma_simd_scale_add", 80);
-    let clif_scalar_excerpt =
-        function_assembly(&clif_disassembly, "ogma_clif_simd_scalar", 80);
-    let clif_vector_excerpt =
-        function_assembly(&clif_disassembly, "ogma_clif_simd_vector4", 80);
+    let clif_scalar_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_scalar", 80);
+    let clif_vector_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_vector4", 80);
     let llvm_auto_vectorized = has_packed_f64_instructions(&llvm_auto_disassembly);
     let llvm_scalar_vectorized = has_packed_f64_instructions(&llvm_scalar_excerpt);
     let clif_scalar_vectorized = has_packed_f64_instructions(&clif_scalar_excerpt);
     let clif_explicit_vectorized = has_packed_f64_instructions(&clif_vector_excerpt);
-    if !llvm_auto_vectorized || llvm_scalar_vectorized || clif_scalar_vectorized || !clif_explicit_vectorized {
+    if !llvm_auto_vectorized
+        || llvm_scalar_vectorized
+        || clif_scalar_vectorized
+        || !clif_explicit_vectorized
+    {
         bail!(
             "SIMD codegen assertions failed: llvm_auto={llvm_auto_vectorized}, llvm_scalar={llvm_scalar_vectorized}, clif_scalar={clif_scalar_vectorized}, clif_explicit={clif_explicit_vectorized}; llvm remarks={llvm_remarks}"
         );
@@ -3310,14 +3315,10 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     let llvm_auto_lib = unsafe { Library::new(&llvm_auto_library)? };
     let llvm_scalar_lib = unsafe { Library::new(&llvm_scalar_library)? };
     let clif_lib = unsafe { Library::new(&clif_library)? };
-    let llvm_auto: SimdKernel =
-        unsafe { *llvm_auto_lib.get(b"ogma_simd_scale_add\0")? };
-    let llvm_scalar: SimdKernel =
-        unsafe { *llvm_scalar_lib.get(b"ogma_simd_scale_add\0")? };
-    let clif_scalar: SimdKernel =
-        unsafe { *clif_lib.get(b"ogma_clif_simd_scalar\0")? };
-    let clif_vector: SimdKernel =
-        unsafe { *clif_lib.get(b"ogma_clif_simd_vector4\0")? };
+    let llvm_auto: SimdKernel = unsafe { *llvm_auto_lib.get(b"ogma_simd_scale_add\0")? };
+    let llvm_scalar: SimdKernel = unsafe { *llvm_scalar_lib.get(b"ogma_simd_scale_add\0")? };
+    let clif_scalar: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_scalar\0")? };
+    let clif_vector: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_vector4\0")? };
 
     let correct = serde_json::json!({
         "llvm_auto": verify_simd_kernel(llvm_auto, "LLVM auto-vectorized", SCALE)?,
@@ -3341,7 +3342,14 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     let vector_width = llvm_remarks
         .split("vectorization width:")
         .nth(1)
-        .and_then(|text| text.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok());
+        .and_then(|text| {
+            text.trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+        });
     let mut artifacts = serde_json::json!({
         "cranelift_object_bytes": fs::metadata(&clif_object)?.len(),
         "cranelift_shared_library_bytes": fs::metadata(&clif_library)?.len(),
@@ -3367,7 +3375,7 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         (&llvm_auto_library, "llvm-simd-auto.so"),
         (&llvm_scalar_library, "llvm-simd-scalar.so"),
         (&llvm_auto_assembly_path, "llvm-simd-auto.s"),
-        (&source_path, "ogma-62-simd-scale-add.c")
+        (&source_path, "ogma-62-simd-scale-add.c"),
     ];
     let mut committed_artifacts = Vec::new();
     if let Some(directory) = artifact_dir {
@@ -4459,10 +4467,7 @@ fn main() -> Result<()> {
     let llvm_artifacts = cargo_artifact_summary(&cargo_target_directory, &["inkwell", "llvm_sys"]);
     let brick_breaker_consumer_audit = audit_brick_breaker_consumer();
     validate_brick_breaker_consumer_audit(&brick_breaker_consumer_audit)?;
-    let simd_vectorization_probe = run_simd_vectorization_probe(
-        &root,
-        o.artifact_dir.as_deref(),
-    )?;
+    let simd_vectorization_probe = run_simd_vectorization_probe(&root, o.artifact_dir.as_deref())?;
     let report = Report {
         schema_version: 1,
         task: "OGM-30",
