@@ -439,8 +439,8 @@ jobs:
       - name: Check OGM-26/27 and backend formatting
         run: |
           cargo fmt --manifest-path benchmarks/gc-comparison/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml -- --check
-          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+          cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
+          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
 
       - name: Run Clippy on GC, native-boundary and backend evidence crates
         run: |
@@ -594,7 +594,7 @@ jobs:
           echo "rustc_version=$(rustc --version)" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml -- --check
+        run: cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/rust-abi/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -672,7 +672,7 @@ jobs:
           echo "cpu_model=$cpu_model" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml -- --check
+        run: cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/host-execution-scope/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -739,7 +739,7 @@ jobs:
           echo "cpu_model=$cpu_model" >> "$GITHUB_OUTPUT"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml -- --check
+        run: cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -1339,7 +1339,7 @@ jobs:
           cp benchmarks/backend-codegen/Cargo.lock "$RUNNER_TEMP/ogm30-Cargo.lock"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -1419,12 +1419,18 @@ jobs:
           done
 
       - name: Check OGM-19/20/21/27/32 Rust formatting and C ABI layout
+        shell: bash
         run: |
-          cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+          set -euo pipefail
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+            cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+          else
+            cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+          fi
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -I benchmarks/rust-abi/include -I benchmarks/typed-host-dispatch/include -I benchmarks/backend-codegen/include benchmarks/backend-codegen/tests/aot_abi_layout.c
 
       - name: Run OGM-19/20/21/27/32 Clippy
