@@ -123,6 +123,7 @@ struct NativeProofState {
     native_frame_token: boundary::NativeFrameToken,
     sentinel: boundary::GcRef,
     budget: boundary::BudgetMeter,
+    budget_limit: u64,
     safepoint_counts: BTreeMap<u32, u64>,
     callback_count: u64,
     callback_trace: Vec<JsonValue>,
@@ -138,7 +139,7 @@ struct NativeProofState {
 }
 
 impl NativeProofState {
-    fn new() -> Result<Box<Self>> {
+    fn new(budget_limit: u64) -> Result<Box<Self>> {
         let mut heap = boundary::GcHeap::default();
         let sentinel = heap.allocate();
         let maps = (1_u32..=5)
@@ -162,7 +163,7 @@ impl NativeProofState {
             .native
             .enter(frame)
             .map_err(|error| anyhow!("push OGM-27 native shadow frame: {error:?}"))?;
-        let budget = boundary::BudgetMeter::new(10_000_000, 64)
+        let budget = boundary::BudgetMeter::new(budget_limit, 64)
             .map_err(|error| anyhow!("create OGM-27 execution budget: {error:?}"))?;
         Ok(Box::new(Self {
             heap,
@@ -170,6 +171,7 @@ impl NativeProofState {
             native_frame_token,
             sentinel,
             budget,
+            budget_limit,
             safepoint_counts: BTreeMap::new(),
             callback_count: 0,
             callback_trace: Vec::new(),
@@ -437,6 +439,8 @@ impl NativeProofState {
                 "live_managed_root_survived_every_collection": true
             },
             "execution_budget": {
+                "scope": "aggregate benchmark safepoint accounting across independent invocations",
+                "configured_limit": self.budget_limit,
                 "work_units": self.budget.spent(),
                 "max_unpolled_work": self.budget.max_unpolled_work(),
                 "polls": self.budget.poll_trace().len()
@@ -648,6 +652,31 @@ fn options() -> Result<Options> {
         bail!("iterations must be positive and samples >= 101");
     }
     Ok(o)
+}
+
+const BENCHMARK_WORKLOAD_COUNT: u64 = 9;
+const MAX_SAFEPOINTS_PER_WORKLOAD_INVOCATION: u64 = 8;
+const PROOF_BUDGET_SAFETY_MARGIN: u64 = 1_024;
+
+/// The native proof callback counts safepoints across all benchmark samples.
+/// Each sampled native call is a separate execution, so the proof budget must
+/// cover the aggregate measurement run rather than impose one runtime's quota
+/// on millions of independent invocations.
+fn aggregate_proof_budget_limit(options: &Options) -> Result<u64> {
+    let warmups = u64::try_from(options.warmups).context("warmup count does not fit u64")?;
+    let samples = u64::try_from(options.samples).context("sample count does not fit u64")?;
+    let repetitions = warmups
+        .checked_add(samples)
+        .context("benchmark repetition count overflow")?;
+    let invocations_per_workload = options
+        .iterations
+        .checked_mul(repetitions)
+        .context("benchmark invocation count overflow")?;
+    invocations_per_workload
+        .checked_mul(BENCHMARK_WORKLOAD_COUNT)
+        .and_then(|count| count.checked_mul(MAX_SAFEPOINTS_PER_WORKLOAD_INVOCATION))
+        .and_then(|count| count.checked_add(PROOF_BUDGET_SAFETY_MARGIN))
+        .context("aggregate OGM-27 proof budget limit overflow")
 }
 
 #[derive(Clone)]
@@ -2404,7 +2433,7 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         bail!("{name}: OGM-19 context creation failed: {status:?}");
     }
 
-    let mut proof_state = NativeProofState::new()?;
+    let mut proof_state = NativeProofState::new(aggregate_proof_budget_limit(o)?)?;
     let aot_table = AotHostFunctionTable::new(proof_state.budget.cancellation_token())
         .map_err(|error| anyhow!("{name}: create OGM-32 host table: {error:?}"))?;
     let aot_registry = aot_table.registry();
@@ -2892,8 +2921,9 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
       "direct_host_helper":bench(o,|n|{black_box(unsafe{host_direct(n as i64)});})
     });
 
-    // Cancellation is deliberately the final generated native call: subsequent
-    // OGM-27 budget polls must observe the cancelled token and reject execution.
+    // Cancellation is deliberately the final generated native call. The AOT
+    // generic callback shares the OGM-27 BudgetMeter token; the native completion
+    // must observe that cancellation and return a Cancelled Throw.
     proof_state.set_aot_root_checks_enabled(true);
     let aot_cancel_result =
         unsafe { aot_host_f64(aot_table_ptr, 1, 99.0, 1.0, AOT_CAPABILITY_MATH) };
@@ -2909,7 +2939,11 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         || proof_state.aot_root_checks != 18
     {
         bail!(
-            "{name}: OGM-32 cancellation did not propagate through native completion and OGM-27 budget"
+            "{name}: OGM-32 cancellation contract mismatch: result={aot_cancel_result}, status={aot_cancel_status}, completion={aot_cancel_kind}, error={aot_cancel_error}, budget_cancelled={aot_cancelled}, root_checks={}/18, budget_work_units={}, budget_limit={}, prior_safepoint_failure={:?}",
+            proof_state.aot_root_checks,
+            proof_state.budget.spent(),
+            proof_state.budget_limit,
+            proof_state.failure
         );
     }
     proof_state.set_aot_root_checks_enabled(false);
@@ -3401,6 +3435,38 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn aggregate_proof_budget_covers_all_warmups_and_samples() {
+        let options = Options {
+            iterations: 50_000,
+            warmups: 3,
+            samples: 101,
+            revision: "test".into(),
+            output: PathBuf::new(),
+            artifact_dir: None,
+            startup_probe: false,
+        };
+        assert_eq!(
+            aggregate_proof_budget_limit(&options).unwrap(),
+            50_000 * 104 * BENCHMARK_WORKLOAD_COUNT * MAX_SAFEPOINTS_PER_WORKLOAD_INVOCATION
+                + PROOF_BUDGET_SAFETY_MARGIN
+        );
+    }
+
+    #[test]
+    fn aggregate_proof_budget_rejects_overflow() {
+        let options = Options {
+            iterations: u64::MAX,
+            warmups: 3,
+            samples: 101,
+            revision: "test".into(),
+            output: PathBuf::new(),
+            artifact_dir: None,
+            startup_probe: false,
+        };
+        assert!(aggregate_proof_budget_limit(&options).is_err());
+    }
+
+    #[test]
     fn lowering_profile_rejects_core_ir_operand_drift() {
         let mut document: JsonValue = serde_json::from_str(include_str!(
             "../../../tests/core-ir/fixtures/positive-call-boundary.json"
@@ -3413,7 +3479,7 @@ mod tests {
 
     #[test]
     fn ogm31_composes_native_safepoints_and_completion_roots() {
-        let mut state = NativeProofState::new().unwrap();
+        let mut state = NativeProofState::new(1_024).unwrap();
         for site in 1..=5 {
             state.on_safepoint(site).unwrap();
         }
