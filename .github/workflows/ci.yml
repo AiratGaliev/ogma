@@ -1350,7 +1350,7 @@ jobs:
       - name: Run reproducible dual-backend benchmark
         run: |
           set -euo pipefail
-          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release -- \
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
             --iterations 50000 --warmups 3 --samples 101 \
             --revision "${{ github.event.pull_request.head.sha }}" \
             --output "$RUNNER_TEMP/ogm30-backend-report.json"
