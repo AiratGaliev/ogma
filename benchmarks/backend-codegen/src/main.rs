@@ -728,6 +728,50 @@ impl CoreCorpus {
             .ok_or_else(|| anyhow!("missing native export {label}"))
     }
 }
+fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
+    for field in [
+        "frontend_accepted",
+        "core_ir_compilation_accepted",
+        "portable_ogmb_compilation_accepted",
+        "portable_interpreter_loadable",
+    ] {
+        if report[field] != true {
+            bail!(
+                "pinned OGM-100 Brick Breaker audit failed at {field}: {}",
+                report["diagnostic"]
+            );
+        }
+    }
+    for field in [
+        "core_ir_function_count",
+        "portable_ogmb_function_count",
+        "portable_interpreter_function_count",
+    ] {
+        if report[field].as_u64() != Some(16) {
+            bail!(
+                "pinned OGM-100 Brick Breaker audit expected 16 functions at {field}, got {}",
+                report[field]
+            );
+        }
+    }
+    if report["functions"].as_array().is_none_or(|functions| functions.len() != 16) {
+        bail!("pinned OGM-100 Brick Breaker audit did not report all 16 function documents");
+    }
+    if report["native_probe"]["selection_status"] != "not_assessed"
+        || report["native_probe"]["eligible_functions"]
+            .as_array()
+            .is_none_or(|functions| !functions.is_empty())
+    {
+        bail!("pinned OGM-100 Brick Breaker functions must remain unpromoted by the bounded native probe");
+    }
+    if report["execution"]["game_lifecycle_executed"] != false
+        || report["fallback"]["verified_portable_artifact_count"].as_u64() != Some(16)
+    {
+        bail!("pinned OGM-100 Brick Breaker portable fallback boundary is inconsistent");
+    }
+    Ok(())
+}
+
 fn audit_brick_breaker_consumer() -> JsonValue {
     const SOURCE_PATH: &str =
         "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
@@ -3871,6 +3915,7 @@ fn main() -> Result<()> {
     let cranelift_artifacts = cargo_artifact_summary(&cargo_target_directory, &["cranelift"]);
     let llvm_artifacts = cargo_artifact_summary(&cargo_target_directory, &["inkwell", "llvm_sys"]);
     let brick_breaker_consumer_audit = audit_brick_breaker_consumer();
+    validate_brick_breaker_consumer_audit(&brick_breaker_consumer_audit)?;
     let report = Report {
         schema_version: 1,
         task: "OGM-30",
@@ -3953,20 +3998,15 @@ mod tests {
             "rust-brick-breaker/scripts/game.ts"
         );
         assert_eq!(report["source_sha256"].as_str().map(str::len), Some(64));
-        assert!(report["frontend_accepted"].is_boolean());
-        if report["frontend_accepted"] == true && report["core_ir_compilation_accepted"] == true {
-            assert!(report["core_ir_function_count"].as_u64().unwrap_or(0) > 0);
-            assert!(
-                report["functions"]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-            );
-            assert!(
-                report["native_probe"]["eligible_functions"]
-                    .as_array()
-                    .is_some()
-            );
-        }
+        validate_brick_breaker_consumer_audit(&report).unwrap();
+
+        let mut rejected = report.clone();
+        rejected["portable_interpreter_loadable"] = JsonValue::Bool(false);
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report;
+        rejected["native_probe"]["eligible_functions"] = serde_json::json!(["unverified"]);
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
     }
 
     #[test]
