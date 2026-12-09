@@ -2597,7 +2597,7 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
     let lib = unsafe { Library::new(&shared)? };
 
     type SourceBranch = unsafe extern "C" fn() -> f64;
-    let source_branch: SourceBranch = unsafe { *lib.get(b"ogma_ogm62_source_branch\\0")? };
+    let source_branch: SourceBranch = unsafe { *lib.get(b"ogma_ogm62_source_branch\0")? };
     let source_branch_result = unsafe { source_branch() };
     if source_branch_result.to_bits() != c.source_branch.expected.to_bits() {
         bail!(
