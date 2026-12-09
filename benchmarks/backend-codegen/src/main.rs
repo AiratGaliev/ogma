@@ -2545,6 +2545,10 @@ struct BackendReport {
     shared_library_bytes: u64,
     native_object_path: Option<String>,
     semantic_observations: JsonValue,
+    /// Extra evidence from the production source -> Core IR -> portable interpreter
+    /// profile. Kept separate so the OGM-31 canonical fixture observation map
+    /// remains structurally identical to its portable register baseline.
+    source_derived_profile: JsonValue,
     runtime_helper_calls: JsonValue,
     runtime_integration: JsonValue,
     workloads: JsonValue,
@@ -3108,14 +3112,10 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         }
     }
 
+    // Do not add source-profile-only keys here: OGM-31 compares this exact
+    // fixture observation map with the portable register interpreter. Extra
+    // OGM-62 evidence is serialized in BackendReport::source_derived_profile.
     let semantic_observations = serde_json::json!({
-        "source_compiled_if_branch": {
-            "return": source_branch_result,
-            "portable_interpreter_reference": c.source_branch.expected,
-            "source_sha256": c.source_branch.source_sha256,
-            "source_path": c.source_branch.source_path,
-            "core_ir_function": c.source_branch.document.function.id
-        },
         "branch_equal": {"return": branch_equal, "host_trace": []},
         "branch_unequal": {"return": branch_unequal, "host_trace": []},
         "loop_integer": {"return": loop_integer, "host_trace": []},
@@ -3375,6 +3375,17 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         shared_library_bytes: fs::metadata(&shared)?.len(),
         native_object_path,
         semantic_observations,
+        source_derived_profile: serde_json::json!({
+            "source_path": c.source_branch.source_path,
+            "source_sha256": c.source_branch.source_sha256,
+            "core_ir_function": c.source_branch.document.function.id,
+            "native_return": source_branch_result,
+            "portable_interpreter_reference": c.source_branch.expected,
+            "native_matches_portable": source_branch_result.to_bits() == c.source_branch.expected.to_bits(),
+            "profile": "bounded no-argument Number/F64 branch; numeric constants; strict equality; two returns",
+            "lowering": "production compiler FunctionDocument shape checked, then lowered by profile-specific Cranelift/LLVM adapter",
+            "general_core_ir_lowering": false
+        }),
         runtime_helper_calls,
         runtime_integration,
         workloads,
