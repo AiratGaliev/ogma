@@ -26,7 +26,7 @@ use ogma_typed_host_dispatch_proof::HostFunctionRegistry;
 use ogma_core_ir::{
     FunctionDocument, Representation, SemanticType, Terminator, verify_document,
 };
-use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
 use ogma_runtime::{Heap, HeapConfig};
 use oxc_allocator::Allocator;
@@ -730,6 +730,155 @@ impl CoreCorpus {
             .ok_or_else(|| anyhow!("missing native export {label}"))
     }
 }
+fn audit_brick_breaker_consumer() -> JsonValue {
+    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
+    const UPSTREAM_REPOSITORY: &str = "AiratGaliev/cge-experiments";
+    const UPSTREAM_REVISION: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
+    const UPSTREAM_PATH: &str = "rust-brick-breaker/scripts/game.ts";
+    let source_text = include_str!("../sources/cge-experiments-brick-breaker-game.ts");
+    let source = match SourceFile::new(
+        "ogm62-cge-brick-breaker",
+        SOURCE_PATH,
+        Some(UPSTREAM_REVISION.into()),
+        source_text,
+    ) {
+        Ok(source) => source,
+        Err(error) => return serde_json::json!({
+            "upstream_repository": UPSTREAM_REPOSITORY,
+            "upstream_revision": UPSTREAM_REVISION,
+            "upstream_path": UPSTREAM_PATH,
+            "vendored_path": SOURCE_PATH,
+            "source_sha256": null,
+            "frontend_accepted": false,
+            "failure_stage": "source_file",
+            "diagnostic": format!("{error:?}")
+        }),
+    };
+    let source_sha256 = source.content_sha256().to_owned();
+    let allocator = Allocator::default();
+    let parsed = match parse_typescript(&allocator, &source, ParseRequestOptions::default(), false) {
+        Ok(parsed) => parsed,
+        Err(error) => return serde_json::json!({
+            "upstream_repository": UPSTREAM_REPOSITORY,
+            "upstream_revision": UPSTREAM_REVISION,
+            "upstream_path": UPSTREAM_PATH,
+            "vendored_path": SOURCE_PATH,
+            "source_sha256": source_sha256,
+            "frontend_accepted": false,
+            "failure_stage": "typescript_frontend",
+            "diagnostic": format!("{error:?}")
+        }),
+    };
+    let compiled = match ogma_compiler::compile(&parsed) {
+        Ok(compiled) => compiled,
+        Err(error) => return serde_json::json!({
+            "upstream_repository": UPSTREAM_REPOSITORY,
+            "upstream_revision": UPSTREAM_REVISION,
+            "upstream_path": UPSTREAM_PATH,
+            "vendored_path": SOURCE_PATH,
+            "source_sha256": source_sha256,
+            "frontend_accepted": true,
+            "core_ir_compilation_accepted": false,
+            "failure_stage": "core_ir_lowering",
+            "diagnostic": format!("{error:?}"),
+            "claim_boundary": "A Core IR compilation failure is not evidence that a future production AOT backend cannot support this consumer; it records the current M1 frontend/compiler boundary."
+        }),
+    };
+
+    let mut operation_histogram = BTreeMap::<String, u64>::new();
+    let mut function_summaries = Vec::with_capacity(compiled.functions.len());
+    for document in &compiled.functions {
+        let mut function_operations = BTreeMap::<String, u64>::new();
+        for block in &document.function.blocks {
+            for instruction in &block.instructions {
+                *operation_histogram.entry(instruction.op.clone()).or_default() += 1;
+                *function_operations.entry(instruction.op.clone()).or_default() += 1;
+            }
+        }
+        function_summaries.push(serde_json::json!({
+            "id": document.function.id,
+            "name": document.function.name,
+            "parameters": document.function.parameters.len(),
+            "captures": document.function.captures.len(),
+            "blocks": document.function.blocks.len(),
+            "operations": function_operations
+        }));
+    }
+
+    let portable = match ogma_compiler::bytecode::compile_functions(&compiled.functions) {
+        Ok(portable) => portable,
+        Err(errors) => return serde_json::json!({
+            "upstream_repository": UPSTREAM_REPOSITORY,
+            "upstream_revision": UPSTREAM_REVISION,
+            "upstream_path": UPSTREAM_PATH,
+            "vendored_path": SOURCE_PATH,
+            "source_sha256": source_sha256,
+            "frontend_accepted": true,
+            "core_ir_compilation_accepted": true,
+            "core_ir_function_count": compiled.functions.len(),
+            "functions": function_summaries,
+            "operation_histogram": operation_histogram,
+            "portable_ogmb_compilation_accepted": false,
+            "failure_stage": "core_ir_to_ogmb",
+            "diagnostic": format!("{errors:?}")
+        }),
+    };
+    let executable = match ExecutableModule::load(
+        portable.iter().map(|function| function.artifact.bytes.as_slice()),
+    ) {
+        Ok(executable) => executable,
+        Err(error) => return serde_json::json!({
+            "upstream_repository": UPSTREAM_REPOSITORY,
+            "upstream_revision": UPSTREAM_REVISION,
+            "upstream_path": UPSTREAM_PATH,
+            "vendored_path": SOURCE_PATH,
+            "source_sha256": source_sha256,
+            "frontend_accepted": true,
+            "core_ir_compilation_accepted": true,
+            "core_ir_function_count": compiled.functions.len(),
+            "portable_ogmb_compilation_accepted": true,
+            "portable_ogmb_function_count": portable.len(),
+            "functions": function_summaries,
+            "operation_histogram": operation_histogram,
+            "portable_interpreter_loadable": false,
+            "failure_stage": "portable_interpreter_load",
+            "diagnostic": format!("{error:?}")
+        }),
+    };
+    let interpreter_functions = executable.functions();
+    let _ = parsed;
+    serde_json::json!({
+        "upstream_repository": UPSTREAM_REPOSITORY,
+        "upstream_revision": UPSTREAM_REVISION,
+        "upstream_path": UPSTREAM_PATH,
+        "upstream_url": format!("https://github.com/{UPSTREAM_REPOSITORY}/blob/{UPSTREAM_REVISION}/{UPSTREAM_PATH}"),
+        "vendored_path": SOURCE_PATH,
+        "source_sha256": source_sha256,
+        "frontend_accepted": true,
+        "core_ir_compilation_accepted": true,
+        "core_ir_function_count": compiled.functions.len(),
+        "portable_ogmb_compilation_accepted": true,
+        "portable_ogmb_function_count": portable.len(),
+        "portable_interpreter_loadable": true,
+        "portable_interpreter_function_count": interpreter_functions.len(),
+        "functions": function_summaries,
+        "operation_histogram": operation_histogram,
+        "native_probe": {
+            "eligible_functions": [],
+            "selection_status": "not_assessed",
+            "reason": "The current OGM-62 native probe recognizes only the isolated no-argument Number/F64 branch profile. It is not a general Core IR lowerer and does not claim Brick Breaker method eligibility."
+        },
+        "execution": {
+            "game_lifecycle_executed": false,
+            "reason": "The consumer requires its EngineApi host implementation for entity, physics, input, audio and time capabilities; this audit checks source/compiler/OGMB/interpreter loading only."
+        },
+        "fallback": {
+            "current_comparison_policy": "retain all consumer functions on portable OGMB/interpreter; no native promotion is claimed by this bounded probe",
+            "verified_portable_artifact_count": portable.len()
+        }
+    })
+}
+
 fn source_number_constant(instruction: &ogma_core_ir::Instruction, context: &str) -> Result<f64> {
     if instruction.op != "js.constant"
         || !instruction.operands.is_empty()
@@ -3429,6 +3578,7 @@ struct Report {
     cranelift_build_artifact_bytes: u64,
     llvm_binding_build_artifact_bytes: u64,
     integration_notes: JsonValue,
+    brick_breaker_consumer_audit: JsonValue,
     cranelift: BackendReport,
     llvm_backend: BackendReport,
 }
@@ -3635,6 +3785,7 @@ fn main() -> Result<()> {
     let cargo_target_directory = cargo_target_directory();
     let cranelift_artifacts = cargo_artifact_summary(&cargo_target_directory, &["cranelift"]);
     let llvm_artifacts = cargo_artifact_summary(&cargo_target_directory, &["inkwell", "llvm_sys"]);
+    let brick_breaker_consumer_audit = audit_brick_breaker_consumer();
     let report = Report {
         schema_version: 1,
         task: "OGM-30",
@@ -3689,6 +3840,7 @@ fn main() -> Result<()> {
             "fixture_adapters":"string/object call-boundary conversion and the reserved Symbol failure sentinel remain exact-fixture test adapters",
             "status":"M0 fixture proof; not a production source compiler, Runtime, ABI implementation or machine-register stack-map encoder"
         }),
+        brick_breaker_consumer_audit,
         cranelift,
         llvm_backend,
     };
@@ -3703,6 +3855,21 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn brick_breaker_consumer_audit_is_provenance_pinned_and_fail_closed() {
+        let report = audit_brick_breaker_consumer();
+        assert_eq!(report["upstream_repository"], "AiratGaliev/cge-experiments");
+        assert_eq!(report["upstream_revision"], "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c");
+        assert_eq!(report["upstream_path"], "rust-brick-breaker/scripts/game.ts");
+        assert_eq!(report["source_sha256"].as_str().map(str::len), Some(64));
+        assert!(report["frontend_accepted"].is_boolean());
+        if report["frontend_accepted"] == true && report["core_ir_compilation_accepted"] == true {
+            assert!(report["core_ir_function_count"].as_u64().unwrap_or(0) > 0);
+            assert!(report["functions"].as_array().is_some_and(|items| !items.is_empty()));
+            assert!(report["native_probe"]["eligible_functions"].as_array().is_some());
+        }
+    }
+
     #[test]
     fn source_workload_uses_production_frontend_compiler_and_interpreter() {
         let source = compile_source_branch_workload().unwrap();
