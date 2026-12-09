@@ -2892,13 +2892,7 @@ fn define_clif_scale_add(
     vector_lanes: u64,
 ) -> Result<()> {
     define_clif(module, function, signature, |_module, builder, params| {
-        // Default memory semantics: no alignment, no-trap, noalias or motion assumptions.
-        let mem_flags = builder
-            .func
-            .dfg
-            .mem_flags
-            .insert(MemFlagsData::new())
-            .map_err(|_| anyhow!("Cranelift SIMD memory flag set overflow"))?;
+        // Pass empty memory flags: no alignment, no-trap, noalias or motion assumptions.
         let vector_loop = builder.create_block();
         let vector_body = builder.create_block();
         let scalar_tail = builder.create_block();
@@ -2942,10 +2936,10 @@ fn define_clif_scale_add(
         };
         let left = builder
             .ins()
-            .load(memory_type, mem_flags, left_address, 0);
+            .load(memory_type, MemFlagsData::new(), left_address, 0);
         let right = builder
             .ins()
-            .load(memory_type, mem_flags, right_address, 0);
+            .load(memory_type, MemFlagsData::new(), right_address, 0);
         let scale = if vector_lanes == 1 {
             params[4]
         } else {
@@ -2955,7 +2949,7 @@ fn define_clif_scale_add(
         let result = builder.ins().fadd(scaled, right);
         builder
             .ins()
-            .store(mem_flags, result, output_address, 0);
+            .store(MemFlagsData::new(), result, output_address, 0);
         let next_index = builder.ins().iadd(index, step);
         builder
             .ins()
@@ -2976,15 +2970,15 @@ fn define_clif_scale_add(
         let tail_output_address = builder.ins().iadd(params[2], tail_byte_offset);
         let tail_left = builder
             .ins()
-            .load(types::F64, mem_flags, tail_left_address, 0);
+            .load(types::F64, MemFlagsData::new(), tail_left_address, 0);
         let tail_right = builder
             .ins()
-            .load(types::F64, mem_flags, tail_right_address, 0);
+            .load(types::F64, MemFlagsData::new(), tail_right_address, 0);
         let tail_scaled = builder.ins().fmul(tail_left, params[4]);
         let tail_result = builder.ins().fadd(tail_scaled, tail_right);
         builder
             .ins()
-            .store(mem_flags, tail_result, tail_output_address, 0);
+            .store(MemFlagsData::new(), tail_result, tail_output_address, 0);
         let tail_next = builder
             .ins()
             .iadd(tail_index, builder.ins().iconst(types::I64, 1));
