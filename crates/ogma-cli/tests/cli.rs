@@ -1170,20 +1170,10 @@ fn embedded_ogmb_is_compiled_into_a_real_cargo_consumer_and_runs_without_build_i
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target = consumer.join("target");
-    let generate_lock = Command::new(&cargo)
-        .args(["generate-lockfile", "--offline", "--manifest-path"])
-        .arg(consumer.join("Cargo.toml"))
-        .current_dir(&consumer)
-        .output()
-        .expect("generate consumer lockfile");
-    assert!(
-        generate_lock.status.success(),
-        "consumer lockfile generation failed: {}",
-        String::from_utf8_lossy(&generate_lock.stderr)
-    );
-
+    // Use the workspace lock as the resolver baseline. The first build adds
+    // the temporary consumer root package while retaining already-locked versions.
     let build = Command::new(&cargo)
-        .args(["build", "--locked", "--offline", "--manifest-path"])
+        .args(["build", "--offline", "--manifest-path"])
         .arg(consumer.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target)
