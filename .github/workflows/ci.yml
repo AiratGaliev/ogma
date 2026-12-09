@@ -5,7 +5,7 @@ on:
     branches: [dev, test, main]
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [dev, test, main, feat/ogm-30-benchmark-cranelift-llvm, feat/ogm-62-select-production-native-backend]
+    branches: [dev, test, main, feat/ogm-30-benchmark-cranelift-llvm]
   workflow_dispatch:
 
 permissions:
@@ -1296,7 +1296,7 @@ jobs:
 
   ogm30-native-backend-comparison:
     name: OGM-30 Cranelift ObjectModule vs LLVM benchmark
-    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))) || (github.event_name == 'push' && (github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm' || github.ref == 'refs/heads/feat/ogm-62-select-production-native-backend')))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1368,7 +1368,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-62-select-production-native-backend')
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
