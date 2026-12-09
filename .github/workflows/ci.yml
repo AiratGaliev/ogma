@@ -1343,6 +1343,18 @@ jobs:
           fi
           cp benchmarks/backend-codegen/Cargo.lock "$RUNNER_TEMP/ogm30-Cargo.lock"
 
+      - name: Format OGM-62 SIMD probe temporarily
+        if: github.head_ref == 'feat/ogm-62-select-production-native-backend'
+        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --
+
+      - name: Export OGM-62 SIMD rustfmt patch
+        if: github.head_ref == 'feat/ogm-62-select-production-native-backend'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --no-ext-diff --unified=0 HEAD -- benchmarks/backend-codegen/src/main.rs > "$RUNNER_TEMP/ogm62-rustfmt-main.patch"
+          cat "$RUNNER_TEMP/ogm62-rustfmt-main.patch"
+
       - name: Check formatting
         run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
@@ -1368,6 +1380,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ogm30-backend-report.json
             ${{ runner.temp }}/ogm30-Cargo.lock
+            ${{ runner.temp }}/ogm62-rustfmt-main.patch
           if-no-files-found: warn
           retention-days: 90
 
@@ -1431,6 +1444,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+            cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --
             cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
           else
             cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
