@@ -1,10 +1,10 @@
 # OGM-62 — production native backend decision record
 
-**Status:** NO-GO — production backend selection deferred; no production codegen crate or backend dependency is added.  
-**Decision date:** 2026-12-09  
-**Repository:** AiratGaliev/ogma  
-**Source revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa  
-**Working branch:** feat/ogm-62-select-production-native-backend  
+**Status:** NO-GO — production backend selection deferred; no production codegen crate or backend dependency is added.
+**Decision date:** 2026-12-09
+**Repository:** AiratGaliev/ogma
+**Source revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
+**Working branch:** feat/ogm-62-select-production-native-backend
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
 ## Decision
@@ -117,4 +117,3 @@ Only after these gates pass should Ogma choose exactly one production backend an
 ## Scope boundary
 
 This decision does not implement production Core IR lowering, native object emission/link orchestration, GC stack maps, debugger integration or broad interpreter/AOT equivalence. Those remain in their owning Linear tasks. It does not change the canonical Core IR, OGMB, Runtime or embedding ABI.
-
