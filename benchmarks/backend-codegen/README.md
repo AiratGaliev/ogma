@@ -159,3 +159,18 @@ The SHA-256 digests and verification commands are in `../backend-selection/resul
 ## Decision policy
 
 The [M0 decision record](decision-record.md) records historical candidate-screening evidence. The OGM-62 decision is a separate explicit NO-GO; neither Cranelift nor LLVM is selected for production. The benchmark does not implement a general production native compiler or route generated code through the production Ogma Runtime.
+
+
+## OGM-62 latest backend comparison (separate from historical M0 results)
+
+The latest OGM-62 comparison measured source revision `52e76edb048051b756977e578c1ed9e847f85c62` in [workflow 48542290666](https://github.com/AiratGaliev/ogma/actions/runs/48542290666). Full JSON reports and complete 101-sample compile/link/runtime/SIMD arrays are in the OGM-30 artifact [16403991861](https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861); the OGM-31 same-Core-IR proof is in [16404096686](https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16404096686).
+
+| Metric | Cranelift | LLVM 18 |
+|---|---:|---:|
+| Native compile p50 | 409,348 ns | 5,143,877 ns |
+| Native link p50 | 48,223,128 ns | 47,451,149 ns |
+| Object size | 3,104 B | 3,368 B |
+| Linked shared library | 30,632 B | 26,624 B |
+| SIMD microkernel p50 | 0.2773 ns/element (F64X2) | 0.2223 ns/element (auto, 4 lanes) |
+
+The committed `ogm62-raw-samples.json.gz` is the historical 101-sample set from run 48498285503 / source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; it is not the latest dataset. The current report's raw arrays are retained in the linked Actions artifact for 90 days. These bounded adapter and C microkernel measurements do not select a production backend.

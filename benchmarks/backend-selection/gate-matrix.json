@@ -2,39 +2,39 @@
   "schema_version": 3,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
-  "final_verified_head": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
+  "audited_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
+  "final_verified_head": "52e76edb048051b756977e578c1ed9e847f85c62",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
   "candidates": {
-    "cranelift": "M0-leading-candidate; 8.88x lower measured adapter compile p50 on this x86-64 runner; runtime results mixed and linked library larger",
+    "cranelift": "Leading M0 candidate, not selected: 12.57x lower adapter compile p50 on one Intel x86-64 runner and 7.8% smaller object; link p50 ~1.6% slower, linked library 15.1% larger, runtime medians close/mixed.",
     "llvm": "benchmark-reference; slightly better shared-library size and several runtime medians; no production selection"
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
-      "runner": "Linux x86_64, AMD EPYC 7763 64-Core Processor",
+      "tested_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
+      "runner": "Linux x86_64, Intel(R) Xeon(R) 6975P-C",
       "rust": "1.100.0",
       "llvm": "18.1.3",
       "clang": "18.1.3",
-      "llvm_target_cpu": "znver3",
+      "llvm_target_cpu": "graniterapids",
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378997183",
-      "raw_artifact_id": 16378997183,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861",
+      "raw_artifact_id": 16403991861,
       "generated_lock_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
       "compile_time_ns_p50": {
-        "cranelift": 706170,
-        "llvm": 6272916,
-        "llvm_over_cranelift_ratio": 8.883
+        "cranelift": 409348,
+        "llvm": 5143877,
+        "llvm_over_cranelift_ratio": 12.566
       },
       "link_time_ns_p50": {
-        "cranelift": 64816640,
-        "llvm": 65057596
+        "cranelift": 48223128,
+        "llvm": 47451149
       },
       "object_bytes": {
         "cranelift": 3104,
@@ -50,32 +50,35 @@
       "lockfile_sha256": "82398dbc42b7dbfe8dd2dec026dccad36be031492d4fc7cad4753bdb09a9a700",
       "lockfile_uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
       "compile_time_ns_p95": {
-        "cranelift": 746385,
-        "llvm": 6453824
+        "cranelift": 426365,
+        "llvm": 5202650
       },
       "compile_time_ns_p99": {
-        "cranelift": 797020,
-        "llvm": 6598304
+        "cranelift": 430361,
+        "llvm": 5220930
       },
       "link_time_ns_p95": {
-        "cranelift": 66359363,
-        "llvm": 66046560
+        "cranelift": 48891168,
+        "llvm": 48290083
       },
       "link_time_ns_p99": {
-        "cranelift": 69086727,
-        "llvm": 66463818
+        "cranelift": 49123475,
+        "llvm": 48660593
       },
       "raw_samples_git_blob": "d82b3ddd6c6320254e9ffde0d052abf5b7a3830d",
-      "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; same host CPU/features; PIC"
+      "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC",
+      "committed_raw_samples_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+      "committed_raw_samples_run_id": 48498285503,
+      "latest_raw_samples_artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861"
     },
     "ogm31": {
-      "tested_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+      "tested_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378976923",
-      "raw_artifact_id": 16378976923
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16404096686",
+      "raw_artifact_id": 16404096686
     },
     "source_branch": {
       "function": "fn_1",
@@ -112,28 +115,28 @@
         "f64x4_supported": false
       },
       "p50_ns_per_element": {
-        "llvm_auto": 0.3177621364593506,
-        "llvm_scalar": 0.4010903835296631,
-        "cranelift_explicit_f64x2": 0.47627782821655273,
-        "cranelift_scalar": 0.9442455768585205
+        "llvm_auto": 0.2223112583,
+        "llvm_scalar": 0.3734021187,
+        "cranelift_explicit_f64x2": 0.277328968,
+        "cranelift_scalar": 0.5248110294
       },
       "p95_ns_per_element": {
-        "llvm_auto": 0.33990025520324707,
-        "llvm_scalar": 0.41649484634399414,
-        "cranelift_explicit_f64x2": 0.4890763759613037,
-        "cranelift_scalar": 0.9572470188140869
+        "llvm_auto": 0.2285466194,
+        "llvm_scalar": 0.3792347908,
+        "cranelift_explicit_f64x2": 0.2866671085,
+        "cranelift_scalar": 0.5294981003
       },
       "p99_ns_per_element": {
-        "llvm_auto": 0.4017329216003418,
-        "llvm_scalar": 0.5006923675537109,
-        "cranelift_explicit_f64x2": 0.6215245723724365,
-        "cranelift_scalar": 0.9676160812377925
+        "llvm_auto": 0.2309846878,
+        "llvm_scalar": 0.3833222389,
+        "cranelift_explicit_f64x2": 0.299405098,
+        "cranelift_scalar": 0.5334265232
       },
       "effective_gb_per_second": {
-        "llvm_auto": 75.52819309254039,
-        "llvm_scalar": 59.83688710957353,
-        "cranelift_explicit_f64x2": 50.390756357207,
-        "cranelift_scalar": 25.417116678319374
+        "llvm_auto": 107.9567458,
+        "llvm_scalar": 64.27387205,
+        "cranelift_explicit_f64x2": 86.53982369,
+        "cranelift_scalar": 45.73074622
       },
       "correctness": {
         "lengths": [
@@ -155,7 +158,7 @@
       },
       "limitations": [
         "LLVM auto width four f64 lanes versus Cranelift explicit F64X2; not width matched.",
-        "Cranelift 0.137.2 x64 does not accept the F64X4 path tested.",
+        "Cranelift 0.137.2 x64 rejected the F64X4 path tested.",
         "Disjoint buffers are a caller precondition; no runtime alias guards.",
         "Not production Core IR, JavaScript, or TypedArray semantics.",
         "Only x86-64 measured; no ARM64 or peak RSS."
@@ -197,7 +200,7 @@
       "id": "simd-vectorization",
       "status": "partial",
       "required_for_go": true,
-      "reason": "The separate C microkernel probe confirms LLVM width-4 f64 auto-vectorization, explicit Cranelift F64X2, scalar baselines, packed instructions, scalar tails and exact outputs over 11 lengths; current 101-sample p50: LLVM auto 0.3178, LLVM scalar 0.4011, Cranelift F64X2 0.4763, Cranelift scalar 0.9442 ns/element. It is not canonical Core IR or JS/TypedArray semantics; widths are not matched; no production alias guards/type facts or ARM64 evidence. Production SIMD gate remains unmet."
+      "reason": "The separate C microkernel probe confirms LLVM width-4 f64 auto-vectorization, explicit Cranelift F64X2, scalar baselines, packed instructions, scalar tails and exact outputs over 11 lengths; latest 101-sample p50: LLVM auto 0.2223, LLVM scalar 0.3734, Cranelift F64X2 0.2773, Cranelift scalar 0.5248 ns/element. It is not canonical Core IR or JS/TypedArray semantics; widths are not matched; no production alias guards/type facts or ARM64 evidence. Production SIMD gate remains unmet."
     },
     {
       "id": "matched-throughput-and-size-profiles",

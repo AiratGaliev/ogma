@@ -1,20 +1,22 @@
 {
   "schema_version": 2,
   "task": "OGM-62",
-  "measured_source_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
+  "measured_source_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
   "files": {
     "raw_samples": {
       "path": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
       "git_blob": "d82b3ddd6c6320254e9ffde0d052abf5b7a3830d",
       "sha256": "746379dd06b07014cf780b5bd3cf28f9128aa26200e55217faada7306779fb2c",
       "compressed_bytes": 14129,
-      "format": "gzip JSON; schema_version 2; exact sample distributions from latest verified PR run",
+      "format": "gzip JSON schema v2; previous verified sample set from source revision 3f9c58e / run 48498285503; historical, not latest.",
       "counts": {
         "backend_compile_link_samples_per_backend": 101,
         "runtime_call_samples_per_workload_backend": 101,
         "simd_samples_per_variant": 101
-      }
+      },
+      "measured_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+      "workflow_run_id": 48498285503
     },
     "dependency_lock": {
       "path": "benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
@@ -36,9 +38,9 @@
     }
   },
   "full_reports_and_native_artifacts": {
-    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
-    "ogm30_artifact_id": 16378997183,
-    "ogm31_artifact_id": 16378976923,
+    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
+    "ogm30_artifact_id": 16403991861,
+    "ogm31_artifact_id": 16404096686,
     "retention_days": 90
   },
   "verification": [
@@ -48,6 +50,15 @@
     "gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
     "gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum"
   ],
-  "final_verified_head": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
-  "final_fast_ci_status": "success"
+  "final_verified_head": "52e76edb048051b756977e578c1ed9e847f85c62",
+  "final_fast_ci_status": "success",
+  "latest_run_raw_measurements": {
+    "measured_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
+    "workflow_run_id": 48542290666,
+    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
+    "artifact_id": 16403991861,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861",
+    "format": "OGM-30 JSON report with complete 101-sample compile/link/runtime arrays and four SIMD variants",
+    "retention_days": 90
+  }
 }

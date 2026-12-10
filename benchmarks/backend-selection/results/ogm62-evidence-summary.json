@@ -2,10 +2,10 @@
   "schema_version": 2,
   "task": "OGM-62",
   "decision": "NO_GO",
-  "source_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "source_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
   "workflow_run": {
-    "id": 48498285503,
-    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
+    "id": 48542290666,
+    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
@@ -15,39 +15,39 @@
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "llvm": "18.1.3",
     "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
-    "os": "Linux 7.0.0-1020-azure",
+    "os": "Linux 7.0.0-1018-aws",
     "target": "x86_64-unknown-linux-gnu",
-    "cpu": "AMD EPYC 7763 64-Core Processor",
-    "llvm_target_cpu": "znver3",
+    "cpu": "Intel(R) Xeon(R) 6975P-C",
+    "llvm_target_cpu": "graniterapids",
     "iterations_per_sample": 50000,
     "warmups": 3,
     "samples": 101,
-    "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; same host CPU/features; PIC"
+    "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC"
   },
   "benchmark": {
     "compile_ns": {
       "cranelift": {
-        "p50": 706170,
-        "p95": 746385,
-        "p99": 797020
+        "p50": 409348,
+        "p95": 426365,
+        "p99": 430361
       },
       "llvm": {
-        "p50": 6272916,
-        "p95": 6453824,
-        "p99": 6598304
+        "p50": 5143877,
+        "p95": 5202650,
+        "p99": 5220930
       },
-      "p50_ratio_llvm_over_cranelift": 8.883
+      "p50_ratio_llvm_over_cranelift": 12.566
     },
     "link_ns": {
       "cranelift": {
-        "p50": 64816640,
-        "p95": 66359363,
-        "p99": 69086727
+        "p50": 48223128,
+        "p95": 48891168,
+        "p99": 49123475
       },
       "llvm": {
-        "p50": 65057596,
-        "p95": 66046560,
-        "p99": 66463818
+        "p50": 47451149,
+        "p95": 48290083,
+        "p99": 48660593
       }
     },
     "object_bytes": {
@@ -60,51 +60,63 @@
     },
     "cold_first_invocation_ns": {
       "cranelift": {
-        "compile": 1147895,
-        "link": 132956055
+        "compile": 868571,
+        "link": 322474286
       },
       "llvm": {
-        "compile": 781556902,
-        "link": 65920742
+        "compile": 521594791,
+        "link": 49173423
       }
     },
     "workload_p50_ns_per_call": {
-      "dynamic_add_normal": {
-        "cranelift": 2058.51592,
-        "llvm": 2032.64648
+      "core_ir_dynamic_add_normal_completion": {
+        "cranelift": 1377.31616,
+        "llvm": 1385.6619
       },
-      "dynamic_add_throw": {
-        "cranelift": 2356.48614,
-        "llvm": 2322.8968
+      "core_ir_dynamic_add_throw_completion": {
+        "cranelift": 1501.91454,
+        "llvm": 1511.82668
       },
-      "host_call": {
-        "cranelift": 1910.04808,
-        "llvm": 1952.18952
+      "core_ir_host_call": {
+        "cranelift": 1251.76556,
+        "llvm": 1248.3781
       },
-      "js_add_call_boundary": {
-        "cranelift": 628.4288,
-        "llvm": 630.82946
+      "core_ir_js_add_js_call_boundary": {
+        "cranelift": 397.14384,
+        "llvm": 399.54068
       },
-      "loop_js_add_to_number": {
-        "cranelift": 887.92564,
-        "llvm": 910.27524
+      "core_ir_loop_js_add_to_number": {
+        "cranelift": 574.6521,
+        "llvm": 581.52948
       },
-      "ssa_branch": {
-        "cranelift": 142.08156,
-        "llvm": 140.47742
+      "core_ir_ssa_branch": {
+        "cranelift": 90.9353,
+        "llvm": 91.2213
+      },
+      "direct_dynamic_completion_helper": {
+        "cranelift": 1192.47852,
+        "llvm": 1186.93912
+      },
+      "direct_host_helper": {
+        "cranelift": 1055.76956,
+        "llvm": 1053.35068
+      },
+      "direct_js_add_number_helper": {
+        "cranelift": 3.16404,
+        "llvm": 3.24748
       },
       "source_core_ir_numeric_branch": {
-        "cranelift": 3.08596,
-        "llvm": 2.4678
+        "cranelift": 1.53826,
+        "llvm": 1.02564
       }
     },
-    "interpretation": "Cranelift's bounded adapter compile p50 is ~8.88x lower on this runner, with a 7.8% smaller object; link times are nearly equal and its linked library is 15.1% larger. Runtime medians are close and mixed: LLVM is slightly lower on dynamic add normal/Throw and the constant branch; Cranelift is lower on host call, JS add/call boundary and loop. The source-derived constant branch is not representative JavaScript performance. This is not a production JS performance conclusion.",
+    "interpretation": "On the Intel Xeon 6975P-C runner, Cranelift's bounded adapter compile p50 was ~12.57x lower; object size was 7.8% smaller. Link p50 was ~1.6% slower and the linked shared library was 15.1% larger. Runtime medians were close and mixed across ten distributions. This is not a production JavaScript performance conclusion: adapters are exact-profile prototypes with mock helper ABI, and the source-derived constant branch is not representative JavaScript throughput.",
     "comparability_limits": [
-      "Only one Linux x86-64 runner/CPU was measured.",
-      "Cranelift used speed optimization while LLVM used its default optimization level; no paired size-oriented profile exists.",
-      "Compile and link samples were sequential, not interleaved; CPU governor/thermal state were not controlled.",
-      "No compiler peak RSS, complete application package, whole-game runtime, production Runtime or GC costs were measured.",
-      "Five fixture workloads still use exact-profile adapters and mock helper ABI; source-derived branch is one shape-checked FunctionDocument."
+      "One Linux x86-64 runner/CPU; no cross-host repeat or physical low-/mid-range ARM data.",
+      "Cranelift speed optimization versus LLVM default; no paired size-oriented Release profile.",
+      "Compile/link samples sequential, not paired/interleaved.",
+      "No compiler peak RSS, whole-consumer package, whole-game runtime, production Runtime or GC costs.",
+      "Most workloads are exact-profile adapters/mock helpers; source-derived path is one shape-checked FunctionDocument."
     ]
   },
   "source_derived_profile": {
@@ -156,8 +168,8 @@
       "llvm_bytes": 3368
     },
     "limitations": "OGM-19/27/32 proof uses mock C ABI/value store and modeled shadow frames, not the production embedding Runtime, production collector or machine-register stack-map encoder.",
-    "tested_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
-    "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378976923",
+    "tested_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
+    "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16404096686",
     "differential_all_equal": true,
     "observation_cases": 8
   },
@@ -171,9 +183,9 @@
     "Physical low-/mid-range ARM64 execution.",
     "Production native roots/stack maps, exception transitions and debug metadata (OGM-64/65/69/70/71)."
   ],
-  "final_verified_head": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "final_verified_head": "52e76edb048051b756977e578c1ed9e847f85c62",
   "final_verification": {
-    "run_id": 48498285503,
+    "run_id": 48542290666,
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
@@ -185,32 +197,32 @@
     "llvm_auto": {
       "vector_lanes": 4,
       "vector_bits": 256,
-      "p50_ns_per_element": 0.3177621364593506,
-      "p95": 0.33990025520324707,
-      "p99": 0.4017329216003418,
-      "effective_gb_per_second": 75.52819309254039
+      "p50_ns_per_element": 0.2223112583,
+      "p95": 0.2285466194,
+      "p99": 0.2309846878,
+      "effective_gb_per_second": 107.9567458
     },
     "llvm_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.4010903835296631,
-      "p95": 0.41649484634399414,
-      "p99": 0.5006923675537109,
-      "effective_gb_per_second": 59.83688710957353
+      "p50_ns_per_element": 0.3734021187,
+      "p95": 0.3792347908,
+      "p99": 0.3833222389,
+      "effective_gb_per_second": 64.27387205
     },
     "cranelift_explicit_f64x2": {
       "vector_lanes": 2,
       "vector_bits": 128,
-      "p50_ns_per_element": 0.47627782821655273,
-      "p95": 0.4890763759613037,
-      "p99": 0.6215245723724365,
-      "effective_gb_per_second": 50.390756357207
+      "p50_ns_per_element": 0.277328968,
+      "p95": 0.2866671085,
+      "p99": 0.299405098,
+      "effective_gb_per_second": 86.53982369
     },
     "cranelift_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.9442455768585205,
-      "p95": 0.9572470188140869,
-      "p99": 0.9676160812377925,
-      "effective_gb_per_second": 25.417116678319374
+      "p50_ns_per_element": 0.5248110294,
+      "p95": 0.5294981003,
+      "p99": 0.5334265232,
+      "effective_gb_per_second": 45.73074622
     },
     "emitted_packed_fp_instructions": [
       "LLVM auto: vmulpd/vaddpd",
@@ -237,9 +249,8 @@
     "limitations": [
       "LLVM auto width 4 f64 vs Cranelift explicit F64X2; not width matched.",
       "Not canonical Core IR or JavaScript/TypedArray semantics.",
-      "Cranelift 0.137.2 x64 rejected F64X4.",
-      "Buffers are contractually disjoint; no runtime alias guards.",
-      "Only x86-64 CI host; no ARM64 or peak RSS."
+      "Disjoint buffers are a caller precondition; no runtime alias guards.",
+      "Only x86-64 measured; no ARM64 or peak RSS."
     ]
   },
   "raw_samples_committed": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
@@ -258,13 +269,23 @@
   "raw_samples_compressed_bytes": 14129,
   "artifacts": {
     "ogm30": {
-      "id": 16378997183,
-      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378997183"
+      "id": 16403991861,
+      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861"
     },
     "ogm31": {
-      "id": 16378976923,
-      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378976923"
+      "id": 16404096686,
+      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16404096686"
     },
+    "retention_days": 90
+  },
+  "raw_samples_committed_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "raw_samples_committed_run_id": 48498285503,
+  "raw_samples_committed_archive_note": "The committed raw archive is the prior verified 48498285503 measurement set; the latest 48542290666 raw arrays are retained in the current OGM-30 Actions artifact.",
+  "raw_samples_latest_artifact": {
+    "run_id": 48542290666,
+    "artifact_id": 16403991861,
+    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861",
+    "measured_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
     "retention_days": 90
   }
 }
