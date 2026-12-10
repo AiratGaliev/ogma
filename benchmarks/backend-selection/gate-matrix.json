@@ -2,10 +2,10 @@
   "schema_version": 2,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
-  "final_verified_head": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141",
+  "audited_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
+  "final_verified_head": "a53ff3d314e175c22456530788bc8af4088c5e72",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -15,25 +15,44 @@
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
-      "runner": "Linux x86_64, AMD EPYC 9V45 96-Core Processor",
+      "tested_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
+      "runner": "Linux x86_64, AMD EPYC 7763 64-Core Processor",
       "rust": "1.100.0",
       "llvm": "18.1.3",
       "clang": "18.1.3",
+      "llvm_target_cpu": "znver3",
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141/artifacts/16375224316",
-      "artifact_id": 16375224316
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376891951",
+      "raw_artifact_id": 16376891951,
+      "generated_lock_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
+      "compile_time_ns_p50": {
+        "cranelift": 690354,
+        "llvm": 6341436,
+        "llvm_over_cranelift_ratio": 9.186
+      },
+      "link_time_ns_p50": {
+        "cranelift": 64057635,
+        "llvm": 65187090
+      },
+      "object_bytes": {
+        "cranelift": 3104,
+        "llvm": 3368
+      },
+      "shared_library_bytes": {
+        "cranelift": 30632,
+        "llvm": 26624
+      }
     },
     "ogm31": {
-      "tested_revision": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
+      "tested_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141/artifacts/16375935808",
-      "artifact_id": 16375935808
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376152111",
+      "raw_artifact_id": 16376152111
     },
     "source_branch": {
       "function": "fn_1",
@@ -51,6 +70,62 @@
       "native_eligibility": "not_assessed",
       "native_eligible_functions": 0,
       "portable_fallback_functions": 16
+    },
+    "simd_probe": {
+      "profile": "isolated C codegen feasibility probe; not canonical Core IR or JS/TypedArray semantics",
+      "operation": "dst[i] = a[i] * scale + b[i]",
+      "llvm": {
+        "vectorized": true,
+        "width_lanes": 4,
+        "width_bits": 256,
+        "interleave_count": 4,
+        "flags": "Clang 18 -O3 -march=native; -ffp-contract=off"
+      },
+      "cranelift": {
+        "automatic_vectorization": false,
+        "explicit_vector_type": "F64X2",
+        "width_lanes": 2,
+        "width_bits": 128,
+        "cranelift_version": "0.137.2",
+        "f64x4_supported": false
+      },
+      "p50_ns_per_element": {
+        "llvm_auto": 0.31073451042175293,
+        "llvm_scalar": 0.3897120952606201,
+        "cranelift_explicit_f64x2": 0.47287678718566895,
+        "cranelift_scalar": 0.9405393600463867
+      },
+      "effective_gb_per_second": {
+        "llvm_auto": 77.23635191799374,
+        "llvm_scalar": 61.58392385525009,
+        "cranelift_explicit_f64x2": 50.753178524233014,
+        "cranelift_scalar": 25.51727340662951
+      },
+      "correctness": {
+        "lengths": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          7,
+          15,
+          16,
+          17,
+          257
+        ],
+        "variants": 4,
+        "all_passed": true,
+        "compares_f64_bits": true
+      },
+      "limitations": [
+        "Widths are not matched (LLVM four lanes vs Cranelift two lanes).",
+        "F64X4 was rejected by Cranelift 0.137.2 x64 lowering.",
+        "Disjoint buffers are a caller precondition; no runtime alias guards.",
+        "Not production Core IR, JavaScript or TypedArray semantics.",
+        "Only x86-64 measured; no ARM64 or peak RSS."
+      ]
     }
   },
   "gates": [
@@ -88,7 +163,7 @@
       "id": "simd-vectorization",
       "status": "partial",
       "required_for_go": true,
-      "reason": "A separate OGM-30 C microkernel (not production Core IR or JS) confirms LLVM auto-vectorization width 8 and Cranelift explicit F64X2 width 2 with scalar tails and exact output checks. It is not width-matched; F64X4 is unsupported by this Cranelift x64 lowering; no production alias guards/TypedArray semantics, ARM64 or per-target vector evidence exists. The mandatory production SIMD gate remains unmet."
+      "reason": "The separate C microkernel probe confirms LLVM width-4 f64 auto-vectorization, explicit Cranelift F64X2, scalar baselines, packed instructions, scalar tails and exact outputs over 11 lengths; 101-sample p50: LLVM auto 0.3107, LLVM scalar 0.3897, Cranelift F64X2 0.4729, Cranelift scalar 0.9405 ns/element. It is not canonical Core IR or JS/TypedArray semantics; widths are not matched; no production alias guards/type facts or ARM64 evidence. Production SIMD gate remains unmet."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -100,7 +175,7 @@
       "id": "paired-cost-model-and-rss",
       "status": "partial",
       "required_for_go": true,
-      "reason": "101 samples per metric on one x86-64 host, plus a separately sampled C microkernel probe; sequential, not interleaved; no peak compiler RSS or complete consumer/runtime/package costs."
+      "reason": "101 samples for compile/link/runtime plus a separate 101-sample C microkernel on one x86-64 host; sequential, not interleaved; no peak compiler RSS or complete consumer/runtime/package cost model."
     },
     {
       "id": "target-object-link-execution",
@@ -131,7 +206,7 @@
     "General production-produced Core IR lowering for both candidates, not only one exact source profile.",
     "Execution through the real production Runtime and embedding host ABI with interpreter equivalence.",
     "Per-function AOT eligibility and portable fallback decision for pinned Brick Breaker, plus a host-backed consumer execution path.",
-    "SIMD/vectorization comparison on identical scalar production-Core-IR kernels with equivalent widths/targets, actual TypedArray/Runtime semantics, alias/type guards and costs; inspect generated machine code and scalar tails for all declared targets.",
+    "Production SIMD comparison on identical scalar Core IR kernels with equivalent vector widths/targets, JS TypedArray semantics, alias/type guards and costs, machine-code/tail inspection, plus ARM64/per-target evidence.",
     "Matched throughput- and size-oriented optimization goals with paired/interleaved samples, peak RSS and full cost model.",
     "Real object emission, relocation, linking and execution for every claimed supported target; physical low-/mid-range ARM64 evidence or explicit conditional support.",
     "Production roots/stack maps, exceptions, debug metadata, dependency/license/MSRV and toolchain risks reviewed against owning M3 tasks."
