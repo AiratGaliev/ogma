@@ -4,8 +4,8 @@
 **Decision date:** 2026-12-10
 **Repository:** AiratGaliev/ogma
 **Baseline revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
-**Measured/evidence revision:** a53ff3d314e175c22456530788bc8af4088c5e72
-**Final verified CI run:** [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798) (Fast CI, OGM-30 and OGM-31 all successful)
+**Measured/evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
+**Final verified CI run:** [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503) (Fast CI, OGM-30 and OGM-31 all successful)
 **Working branch:** feat/ogm-62-select-production-native-backend
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
@@ -54,7 +54,7 @@ The full M0 report and its historical interpretation remain unchanged in ../back
 
 ### OGM-62 bounded production-source rerun
 
-The latest verified run is [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798), measured on exact source revision \`a53ff3d314e175c22456530788bc8af4088c5e72\`. Fast CI, OGM-30 and OGM-31 all passed on that head.
+The latest verified run is [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503), measured on exact source revision \`3f9c58e490b4858642439232e5624cd5c5de9a4a\`. Fast CI, OGM-30 and OGM-31 all passed on that head.
 
 The production-source branch path is deliberately narrow:
 
@@ -66,11 +66,11 @@ Environment: Rust 1.100.0, LLVM/Clang 18.1.3, Linux x86-64, AMD EPYC 7763 64-Cor
 
 | Steady-state metric | Cranelift | LLVM 18 | Interpretation |
 |---|---:|---:|---|
-| Native compile p50 | 690,354 ns | 6,341,436 ns | Cranelift ~9.19x lower |
-| Native compile p95 | 713,487 ns | 6,528,574 ns | Same direction |
-| Native compile p99 | 720,440 ns | 6,864,609 ns | Same direction |
-| Native link p50 | 64,057,635 ns | 65,187,090 ns | Nearly equal |
-| Native link p95 | 65,398,290 ns | 66,091,331 ns | Nearly equal |
+| Native compile p50 | 706,170 ns | 6,272,916 ns | Cranelift ~8.88x lower |
+| Native compile p95 | 746,385 ns | 6,453,824 ns | Same direction |
+| Native compile p99 | 797,020 ns | 6,598,304 ns | Same direction |
+| Native link p50 | 64,816,640 ns | 65,057,596 ns | Nearly equal |
+| Native link p95 | 66,359,363 ns | 66,046,560 ns | Nearly equal |
 | Object size | 3,104 B | 3,368 B | Cranelift 7.8% smaller |
 | Linked shared library | 30,632 B | 26,624 B | Cranelift 15.1% larger |
 
@@ -78,12 +78,12 @@ Runtime p50 per-call results remain mixed and close:
 
 | Workload | Cranelift | LLVM 18 | Lower p50 |
 |---|---:|---:|---|
-| Dynamic add, normal completion | 2,017 ns | 1,982 ns | LLVM |
-| Dynamic add, Throw completion | 2,237 ns | 2,211 ns | LLVM |
-| Host call | 1,891 ns | 1,864 ns | LLVM |
-| JS add/call boundary | 644 ns | 639 ns | LLVM |
-| Loop-carried JS add/to-number | 910 ns | 937 ns | Cranelift |
-| SSA branch | 146.6 ns | 145.6 ns | Effectively equal |
+| Dynamic add, normal completion | 2,059 ns | 2,033 ns | LLVM |
+| Dynamic add, Throw completion | 2,356 ns | 2,323 ns | LLVM |
+| Host call | 1,910 ns | 1,952 ns | Cranelift |
+| JS add/call boundary | 628 ns | 631 ns | Cranelift |
+| Loop-carried JS add/to-number | 888 ns | 910 ns | Cranelift |
+| SSA branch | 142.1 ns | 140.5 ns | Effectively equal |
 | Source-derived constant branch | 3.09 ns | 2.47 ns | LLVM |
 
 The source-derived branch is constant and is optimized aggressively; it proves a bounded observation match, not representative JavaScript throughput. Runtime differences are small and mixed. Compile/link samples are sequential rather than interleaved, and the candidates use different optimizer defaults. There is no paired size-oriented profile, peak compiler RSS or complete application/consumer/package cost model. Cold first-invocation measurements are single diagnostics, not steady-state distributions.
@@ -94,12 +94,12 @@ The OGM-30 job runs an explicit C microkernel probe for \`dst[i] = a[i] * scale 
 
 | Variant | Vector width | p50 ns/element | p95 | p99 | Effective bandwidth |
 |---|---:|---:|---:|---:|---:|
-| LLVM auto-vectorized | 4 × f64 / 256 bit | 0.3107 | 0.3239 | 0.3465 | 77.24 GB/s |
-| LLVM scalar | Scalar | 0.3897 | 0.4021 | 0.4236 | 61.58 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4729 | 0.4880 | 0.5110 | 50.75 GB/s |
-| Cranelift scalar CLIF | Scalar | 0.9405 | 0.9625 | 0.9973 | 25.52 GB/s |
+| LLVM auto-vectorized | 4 × f64 / 256 bit | 0.3178 | 0.3399 | 0.4017 | 75.53 GB/s |
+| LLVM scalar | Scalar | 0.4011 | 0.4165 | 0.5007 | 59.84 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4763 | 0.4891 | 0.6215 | 50.39 GB/s |
+| Cranelift scalar CLIF | Scalar | 0.9442 | 0.9572 | 0.9676 | 25.42 GB/s |
 
-Clang 18 \`-O3 -march=native\` reports loop-vectorization width 4 and interleave count 4. Machine-code inspection found packed \`vmulpd\`/\`vaddpd\` in LLVM auto-vectorized and Cranelift explicit F64X2 outputs; neither scalar output contains packed FP instructions. On this kernel, LLVM auto is ~1.25x faster than its scalar path; Cranelift explicit F64X2 is ~1.99x faster than Cranelift scalar. LLVM auto throughput is ~1.52x the Cranelift explicit path on this runner, but widths differ (4 lanes vs 2), so this is not a width-matched backend comparison.
+Clang 18 \`-O3 -march=native\` reports loop-vectorization width 4 and interleave count 4. Machine-code inspection found packed \`vmulpd\`/\`vaddpd\` in LLVM auto-vectorized and Cranelift explicit F64X2 outputs; neither scalar output contains packed FP instructions. On this kernel, LLVM auto is ~1.26x faster than its scalar path; Cranelift explicit F64X2 is ~1.98x faster than Cranelift scalar. LLVM auto throughput is ~1.50x the Cranelift explicit path on this runner, but widths differ (4 lanes vs 2), so this is not a width-matched backend comparison.
 
 The Cranelift 0.137.2 x64 probe accepted F64X2; an initial F64X4 attempt was rejected as an unsupported SSA value type. All four variants passed exact f64-bit output checks for lengths \`0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257\`, covering empty/short inputs and scalar tails. There are no alignment assumptions. Buffers are contractually disjoint, so no runtime alias guards are emitted. A production JS path must establish non-aliasing or add guards and portable fallback.
 
@@ -107,7 +107,7 @@ This closes a **bounded codegen microkernel probe only**. It does not close the 
 
 ### OGM-31 result on the same evidence revision
 
-The OGM-31 artifact from run [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798) completed with \`all_equal=true\` for eight observable cases across portable register, portable stack, Cranelift and LLVM. Normal/Throw completions and host-call traces match; all ten proof acceptance flags are true. The proof emitted and executed separate Linux x86-64 ELF objects (Cranelift 3,104 B; LLVM 3,368 B), while OGMB artifacts were independently verified before execution.
+The OGM-31 artifact from run [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503) completed with \`all_equal=true\` for eight observable cases across portable register, portable stack, Cranelift and LLVM. Normal/Throw completions and host-call traces match; all ten proof acceptance flags are true. The proof emitted and executed separate Linux x86-64 ELF objects (Cranelift 3,104 B; LLVM 3,368 B), while OGMB artifacts were independently verified before execution.
 
 This remains the OGM-19/27/32 mock C ABI/value-store and modeled shadow-frame proof. It does not execute generated code through the production embedding Runtime or production collector and does not establish production machine-register stack maps.
 
@@ -117,7 +117,7 @@ The exact pinned TypeScript source at \`cge-experiments\` revision \`91dfa48300f
 
 The game lifecycle is not executed because the benchmark does not provide its EngineApi host implementation for entities, physics, input, audio and time. Native eligibility is \`not_assessed\`; no Brick Breaker functions are promoted and all 16 remain on portable OGMB/interpreter fallback. This is source-to-portable coverage, not native eligibility or whole-game parity.
 
-The complete OGM-30/OGM-31 JSON reports, generated Cargo lockfile, native SIMD objects/shared libraries/assembly and OGMB proof artifacts are preserved in the run [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798) as artifacts \`ogm30-backend-comparison-evidence\` (ID 16376891951) and \`ogm31-dual-backend-execution-proof\` (ID 16376152111), with 90-day CI retention. The 101-sample raw arrays and exact standalone Cargo lock are committed as `benchmarks/backend-selection/results/ogm62-raw-samples.json.gz` and `benchmarks/backend-selection/results/ogm30-Cargo.lock.gz`; SHA-256 values and verification commands are in `benchmarks/backend-selection/results/ogm62-evidence-manifest.json`.
+The complete OGM-30/OGM-31 JSON reports, generated Cargo lockfile, native SIMD objects/shared libraries/assembly and OGMB proof artifacts are preserved in the run [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503) as artifacts \`ogm30-backend-comparison-evidence\` (ID 16378997183) and \`ogm31-dual-backend-execution-proof\` (ID 16378976923), with 90-day CI retention. The 101-sample raw arrays and exact standalone Cargo lock are committed as `benchmarks/backend-selection/results/ogm62-raw-samples.json.gz` and `benchmarks/backend-selection/results/ogm30-Cargo.lock.gz`; SHA-256 values and verification commands are in `benchmarks/backend-selection/results/ogm62-evidence-manifest.json`.
 
 ### OGM-31/32 integration proof
 
@@ -164,6 +164,10 @@ The game source includes class-based state, Set-backed collections, object/array
 | ABI, exception, GC-root/safepoint and debug metadata feasibility | Partial | OGM-31/32 validates mock ABI callbacks, explicit completions, modeled roots/safepoints, cancellation and fallback; production ABI integration, machine-register stack maps, collector transitions, general exception lowering and native debug information remain unverified. These remain connected to OGM-63/64/65/69/70/71/81 ownership boundaries. |
 | Interpreter-only dependency isolation | Verified | Benchmark-only dependencies include compiler/Core IR/interpreter for this evidence harness, but normal `ogma-interpreter` and `ogma-embedding` dependency profiles remain free of compiler/Core IR/native codegen. Fast CI verifies this boundary. |
 | Production backend crate/interface | Intentionally not added | The outcome is an explicit NO-GO. No production backend dependency, codegen crate or backend-specific Core IR contract is introduced. |
+
+
+
+**Target evidence boundary:** this run emitted, linked and executed native objects only for `x86_64-unknown-linux-gnu` on the CI host. This is proof-host evidence, not a production support commitment. AArch64 Linux, Windows MSVC and macOS targets were not object/link/execute verified; no low-/mid-range physical ARM64 device was measured, and no production target is claimed.
 
 ## Why this is a hard NO-GO
 

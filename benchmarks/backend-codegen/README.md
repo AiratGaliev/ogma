@@ -92,18 +92,18 @@ The OGM-62 report is separate from the OGM-30 M0 fixture metrics. It records the
 
 The OGM-30 job opts into a separate C codegen microkernel comparison using \`--simd-probe\`. It is not canonical Core IR, JavaScript or TypedArray semantics. The operation is \`dst[i] = a[i] * scale + b[i]\`, with an explicit disjoint-buffer contract and no alignment assumptions.
 
-Latest run: source revision \`a53ff3d314e175c22456530788bc8af4088c5e72\`, workflow [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798), Linux x86-64 AMD EPYC 7763, 3 warmups and 101 samples over 65,536 elements × 64 iterations/sample.
+Latest run: source revision \`3f9c58e490b4858642439232e5624cd5c5de9a4a\`, workflow [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503), Linux x86-64 AMD EPYC 7763, 3 warmups and 101 samples over 65,536 elements × 64 iterations/sample.
 
 | Variant | Vector width | p50 ns/element | p95 | p99 | Effective bandwidth |
 |---|---:|---:|---:|---:|---:|
-| LLVM auto-vectorized (\`-O3 -march=native\`) | 4 × f64 / 256 bit | 0.3107 | 0.3239 | 0.3465 | 77.24 GB/s |
-| LLVM scalar (\`-fno-vectorize\`) | Scalar | 0.3897 | 0.4021 | 0.4236 | 61.58 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4729 | 0.4880 | 0.5110 | 50.75 GB/s |
-| Cranelift scalar CLIF | Scalar | 0.9405 | 0.9625 | 0.9973 | 25.52 GB/s |
+| LLVM auto-vectorized (\`-O3 -march=native\`) | 4 × f64 / 256 bit | 0.3178 | 0.3399 | 0.4017 | 75.53 GB/s |
+| LLVM scalar (\`-fno-vectorize\`) | Scalar | 0.4011 | 0.4165 | 0.5007 | 59.84 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4763 | 0.4891 | 0.6215 | 50.39 GB/s |
+| Cranelift scalar CLIF | Scalar | 0.9442 | 0.9572 | 0.9676 | 25.42 GB/s |
 
 LLVM loop-vectorizer diagnostics report width 4 and interleave count 4. The disassembly scan found packed \`vmulpd\` and \`vaddpd\` in LLVM auto and explicit Cranelift F64X2 output; neither scalar output had packed FP instructions. Output correctness is checked by exact f64-bit comparison over lengths \`0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257\`, covering short vectors and scalar tails.
 
-Cranelift 0.137.2 x64 accepted explicit F64X2; the initial F64X4 (256-bit) attempt was rejected with \`Unexpected SSA-value type: f64x4\`. LLVM auto is ~1.25x faster than its scalar path; Cranelift explicit F64X2 is ~1.99x faster than Cranelift scalar. LLVM auto throughput is ~1.52x the Cranelift explicit path on this host, but widths differ (4 lanes vs 2), so this is not a width-matched comparison.
+Cranelift 0.137.2 x64 accepted explicit F64X2; the initial F64X4 (256-bit) attempt was rejected with \`Unexpected SSA-value type: f64x4\`. LLVM auto is ~1.26x faster than its scalar path; Cranelift explicit F64X2 is ~1.98x faster than Cranelift scalar. LLVM auto throughput is ~1.50x the Cranelift explicit path on this host, but widths differ (4 lanes vs 2), so this is not a width-matched comparison.
 
 Inputs are contractually disjoint; there are no runtime alias guards. A production JS implementation must prove non-aliasing or add guards and portable fallback. The probe does not modify canonical Core IR, does not execute the production Runtime, and does not promote any JS function to native. It ran only on x86-64; peak RSS and ARM64 were not measured. The production SIMD gate therefore remains partial, not satisfied.
 
@@ -149,12 +149,12 @@ The CI artifact also retains the resolved `Cargo.lock` used for the run.
 
 ## OGM-62 committed reproducibility files
 
-The complete OGM-62 101-sample backend/runtime/SIMD arrays and exact benchmark dependency lock are committed in the backend-selection evidence directory:
+The complete OGM-62 101-sample backend/runtime/SIMD arrays from the latest verified run and exact benchmark dependency lock are committed in the backend-selection evidence directory:
 
 - `../backend-selection/results/ogm62-raw-samples.json.gz` — all raw measurement arrays.
 - `../backend-selection/results/ogm30-Cargo.lock.gz` — exact standalone lock used by OGM-30/31.
 
-The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The detailed JSON reports and generated native objects/assembly remain available in the linked Actions artifacts. The measured code revision remains `a53ff3d314e175c22456530788bc8af4088c5e72`; adding the evidence archive does not change benchmarked code.
+The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The detailed JSON reports and generated native objects/assembly remain available in the linked Actions artifacts. The measured code revision remains `3f9c58e490b4858642439232e5624cd5c5de9a4a`; adding the evidence archive does not change benchmarked code.
 
 ## Decision policy
 

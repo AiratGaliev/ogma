@@ -1,21 +1,21 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
-  "final_verified_head": "a53ff3d314e175c22456530788bc8af4088c5e72",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
+  "audited_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "final_verified_head": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
   "candidates": {
-    "cranelift": "M0-leading-candidate; ~11x lower measured adapter compile p50 on the recorded x86-64 runner, mixed runtime and packaging costs",
+    "cranelift": "M0-leading-candidate; 8.88x lower measured adapter compile p50 on this x86-64 runner; runtime results mixed and linked library larger",
     "llvm": "benchmark-reference; slightly better shared-library size and several runtime medians; no production selection"
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
+      "tested_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
       "runner": "Linux x86_64, AMD EPYC 7763 64-Core Processor",
       "rust": "1.100.0",
       "llvm": "18.1.3",
@@ -24,17 +24,17 @@
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376891951",
-      "raw_artifact_id": 16376891951,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378997183",
+      "raw_artifact_id": 16378997183,
       "generated_lock_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
       "compile_time_ns_p50": {
-        "cranelift": 690354,
-        "llvm": 6341436,
-        "llvm_over_cranelift_ratio": 9.186
+        "cranelift": 706170,
+        "llvm": 6272916,
+        "llvm_over_cranelift_ratio": 8.883
       },
       "link_time_ns_p50": {
-        "cranelift": 64057635,
-        "llvm": 65187090
+        "cranelift": 64816640,
+        "llvm": 65057596
       },
       "object_bytes": {
         "cranelift": 3104,
@@ -45,19 +45,37 @@
         "llvm": 26624
       },
       "raw_samples_file": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
-      "raw_samples_sha256": "f37f56fa9c1063df05b40958c9e9b2dd7992ad571bc4ac52234619a6e6dbb685",
+      "raw_samples_sha256": "746379dd06b07014cf780b5bd3cf28f9128aa26200e55217faada7306779fb2c",
       "lockfile_file": "benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
       "lockfile_sha256": "82398dbc42b7dbfe8dd2dec026dccad36be031492d4fc7cad4753bdb09a9a700",
-      "lockfile_uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c"
+      "lockfile_uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
+      "compile_time_ns_p95": {
+        "cranelift": 746385,
+        "llvm": 6453824
+      },
+      "compile_time_ns_p99": {
+        "cranelift": 797020,
+        "llvm": 6598304
+      },
+      "link_time_ns_p95": {
+        "cranelift": 66359363,
+        "llvm": 66046560
+      },
+      "link_time_ns_p99": {
+        "cranelift": 69086727,
+        "llvm": 66463818
+      },
+      "raw_samples_git_blob": "d82b3ddd6c6320254e9ffde0d052abf5b7a3830d",
+      "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; same host CPU/features; PIC"
     },
     "ogm31": {
-      "tested_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
+      "tested_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376152111",
-      "raw_artifact_id": 16376152111
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378976923",
+      "raw_artifact_id": 16378976923
     },
     "source_branch": {
       "function": "fn_1",
@@ -77,14 +95,13 @@
       "portable_fallback_functions": 16
     },
     "simd_probe": {
-      "profile": "isolated C codegen feasibility probe; not canonical Core IR or JS/TypedArray semantics",
+      "profile": "isolated C feasibility microkernel; not Core IR, JS, or TypedArray semantics",
       "operation": "dst[i] = a[i] * scale + b[i]",
       "llvm": {
         "vectorized": true,
         "width_lanes": 4,
         "width_bits": 256,
-        "interleave_count": 4,
-        "flags": "Clang 18 -O3 -march=native; -ffp-contract=off"
+        "interleave_count": 4
       },
       "cranelift": {
         "automatic_vectorization": false,
@@ -95,16 +112,28 @@
         "f64x4_supported": false
       },
       "p50_ns_per_element": {
-        "llvm_auto": 0.31073451042175293,
-        "llvm_scalar": 0.3897120952606201,
-        "cranelift_explicit_f64x2": 0.47287678718566895,
-        "cranelift_scalar": 0.9405393600463867
+        "llvm_auto": 0.3177621364593506,
+        "llvm_scalar": 0.4010903835296631,
+        "cranelift_explicit_f64x2": 0.47627782821655273,
+        "cranelift_scalar": 0.9442455768585205
+      },
+      "p95_ns_per_element": {
+        "llvm_auto": 0.33990025520324707,
+        "llvm_scalar": 0.41649484634399414,
+        "cranelift_explicit_f64x2": 0.4890763759613037,
+        "cranelift_scalar": 0.9572470188140869
+      },
+      "p99_ns_per_element": {
+        "llvm_auto": 0.4017329216003418,
+        "llvm_scalar": 0.5006923675537109,
+        "cranelift_explicit_f64x2": 0.6215245723724365,
+        "cranelift_scalar": 0.9676160812377925
       },
       "effective_gb_per_second": {
-        "llvm_auto": 77.23635191799374,
-        "llvm_scalar": 61.58392385525009,
-        "cranelift_explicit_f64x2": 50.753178524233014,
-        "cranelift_scalar": 25.51727340662951
+        "llvm_auto": 75.52819309254039,
+        "llvm_scalar": 59.83688710957353,
+        "cranelift_explicit_f64x2": 50.390756357207,
+        "cranelift_scalar": 25.417116678319374
       },
       "correctness": {
         "lengths": [
@@ -125,10 +154,10 @@
         "compares_f64_bits": true
       },
       "limitations": [
-        "Widths are not matched (LLVM four lanes vs Cranelift two lanes).",
-        "F64X4 was rejected by Cranelift 0.137.2 x64 lowering.",
+        "LLVM auto width four f64 lanes versus Cranelift explicit F64X2; not width matched.",
+        "Cranelift 0.137.2 x64 does not accept the F64X4 path tested.",
         "Disjoint buffers are a caller precondition; no runtime alias guards.",
-        "Not production Core IR, JavaScript or TypedArray semantics.",
+        "Not production Core IR, JavaScript, or TypedArray semantics.",
         "Only x86-64 measured; no ARM64 or peak RSS."
       ]
     }
@@ -215,5 +244,19 @@
     "Matched throughput- and size-oriented optimization goals with paired/interleaved samples, peak RSS and full cost model.",
     "Real object emission, relocation, linking and execution for every claimed supported target; physical low-/mid-range ARM64 evidence or explicit conditional support.",
     "Production roots/stack maps, exceptions, debug metadata, dependency/license/MSRV and toolchain risks reviewed against owning M3 tasks."
-  ]
+  ],
+  "target_matrix": {
+    "production_support_claimed": false,
+    "production_backend_selected": false,
+    "proof_target": {
+      "triple": "x86_64-unknown-linux-gnu",
+      "status": "object emitted, linked and executed on the CI host"
+    },
+    "unverified_targets": [
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc",
+      "aarch64-apple-darwin"
+    ],
+    "low_mid_range_physical_arm64": "not measured; not claimed supported"
+  }
 }

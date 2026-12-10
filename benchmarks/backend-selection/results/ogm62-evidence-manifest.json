@@ -1,15 +1,15 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "task": "OGM-62",
-  "measured_source_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
+  "measured_source_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
   "files": {
     "raw_samples": {
       "path": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
-      "git_blob": "e35189da63aa86e396761466ad8236c9d9f93817",
-      "sha256": "f37f56fa9c1063df05b40958c9e9b2dd7992ad571bc4ac52234619a6e6dbb685",
-      "compressed_bytes": 13992,
-      "format": "gzip JSON; schema_version 1",
+      "git_blob": "d82b3ddd6c6320254e9ffde0d052abf5b7a3830d",
+      "sha256": "746379dd06b07014cf780b5bd3cf28f9128aa26200e55217faada7306779fb2c",
+      "compressed_bytes": 14129,
+      "format": "gzip JSON; schema_version 2; exact sample distributions from latest verified PR run",
       "counts": {
         "backend_compile_link_samples_per_backend": 101,
         "runtime_call_samples_per_workload_backend": 101,
@@ -36,15 +36,18 @@
     }
   },
   "full_reports_and_native_artifacts": {
-    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
-    "ogm30_artifact_id": 16376891951,
-    "ogm31_artifact_id": 16376152111,
+    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
+    "ogm30_artifact_id": 16378997183,
+    "ogm31_artifact_id": 16378976923,
     "retention_days": 90
   },
   "verification": [
     "gzip -t benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
-    "gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
     "gzip -dc benchmarks/backend-selection/results/ogm62-raw-samples.json.gz | python -m json.tool > /dev/null",
+    "sha256sum benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
+    "gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
     "gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum"
-  ]
+  ],
+  "final_verified_head": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+  "final_fast_ci_status": "success"
 }

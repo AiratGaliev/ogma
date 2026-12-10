@@ -1,38 +1,28 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "task": "OGM-62",
   "decision": "NO_GO",
-  "source_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
+  "source_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
   "workflow_run": {
-    "id": 48494029798,
-    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
+    "id": 48498285503,
+    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503",
     "conclusion": "success",
-    "artifacts": {
-      "ogm30": {
-        "name": "ogm30-backend-comparison-evidence",
-        "id": 16376891951,
-        "url": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376891951"
-      },
-      "ogm31": {
-        "name": "ogm31-dual-backend-execution-proof",
-        "id": 16376152111,
-        "url": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376152111"
-      }
-    },
-    "retention_days": 90
+    "fast_checks": "success",
+    "ogm30": "success",
+    "ogm31": "success"
   },
   "environment": {
-    "rustc": "1.100.0",
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "llvm": "18.1.3",
-    "clang": "18.1.3",
+    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
     "os": "Linux 7.0.0-1020-azure",
     "target": "x86_64-unknown-linux-gnu",
     "cpu": "AMD EPYC 7763 64-Core Processor",
     "llvm_target_cpu": "znver3",
-    "build": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; same reported host CPU/features; PIC",
     "iterations_per_sample": 50000,
-    "warmup_rounds": 3,
-    "measurement_samples": 101
+    "warmups": 3,
+    "samples": 101,
+    "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; same host CPU/features; PIC"
   },
   "benchmark": {
     "compile_ns": {
@@ -115,7 +105,63 @@
       "Compile and link samples were sequential, not interleaved; CPU governor/thermal state were not controlled.",
       "No compiler peak RSS, complete application package, whole-game runtime, production Runtime or GC costs were measured.",
       "Five fixture workloads still use exact-profile adapters and mock helper ABI; source-derived branch is one shape-checked FunctionDocument."
-    ]
+    ],
+    "compile": {
+      "cranelift": {
+        "p50_ns": 706170,
+        "p95_ns": 746385,
+        "p99_ns": 797020
+      },
+      "llvm": {
+        "p50_ns": 6272916,
+        "p95_ns": 6453824,
+        "p99_ns": 6598304
+      },
+      "llvm_over_cranelift_p50_ratio": 8.883
+    },
+    "link": {
+      "cranelift": {
+        "p50_ns": 64816640,
+        "p95_ns": 66359363,
+        "p99_ns": 69086727
+      },
+      "llvm": {
+        "p50_ns": 65057596,
+        "p95_ns": 66046560,
+        "p99_ns": 66463818
+      }
+    },
+    "runtime_workloads": {
+      "dynamic_add_normal_completion": {
+        "cranelift_p50_ns": 2058.51592,
+        "llvm_p50_ns": 2032.64648
+      },
+      "dynamic_add_throw_completion": {
+        "cranelift_p50_ns": 2356.48614,
+        "llvm_p50_ns": 2322.8968
+      },
+      "host_call": {
+        "cranelift_p50_ns": 1910.04808,
+        "llvm_p50_ns": 1952.18952
+      },
+      "js_add_call_boundary": {
+        "cranelift_p50_ns": 628.4288,
+        "llvm_p50_ns": 630.82946
+      },
+      "loop_js_add_to_number": {
+        "cranelift_p50_ns": 887.92564,
+        "llvm_p50_ns": 910.27524
+      },
+      "ssa_branch": {
+        "cranelift_p50_ns": 142.08156,
+        "llvm_p50_ns": 140.47742
+      },
+      "source_core_ir_numeric_branch": {
+        "cranelift_p50_ns": 3.08596,
+        "llvm_p50_ns": 2.4678
+      }
+    },
+    "sampling_design": "101 samples per distribution and three warmups; backends are measured sequentially, not paired/interleaved. Different optimization defaults (Cranelift speed vs LLVM default) remain a comparability limitation."
   },
   "source_derived_profile": {
     "source": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
@@ -143,7 +189,10 @@
     "native_eligibility": "not_assessed",
     "native_eligible_functions": [],
     "current_fallback": "all 16 functions remain on portable OGMB/interpreter",
-    "reason": "The EngineApi host implementation is not part of this benchmark; no arbitrary Brick Breaker function was promoted by the bounded native profile recognizer."
+    "reason": "The EngineApi host implementation is not part of this benchmark; no arbitrary Brick Breaker function was promoted by the bounded native profile recognizer.",
+    "ogmb_function_count": 16,
+    "portable_interpreter_loadable": true,
+    "portable_fallback_functions": 16
   },
   "ogm31": {
     "all_equal": true,
@@ -163,8 +212,10 @@
       "llvm_bytes": 3368
     },
     "limitations": "OGM-19/27/32 proof uses mock C ABI/value store and modeled shadow frames, not the production embedding Runtime, production collector or machine-register stack-map encoder.",
-    "tested_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
-    "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798/artifacts/16376152111"
+    "tested_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
+    "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378976923",
+    "differential_all_equal": true,
+    "observation_cases": 8
   },
   "hard_gates_unmet": [
     "General semantics-preserving Core IR native lowering (OGM-63).",
@@ -176,105 +227,13 @@
     "Physical low-/mid-range ARM64 execution.",
     "Production native roots/stack maps, exception transitions and debug metadata (OGM-64/65/69/70/71)."
   ],
-  "final_verified_head": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
+  "final_verified_head": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
   "final_verification": {
-    "run_id": 48492432141,
+    "run_id": 48498285503,
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
     "ogm31": "success"
-  },
-  "simd_vectorization_probe": {
-    "status": "passed",
-    "profile": "isolated C codegen feasibility microkernel; not canonical Core IR, JS or TypedArray semantics",
-    "operation": "dst[i] = a[i] * scale + b[i]",
-    "measurements": {
-      "elements_per_iteration": 65536,
-      "iterations_per_sample": 64,
-      "warmups": 3,
-      "samples": 101,
-      "variants": {
-        "llvm_auto": {
-          "vector_width_elements": 8,
-          "vector_width_bits": 512,
-          "p50_ns_per_element": 0.19722270965576172,
-          "p95_ns_per_element": 0.21497154235839844,
-          "p99_ns_per_element": 0.22348380088806152,
-          "effective_gb_per_second": 121.68984008936042
-        },
-        "llvm_scalar": {
-          "vectorized": false,
-          "p50_ns_per_element": 0.2979593276977539,
-          "p95_ns_per_element": 0.3043825626373291,
-          "p99_ns_per_element": 0.30729079246520996,
-          "effective_gb_per_second": 80.54790627110452
-        },
-        "cranelift_explicit_vector2": {
-          "vector_width_elements": 2,
-          "vector_width_bits": 128,
-          "p50_ns_per_element": 0.2389376163482666,
-          "p95_ns_per_element": 0.24978303909301758,
-          "p99_ns_per_element": 0.25838637351989746,
-          "effective_gb_per_second": 100.44462804474658
-        },
-        "cranelift_scalar": {
-          "vectorized": false,
-          "p50_ns_per_element": 0.45372748374938965,
-          "p95_ns_per_element": 0.4608120918273926,
-          "p99_ns_per_element": 0.46281313896191406,
-          "effective_gb_per_second": 52.895186779683996
-        }
-      }
-    },
-    "instruction_evidence": {
-      "llvm_auto": [
-        "vmulpd",
-        "vaddpd"
-      ],
-      "llvm_scalar": [],
-      "cranelift_explicit_vector2": [
-        "vmulpd",
-        "vaddpd"
-      ],
-      "cranelift_scalar": []
-    },
-    "correctness": {
-      "passed": true,
-      "exact_f64_bit_comparison": true,
-      "lengths": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        7,
-        15,
-        16,
-        17,
-        257
-      ],
-      "all_variants": [
-        "llvm_auto",
-        "llvm_scalar",
-        "cranelift_explicit_vector2",
-        "cranelift_scalar"
-      ]
-    },
-    "limitations": [
-      "LLVM auto-vectorizer used eight f64 lanes; Cranelift 0.137.2 x64 accepted F64X2 but rejected F64X4 as an unsupported SSA value type; comparison is not width-matched.",
-      "Not a JS/TypedArray or canonical Core IR semantic comparison.",
-      "Buffers are required disjoint; no runtime overlap guards. Production JS must prove non-aliasing or add guards and portable fallback.",
-      "No alignment assumption attached.",
-      "Only x86-64 CI host was measured; no ARM64 results or peak RSS."
-    ],
-    "production_scope": {
-      "canonical_core_ir_changed": false,
-      "production_runtime_executed": false,
-      "general_js_lowering_added": false,
-      "native_eligible_js_functions": [],
-      "production_fallback": "portable interpreter remains the only production execution path"
-    }
   },
   "simd_probe": {
     "profile": "isolated C codegen feasibility probe; not canonical Core IR or JavaScript/TypedArray semantics",
@@ -282,32 +241,32 @@
     "llvm_auto": {
       "vector_lanes": 4,
       "vector_bits": 256,
-      "p50_ns_per_element": 0.31073451042175293,
-      "p95": 0.3239171504974365,
-      "p99": 0.3465423583984375,
-      "effective_gb_per_second": 77.23635191799374
+      "p50_ns_per_element": 0.3177621364593506,
+      "p95": 0.33990025520324707,
+      "p99": 0.4017329216003418,
+      "effective_gb_per_second": 75.52819309254039
     },
     "llvm_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.3897120952606201,
-      "p95": 0.402099609375,
-      "p99": 0.42360424995422363,
-      "effective_gb_per_second": 61.58392385525009
+      "p50_ns_per_element": 0.4010903835296631,
+      "p95": 0.41649484634399414,
+      "p99": 0.5006923675537109,
+      "effective_gb_per_second": 59.83688710957353
     },
     "cranelift_explicit_f64x2": {
       "vector_lanes": 2,
       "vector_bits": 128,
-      "p50_ns_per_element": 0.47287678718566895,
-      "p95": 0.4880063533782959,
-      "p99": 0.5109684467315674,
-      "effective_gb_per_second": 50.753178524233014
+      "p50_ns_per_element": 0.47627782821655273,
+      "p95": 0.4890763759613037,
+      "p99": 0.6215245723724365,
+      "effective_gb_per_second": 50.390756357207
     },
     "cranelift_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.9405393600463867,
-      "p95": 0.9624550342559814,
-      "p99": 0.9973266124725342,
-      "effective_gb_per_second": 25.51727340662951
+      "p50_ns_per_element": 0.9442455768585205,
+      "p95": 0.9572470188140869,
+      "p99": 0.9676160812377925,
+      "effective_gb_per_second": 25.417116678319374
     },
     "emitted_packed_fp_instructions": [
       "LLVM auto: vmulpd/vaddpd",
@@ -332,23 +291,36 @@
       "all_exact_f64_bit_checks_passed": true
     },
     "limitations": [
-      "No production Core IR or JS TypedArray semantics.",
-      "Vector widths differ; not a width-matched A/B.",
-      "F64X4 was rejected by Cranelift 0.137.2 x64 lowering.",
-      "Inputs are contractually disjoint; no runtime alias guards.",
-      "Only x86-64; no ARM64 or peak RSS."
+      "LLVM auto width 4 f64 vs Cranelift explicit F64X2; not width matched.",
+      "Not canonical Core IR or JavaScript/TypedArray semantics.",
+      "Cranelift 0.137.2 x64 rejected F64X4.",
+      "Buffers are contractually disjoint; no runtime alias guards.",
+      "Only x86-64 CI host; no ARM64 or peak RSS."
     ]
   },
   "raw_samples_committed": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
-  "raw_samples_git_blob": "e35189da63aa86e396761466ad8236c9d9f93817",
-  "raw_samples_sha256": "f37f56fa9c1063df05b40958c9e9b2dd7992ad571bc4ac52234619a6e6dbb685",
+  "raw_samples_git_blob": "d82b3ddd6c6320254e9ffde0d052abf5b7a3830d",
+  "raw_samples_sha256": "746379dd06b07014cf780b5bd3cf28f9128aa26200e55217faada7306779fb2c",
   "lockfile_committed": "benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
   "lockfile_git_blob": "0ce7bc1ea8006a80e1218987aab6b1648efc7447",
   "lockfile_sha256": "82398dbc42b7dbfe8dd2dec026dccad36be031492d4fc7cad4753bdb09a9a700",
   "lockfile_uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
   "raw_samples_counts": {
-    "backend_compile_link": 101,
-    "runtime_per_call": 101,
-    "simd_ns_per_element": 101
+    "backend_compile_link_samples_per_backend": 101,
+    "runtime_call_samples_per_workload_backend": 101,
+    "simd_samples_per_variant": 101
+  },
+  "raw_samples_schema_version": 2,
+  "raw_samples_compressed_bytes": 14129,
+  "artifacts": {
+    "ogm30": {
+      "id": 16378997183,
+      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378997183"
+    },
+    "ogm31": {
+      "id": 16378976923,
+      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48498285503/artifacts/16378976923"
+    },
+    "retention_days": 90
   }
 }
