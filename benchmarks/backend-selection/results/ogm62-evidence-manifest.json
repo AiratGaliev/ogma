@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "task": "OGM-62",
-  "measured_source_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
+  "measured_source_revision": "d0043e2a5cb75ededc045faf97c20b94aa6614c7",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48590455762",
   "files": {
     "raw_samples": {
       "path": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
@@ -38,9 +38,9 @@
     }
   },
   "full_reports_and_native_artifacts": {
-    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
-    "ogm30_artifact_id": 16403991861,
-    "ogm31_artifact_id": 16404096686,
+    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48590455762",
+    "ogm30_artifact_id": 16426921822,
+    "ogm31_artifact_id": 16427520074,
     "retention_days": 90
   },
   "verification": [
@@ -50,15 +50,37 @@
     "gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
     "gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum"
   ],
-  "final_verified_head": "52e76edb048051b756977e578c1ed9e847f85c62",
+  "final_verified_head": "d0043e2a5cb75ededc045faf97c20b94aa6614c7",
   "final_fast_ci_status": "success",
   "latest_run_raw_measurements": {
-    "measured_revision": "52e76edb048051b756977e578c1ed9e847f85c62",
-    "workflow_run_id": 48542290666,
-    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666",
-    "artifact_id": 16403991861,
-    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861",
-    "format": "OGM-30 JSON report with complete 101-sample compile/link/runtime arrays and four SIMD variants",
+    "measured_revision": "d0043e2a5cb75ededc045faf97c20b94aa6614c7",
+    "workflow_run_id": 48590455762,
+    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48590455762",
+    "artifact_id": 16426921822,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16426921822",
+    "format": "OGM-30 JSON report with complete 101-sample compile/link/runtime arrays, production Runtime/ABI/forced-GC probe output for both backends, four SIMD variants and generated native code artifacts",
     "retention_days": 90
+  },
+  "production_runtime_probe": {
+    "status": "passed",
+    "per_backend": {
+      "cranelift": {
+        "callback_invocations": 104001,
+        "validation_calls": 1,
+        "measurement_calls": 104000,
+        "forced_collections": 104001,
+        "interpreter_return": 11,
+        "native_return": 11
+      },
+      "llvm": {
+        "callback_invocations": 104001,
+        "validation_calls": 1,
+        "measurement_calls": 104000,
+        "forced_collections": 104001,
+        "interpreter_return": 11,
+        "native_return": 11
+      }
+    },
+    "limitation": "one source-derived no-argument Number/F64 profile through a JavaScript wrapper and production host callback; not general Core IR lowering, direct native Runtime dispatch or native frame/stack-map integration"
   }
 }
