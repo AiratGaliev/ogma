@@ -7,7 +7,7 @@
  * precondition visible to LLVM's loop vectorizer.
  */
 __attribute__((noinline))
-void ogma_simd_scale_add(
+size_t ogma_simd_scale_add(
     const double *restrict left,
     const double *restrict right,
     double *restrict output,
@@ -17,4 +17,5 @@ void ogma_simd_scale_add(
     for (size_t index = 0; index < length; ++index) {
         output[index] = left[index] * scale + right[index];
     }
+    return length;
 }
