@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "task": "OGM-62",
+  "measured_source_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
+  "files": {
+    "raw_samples": {
+      "path": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
+      "git_blob": "e35189da63aa86e396761466ad8236c9d9f93817",
+      "sha256": "f37f56fa9c1063df05b40958c9e9b2dd7992ad571bc4ac52234619a6e6dbb685",
+      "compressed_bytes": 13992,
+      "format": "gzip JSON; schema_version 1",
+      "counts": {
+        "backend_compile_link_samples_per_backend": 101,
+        "runtime_call_samples_per_workload_backend": 101,
+        "simd_samples_per_variant": 101
+      }
+    },
+    "dependency_lock": {
+      "path": "benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
+      "git_blob": "0ce7bc1ea8006a80e1218987aab6b1648efc7447",
+      "sha256": "82398dbc42b7dbfe8dd2dec026dccad36be031492d4fc7cad4753bdb09a9a700",
+      "uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
+      "compressed_bytes": 9851,
+      "uncompressed_bytes": 40368,
+      "format": "gzip Cargo.lock",
+      "generated_by": "seed isolated benchmark manifest with workspace Cargo.lock, then cargo metadata; exact copy retained from the OGM-30/31 CI artifact"
+    },
+    "compact_summary": {
+      "path": "benchmarks/backend-selection/results/ogm62-evidence-summary.json",
+      "format": "JSON"
+    },
+    "gate_matrix": {
+      "path": "benchmarks/backend-selection/gate-matrix.json",
+      "format": "JSON"
+    }
+  },
+  "full_reports_and_native_artifacts": {
+    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48494029798",
+    "ogm30_artifact_id": 16376891951,
+    "ogm31_artifact_id": 16376152111,
+    "retention_days": 90
+  },
+  "verification": [
+    "gzip -t benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
+    "gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
+    "gzip -dc benchmarks/backend-selection/results/ogm62-raw-samples.json.gz | python -m json.tool > /dev/null",
+    "gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum"
+  ]
+}

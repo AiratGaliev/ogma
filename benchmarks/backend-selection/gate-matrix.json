@@ -43,7 +43,12 @@
       "shared_library_bytes": {
         "cranelift": 30632,
         "llvm": 26624
-      }
+      },
+      "raw_samples_file": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
+      "raw_samples_sha256": "f37f56fa9c1063df05b40958c9e9b2dd7992ad571bc4ac52234619a6e6dbb685",
+      "lockfile_file": "benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
+      "lockfile_sha256": "82398dbc42b7dbfe8dd2dec026dccad36be031492d4fc7cad4753bdb09a9a700",
+      "lockfile_uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c"
     },
     "ogm31": {
       "tested_revision": "a53ff3d314e175c22456530788bc8af4088c5e72",

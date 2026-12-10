@@ -147,6 +147,15 @@ The report's `tested_revision` identifies the exact source revision measured; th
 commit that adds the evidence file and decision record does not alter that measured code.
 The CI artifact also retains the resolved `Cargo.lock` used for the run.
 
+## OGM-62 committed reproducibility files
+
+The complete OGM-62 101-sample backend/runtime/SIMD arrays and exact benchmark dependency lock are committed in the backend-selection evidence directory:
+
+- `../backend-selection/results/ogm62-raw-samples.json.gz` — all raw measurement arrays.
+- `../backend-selection/results/ogm30-Cargo.lock.gz` — exact standalone lock used by OGM-30/31.
+
+The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The detailed JSON reports and generated native objects/assembly remain available in the linked Actions artifacts. The measured code revision remains `a53ff3d314e175c22456530788bc8af4088c5e72`; adding the evidence archive does not change benchmarked code.
+
 ## Decision policy
 
 The [M0 decision record](decision-record.md) records historical candidate-screening evidence. The OGM-62 decision is a separate explicit NO-GO; neither Cranelift nor LLVM is selected for production. The benchmark does not implement a general production native compiler or route generated code through the production Ogma Runtime.

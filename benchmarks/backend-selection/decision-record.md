@@ -117,7 +117,7 @@ The exact pinned TypeScript source at \`cge-experiments\` revision \`91dfa48300f
 
 The game lifecycle is not executed because the benchmark does not provide its EngineApi host implementation for entities, physics, input, audio and time. Native eligibility is \`not_assessed\`; no Brick Breaker functions are promoted and all 16 remain on portable OGMB/interpreter fallback. This is source-to-portable coverage, not native eligibility or whole-game parity.
 
-The complete OGM-30/OGM-31 JSON reports, generated Cargo lockfile, native SIMD objects/shared libraries/assembly and OGMB proof artifacts are preserved in the run [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798) as artifacts \`ogm30-backend-comparison-evidence\` (ID 16376891951) and \`ogm31-dual-backend-execution-proof\` (ID 16376152111), with 90-day CI retention. Compact summary and raw sample arrays are committed under \`benchmarks/backend-selection/results/\`.
+The complete OGM-30/OGM-31 JSON reports, generated Cargo lockfile, native SIMD objects/shared libraries/assembly and OGMB proof artifacts are preserved in the run [48494029798](https://github.com/AiratGaliev/ogma/actions/runs/48494029798) as artifacts \`ogm30-backend-comparison-evidence\` (ID 16376891951) and \`ogm31-dual-backend-execution-proof\` (ID 16376152111), with 90-day CI retention. The 101-sample raw arrays and exact standalone Cargo lock are committed as `benchmarks/backend-selection/results/ogm62-raw-samples.json.gz` and `benchmarks/backend-selection/results/ogm30-Cargo.lock.gz`; SHA-256 values and verification commands are in `benchmarks/backend-selection/results/ogm62-evidence-manifest.json`.
 
 ### OGM-31/32 integration proof
 
