@@ -3801,7 +3801,7 @@ fn run_production_runtime_proof(
     };
     unregister_result?;
     release_result?;
-    proof_result?
+    proof_result
 }
 
 fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<BackendReport> {
