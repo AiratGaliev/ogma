@@ -733,7 +733,8 @@ impl CoreCorpus {
             .ok_or_else(|| anyhow!("missing native export {label}"))
     }
 }
-const BRICK_BREAKER_SOURCE_SHA256: &str = "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2";
+const BRICK_BREAKER_SOURCE_SHA256: &str =
+    "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2";
 
 fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
     if report["upstream_repository"] != "AiratGaliev/cge-experiments"

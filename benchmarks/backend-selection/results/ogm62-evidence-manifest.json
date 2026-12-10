@@ -25,8 +25,8 @@
       "uncompressed_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
       "compressed_bytes": 9851,
       "uncompressed_bytes": 40368,
-      "format": "gzip Cargo.lock",
-      "generated_by": "seed isolated benchmark manifest with workspace Cargo.lock, then cargo metadata; exact copy retained from the OGM-30/31 CI artifact"
+      "format": "gzip Cargo.lock (historical archive; latest run-specific lock is preserved in the latest OGM-30 artifact)",
+      "generated_by": "historical OGM-30/31 CI artifact; latest run 48601795738 Cargo.lock SHA-256 11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094 is retained in artifact 16432237263"
     },
     "compact_summary": {
       "path": "benchmarks/backend-selection/results/ogm62-evidence-summary.json",
@@ -91,5 +91,12 @@
     "ogm31": "success",
     "head_sha": "b6d75b7d194412f4d40b92a064d897a2fbecd001"
   },
-  "raw_samples_committed_archive_note": "Committed raw samples are historical (run 48498285503, revision 3f9c58e). Current arrays are retained in OGM-30 artifact 16432237263."
+  "raw_samples_committed_archive_note": "Committed raw samples are historical (run 48498285503, revision 3f9c58e). Current arrays are retained in OGM-30 artifact 16432237263.",
+  "latest_dependency_lock": {
+    "workflow_run_id": 48601795738,
+    "artifact_id": 16432237263,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16432237263",
+    "sha256": "11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094",
+    "retention_days": 90
+  }
 }

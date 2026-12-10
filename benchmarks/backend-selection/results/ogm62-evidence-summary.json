@@ -388,10 +388,10 @@
       "all_exact_f64_bit_checks_passed": true
     },
     "limitations": [
-      "LLVM width eight f64 lanes versus Cranelift explicit F64X2; not width-matched.",
+      "LLVM auto width 4 f64 vs Cranelift explicit F64X2; not width matched.",
       "Not canonical Core IR or JavaScript/TypedArray semantics.",
       "Disjoint buffers are a caller precondition; no runtime alias guards.",
-      "Only x86-64; no ARM64 or peak RSS."
+      "Only x86-64 measured; no ARM64 or peak RSS."
     ]
   }
 }

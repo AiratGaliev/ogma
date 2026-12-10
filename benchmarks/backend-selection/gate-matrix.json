@@ -31,7 +31,7 @@
       "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16432237263",
       "raw_artifact_id": 16432237263,
       "raw_artifact_retention_days": 90,
-      "generated_lock_sha256": "a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c",
+      "generated_lock_sha256": "11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094",
       "compile_time_ns_p50": {
         "cranelift": 415550,
         "llvm": 5079498,
