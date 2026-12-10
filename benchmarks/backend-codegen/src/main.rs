@@ -3078,8 +3078,8 @@ fn packed_f64_instruction_mnemonics(assembly: &str) -> Vec<String> {
         let operation = mnemonic.trim_start_matches('v');
         if mnemonic.ends_with("pd")
             && [
-                "mul", "add", "sub", "div", "fmadd", "fmsub", "fnmadd", "fnmsub",
-                "sqrt", "min", "max",
+                "mul", "add", "sub", "div", "fmadd", "fmsub", "fnmadd", "fnmsub", "sqrt", "min",
+                "max",
             ]
             .iter()
             .any(|prefix| operation.starts_with(prefix))
