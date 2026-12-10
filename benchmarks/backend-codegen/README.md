@@ -81,7 +81,7 @@ The benchmark-only dependency on ogma-embedding is confined to this standalone e
 
 The OGM-62 extension adds two deliberately separate checks:
 
-- `sources/ogm62-source-branch.js` is parsed by the production `ogma-frontend::parse` and compiled by `ogma-compiler::compile`. The resulting verified `FunctionDocument` must match a strict profile (no parameters, Number/F64 return, numeric constants, strict equality, one branch and two numeric return blocks). Each native adapter emits that bounded profile and is checked against the result of compiling the same compilation unit to OGMB and executing it with the production `ogma-interpreter`. The expected and observed value is `11.0`. This is profile recognition and a shape-specific lowering, not general Core IR lowering.
+- `sources/ogm62-source-branch.js` is parsed by the production `ogma-frontend::parse` and compiled by `ogma-compiler::compile`. The resulting verified `FunctionDocument` must match a strict profile (no parameters or captures, Number/F64 return, numeric constants, strict equality, one branch and two numeric return blocks). Each native adapter emits that bounded profile and is checked against the result of compiling the same compilation unit to OGMB and executing it with the production `ogma-interpreter`. The expected and observed value is `11.0`. This is profile recognition and a shape-specific lowering, not general Core IR lowering.
 - The exact pinned OGM-100 TypeScript source is vendored at `sources/cge-experiments-brick-breaker-game.ts`. The audit records its upstream revision and SHA-256, parses TypeScript, runs production Core IR compilation, compiles all emitted function documents to portable OGMB and verifies that the production interpreter can load the complete module. On the measured revision: 16 function documents, 16 OGMB artifacts, 16 interpreter-loadable functions. The game lifecycle is not executed because its EngineApi host implementation is outside this benchmark. Native eligibility is `not_assessed`; all functions are retained on portable fallback.
 
 The consumer's operation histogram and function inventory are embedded in the OGM-30 machine-readable report. The benchmark now validates the audit result before writing its report: failure at TypeScript parsing, Core IR compilation, OGMB emission, or interpreter loading fails the OGM-30 run. The test also rejects any accidental native promotion or a changed/incomplete 16-function inventory.
@@ -96,39 +96,37 @@ This is intentionally a feasibility probe, not a production AOT execution pipeli
 
 ### Latest production Runtime/ABI feasibility probe
 
-The OGM-30 job builds `ogma-production-runtime-probe` as a separate Cargo binary because the M0 mock proof crate and production `ogma-embedding` export identical stable C ABI symbols. The child process loads the exact backend shared library and compiler-produced OGMB module into a production `Engine -> Runtime -> Context`. A JavaScript wrapper receives the registered host Function as an explicit argument; the callback enters the native function pointer, converts the result with `ogma_context_create_number`, forces `ogma_context_collect_unrooted`, and returns the callback-scoped handle.
+The OGM-30 job builds `ogma-production-runtime-probe` as a separate Cargo binary because the M0 mock proof crate and production `ogma-embedding` export identical C ABI symbols. The child process loads the backend library and compiler-produced OGMB module into production `Engine -> Runtime -> Context`. A JavaScript wrapper receives the registered host Function explicitly; the callback invokes the native function pointer, creates the Number via `ogma_context_create_number`, forces `ogma_context_collect_unrooted`, and returns the callback-scoped handle.
 
-Both candidates pass with exact result `11.0` matching the production interpreter and record 104,001 callback invocations / 104,001 forced collections (one validation call plus 104,000 measured calls) per backend.
+Both candidates return `11.0`, matching the production interpreter, and record 104,001 callback invocations / forced collections per backend. Latest evidence: workflow [48601795738](https://github.com/AiratGaliev/ogma/actions/runs/48601795738), OGM-30 artifact [16432237263](https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16432237263).
 
 | Route | p50 ns/call | p95 | p99 |
 |---|---:|---:|---:|
-| Production interpreter, Cranelift run | 2,084.837 | 2,368.959 | 2,490.119 |
-| Native function via production host ABI, Cranelift | 11,408.159 | 11,749.456 | 11,834.101 |
-| Production interpreter, LLVM run | 2,083.849 | 2,312.406 | 2,437.562 |
-| Native function via production host ABI, LLVM | 11,820.633 | 12,895.748 | 13,589.512 |
+| Production interpreter, Cranelift | 1,742.942 | 1,846.018 | 1,893.793 |
+| Native via production host ABI, Cranelift | 8,732.280 | 8,982.212 | 9,026.396 |
+| Production interpreter, LLVM | 1,752.765 | 1,873.747 | 2,017.267 |
+| Native via production host ABI, LLVM | 8,895.218 | 9,431.806 | 9,491.434 |
 
-The two routes do different call-boundary work: the native path includes a JavaScript wrapper and production C host callback, while the reference is a direct interpreter call. These values demonstrate a real ABI/callback/GC feasibility path; they are not an AOT speedup comparison. Only one no-argument Number/F64 profile is covered. General Core IR lowering, direct Runtime native dispatch, native frame roots/stack maps, broad exception semantics and Brick Breaker execution remain out of scope.
+The native path includes JavaScript wrapper and production C host-call dispatch; interpreter is a direct invocation. These are not comparable call boundaries and not an AOT speedup. Only one no-argument Number/F64 profile is covered; general lowering, direct native dispatch, native roots/stack maps and broad exception semantics remain out of scope.
 
 ## OGM-62 SIMD/vectorization probe
 
-The OGM-30 job opts into a separate C codegen microkernel comparison using \`--simd-probe\`. It is not canonical Core IR, JavaScript or TypedArray semantics. The operation is \`dst[i] = a[i] * scale + b[i]\`, with an explicit disjoint-buffer contract and no alignment assumptions.
+The OGM-30 job opts into the separate C microkernel `dst[i] = a[i] * scale + b[i]` under a disjoint-buffer caller contract. This is not canonical Core IR, JavaScript or TypedArray semantics.
 
-Latest run: source revision `d0043e2a5cb75ededc045faf97c20b94aa6614c7`, workflow [48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762), Linux x86-64 AMD EPYC 9V74 80-Core Processor, 3 warmups and 101 samples over 65,536 elements × 64 iterations/sample.
+Latest measurement: revision `b6d75b7d194412f4d40b92a064d897a2fbecd001`, workflow [48601795738](https://github.com/AiratGaliev/ogma/actions/runs/48601795738), Linux 7.0.0-1018-aws / Intel(R) Xeon(R) 6975P-C, LLVM target CPU `graniterapids`; 3 warmups and 101 samples.
 
-| Variant | Vector width | p50 ns/element | p95 | p99 | Effective bandwidth |
+| Variant | Vector width | p50 ns/element | p95 | p99 | Bandwidth |
 |---|---:|---:|---:|---:|---:|
-| LLVM auto-vectorized (`-O3 -march=native`) | 8 × f64 / 512 bit | 0.2594 | 0.2632 | 0.2692 | 92.51 GB/s |
-| LLVM scalar (`-fno-vectorize`) | Scalar | 0.3449 | 0.3485 | 0.3523 | 69.59 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4130 | 0.4166 | 0.4250 | 58.11 GB/s |
-| Cranelift scalar CLIF | Scalar | 0.8223 | 0.8277 | 0.8351 | 29.19 GB/s |
+| LLVM auto-vectorized | 4 × f64 / 256 bit | 0.2060 | 0.2125 | 0.2157 | 116.52 GB/s |
+| LLVM scalar | Scalar | 0.3683 | 0.3782 | 0.3808 | 65.17 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.2766 | 0.2826 | 0.2855 | 86.78 GB/s |
+| Cranelift scalar CLIF | Scalar | 0.5311 | 0.5430 | 0.5521 | 45.19 GB/s |
 
-LLVM loop-vectorizer diagnostics report width 8 and emit packed AVX-512 `vmulpd`/`vaddpd` operations on this host. The disassembly scan found packed FP operations in LLVM auto and explicit Cranelift F64X2 output; neither scalar output had packed FP instructions. Output correctness is checked by exact f64-bit comparison over lengths `0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257`, covering short vectors and scalar tails.
+LLVM loop-vectorizer diagnostics report width four and emit packed 256-bit `vmulpd`/`vaddpd` on this host. Exact f64-bit checks pass for lengths `0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257`. Cranelift 0.137.2 accepts F64X2; F64X4 is rejected and this scalar loop is not auto-vectorized.
 
-Cranelift 0.137.2 x64 accepted explicit F64X2; the initial F64X4 (256-bit) attempt was rejected. LLVM auto is ~1.33x faster than its scalar path; Cranelift explicit F64X2 is ~1.99x faster than Cranelift scalar. LLVM auto throughput is ~1.59x the Cranelift explicit path on this host, but widths differ (8 lanes vs 2), so this is not a width-matched comparison.
+LLVM auto is ~1.79× faster than its scalar path; Cranelift F64X2 is ~1.92× faster than its scalar path. LLVM auto is ~1.34× faster than Cranelift explicit F64X2 on this host, but widths differ (4 vs 2 lanes), so this is not width-matched.
 
-Inputs are contractually disjoint; there are no runtime alias guards. A production JS implementation must prove non-aliasing or add guards and portable fallback. The probe does not modify canonical Core IR, does not execute the production Runtime, and does not promote any JS function to native. It ran only on x86-64; peak RSS and ARM64 were not measured. The production SIMD gate therefore remains partial, not satisfied.
-
-The SIMD probe is opt-in: OGM-30 CI supplies \`--simd-probe\`; OGM-31 semantic-equivalence proof does not invoke this separate kernel.
+Buffers are disjoint by contract, without runtime alias guards. This is only x86-64, not production Runtime/Core IR/JS TypedArray semantics; no peak RSS or ARM64 measurements. The production SIMD gate remains partial, not satisfied. OGM-30 opts in using `--simd-probe`; OGM-31 does not run this kernel.
 
 ## Reproduction
 
@@ -175,7 +173,7 @@ The committed gzip raw-sample archive is historical; the latest complete OGM-62 
 - `../backend-selection/results/ogm62-raw-samples.json.gz` — all raw measurement arrays.
 - `../backend-selection/results/ogm30-Cargo.lock.gz` — exact standalone lock used by OGM-30/31.
 
-The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The detailed JSON reports and generated native objects/assembly remain available in the linked Actions artifacts. The measured code revision remains `3f9c58e490b4858642439232e5624cd5c5de9a4a`; adding the evidence archive does not change benchmarked code.
+The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The committed gzip archive is historical from source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; current arrays are in OGM-30 artifact [16432237263](https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16432237263) and OGM-31 artifact [16430439879](https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16430439879).
 
 ## Decision policy
 
@@ -184,14 +182,19 @@ The [M0 decision record](decision-record.md) records historical candidate-screen
 
 ## OGM-62 latest backend comparison (separate from historical M0 results)
 
-The latest OGM-62 comparison measured source revision `d0043e2a5cb75ededc045faf97c20b94aa6614c7` in [workflow 48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762). Full JSON reports, complete 101-sample compile/link/runtime/SIMD arrays and per-backend production Runtime probe results are in OGM-30 artifact [16426921822](https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16426921822); the OGM-31 same-Core-IR proof is in [16427520074](https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16427520074).
+The latest OGM-62 measurement is source revision `b6d75b7d194412f4d40b92a064d897a2fbecd001`, workflow [48601795738](https://github.com/AiratGaliev/ogma/actions/runs/48601795738). Current OGM-30 reports and raw arrays: [artifact 16432237263](https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16432237263); OGM-31 proof: [artifact 16430439879](https://github.com/AiratGaliev/ogma/actions/runs/48601795738/artifacts/16430439879).
+
+Environment: Linux 7.0.0-1018-aws / Intel(R) Xeon(R) 6975P-C; Rust 1.100.0, LLVM/Clang 18.1.3, LLVM target CPU `graniterapids`, target `x86_64-unknown-linux-gnu`.
 
 | Metric | Cranelift | LLVM 18 |
 |---|---:|---:|
-| Native compile p50 | 476,277 ns | 5,249,119 ns |
-| Native link p50 | 55,440,665 ns | 55,425,475 ns |
+| Native compile p50 | 415,550 ns | 5,079,498 ns |
+| Native compile p95 / p99 | 442,038 / 451,884 ns | 5,159,207 / 5,224,863 ns |
+| Native link p50 | 45,993,183 ns | 45,422,138 ns |
 | Object size | 3,104 B | 3,368 B |
 | Linked shared library | 30,632 B | 26,624 B |
-| SIMD microkernel p50 | 0.4130 ns/element (F64X2) | 0.2594 ns/element (auto, 8 lanes) |
+| SIMD microkernel p50 | 0.2766 ns/element (F64X2, 2 lanes) | 0.2060 ns/element (auto, 4 lanes) |
 
-The committed `ogm62-raw-samples.json.gz` is the historical 101-sample set from run 48498285503 / source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; it is not the latest dataset. Run 48590455762 retains the latest raw arrays and production integration measurements in the linked Actions artifacts for 90 days. These bounded adapter, host-callback feasibility and C microkernel measurements do not select a production backend.
+Cranelift profile-adapter compile p50 is ~12.22× lower; link p50 is 1.26% slower. Its object is 7.8% smaller, linked library 15.1% larger. This is one-host, one-profile data, not a generalized production ranking.
+
+The committed `ogm62-raw-samples.json.gz` is historical (run 48498285503 / revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`). Current raw arrays are retained in run 48601795738's OGM-30 artifact for 90 days. These measurements do not select a production backend.

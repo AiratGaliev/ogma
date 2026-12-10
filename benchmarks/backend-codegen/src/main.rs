@@ -733,7 +733,16 @@ impl CoreCorpus {
             .ok_or_else(|| anyhow!("missing native export {label}"))
     }
 }
+const BRICK_BREAKER_SOURCE_SHA256: &str = "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2";
+
 fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
+    if report["upstream_repository"] != "AiratGaliev/cge-experiments"
+        || report["upstream_revision"] != "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c"
+        || report["upstream_path"] != "rust-brick-breaker/scripts/game.ts"
+        || report["source_sha256"].as_str() != Some(BRICK_BREAKER_SOURCE_SHA256)
+    {
+        bail!("pinned Brick Breaker source provenance or content digest changed");
+    }
     for field in [
         "frontend_accepted",
         "core_ir_compilation_accepted",
@@ -1023,10 +1032,14 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
         .find(|document| document.function.name == "ogm62_native_dispatch")
         .context("production compiler did not emit ogm62_native_dispatch")?;
     let dispatch_diagnostics = verify_document(dispatch_document);
-    if !dispatch_diagnostics.is_empty() || dispatch_document.function.parameters.len() != 1 {
+    if !dispatch_diagnostics.is_empty()
+        || dispatch_document.function.parameters.len() != 1
+        || !dispatch_document.function.captures.is_empty()
+    {
         bail!(
-            "ogm62_native_dispatch must be a verified one-argument function: diagnostics={dispatch_diagnostics:?}, parameters={}",
-            dispatch_document.function.parameters.len()
+            "ogm62_native_dispatch must be a verified one-argument, no-capture function: diagnostics={dispatch_diagnostics:?}, parameters={}, captures={}",
+            dispatch_document.function.parameters.len(),
+            dispatch_document.function.captures.len()
         );
     }
     let diagnostics = verify_document(&document);
@@ -1036,6 +1049,7 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
 
     let function = &document.function;
     if !function.parameters.is_empty()
+        || !function.captures.is_empty()
         || function.effect_entry.is_some()
         || function.return_signature.as_ref().is_none_or(|signature| {
             signature.semantic_type != SemanticType::Number
@@ -4670,6 +4684,10 @@ mod tests {
         validate_brick_breaker_consumer_audit(&report).unwrap();
 
         let mut rejected = report.clone();
+        rejected["source_sha256"] = JsonValue::String("0".repeat(64));
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report.clone();
         rejected["portable_interpreter_loadable"] = JsonValue::Bool(false);
         assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
 
@@ -4688,6 +4706,7 @@ mod tests {
         assert_eq!(source.source_sha256.len(), 64);
         assert_eq!(source.document.function.name, "ogm62_source_branch");
         assert_eq!(source.document.function.parameters.len(), 0);
+        assert!(source.document.function.captures.is_empty());
         assert_eq!(source.expected, 11.0);
         assert_eq!(source.left, source.right);
         assert_eq!(source.then_value, 11.0);

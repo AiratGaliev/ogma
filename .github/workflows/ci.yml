@@ -1296,7 +1296,7 @@ jobs:
 
   ogm30-native-backend-comparison:
     name: OGM-30 Cranelift ObjectModule vs LLVM benchmark
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))
+    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
