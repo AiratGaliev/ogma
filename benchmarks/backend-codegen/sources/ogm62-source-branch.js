@@ -5,6 +5,6 @@ function ogm62_source_branch() {
         return 13.0;
 }
 
-function ogm62_native_dispatch() {
-    return ogm62_native_branch();
+function ogm62_native_dispatch(native_branch) {
+    return native_branch();
 }

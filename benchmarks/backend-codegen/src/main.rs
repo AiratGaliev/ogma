@@ -1018,6 +1018,17 @@ fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
         .find(|document| document.function.name == "ogm62_source_branch")
         .cloned()
         .context("production compiler did not emit ogm62_source_branch")?;
+    let dispatch_document = source_documents
+        .iter()
+        .find(|document| document.function.name == "ogm62_native_dispatch")
+        .context("production compiler did not emit ogm62_native_dispatch")?;
+    let dispatch_diagnostics = verify_document(dispatch_document);
+    if !dispatch_diagnostics.is_empty() || dispatch_document.function.parameters.len() != 1 {
+        bail!(
+            "ogm62_native_dispatch must be a verified one-argument function: diagnostics={dispatch_diagnostics:?}, parameters={}",
+            dispatch_document.function.parameters.len()
+        );
+    }
     let diagnostics = verify_document(&document);
     if !diagnostics.is_empty() {
         bail!("production compiler emitted invalid OGM-62 Core IR: {diagnostics:?}");

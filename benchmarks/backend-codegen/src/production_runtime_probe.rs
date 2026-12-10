@@ -3,7 +3,7 @@ use libloading::Library;
 use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, Engine, EngineConfig, ExecutionCompletion,
     ExecutionRequest, OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaHostFunctionDescriptor,
-    OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC,
+    OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, Value,
     ogma_context_collect_unrooted, ogma_context_create_number,
 };
 use serde::Deserialize;
@@ -78,11 +78,12 @@ fn function_id(context: &ogma_embedding::Context<'_>, name: &str) -> Result<Stri
 fn execute(
     context: &mut ogma_embedding::Context<'_>,
     id: &str,
+    arguments: &[Value],
     expected: f64,
     label: &str,
 ) -> Result<()> {
     let report = context
-        .execute(id, &[], ExecutionRequest::default())
+        .execute(id, arguments, ExecutionRequest::default())
         .map_err(|error| anyhow!("{label}: production Runtime execution failed: {error:?}"))?;
     let result = match report.completion {
         ExecutionCompletion::Return(value) => value
@@ -100,13 +101,14 @@ fn execute(
 fn measure(
     context: &mut ogma_embedding::Context<'_>,
     id: &str,
+    arguments: &[Value],
     expected: f64,
     iterations: usize,
     label: &str,
 ) -> Result<f64> {
     let start = Instant::now();
     for _ in 0..iterations {
-        execute(context, id, expected, label)?;
+        execute(context, id, arguments, expected, label)?;
     }
     Ok(start.elapsed().as_nanos() as f64 / iterations as f64)
 }
@@ -189,25 +191,23 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
             .create_host_function(slot)
             .map_err(|error| anyhow!("create host Function: {error:?}"))?;
         persistent = Some(handle);
-        let value = context
+        let callback_value = context
             .resolve(handle)
             .map_err(|error| anyhow!("resolve host Function: {error:?}"))?;
-        let global = context
-            .global_this()
-            .map_err(|error| anyhow!("read globalThis: {error:?}"))?;
-        context
-            .define_own_data_property(global, HOST_NAME, value)
-            .map_err(|error| anyhow!("install native host Function: {error:?}"))?;
 
+        // The compiler-produced wrapper receives the registered host Function
+        // as an ordinary argument; no ambient global binding is involved.
         execute(
             &mut context,
             &interpreter,
+            &[],
             input.expected,
             "interpreter reference",
         )?;
         execute(
             &mut context,
             &native_dispatch,
+            std::slice::from_ref(&callback_value),
             input.expected,
             "native production ABI",
         )?;
@@ -219,6 +219,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 measure(
                     &mut context,
                     &interpreter,
+                    &[],
                     input.expected,
                     ITERATIONS,
                     "interpreter warmup",
@@ -226,6 +227,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 measure(
                     &mut context,
                     &native_dispatch,
+                    std::slice::from_ref(&callback_value),
                     input.expected,
                     ITERATIONS,
                     "native warmup",
@@ -234,6 +236,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 measure(
                     &mut context,
                     &native_dispatch,
+                    std::slice::from_ref(&callback_value),
                     input.expected,
                     ITERATIONS,
                     "native warmup",
@@ -241,6 +244,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 measure(
                     &mut context,
                     &interpreter,
+                    &[],
                     input.expected,
                     ITERATIONS,
                     "interpreter warmup",
@@ -252,6 +256,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 interpreter_samples.push(measure(
                     &mut context,
                     &interpreter,
+                    &[],
                     input.expected,
                     ITERATIONS,
                     "interpreter sample",
@@ -259,6 +264,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 native_samples.push(measure(
                     &mut context,
                     &native_dispatch,
+                    std::slice::from_ref(&callback_value),
                     input.expected,
                     ITERATIONS,
                     "native sample",
@@ -267,6 +273,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 native_samples.push(measure(
                     &mut context,
                     &native_dispatch,
+                    std::slice::from_ref(&callback_value),
                     input.expected,
                     ITERATIONS,
                     "native sample",
@@ -274,6 +281,7 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
                 interpreter_samples.push(measure(
                     &mut context,
                     &interpreter,
+                    &[],
                     input.expected,
                     ITERATIONS,
                     "interpreter sample",
