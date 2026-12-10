@@ -1474,6 +1474,10 @@ jobs:
       - name: Run OGM-31 portable differential and negative-case tests
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 
+      - name: Build isolated production Runtime probe for OGM-62
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend')
+        run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
+
       - name: Run same-Core-IR dual-backend proof
         id: proof
         env:
