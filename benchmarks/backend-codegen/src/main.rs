@@ -3496,7 +3496,10 @@ fn run_production_runtime_proof(
         env::consts::EXE_SUFFIX
     ));
     if !executable.is_file() {
-        bail!("production Runtime probe executable is missing: {}", executable.display());
+        bail!(
+            "production Runtime probe executable is missing: {}",
+            executable.display()
+        );
     }
     let output = Command::new(&executable)
         .arg(&manifest_path)
