@@ -197,7 +197,7 @@
       "id": "simd-vectorization",
       "status": "partial",
       "required_for_go": true,
-      "reason": "The separate C microkernel probe confirms LLVM width-4 f64 auto-vectorization, explicit Cranelift F64X2, scalar baselines, packed instructions, scalar tails and exact outputs over 11 lengths; 101-sample p50: LLVM auto 0.3107, LLVM scalar 0.3897, Cranelift F64X2 0.4729, Cranelift scalar 0.9405 ns/element. It is not canonical Core IR or JS/TypedArray semantics; widths are not matched; no production alias guards/type facts or ARM64 evidence. Production SIMD gate remains unmet."
+      "reason": "The separate C microkernel probe confirms LLVM width-4 f64 auto-vectorization, explicit Cranelift F64X2, scalar baselines, packed instructions, scalar tails and exact outputs over 11 lengths; current 101-sample p50: LLVM auto 0.3178, LLVM scalar 0.4011, Cranelift F64X2 0.4763, Cranelift scalar 0.9442 ns/element. It is not canonical Core IR or JS/TypedArray semantics; widths are not matched; no production alias guards/type facts or ARM64 evidence. Production SIMD gate remains unmet."
     },
     {
       "id": "matched-throughput-and-size-profiles",

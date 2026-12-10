@@ -27,27 +27,27 @@
   "benchmark": {
     "compile_ns": {
       "cranelift": {
-        "p50": 690354,
-        "p95": 713487,
-        "p99": 720440
+        "p50": 706170,
+        "p95": 746385,
+        "p99": 797020
       },
       "llvm": {
-        "p50": 6341436,
-        "p95": 6528574,
-        "p99": 6864609
+        "p50": 6272916,
+        "p95": 6453824,
+        "p99": 6598304
       },
-      "p50_ratio_llvm_over_cranelift": 9.186
+      "p50_ratio_llvm_over_cranelift": 8.883
     },
     "link_ns": {
       "cranelift": {
-        "p50": 64057635,
-        "p95": 65398290,
-        "p99": 67005774
+        "p50": 64816640,
+        "p95": 66359363,
+        "p99": 69086727
       },
       "llvm": {
-        "p50": 65187090,
-        "p95": 66091331,
-        "p99": 66348456
+        "p50": 65057596,
+        "p95": 66046560,
+        "p99": 66463818
       }
     },
     "object_bytes": {
@@ -60,108 +60,52 @@
     },
     "cold_first_invocation_ns": {
       "cranelift": {
-        "compile": 1126715,
-        "link": 97487504
+        "compile": 1147895,
+        "link": 132956055
       },
       "llvm": {
-        "compile": 723496672,
-        "link": 67345721
+        "compile": 781556902,
+        "link": 65920742
       }
     },
     "workload_p50_ns_per_call": {
       "dynamic_add_normal": {
-        "cranelift": 2017.16508,
-        "llvm": 1982.34014
+        "cranelift": 2058.51592,
+        "llvm": 2032.64648
       },
       "dynamic_add_throw": {
-        "cranelift": 2236.72332,
-        "llvm": 2210.5637
+        "cranelift": 2356.48614,
+        "llvm": 2322.8968
       },
       "host_call": {
-        "cranelift": 1891.40868,
-        "llvm": 1864.27646
+        "cranelift": 1910.04808,
+        "llvm": 1952.18952
       },
       "js_add_call_boundary": {
-        "cranelift": 643.96316,
-        "llvm": 639.08854
+        "cranelift": 628.4288,
+        "llvm": 630.82946
       },
       "loop_js_add_to_number": {
-        "cranelift": 909.72876,
-        "llvm": 936.89062
+        "cranelift": 887.92564,
+        "llvm": 910.27524
       },
       "ssa_branch": {
-        "cranelift": 146.57434,
-        "llvm": 145.60624
+        "cranelift": 142.08156,
+        "llvm": 140.47742
       },
       "source_core_ir_numeric_branch": {
-        "cranelift": 3.08574,
-        "llvm": 2.46778
+        "cranelift": 3.08596,
+        "llvm": 2.4678
       }
     },
-    "interpretation": "Cranelift's bounded adapter compile p50 is ~9.19x lower on this runner, with a 7.8% smaller object; link times are nearly equal and its linked library is 15.1% larger. Runtime medians are close and mixed: LLVM is slightly lower on most cases, Cranelift on the loop. The source-derived constant branch is not representative JavaScript performance. This is not a production JS performance conclusion.",
+    "interpretation": "Cranelift's bounded adapter compile p50 is ~8.88x lower on this runner, with a 7.8% smaller object; link times are nearly equal and its linked library is 15.1% larger. Runtime medians are close and mixed: LLVM is slightly lower on dynamic add normal/Throw and the constant branch; Cranelift is lower on host call, JS add/call boundary and loop. The source-derived constant branch is not representative JavaScript performance. This is not a production JS performance conclusion.",
     "comparability_limits": [
       "Only one Linux x86-64 runner/CPU was measured.",
       "Cranelift used speed optimization while LLVM used its default optimization level; no paired size-oriented profile exists.",
       "Compile and link samples were sequential, not interleaved; CPU governor/thermal state were not controlled.",
       "No compiler peak RSS, complete application package, whole-game runtime, production Runtime or GC costs were measured.",
       "Five fixture workloads still use exact-profile adapters and mock helper ABI; source-derived branch is one shape-checked FunctionDocument."
-    ],
-    "compile": {
-      "cranelift": {
-        "p50_ns": 706170,
-        "p95_ns": 746385,
-        "p99_ns": 797020
-      },
-      "llvm": {
-        "p50_ns": 6272916,
-        "p95_ns": 6453824,
-        "p99_ns": 6598304
-      },
-      "llvm_over_cranelift_p50_ratio": 8.883
-    },
-    "link": {
-      "cranelift": {
-        "p50_ns": 64816640,
-        "p95_ns": 66359363,
-        "p99_ns": 69086727
-      },
-      "llvm": {
-        "p50_ns": 65057596,
-        "p95_ns": 66046560,
-        "p99_ns": 66463818
-      }
-    },
-    "runtime_workloads": {
-      "dynamic_add_normal_completion": {
-        "cranelift_p50_ns": 2058.51592,
-        "llvm_p50_ns": 2032.64648
-      },
-      "dynamic_add_throw_completion": {
-        "cranelift_p50_ns": 2356.48614,
-        "llvm_p50_ns": 2322.8968
-      },
-      "host_call": {
-        "cranelift_p50_ns": 1910.04808,
-        "llvm_p50_ns": 1952.18952
-      },
-      "js_add_call_boundary": {
-        "cranelift_p50_ns": 628.4288,
-        "llvm_p50_ns": 630.82946
-      },
-      "loop_js_add_to_number": {
-        "cranelift_p50_ns": 887.92564,
-        "llvm_p50_ns": 910.27524
-      },
-      "ssa_branch": {
-        "cranelift_p50_ns": 142.08156,
-        "llvm_p50_ns": 140.47742
-      },
-      "source_core_ir_numeric_branch": {
-        "cranelift_p50_ns": 3.08596,
-        "llvm_p50_ns": 2.4678
-      }
-    },
-    "sampling_design": "101 samples per distribution and three warmups; backends are measured sequentially, not paired/interleaved. Different optimization defaults (Cranelift speed vs LLVM default) remain a comparability limitation."
+    ]
   },
   "source_derived_profile": {
     "source": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
