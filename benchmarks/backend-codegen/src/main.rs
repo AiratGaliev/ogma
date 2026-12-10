@@ -2979,9 +2979,8 @@ fn define_clif_scale_add(
         builder
             .ins()
             .store(MemFlagsData::new(), tail_result, tail_output_address, 0);
-        let tail_next = builder
-            .ins()
-            .iadd(tail_index, builder.ins().iconst(types::I64, 1));
+        let one = builder.ins().iconst(types::I64, 1);
+        let tail_next = builder.ins().iadd(tail_index, one);
         builder
             .ins()
             .jump(scalar_tail, &[BlockArg::Value(tail_next)]);
@@ -3060,13 +3059,36 @@ fn function_assembly(text: &str, symbol: &str, max_lines: usize) -> String {
     selected.join("\n")
 }
 
-fn has_packed_f64_instructions(assembly: &str) -> bool {
-    assembly.lines().any(|line| {
-        let line = line.to_ascii_lowercase();
-        ["mulpd", "addpd", "subpd", "divpd", "fmadd", "fmsub"]
+fn packed_f64_instruction_mnemonics(assembly: &str) -> Vec<String> {
+    let mut mnemonics = BTreeSet::new();
+    for line in assembly.lines() {
+        // GNU objdump formats an instruction as "<address>: <mnemonic> <operands>".
+        // Parse only the mnemonic; substring matching the entire line would
+        // incorrectly classify scalar FMA (for example, vfmadd213sd) as SIMD.
+        let Some((_, instruction)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(mnemonic) = instruction.split_whitespace().next() else {
+            continue;
+        };
+        let mnemonic = mnemonic.to_ascii_lowercase();
+        let operation = mnemonic.trim_start_matches('v');
+        if mnemonic.ends_with("pd")
+            && [
+                "mul", "add", "sub", "div", "fmadd", "fmsub", "fnmadd", "fnmsub",
+                "sqrt", "min", "max",
+            ]
             .iter()
-            .any(|mnemonic| line.contains(mnemonic))
-    })
+            .any(|prefix| operation.starts_with(prefix))
+        {
+            mnemonics.insert(mnemonic);
+        }
+    }
+    mnemonics.into_iter().collect()
+}
+
+fn has_packed_f64_instructions(assembly: &str) -> bool {
+    !packed_f64_instruction_mnemonics(assembly).is_empty()
 }
 
 fn verify_simd_kernel(kernel: SimdKernel, name: &str, scale: f64) -> Result<JsonValue> {
@@ -3358,7 +3380,13 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         "llvm_auto_packed_fp_instructions": llvm_auto_vectorized,
         "llvm_scalar_packed_fp_instructions": llvm_scalar_vectorized,
         "cranelift_scalar_packed_fp_instructions": clif_scalar_vectorized,
-        "cranelift_explicit_packed_fp_instructions": clif_explicit_vectorized
+        "cranelift_explicit_packed_fp_instructions": clif_explicit_vectorized,
+        "packed_f64_instruction_mnemonics": {
+            "llvm_auto": packed_f64_instruction_mnemonics(&llvm_auto_disassembly),
+            "llvm_scalar": packed_f64_instruction_mnemonics(&llvm_scalar_excerpt),
+            "cranelift_scalar": packed_f64_instruction_mnemonics(&clif_scalar_excerpt),
+            "cranelift_explicit_vector4": packed_f64_instruction_mnemonics(&clif_vector_excerpt)
+        }
     });
     if let Some(vector_width) = vector_width {
         artifacts["llvm_vectorization_width"] = serde_json::json!(vector_width);
@@ -4570,6 +4598,22 @@ mod tests {
         assert_eq!(source.left, source.right);
         assert_eq!(source.then_value, 11.0);
         assert_eq!(source.else_value, 13.0);
+    }
+
+    #[test]
+    fn packed_f64_instruction_detection_distinguishes_scalar_and_vector_fma() {
+        let assembly = [
+            "  10: vfmadd213sd %xmm1, %xmm2, %xmm0",
+            "  14: vmulpd %ymm1, %ymm2, %ymm0",
+            "  18: vaddpd %ymm3, %ymm0, %ymm0",
+        ]
+        .join("\n");
+        let mnemonics = packed_f64_instruction_mnemonics(&assembly);
+        assert_eq!(mnemonics, vec!["vaddpd", "vmulpd"]);
+        assert!(has_packed_f64_instructions(&assembly));
+        assert!(!has_packed_f64_instructions(
+            "  10: vfmadd213sd %xmm1, %xmm2, %xmm0"
+        ));
     }
 
     #[test]
