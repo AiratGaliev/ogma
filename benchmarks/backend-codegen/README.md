@@ -94,22 +94,37 @@ The source workload also includes a thin JavaScript wrapper that calls the gener
 
 This is intentionally a feasibility probe, not a production AOT execution pipeline: only one exact-profile no-argument Number/F64 branch is emitted, native code is entered through a JavaScript wrapper/host callback, and compiler-inserted native frame roots/stack maps, direct Runtime dispatch, general Core IR lowering and object/link orchestration remain outside this scope. The native and interpreter timing scopes are not equivalent at the call boundary (the native route includes the wrapper and C host dispatch), so they are reported independently and are not used as a backend winner threshold. The machine-readable per-backend report stores this independently as `production_runtime_integration`; the benchmark fails closed if source-module loading, callback dispatch, result equivalence, forced collection or callback accounting fails.
 
+### Latest production Runtime/ABI feasibility probe
+
+The OGM-30 job builds `ogma-production-runtime-probe` as a separate Cargo binary because the M0 mock proof crate and production `ogma-embedding` export identical stable C ABI symbols. The child process loads the exact backend shared library and compiler-produced OGMB module into a production `Engine -> Runtime -> Context`. A JavaScript wrapper receives the registered host Function as an explicit argument; the callback enters the native function pointer, converts the result with `ogma_context_create_number`, forces `ogma_context_collect_unrooted`, and returns the callback-scoped handle.
+
+Both candidates pass with exact result `11.0` matching the production interpreter and record 104,001 callback invocations / 104,001 forced collections (one validation call plus 104,000 measured calls) per backend.
+
+| Route | p50 ns/call | p95 | p99 |
+|---|---:|---:|---:|
+| Production interpreter, Cranelift run | 2,084.837 | 2,368.959 | 2,490.119 |
+| Native function via production host ABI, Cranelift | 11,408.159 | 11,749.456 | 11,834.101 |
+| Production interpreter, LLVM run | 2,083.849 | 2,312.406 | 2,437.562 |
+| Native function via production host ABI, LLVM | 11,820.633 | 12,895.748 | 13,589.512 |
+
+The two routes do different call-boundary work: the native path includes a JavaScript wrapper and production C host callback, while the reference is a direct interpreter call. These values demonstrate a real ABI/callback/GC feasibility path; they are not an AOT speedup comparison. Only one no-argument Number/F64 profile is covered. General Core IR lowering, direct Runtime native dispatch, native frame roots/stack maps, broad exception semantics and Brick Breaker execution remain out of scope.
+
 ## OGM-62 SIMD/vectorization probe
 
 The OGM-30 job opts into a separate C codegen microkernel comparison using \`--simd-probe\`. It is not canonical Core IR, JavaScript or TypedArray semantics. The operation is \`dst[i] = a[i] * scale + b[i]\`, with an explicit disjoint-buffer contract and no alignment assumptions.
 
-Latest run: source revision \`3f9c58e490b4858642439232e5624cd5c5de9a4a\`, workflow [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503), Linux x86-64 AMD EPYC 7763, 3 warmups and 101 samples over 65,536 elements × 64 iterations/sample.
+Latest run: source revision `d0043e2a5cb75ededc045faf97c20b94aa6614c7`, workflow [48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762), Linux x86-64 AMD EPYC 9V74 80-Core Processor, 3 warmups and 101 samples over 65,536 elements × 64 iterations/sample.
 
 | Variant | Vector width | p50 ns/element | p95 | p99 | Effective bandwidth |
 |---|---:|---:|---:|---:|---:|
-| LLVM auto-vectorized (\`-O3 -march=native\`) | 4 × f64 / 256 bit | 0.3178 | 0.3399 | 0.4017 | 75.53 GB/s |
-| LLVM scalar (\`-fno-vectorize\`) | Scalar | 0.4011 | 0.4165 | 0.5007 | 59.84 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4763 | 0.4891 | 0.6215 | 50.39 GB/s |
-| Cranelift scalar CLIF | Scalar | 0.9442 | 0.9572 | 0.9676 | 25.42 GB/s |
+| LLVM auto-vectorized (`-O3 -march=native`) | 8 × f64 / 512 bit | 0.2594 | 0.2632 | 0.2692 | 92.51 GB/s |
+| LLVM scalar (`-fno-vectorize`) | Scalar | 0.3449 | 0.3485 | 0.3523 | 69.59 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.4130 | 0.4166 | 0.4250 | 58.11 GB/s |
+| Cranelift scalar CLIF | Scalar | 0.8223 | 0.8277 | 0.8351 | 29.19 GB/s |
 
-LLVM loop-vectorizer diagnostics report width 4 and interleave count 4. The disassembly scan found packed \`vmulpd\` and \`vaddpd\` in LLVM auto and explicit Cranelift F64X2 output; neither scalar output had packed FP instructions. Output correctness is checked by exact f64-bit comparison over lengths \`0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257\`, covering short vectors and scalar tails.
+LLVM loop-vectorizer diagnostics report width 8 and emit packed AVX-512 `vmulpd`/`vaddpd` operations on this host. The disassembly scan found packed FP operations in LLVM auto and explicit Cranelift F64X2 output; neither scalar output had packed FP instructions. Output correctness is checked by exact f64-bit comparison over lengths `0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257`, covering short vectors and scalar tails.
 
-Cranelift 0.137.2 x64 accepted explicit F64X2; the initial F64X4 (256-bit) attempt was rejected with \`Unexpected SSA-value type: f64x4\`. LLVM auto is ~1.26x faster than its scalar path; Cranelift explicit F64X2 is ~1.98x faster than Cranelift scalar. LLVM auto throughput is ~1.50x the Cranelift explicit path on this host, but widths differ (4 lanes vs 2), so this is not a width-matched comparison.
+Cranelift 0.137.2 x64 accepted explicit F64X2; the initial F64X4 (256-bit) attempt was rejected. LLVM auto is ~1.33x faster than its scalar path; Cranelift explicit F64X2 is ~1.99x faster than Cranelift scalar. LLVM auto throughput is ~1.59x the Cranelift explicit path on this host, but widths differ (8 lanes vs 2), so this is not a width-matched comparison.
 
 Inputs are contractually disjoint; there are no runtime alias guards. A production JS implementation must prove non-aliasing or add guards and portable fallback. The probe does not modify canonical Core IR, does not execute the production Runtime, and does not promote any JS function to native. It ran only on x86-64; peak RSS and ARM64 were not measured. The production SIMD gate therefore remains partial, not satisfied.
 
@@ -155,7 +170,7 @@ The CI artifact also retains the resolved `Cargo.lock` used for the run.
 
 ## OGM-62 committed reproducibility files
 
-The complete OGM-62 101-sample backend/runtime/SIMD arrays from the latest verified run and exact benchmark dependency lock are committed in the backend-selection evidence directory:
+The committed gzip raw-sample archive is historical; the latest complete OGM-62 101-sample backend/runtime/SIMD arrays and production Runtime probe results are retained in the current workflow artifact. The exact benchmark dependency lock remains committed in the backend-selection evidence directory:
 
 - `../backend-selection/results/ogm62-raw-samples.json.gz` — all raw measurement arrays.
 - `../backend-selection/results/ogm30-Cargo.lock.gz` — exact standalone lock used by OGM-30/31.
@@ -169,14 +184,14 @@ The [M0 decision record](decision-record.md) records historical candidate-screen
 
 ## OGM-62 latest backend comparison (separate from historical M0 results)
 
-The latest OGM-62 comparison measured source revision `52e76edb048051b756977e578c1ed9e847f85c62` in [workflow 48542290666](https://github.com/AiratGaliev/ogma/actions/runs/48542290666). Full JSON reports and complete 101-sample compile/link/runtime/SIMD arrays are in the OGM-30 artifact [16403991861](https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16403991861); the OGM-31 same-Core-IR proof is in [16404096686](https://github.com/AiratGaliev/ogma/actions/runs/48542290666/artifacts/16404096686).
+The latest OGM-62 comparison measured source revision `d0043e2a5cb75ededc045faf97c20b94aa6614c7` in [workflow 48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762). Full JSON reports, complete 101-sample compile/link/runtime/SIMD arrays and per-backend production Runtime probe results are in OGM-30 artifact [16426921822](https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16426921822); the OGM-31 same-Core-IR proof is in [16427520074](https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16427520074).
 
 | Metric | Cranelift | LLVM 18 |
 |---|---:|---:|
-| Native compile p50 | 409,348 ns | 5,143,877 ns |
-| Native link p50 | 48,223,128 ns | 47,451,149 ns |
+| Native compile p50 | 476,277 ns | 5,249,119 ns |
+| Native link p50 | 55,440,665 ns | 55,425,475 ns |
 | Object size | 3,104 B | 3,368 B |
 | Linked shared library | 30,632 B | 26,624 B |
-| SIMD microkernel p50 | 0.2773 ns/element (F64X2) | 0.2223 ns/element (auto, 4 lanes) |
+| SIMD microkernel p50 | 0.4130 ns/element (F64X2) | 0.2594 ns/element (auto, 8 lanes) |
 
-The committed `ogm62-raw-samples.json.gz` is the historical 101-sample set from run 48498285503 / source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; it is not the latest dataset. The current report's raw arrays are retained in the linked Actions artifact for 90 days. These bounded adapter and C microkernel measurements do not select a production backend.
+The committed `ogm62-raw-samples.json.gz` is the historical 101-sample set from run 48498285503 / source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; it is not the latest dataset. Run 48590455762 retains the latest raw arrays and production integration measurements in the linked Actions artifacts for 90 days. These bounded adapter, host-callback feasibility and C microkernel measurements do not select a production backend.
