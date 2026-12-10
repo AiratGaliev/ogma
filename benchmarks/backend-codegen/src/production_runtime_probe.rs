@@ -289,7 +289,11 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
             }
         }
 
-        let expected_calls = ((WARMUPS + SAMPLES) * ITERATIONS) as u64;
+        // One native dispatch is executed before timing as a correctness
+        // validation; it is additional to the measured warmups and samples.
+        let validation_calls = 1_u64;
+        let measurement_calls = ((WARMUPS + SAMPLES) * ITERATIONS) as u64;
+        let expected_calls = validation_calls + measurement_calls;
         if state.calls != expected_calls || state.collections != state.calls {
             bail!(
                 "callback/GC counts mismatch: calls={}, collections={}, expected={expected_calls}",
@@ -316,6 +320,8 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
             "native_return": input.expected,
             "observable_results_match": true,
             "callback_invocations": state.calls,
+            "validation_calls": validation_calls,
+            "measurement_calls": measurement_calls,
             "forced_collections": state.collections,
             "paired_timing": {
                 "warmups": WARMUPS,
