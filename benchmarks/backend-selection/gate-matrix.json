@@ -2,10 +2,10 @@
   "schema_version": 2,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
-  "final_verified_head": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672",
+  "audited_revision": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
+  "final_verified_head": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -15,25 +15,25 @@
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
-      "runner": "Linux x86_64, AMD EPYC 7763",
+      "tested_revision": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
+      "runner": "Linux x86_64, AMD EPYC 9V45 96-Core Processor",
       "rust": "1.100.0",
       "llvm": "18.1.3",
       "clang": "18.1.3",
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672/artifacts/16325671151",
-      "artifact_id": 16325671151
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141/artifacts/16375224316",
+      "artifact_id": 16375224316
     },
     "ogm31": {
-      "tested_revision": "a88ee1042d0eb5266355e9064c54eaad52f0af89",
+      "tested_revision": "7525bc35d9a68b7e5d16b8d6fbe068a5bf85f334",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48381924672/artifacts/16324521534",
-      "artifact_id": 16324521534
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48492432141/artifacts/16375935808",
+      "artifact_id": 16375935808
     },
     "source_branch": {
       "function": "fn_1",
@@ -86,21 +86,21 @@
     },
     {
       "id": "simd-vectorization",
-      "status": "not_met",
+      "status": "partial",
       "required_for_go": true,
-      "reason": "No matched scalar-kernel vectorization diagnostics, native instruction inspection or per-target vector performance evidence."
+      "reason": "A separate OGM-30 C microkernel (not production Core IR or JS) confirms LLVM auto-vectorization width 8 and Cranelift explicit F64X2 width 2 with scalar tails and exact output checks. It is not width-matched; F64X4 is unsupported by this Cranelift x64 lowering; no production alias guards/TypedArray semantics, ARM64 or per-target vector evidence exists. The mandatory production SIMD gate remains unmet."
     },
     {
       "id": "matched-throughput-and-size-profiles",
       "status": "not_met",
       "required_for_go": true,
-      "reason": "Cranelift speed vs LLVM default; no paired size-oriented Release profile."
+      "reason": "Main Cranelift speed vs LLVM default at one Release configuration; the SIMD microkernel uses Clang -O3 vs Cranelift speed, but no paired size-oriented Release profile exists."
     },
     {
       "id": "paired-cost-model-and-rss",
       "status": "partial",
       "required_for_go": true,
-      "reason": "101 samples per metric on one host; sequential execution, no peak compiler RSS or complete consumer/runtime/package costs."
+      "reason": "101 samples per metric on one x86-64 host, plus a separately sampled C microkernel probe; sequential, not interleaved; no peak compiler RSS or complete consumer/runtime/package costs."
     },
     {
       "id": "target-object-link-execution",
@@ -131,7 +131,7 @@
     "General production-produced Core IR lowering for both candidates, not only one exact source profile.",
     "Execution through the real production Runtime and embedding host ABI with interpreter equivalence.",
     "Per-function AOT eligibility and portable fallback decision for pinned Brick Breaker, plus a host-backed consumer execution path.",
-    "SIMD/vectorization comparison on identical scalar Core IR kernels and generated machine-code evidence.",
+    "SIMD/vectorization comparison on identical scalar production-Core-IR kernels with equivalent widths/targets, actual TypedArray/Runtime semantics, alias/type guards and costs; inspect generated machine code and scalar tails for all declared targets.",
     "Matched throughput- and size-oriented optimization goals with paired/interleaved samples, peak RSS and full cost model.",
     "Real object emission, relocation, linking and execution for every claimed supported target; physical low-/mid-range ARM64 evidence or explicit conditional support.",
     "Production roots/stack maps, exceptions, debug metadata, dependency/license/MSRV and toolchain risks reviewed against owning M3 tasks."

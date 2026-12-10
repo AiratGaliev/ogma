@@ -88,6 +88,25 @@ The SIMD experiment is an explicit `--simd-probe` opt-in. The OGM-30 benchmark C
 
 The OGM-62 report is separate from the OGM-30 M0 fixture metrics. It records the production source pipeline boundary, source hash and production interpreter oracle. It does not change the OGM-31 semantic observation map; that map remains byte-for-byte compatible with the portable interpreter baseline.
 
+## OGM-62 SIMD/vectorization probe
+
+The OGM-30 job opts into a separate C codegen microkernel comparison using `--simd-probe`. It is not canonical Core IR, JavaScript or TypedArray semantics. The operation is `dst[i] = a[i] * scale + b[i]`, with an explicit disjoint-buffer contract and no alignment assumptions.
+
+| Variant | Vector width | p50 ns/element | p95 | p99 | Effective bandwidth |
+|---|---:|---:|---:|---:|---:|
+| LLVM auto-vectorized (`-O3 -march=native`) | 8 × f64 / 512 bit | 0.1972 | 0.2150 | 0.2235 | 121.69 GB/s |
+| LLVM scalar (`-fno-vectorize`) | scalar | 0.2980 | 0.3044 | 0.3073 | 80.55 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.2389 | 0.2498 | 0.2584 | 100.44 GB/s |
+| Cranelift scalar CLIF | scalar | 0.4537 | 0.4608 | 0.4628 | 52.90 GB/s |
+
+The emitted-instruction scan found packed `vmulpd` and `vaddpd` in LLVM auto and explicit Cranelift F64X2 output; neither scalar output had packed FP instructions. Output correctness is checked by exact f64 bit comparison over lengths 0, 1, 2, 3, 4, 5, 7, 15, 16, 17 and 257, covering short vectors and scalar tails.
+
+Cranelift's current x64 lowering in version 0.137.2 accepted F64X2; the initial F64X4 (256-bit) attempt was rejected with `Unexpected SSA-value type: f64x4`. LLVM auto-vectorizer used width 8 on this host while Cranelift used width 2, so the throughput difference is not width-matched. On this kernel Cranelift F64X2 is ~1.90x faster than scalar Cranelift; LLVM auto is ~1.51x faster than LLVM scalar. LLVM auto is ~21% higher throughput than Cranelift F64X2 on this runner.
+
+The input contract requires disjoint buffers; there are no runtime alias guards. A production JS integration must prove non-aliasing or add guards and portable fallback. The probe does not modify canonical Core IR, does not execute the production Runtime, and does not promote any JS function to native. It only ran on the x86-64 CI host; peak RSS and ARM64 were not measured.
+
+The SIMD probe is **opt-in**: OGM-30 CI supplies `--simd-probe`; OGM-31 semantic-equivalence proof does not invoke this separate kernel. Without the option, the report marks the probe `not_requested`.
+
 ## Reproduction
 
 The focused CI job pins Rust 1.100.0, Cranelift 0.137.2, Inkwell 0.11.0 and LLVM 18.1.
@@ -97,8 +116,8 @@ On Ubuntu 24.04 with `llvm-18-dev`, `clang-18` and `build-essential`:
 cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
 cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
-cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release -- \
-  --iterations 50000 --warmups 3 --samples 101 \
+cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
+  --iterations 50000 --warmups 3 --samples 101 --simd-probe \
   --revision "$(git rev-parse HEAD)" --output /tmp/ogm30-report.json
 ```
 
