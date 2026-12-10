@@ -4638,6 +4638,7 @@ mod tests {
             output: PathBuf::new(),
             artifact_dir: None,
             startup_probe: false,
+            simd_probe: false,
         };
         assert_eq!(
             aggregate_proof_budget_limit(&options).unwrap(),
@@ -4656,6 +4657,7 @@ mod tests {
             output: PathBuf::new(),
             artifact_dir: None,
             startup_probe: false,
+            simd_probe: false,
         };
         assert!(aggregate_proof_budget_limit(&options).is_err());
     }
