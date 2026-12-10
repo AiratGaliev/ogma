@@ -625,6 +625,7 @@ struct Options {
     output: PathBuf,
     artifact_dir: Option<PathBuf>,
     startup_probe: bool,
+    simd_probe: bool,
 }
 fn options() -> Result<Options> {
     let mut args = env::args().skip(1);
@@ -636,6 +637,7 @@ fn options() -> Result<Options> {
         output: PathBuf::from("ogm30-report.json"),
         artifact_dir: None,
         startup_probe: false,
+        simd_probe: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -650,6 +652,7 @@ fn options() -> Result<Options> {
                 ));
             }
             "--startup-probe" => o.startup_probe = true,
+            "--simd-probe" => o.simd_probe = true,
             _ => bail!("unknown argument: {a}"),
         }
     }
@@ -4489,7 +4492,14 @@ fn main() -> Result<()> {
     let llvm_artifacts = cargo_artifact_summary(&cargo_target_directory, &["inkwell", "llvm_sys"]);
     let brick_breaker_consumer_audit = audit_brick_breaker_consumer();
     validate_brick_breaker_consumer_audit(&brick_breaker_consumer_audit)?;
-    let simd_vectorization_probe = run_simd_vectorization_probe(&root, o.artifact_dir.as_deref())?;
+    let simd_vectorization_probe = if o.simd_probe {
+        run_simd_vectorization_probe(&root, o.artifact_dir.as_deref())?
+    } else {
+        serde_json::json!({
+            "status": "not_requested",
+            "reason": "The SIMD codegen experiment is opt-in and runs only in the OGM-30 comparison job; portable/native semantic equivalence proofs do not execute an unrelated vector-kernel probe."
+        })
+    };
     let report = Report {
         schema_version: 1,
         task: "OGM-30",

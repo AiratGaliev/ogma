@@ -1370,6 +1370,8 @@ jobs:
           cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
             --iterations 50000 --warmups 3 --samples 101 \
             --revision "${{ github.event.pull_request.head.sha }}" \
+            --simd-probe \
+            --artifact-dir "$RUNNER_TEMP/ogm30-native-artifacts" \
             --output "$RUNNER_TEMP/ogm30-backend-report.json"
 
       - name: Upload OGM-30 raw measurements and dependency lock
@@ -1381,6 +1383,7 @@ jobs:
             ${{ runner.temp }}/ogm30-backend-report.json
             ${{ runner.temp }}/ogm30-Cargo.lock
             ${{ runner.temp }}/ogm62-rustfmt-main.patch
+            ${{ runner.temp }}/ogm30-native-artifacts/**
           if-no-files-found: warn
           retention-days: 90
 
