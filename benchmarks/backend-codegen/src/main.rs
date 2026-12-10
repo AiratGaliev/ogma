@@ -21,16 +21,6 @@ use inkwell::{
 };
 use libloading::Library;
 use ogma_core_ir::{FunctionDocument, Representation, SemanticType, Terminator, verify_document};
-use ogma_embedding::{
-    ABI_MINOR as PRODUCTION_ABI_MINOR, ABI_VERSION as PRODUCTION_ABI_VERSION,
-    COMPLETION_NORMAL as PRODUCTION_COMPLETION_NORMAL, Engine, EngineConfig,
-    ExecutionCompletion as ProductionExecutionCompletion,
-    ExecutionRequest as ProductionExecutionRequest, OgmaCompletion, OgmaContextHandle, OgmaHandle,
-    OgmaHostFunctionDescriptor, OgmaRuntime, OgmaStatus,
-    SIGNATURE_GENERIC as PRODUCTION_SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC as PRODUCTION_SIGNATURE_ID_GENERIC, ogma_context_collect_unrooted,
-    ogma_context_create_number,
-};
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
 use ogma_native_runtime_boundary_proof as boundary;
@@ -3474,334 +3464,53 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     }))
 }
 
-struct ProductionNativeCallbackState {
-    native_function: SourceBranch,
-    invocation_count: u64,
-    forced_collection_count: u64,
-}
-
-unsafe extern "C-unwind" fn production_native_branch_callback(
-    runtime: *const OgmaRuntime,
-    context: OgmaContextHandle,
-    _arguments: *const OgmaHandle,
-    arguments_len: usize,
-    out_completion: *mut OgmaCompletion,
-    user_data: *mut c_void,
-) -> OgmaStatus {
-    if runtime.is_null() || arguments_len != 0 || out_completion.is_null() || user_data.is_null() {
-        return OgmaStatus::INVALID_ARGUMENT;
-    }
-
-    // SAFETY: register_c_host_function retains user_data only while the
-    // benchmark-owned state remains alive; the Runtime invokes callbacks on
-    // its owner thread and the registration is removed before state is dropped.
-    let state = unsafe { &mut *user_data.cast::<ProductionNativeCallbackState>() };
-    // SAFETY: the generated function pointer is obtained from the live shared
-    // library and that library outlives the Runtime callback registration.
-    let native_result = unsafe { (state.native_function)() };
-
-    let mut value = OgmaHandle::default();
-    // SAFETY: this callback is running inside the production C host dispatch
-    // frame, so the Runtime/Context pair is active and the output is writable.
-    let create_status =
-        unsafe { ogma_context_create_number(runtime, context, native_result, &mut value) };
-    if create_status != OgmaStatus::OK {
-        return create_status;
-    }
-
-    // Force the real production collector while the temporary result handle is
-    // live. The embedding ABI must keep that callback-scoped handle rooted.
-    // SAFETY: runtime/context are the active callback handles.
-    let collection_status = unsafe { ogma_context_collect_unrooted(runtime, context) };
-    if collection_status != OgmaStatus::OK {
-        return collection_status;
-    }
-
-    state.invocation_count = state.invocation_count.saturating_add(1);
-    state.forced_collection_count = state.forced_collection_count.saturating_add(1);
-    // SAFETY: the host dispatcher supplied writable completion storage.
-    unsafe {
-        out_completion.write(OgmaCompletion {
-            kind: PRODUCTION_COMPLETION_NORMAL,
-            reserved: 0,
-            value,
-        });
-    }
-    OgmaStatus::OK
-}
-
-fn production_function_id(context: &ogma_embedding::Context<'_>, name: &str) -> Result<String> {
-    context
-        .functions()
-        .map_err(|error| anyhow!("list production Runtime functions: {error:?}"))?
-        .into_iter()
-        .find(|function| function.name == name)
-        .map(|function| function.id)
-        .ok_or_else(|| anyhow!("production Runtime did not load function {name}"))
-}
-
-fn execute_production_function(
-    context: &mut ogma_embedding::Context<'_>,
-    function_id: &str,
-    expected: f64,
-    label: &str,
-) -> Result<()> {
-    let report = context
-        .execute(function_id, &[], ProductionExecutionRequest::default())
-        .map_err(|error| anyhow!("{label}: production Runtime execution failed: {error:?}"))?;
-    let actual = match report.completion {
-        ProductionExecutionCompletion::Return(value) => value
-            .as_number()
-            .with_context(|| format!("{label}: production Runtime returned a non-Number"))?,
-        ProductionExecutionCompletion::Throw(value) => {
-            bail!("{label}: production Runtime returned Throw ({value:?})")
-        }
-        ProductionExecutionCompletion::Interrupted(reason) => {
-            bail!("{label}: production Runtime execution was interrupted: {reason:?}")
-        }
-    };
-    if actual.to_bits() != expected.to_bits() {
-        bail!("{label}: production Runtime returned {actual}, expected {expected}");
-    }
-    Ok(())
-}
-
-fn measure_production_function(
-    context: &mut ogma_embedding::Context<'_>,
-    function_id: &str,
-    expected: f64,
-    iterations: usize,
-    label: &str,
-) -> Result<f64> {
-    let start = Instant::now();
-    for _ in 0..iterations {
-        execute_production_function(context, function_id, expected, label)?;
-    }
-    Ok(start.elapsed().as_nanos() as f64 / iterations as f64)
-}
-
 fn run_production_runtime_proof(
-    native_function: SourceBranch,
+    backend_name: &str,
+    root: &Path,
+    shared_library: &Path,
+    function_symbol: &str,
     portable_artifacts: &[Vec<u8>],
     expected: f64,
 ) -> Result<JsonValue> {
-    const HOST_FUNCTION_NAME: &str = "ogm62_native_branch";
-    const PRODUCTION_WARMUPS: usize = 3;
-    const PRODUCTION_SAMPLES: usize = 101;
-    const PRODUCTION_ITERATIONS: usize = 1_000;
-
-    // Declare callback state before Runtime/Context so it outlives the registry
-    // even on an early error; user_data remains valid until Context drops.
-    let mut callback_state = Box::new(ProductionNativeCallbackState {
-        native_function,
-        invocation_count: 0,
-        forced_collection_count: 0,
+    let directory = root.join(format!("{backend_name}-production-runtime-probe"));
+    fs::create_dir_all(&directory)?;
+    let mut artifact_paths = Vec::with_capacity(portable_artifacts.len());
+    for (index, artifact) in portable_artifacts.iter().enumerate() {
+        let path = directory.join(format!("source-module-{index:04}.ogmb"));
+        fs::write(&path, artifact)?;
+        artifact_paths.push(path.display().to_string());
+    }
+    let manifest_path = directory.join("probe-input.json");
+    let manifest = serde_json::json!({
+        "library_path": shared_library.display().to_string(),
+        "function_symbol": function_symbol,
+        "artifact_paths": artifact_paths,
+        "expected": expected
     });
-    let engine = Engine::new(EngineConfig::default())
-        .map_err(|error| anyhow!("create production Ogma Engine: {error:?}"))?;
-    let mut runtime = engine
-        .create_runtime()
-        .map_err(|error| anyhow!("create production Ogma Runtime: {error:?}"))?;
-    let mut context = runtime
-        .create_context()
-        .map_err(|error| anyhow!("create production Ogma Context: {error:?}"))?;
-    context
-        .load_module(portable_artifacts.iter().map(Vec::as_slice))
-        .map_err(|error| anyhow!("load production compiler OGMB module: {error:?}"))?;
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
 
-    let interpreter_id = production_function_id(&context, "ogm62_source_branch")?;
-    let native_dispatch_id = production_function_id(&context, "ogm62_native_dispatch")?;
-    let user_data = (&mut *callback_state as *mut ProductionNativeCallbackState).cast::<c_void>();
-    let host_name = HOST_FUNCTION_NAME.as_bytes();
-    let mut inline_name = [0_u8; 128];
-    inline_name[..host_name.len()].copy_from_slice(host_name);
-    let descriptor = OgmaHostFunctionDescriptor {
-        struct_size: std::mem::size_of::<OgmaHostFunctionDescriptor>() as u32,
-        descriptor_version: 1,
-        abi_major: PRODUCTION_ABI_VERSION,
-        abi_minor: PRODUCTION_ABI_MINOR,
-        reserved: 0,
-        function_id: 0x6f67_6d61_0000_0062,
-        name: inline_name,
-        name_len: host_name.len() as u16,
-        reserved_name: 0,
-        signature: PRODUCTION_SIGNATURE_GENERIC,
-        signature_id: PRODUCTION_SIGNATURE_ID_GENERIC,
-        effects: 0,
-        reserved_effects: 0,
-        required_capabilities: 0,
-        primitive_f64_thunk: None,
-        number_handle_f64_thunk: None,
-        generic_callback: Some(production_native_branch_callback),
-        user_data,
-    };
-    // SAFETY: callback code and user_data remain alive until the slot is
-    // unregistered below; the Runtime is used only on this owner thread.
-    let slot = unsafe { context.register_c_host_function(&descriptor) }
-        .map_err(|error| anyhow!("register production OGM host callback: {error:?}"))?;
-    let mut callback_function = None;
-    let proof_result = (|| -> Result<JsonValue> {
-        let callback_handle = context
-            .create_host_function(slot)
-            .map_err(|error| anyhow!("create production host Function value: {error:?}"))?;
-        callback_function = Some(callback_handle);
-        let callback_value = context
-            .resolve(callback_handle)
-            .map_err(|error| anyhow!("resolve production host Function value: {error:?}"))?;
-        let global = context
-            .global_this()
-            .map_err(|error| anyhow!("resolve production globalThis: {error:?}"))?;
-        context
-            .define_own_data_property(global, HOST_FUNCTION_NAME, callback_value)
-            .map_err(|error| anyhow!("install production native host Function: {error:?}"))?;
-
-        // Validate both routes before collecting timings. The source branch is
-        // interpreted by the production Runtime; the wrapper calls the generated
-        // Cranelift/LLVM function through the real C host callback and ABI.
-        execute_production_function(
-            &mut context,
-            &interpreter_id,
-            expected,
-            "interpreter reference",
-        )?;
-        execute_production_function(
-            &mut context,
-            &native_dispatch_id,
-            expected,
-            "native backend through production host ABI",
-        )?;
-
-        let mut interpreter_samples = Vec::with_capacity(PRODUCTION_SAMPLES);
-        let mut native_samples = Vec::with_capacity(PRODUCTION_SAMPLES);
-        for warmup in 0..PRODUCTION_WARMUPS {
-            if warmup % 2 == 0 {
-                measure_production_function(
-                    &mut context,
-                    &interpreter_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "interpreter warmup",
-                )?;
-                measure_production_function(
-                    &mut context,
-                    &native_dispatch_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "native production-ABI warmup",
-                )?;
-            } else {
-                measure_production_function(
-                    &mut context,
-                    &native_dispatch_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "native production-ABI warmup",
-                )?;
-                measure_production_function(
-                    &mut context,
-                    &interpreter_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "interpreter warmup",
-                )?;
-            }
-        }
-        for sample in 0..PRODUCTION_SAMPLES {
-            if sample % 2 == 0 {
-                interpreter_samples.push(measure_production_function(
-                    &mut context,
-                    &interpreter_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "interpreter sample",
-                )?);
-                native_samples.push(measure_production_function(
-                    &mut context,
-                    &native_dispatch_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "native production-ABI sample",
-                )?);
-            } else {
-                native_samples.push(measure_production_function(
-                    &mut context,
-                    &native_dispatch_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "native production-ABI sample",
-                )?);
-                interpreter_samples.push(measure_production_function(
-                    &mut context,
-                    &interpreter_id,
-                    expected,
-                    PRODUCTION_ITERATIONS,
-                    "interpreter sample",
-                )?);
-            }
-        }
-
-        let invocation_count = callback_state.invocation_count;
-        let forced_collection_count = callback_state.forced_collection_count;
-        if invocation_count as usize
-            != (PRODUCTION_WARMUPS + PRODUCTION_SAMPLES) * PRODUCTION_ITERATIONS
-            || forced_collection_count != invocation_count
-        {
-            bail!(
-                "production host callback/GC counts are inconsistent: callbacks={invocation_count}, collections={forced_collection_count}"
-            );
-        }
-
-        Ok(serde_json::json!({
-            "status": "passed",
-            "runtime": "production ogma-embedding Engine -> Runtime -> Context",
-            "portable_module": "the same production compiler-produced OGMB module is loaded by the production Runtime",
-            "interpreter_function": "ogm62_source_branch",
-            "native_dispatch_function": "ogm62_native_dispatch",
-            "native_backend_function": "ogma_ogm62_source_branch",
-            "host_callback": HOST_FUNCTION_NAME,
-            "host_abi": {
-                "contract": "production Ogma ABI v1 C host callback descriptor",
-                "callback_dispatch": "Context::register_c_host_function + Context::create_host_function",
-                "result_conversion": "ogma_context_create_number",
-                "callback_scoped_gc": "ogma_context_collect_unrooted",
-                "forced_collection_per_callback": true
-            },
-            "interpreter_return": expected,
-            "native_return": expected,
-            "observable_results_match": true,
-            "callback_invocations": invocation_count,
-            "forced_collections": forced_collection_count,
-            "paired_timing": {
-                "warmups": PRODUCTION_WARMUPS,
-                "samples": PRODUCTION_SAMPLES,
-                "iterations_per_sample": PRODUCTION_ITERATIONS,
-                "interpreter_ns_per_call": latency_distribution(interpreter_samples),
-                "native_via_production_abi_ns_per_call": latency_distribution(native_samples),
-                "timing_scope": "whole Context::execute call; includes VM wrapper dispatch and the production C host callback on the native route"
-            },
-            "limitations": [
-                "one exact-profile no-argument Number/F64 branch; the native function is invoked from a JavaScript wrapper through a registered C host callback",
-                "this is a production Runtime/ABI feasibility probe, not a production AOT dispatcher or general Core IR lowering",
-                "native machine code still has no production compiler-inserted GC stack maps, frame lifecycle or direct Runtime integration"
-            ]
-        }))
-    })();
-
-    // Always unregister while callback_state is still alive. Context itself is
-    // declared after callback_state, so even a failed unregister cannot leave
-    // a callback pointing into freed memory during Runtime teardown.
-    let unregister_result = context
-        .unregister_host_function(slot)
-        .map_err(|error| anyhow!("unregister production OGM host callback: {error:?}"));
-    let release_result = match callback_function.take() {
-        Some(handle) => context
-            .release(handle)
-            .map_err(|error| anyhow!("release production host Function root: {error:?}")),
-        None => Ok(()),
-    };
-    unregister_result?;
-    release_result?;
-    proof_result
+    // The production embedding crate and M0 mock OGM-19 crate export identical
+    // canonical C ABI symbols, so the authentic proof paths must be process-isolated.
+    let executable = env::current_exe()?.with_file_name(format!(
+        "ogma-production-runtime-probe{}",
+        env::consts::EXE_SUFFIX
+    ));
+    if !executable.is_file() {
+        bail!("production Runtime probe executable is missing: {}", executable.display());
+    }
+    let output = Command::new(&executable)
+        .arg(&manifest_path)
+        .output()
+        .with_context(|| format!("run production Runtime probe {}", executable.display()))?;
+    if !output.status.success() {
+        bail!(
+            "production Runtime/ABI probe failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("parse production Runtime probe JSON report")
 }
 
 fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<BackendReport> {
@@ -3821,7 +3530,10 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         );
     }
     let production_runtime_integration = run_production_runtime_proof(
-        source_branch,
+        name,
+        root,
+        &shared,
+        "ogma_ogm62_source_branch",
         &c.source_branch.portable_artifacts,
         c.source_branch.expected,
     )?;

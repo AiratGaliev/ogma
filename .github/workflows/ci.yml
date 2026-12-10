@@ -1352,6 +1352,9 @@ jobs:
       - name: Run backend contract and manifest tests
         run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
+      - name: Build isolated production Runtime probe
+        run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
+
       - name: Run reproducible dual-backend benchmark
         run: |
           set -euo pipefail
