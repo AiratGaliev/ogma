@@ -4,8 +4,9 @@
 **Decision date:** 2026-12-10
 **Repository:** AiratGaliev/ogma
 **Baseline revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
-**Measured/evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
-**Final verified CI run:** [48498285503](https://github.com/AiratGaliev/ogma/actions/runs/48498285503) (Fast CI, OGM-30 and OGM-31 all successful)
+**Historical M0 evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
+**Latest measured source revision:** `d0043e2a5cb75ededc045faf97c20b94aa6614c7`
+**Final verified CI run:** [48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762) (Fast CI, OGM-30 and OGM-31 all successful)
 **Working branch:** feat/ogm-62-select-production-native-backend
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
@@ -52,7 +53,7 @@ The comparison has material asymmetries and missing dimensions:
 
 The full M0 report and its historical interpretation remain unchanged in ../backend-codegen/results/ogm30-report.json.gz and ../backend-codegen/decision-record.md.
 
-### OGM-62 bounded production-source rerun
+### Previous OGM-62 bounded production-source rerun (historical)
 
 The latest verified run is [48542290666](https://github.com/AiratGaliev/ogma/actions/runs/48542290666), measured on exact source revision `52e76edb048051b756977e578c1ed9e847f85c62`. Fast CI, OGM-30 and OGM-31 all passed on that head.
 
@@ -117,7 +118,7 @@ The exact pinned TypeScript source at \`cge-experiments\` revision \`91dfa48300f
 
 The game lifecycle is not executed because the benchmark does not provide its EngineApi host implementation for entities, physics, input, audio and time. Native eligibility is \`not_assessed\`; no Brick Breaker functions are promoted and all 16 remain on portable OGMB/interpreter fallback. This is source-to-portable coverage, not native eligibility or whole-game parity.
 
-The latest OGM-30/OGM-31 reports, raw sample arrays, native SIMD objects/shared libraries/assembly and OGMB proof artifacts are preserved in run [48542290666](https://github.com/AiratGaliev/ogma/actions/runs/48542290666) as artifacts `ogm30-backend-comparison-evidence` (ID 16403991861) and `ogm31-dual-backend-execution-proof` (ID 16404096686), with 90-day CI retention. The committed `ogm62-raw-samples.json.gz` is the previous verified sample set from run 48498285503 / revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; it is historical, not the latest run. The current complete raw arrays are in the latest OGM-30 artifact. The exact standalone Cargo lock remains committed; SHA-256 values and verification commands are in the evidence manifest.
+The previous OGM-30/OGM-31 run 48542290666 remains historical. The latest reports, raw sample arrays, generated code and proof artifacts are preserved in workflow [48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762): OGM-30 artifact [16426921822](https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16426921822) and OGM-31 artifact [16427520074](https://github.com/AiratGaliev/ogma/actions/runs/48590455762/artifacts/16427520074), each with 90-day retention. The committed `ogm62-raw-samples.json.gz` remains historical from run 48498285503 / revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; latest raw arrays are in the OGM-30 artifact. The exact standalone Cargo lock remains committed; SHA-256 values and verification commands are in the evidence manifest.
 
 ### OGM-31/32 integration proof
 
@@ -139,7 +140,7 @@ The OGM-62 benchmark crate now has isolated path dependencies on `ogma-frontend`
 
 The five legacy backend adapters still consume pre-authored Core IR fixture documents and use exact-profile handwritten lowering. The source-derived probe validates one production compiler document's shape and extracts its numeric constants/branch edges before producing its shape-specific native functions. This is deliberately not described as generic production Core IR lowering. The Brick Breaker audit proves frontend/compiler/OGMB/interpreter loadability only; it does not run game logic or test native functions against the production host environment.
 
-The OGM-19/32 versioned C host-call table and OGM-27 shadow-frame/safepoint model remain mock proof components. No candidate-generated code is executed through the production `ogma-embedding` Runtime/Context host ABI. Production helper/GC costs, machine-code root maps and real exception transitions are not verified by this issue's harness.
+The OGM-19/32 versioned C host-call table and OGM-27 shadow-frame/safepoint model remain mock proof components. The latest OGM-62 run adds a separate, bounded child-process feasibility probe that executes one generated no-argument Number/F64 native function through a registered production `ogma-embedding` host callback and forces collection using the production C ABI. This does not replace the mock proof suite or establish direct Runtime-native dispatch, native frame/root lifecycle, compiler-inserted machine-code stack maps, production exception transitions or a complete production helper/GC cost model.
 
 ## OGM-100 consumer boundary
 
@@ -147,16 +148,62 @@ OGM-100 pins the cge-experiments Brick Breaker at commit 91dfa48300f6ba3f0bc4f2a
 
 The game source includes class-based state, Set-backed collections, object/array operations and host APIs. The OGM-62 source audit now reports the exact upstream/source hashes, all 16 production-produced function documents, their per-function block/parameter/capture/operation summaries, 16 OGMB artifacts and successful complete-module load through the production interpreter. It does not execute the game lifecycle because its EngineApi implementation is absent from this harness. Native eligibility for those functions is explicitly `not_assessed`; no Brick Breaker function is promoted and all 16 remain on portable fallback. OGM-100's interpreter parity/performance result is useful consumer evidence, but is not a native AOT comparison.
 
+## Latest OGM-62 production Runtime/ABI feasibility run
+
+The latest code/evidence revision is `d0043e2a5cb75ededc045faf97c20b94aa6614c7`. Fast CI, OGM-30 and OGM-31 all passed in [workflow 48590455762](https://github.com/AiratGaliev/ogma/actions/runs/48590455762). This run supersedes the older OGM-62 measurements above for current evidence; the M0 and 48542290666 records remain historical.
+
+### Production Runtime path
+
+The benchmark now builds `ogma-production-runtime-probe` as a separate executable. It is separate because the M0 mock OGM-19 proof crate and production `ogma-embedding` export identical canonical ABI C symbol names and cannot be linked into one process. The main harness passes the exact backend shared library and the same production-compiler OGMB artifacts to the child process.
+
+For each backend, the probe:
+1. Creates a production `Engine -> Runtime -> Context` and loads the same compiler-produced OGMB module.
+2. Registers a production ABI-v1 host callback with `Context::register_c_host_function` and creates a Function value with `Context::create_host_function`.
+3. Passes that Function to the compiler-produced JavaScript wrapper as an explicit argument (no unresolved global is used).
+4. Enters the backend shared-library function, creates the callback result with `ogma_context_create_number`, forces `ogma_context_collect_unrooted` while the callback-scoped result handle is live, and returns the normal completion.
+5. Compares the result bit-for-bit with the production interpreter and verifies callback/collection accounting.
+
+Both Cranelift and LLVM return `11.0`, matching the production interpreter. Each records 104,001 callback invocations and 104,001 forced collections: one pre-timing validation call plus 104,000 measured calls (3 warmups + 101 samples × 1,000 iterations). This is genuine production embedding ABI/GC feasibility evidence for one narrow host-call route.
+
+| Route | Cranelift p50 / p95 / p99 | LLVM p50 / p95 / p99 |
+|---|---:|---:|
+| Direct production interpreter, ns/call | 2,084.837 / 2,368.959 / 2,490.119 | 2,083.849 / 2,312.406 / 2,437.562 |
+| Native function through JS wrapper + production host ABI, ns/call | 11,408.159 / 11,749.456 / 11,834.101 | 11,820.633 / 12,895.748 / 13,589.512 |
+
+The timing paths are not equivalent: native execution includes JavaScript wrapper dispatch and the production C host callback, while the reference is a direct interpreter call. These figures measure bridge overhead and callback/GC feasibility; they must not be presented as an AOT speed comparison or as evidence of direct native Runtime dispatch.
+
+### Latest backend/SIMD measurements
+
+Environment: Linux 7.0.0-1020-azure, AMD EPYC 9V74, Rust 1.100.0, LLVM/Clang 18.1.3, target `x86_64-unknown-linux-gnu`, LLVM CPU `znver4`; 3 warmups and 101 samples. Cranelift used speed optimization and LLVM its default optimization profile.
+
+| Metric | Cranelift | LLVM 18 |
+|---|---:|---:|
+| Compile p50 | 476,277 ns | 5,249,119 ns |
+| Compile p95 / p99 | 504,409 / 533,573 ns | 5,397,140 / 5,747,330 ns |
+| Link p50 | 55,440,665 ns | 55,425,475 ns |
+| Object size | 3,104 B | 3,368 B |
+| Shared library size | 30,632 B | 26,624 B |
+
+Cranelift's exact-profile adapter compile p50 is about 11.02× lower; its object is 7.8% smaller. Link p50 is effectively equal; its shared library is 15.1% larger. This remains an exact-profile comparison, not a broad application/compiler workload result.
+
+The separate C SIMD microkernel reports LLVM auto-vectorization at 8 f64 lanes (p50 0.2594 ns/element) and Cranelift explicit F64X2 at 2 lanes (0.4130), with scalar baselines 0.3449 and 0.8223 respectively. Correctness passes bit-exactly across 11 buffer lengths. The widths are not matched, no runtime alias guards are present, and this is not Core IR/JavaScript/TypedArray semantics.
+
+### Revised interpretation
+
+The production Runtime probe raises the production host-ABI gate from `not_met` to **partial**. It does not make it verified: this is one no-argument Number/F64 profile routed through a JavaScript wrapper and host callback. It does not implement general native dispatch, native frame lifecycle, compiler-inserted root maps/stack maps, production exception/debug transitions or full Runtime semantics.
+
+The decision therefore remains **NO-GO**. No production backend is selected and no production backend dependency or codegen crate is added. The outstanding hard gates remain general production Core IR lowering, direct Runtime native dispatch and native roots/stack maps, representative Brick Breaker execution/per-function eligibility, matched throughput/size profiles, peak compiler RSS/full cost model, production SIMD/TypedArray semantics, cross-target object/link/execute and physical low-/mid-range ARM64 evidence. See the updated `gate-matrix.json` for the gate-by-gate status and reopening conditions.
+
 ## Mandatory gate audit
 
 | Gate | State | Evidence and reason |
 |---|---|---|
 | Review M0 results and preserve their limitations | Verified | Historical OGM-30/31 reports and caveats were reviewed; OGM-62 repeats key comparisons without relabelling M0 mock evidence as production Runtime evidence. |
 | Same production-produced Core IR to both backends | Partial | Both adapters consume the same single verified production-produced FunctionDocument for one restricted Number/F64 branch profile; five other measured cases remain pre-authored fixture profiles. This is not general Core IR lowering. |
-| Same production Runtime helpers and host ABI | Not met | OGM-31/32 uses mock ABI/value-store helpers and modeled shadow frames. The OGM-62 production-source branch uses the production interpreter only as its oracle; generated code is not invoked through the production embedding Runtime. |
+| Same production Runtime helpers and host ABI | Partial | The latest OGM-62 child-process probe loads the same compiler-produced OGMB module into production `Engine -> Runtime -> Context`; the registered host Function invokes the generated Cranelift/LLVM function, returns a Number with `ogma_context_create_number`, and forces production collection with `ogma_context_collect_unrooted`. Both return 11.0 and pass 104,001 callbacks/collections per backend. It is still one exact-profile JS-wrapper/host-callback route, not direct Runtime-native dispatch, general lowering or native frame/stack-map integration. |
 | Representative consumer source coverage and fallback | Partial | The pinned Brick Breaker source compiles to 16 Core IR documents and 16 loadable OGMB artifacts. The game lifecycle is not executed; per-function native eligibility is not assessed; all 16 functions remain on portable fallback. |
 | Calls, closures, dynamic objects, effects, exceptions and host boundary | Partial | Eight OGM-31 observation cases cover selected branch/loop/Throw/call/host-call profiles with matching traces; Brick Breaker inventory exposes dynamic object/call/closure operations but is not native-executed. General language lowering is not present. |
-| SIMD/vectorization comparison | Partial | The OGM-30 C microkernel probe confirms LLVM width-4 auto-vectorization and Cranelift explicit F64X2, scalar baselines, packed instruction emission, exact-output tails and 101-sample results. It is not production Core IR/JS semantics, not width-matched, has no alias guards and only ran on x86-64; the mandatory production SIMD gate remains unmet. |
+| SIMD/vectorization comparison | Partial | The latest C microkernel probe reports LLVM width-8 auto-vectorization (p50 0.2594 ns/element) and Cranelift explicit F64X2 (0.4130), with scalar baselines 0.3449/0.8223. It is not production Core IR/JS/TypedArray semantics, widths are not matched, no alias guards exist and only x86-64 ran; the production SIMD gate remains unmet. |
 | Fair throughput- and size-oriented Release profiles | Not met | OGM-62 measured Cranelift speed vs LLVM default at one Release configuration. A paired size-oriented profile was not run. |
 | Repeated samples and complete cost model | Partial | 101 samples and raw per-workload distributions exist for compile/link/runtime on one runner. Samples are sequential rather than interleaved; no compiler peak RSS, whole-consumer runtime, runtime memory/GC or complete package cost model exists. |
 | Explicit target matrix with real object/link/execute proof | Not met | Native objects were emitted/linked/executed only for x86-64 Linux. Other targets and linkers are not validated. |
