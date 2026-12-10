@@ -2935,7 +2935,7 @@ fn define_clif_scale_add(
         let memory_type = if vector_lanes == 1 {
             types::F64
         } else {
-            types::F64X4
+            types::F64X2
         };
         let left = builder
             .ins()
@@ -3014,9 +3014,9 @@ fn compile_cranelift_simd_probe(object_path: &Path) -> Result<()> {
     signature.returns.push(AbiParam::new(types::I64));
     let scalar = module.declare_function("ogma_clif_simd_scalar", Linkage::Export, &signature)?;
     let explicit_vector =
-        module.declare_function("ogma_clif_simd_vector4", Linkage::Export, &signature)?;
+        module.declare_function("ogma_clif_simd_vector2", Linkage::Export, &signature)?;
     define_clif_scale_add(&mut module, scalar, signature.clone(), 1)?;
-    define_clif_scale_add(&mut module, explicit_vector, signature, 4)?;
+    define_clif_scale_add(&mut module, explicit_vector, signature, 2)?;
     fs::write(object_path, module.finish().emit()?)?;
     Ok(())
 }
@@ -3316,7 +3316,7 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     let llvm_scalar_excerpt =
         function_assembly(&llvm_scalar_disassembly, "ogma_simd_scale_add", 80);
     let clif_scalar_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_scalar", 80);
-    let clif_vector_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_vector4", 80);
+    let clif_vector_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_vector2", 80);
     let llvm_auto_vectorized = has_packed_f64_instructions(&llvm_auto_disassembly);
     let llvm_scalar_vectorized = has_packed_f64_instructions(&llvm_scalar_excerpt);
     let clif_scalar_vectorized = has_packed_f64_instructions(&clif_scalar_excerpt);
@@ -3337,13 +3337,13 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     let llvm_auto: SimdKernel = unsafe { *llvm_auto_lib.get(b"ogma_simd_scale_add\0")? };
     let llvm_scalar: SimdKernel = unsafe { *llvm_scalar_lib.get(b"ogma_simd_scale_add\0")? };
     let clif_scalar: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_scalar\0")? };
-    let clif_vector: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_vector4\0")? };
+    let clif_vector: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_vector2\0")? };
 
     let correct = serde_json::json!({
         "llvm_auto": verify_simd_kernel(llvm_auto, "LLVM auto-vectorized", SCALE)?,
         "llvm_scalar": verify_simd_kernel(llvm_scalar, "LLVM scalar baseline", SCALE)?,
         "cranelift_scalar": verify_simd_kernel(clif_scalar, "Cranelift scalar", SCALE)?,
-        "cranelift_explicit_vector4": verify_simd_kernel(clif_vector, "Cranelift F64X4", SCALE)?
+        "cranelift_explicit_vector2": verify_simd_kernel(clif_vector, "Cranelift F64X2", SCALE)?
     });
     let left: Vec<f64> = (0..ELEMENTS)
         .map(|index| (index as f64 * 0.125).sin() + (index % 17) as f64)
@@ -3356,7 +3356,7 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         "llvm_auto": measure_simd_kernel(llvm_auto, "LLVM auto-vectorized", &left, &right, &mut output, SCALE)?,
         "llvm_scalar": measure_simd_kernel(llvm_scalar, "LLVM vectorization disabled", &left, &right, &mut output, SCALE)?,
         "cranelift_scalar": measure_simd_kernel(clif_scalar, "Cranelift scalar CLIF", &left, &right, &mut output, SCALE)?,
-        "cranelift_explicit_vector4": measure_simd_kernel(clif_vector, "Cranelift explicit F64X4 CLIF", &left, &right, &mut output, SCALE)?
+        "cranelift_explicit_vector2": measure_simd_kernel(clif_vector, "Cranelift explicit F64X2 CLIF", &left, &right, &mut output, SCALE)?
     });
     let vector_width = llvm_remarks
         .split("vectorization width:")
@@ -3379,7 +3379,7 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
         "llvm_auto_disassembly": llvm_auto_disassembly,
         "llvm_scalar_disassembly": llvm_scalar_excerpt,
         "cranelift_scalar_disassembly": clif_scalar_excerpt,
-        "cranelift_explicit_vector4_disassembly": clif_vector_excerpt,
+        "cranelift_explicit_vector2_disassembly": clif_vector_excerpt,
         "llvm_auto_packed_fp_instructions": llvm_auto_vectorized,
         "llvm_scalar_packed_fp_instructions": llvm_scalar_vectorized,
         "cranelift_scalar_packed_fp_instructions": clif_scalar_vectorized,
@@ -3388,7 +3388,7 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
             "llvm_auto": packed_f64_instruction_mnemonics(&llvm_auto_disassembly),
             "llvm_scalar": packed_f64_instruction_mnemonics(&llvm_scalar_excerpt),
             "cranelift_scalar": packed_f64_instruction_mnemonics(&clif_scalar_excerpt),
-            "cranelift_explicit_vector4": packed_f64_instruction_mnemonics(&clif_vector_excerpt)
+            "cranelift_explicit_vector2": packed_f64_instruction_mnemonics(&clif_vector_excerpt)
         }
     });
     if let Some(vector_width) = vector_width {
@@ -3423,13 +3423,15 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
             "llvm_clang": "Clang 18 -O3 -march=native; LLVM loop vectorizer enabled with Rpass diagnostics",
             "vectorized": llvm_auto_vectorized,
             "vectorization_width": vector_width,
-            "cranelift": "not used; Cranelift probe deliberately compares scalar CLIF against explicit F64X4 vector instructions"
+            "cranelift": "not used; Cranelift probe deliberately compares scalar CLIF against explicit F64X2 vector instructions"
         },
         "explicit_vector_lowering": {
             "backend": "Cranelift 0.137.2",
-            "type": "F64X4",
+            "type": "F64X2",
+            "width_bits": 128,
             "vectorized": clif_explicit_vectorized,
-            "automatic_vectorization_claim": false
+            "automatic_vectorization_claim": false,
+            "width_limit": "Cranelift 0.137.2 x64 lowering accepted the 128-bit F64X2 path; the initial 256-bit F64X4 probe was rejected as an unsupported SSA value type."
         },
         "correctness": correct,
         "benchmark": benchmark,
