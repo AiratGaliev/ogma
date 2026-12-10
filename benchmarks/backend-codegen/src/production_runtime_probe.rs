@@ -1,11 +1,10 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use libloading::Library;
 use ogma_embedding::{
-    ABI_MINOR as ABI_MINOR, ABI_VERSION as ABI_VERSION, COMPLETION_NORMAL,
-    Engine, EngineConfig, ExecutionCompletion, ExecutionRequest, OgmaCompletion,
-    OgmaContextHandle, OgmaHandle, OgmaHostFunctionDescriptor, OgmaRuntime, OgmaStatus,
-    SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, ogma_context_collect_unrooted,
-    ogma_context_create_number,
+    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, Engine, EngineConfig, ExecutionCompletion,
+    ExecutionRequest, OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaHostFunctionDescriptor,
+    OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC,
+    ogma_context_collect_unrooted, ogma_context_create_number,
 };
 use serde::Deserialize;
 use std::{env, ffi::c_void, fs, path::PathBuf, time::Instant};
@@ -67,7 +66,8 @@ unsafe extern "C-unwind" fn native_callback(
 }
 
 fn function_id(context: &ogma_embedding::Context<'_>, name: &str) -> Result<String> {
-    context.functions()
+    context
+        .functions()
         .map_err(|error| anyhow!("list production Runtime functions: {error:?}"))?
         .into_iter()
         .find(|function| function.name == name)
@@ -81,10 +81,12 @@ fn execute(
     expected: f64,
     label: &str,
 ) -> Result<()> {
-    let report = context.execute(id, &[], ExecutionRequest::default())
+    let report = context
+        .execute(id, &[], ExecutionRequest::default())
         .map_err(|error| anyhow!("{label}: production Runtime execution failed: {error:?}"))?;
     let result = match report.completion {
-        ExecutionCompletion::Return(value) => value.as_number()
+        ExecutionCompletion::Return(value) => value
+            .as_number()
             .with_context(|| format!("{label}: returned a non-Number"))?,
         ExecutionCompletion::Throw(value) => bail!("{label}: returned Throw ({value:?})"),
         ExecutionCompletion::Interrupted(reason) => bail!("{label}: interrupted: {reason:?}"),
@@ -126,20 +128,30 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
         .with_context(|| format!("load {}", input.library_path.display()))?;
     let symbol = format!("{}\0", input.function_symbol);
     let native: NativeBranch = unsafe {
-        *library.get(symbol.as_bytes())
+        *library
+            .get(symbol.as_bytes())
             .with_context(|| format!("resolve {}", input.function_symbol))?
     };
-    let mut state = Box::new(CallbackState { native, calls: 0, collections: 0 });
+    let mut state = Box::new(CallbackState {
+        native,
+        calls: 0,
+        collections: 0,
+    });
     let engine = Engine::new(EngineConfig::default())
         .map_err(|error| anyhow!("create production Engine: {error:?}"))?;
-    let mut runtime = engine.create_runtime()
+    let mut runtime = engine
+        .create_runtime()
         .map_err(|error| anyhow!("create production Runtime: {error:?}"))?;
-    let mut context = runtime.create_context()
+    let mut context = runtime
+        .create_context()
         .map_err(|error| anyhow!("create production Context: {error:?}"))?;
-    let artifacts = input.artifact_paths.iter()
+    let artifacts = input
+        .artifact_paths
+        .iter()
         .map(|path| fs::read(path).with_context(|| format!("read {}", path.display())))
         .collect::<Result<Vec<_>>>()?;
-    context.load_module(artifacts.iter().map(Vec::as_slice))
+    context
+        .load_module(artifacts.iter().map(Vec::as_slice))
         .map_err(|error| anyhow!("load production OGMB module: {error:?}"))?;
 
     let interpreter = function_id(&context, "ogm62_source_branch")?;
@@ -173,43 +185,109 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
         .map_err(|error| anyhow!("register production callback: {error:?}"))?;
     let mut persistent = None;
     let result = (|| -> Result<serde_json::Value> {
-        let handle = context.create_host_function(slot)
+        let handle = context
+            .create_host_function(slot)
             .map_err(|error| anyhow!("create host Function: {error:?}"))?;
         persistent = Some(handle);
-        let value = context.resolve(handle)
+        let value = context
+            .resolve(handle)
             .map_err(|error| anyhow!("resolve host Function: {error:?}"))?;
-        let global = context.global_this()
+        let global = context
+            .global_this()
             .map_err(|error| anyhow!("read globalThis: {error:?}"))?;
-        context.define_own_data_property(global, HOST_NAME, value)
+        context
+            .define_own_data_property(global, HOST_NAME, value)
             .map_err(|error| anyhow!("install native host Function: {error:?}"))?;
 
-        execute(&mut context, &interpreter, input.expected, "interpreter reference")?;
-        execute(&mut context, &native_dispatch, input.expected, "native production ABI")?;
+        execute(
+            &mut context,
+            &interpreter,
+            input.expected,
+            "interpreter reference",
+        )?;
+        execute(
+            &mut context,
+            &native_dispatch,
+            input.expected,
+            "native production ABI",
+        )?;
 
         let mut interpreter_samples = Vec::with_capacity(SAMPLES);
         let mut native_samples = Vec::with_capacity(SAMPLES);
         for warmup in 0..WARMUPS {
             if warmup % 2 == 0 {
-                measure(&mut context, &interpreter, input.expected, ITERATIONS, "interpreter warmup")?;
-                measure(&mut context, &native_dispatch, input.expected, ITERATIONS, "native warmup")?;
+                measure(
+                    &mut context,
+                    &interpreter,
+                    input.expected,
+                    ITERATIONS,
+                    "interpreter warmup",
+                )?;
+                measure(
+                    &mut context,
+                    &native_dispatch,
+                    input.expected,
+                    ITERATIONS,
+                    "native warmup",
+                )?;
             } else {
-                measure(&mut context, &native_dispatch, input.expected, ITERATIONS, "native warmup")?;
-                measure(&mut context, &interpreter, input.expected, ITERATIONS, "interpreter warmup")?;
+                measure(
+                    &mut context,
+                    &native_dispatch,
+                    input.expected,
+                    ITERATIONS,
+                    "native warmup",
+                )?;
+                measure(
+                    &mut context,
+                    &interpreter,
+                    input.expected,
+                    ITERATIONS,
+                    "interpreter warmup",
+                )?;
             }
         }
         for sample in 0..SAMPLES {
             if sample % 2 == 0 {
-                interpreter_samples.push(measure(&mut context, &interpreter, input.expected, ITERATIONS, "interpreter sample")?);
-                native_samples.push(measure(&mut context, &native_dispatch, input.expected, ITERATIONS, "native sample")?);
+                interpreter_samples.push(measure(
+                    &mut context,
+                    &interpreter,
+                    input.expected,
+                    ITERATIONS,
+                    "interpreter sample",
+                )?);
+                native_samples.push(measure(
+                    &mut context,
+                    &native_dispatch,
+                    input.expected,
+                    ITERATIONS,
+                    "native sample",
+                )?);
             } else {
-                native_samples.push(measure(&mut context, &native_dispatch, input.expected, ITERATIONS, "native sample")?);
-                interpreter_samples.push(measure(&mut context, &interpreter, input.expected, ITERATIONS, "interpreter sample")?);
+                native_samples.push(measure(
+                    &mut context,
+                    &native_dispatch,
+                    input.expected,
+                    ITERATIONS,
+                    "native sample",
+                )?);
+                interpreter_samples.push(measure(
+                    &mut context,
+                    &interpreter,
+                    input.expected,
+                    ITERATIONS,
+                    "interpreter sample",
+                )?);
             }
         }
 
         let expected_calls = ((WARMUPS + SAMPLES) * ITERATIONS) as u64;
         if state.calls != expected_calls || state.collections != state.calls {
-            bail!("callback/GC counts mismatch: calls={}, collections={}, expected={expected_calls}", state.calls, state.collections);
+            bail!(
+                "callback/GC counts mismatch: calls={}, collections={}, expected={expected_calls}",
+                state.calls,
+                state.collections
+            );
         }
         Ok(serde_json::json!({
             "status": "passed",
@@ -257,10 +335,12 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
         }))
     })();
 
-    let unregister = context.unregister_host_function(slot)
+    let unregister = context
+        .unregister_host_function(slot)
         .map_err(|error| anyhow!("unregister production callback: {error:?}"));
     let release = match persistent.take() {
-        Some(handle) => context.release(handle)
+        Some(handle) => context
+            .release(handle)
             .map_err(|error| anyhow!("release host Function root: {error:?}")),
         None => Ok(()),
     };
@@ -270,7 +350,9 @@ fn run(input: ProbeInput) -> Result<serde_json::Value> {
 }
 
 fn main() -> Result<()> {
-    let manifest = env::args_os().nth(1).context("usage: ogma-production-runtime-probe <input.json>")?;
+    let manifest = env::args_os()
+        .nth(1)
+        .context("usage: ogma-production-runtime-probe <input.json>")?;
     let input: ProbeInput = serde_json::from_slice(&fs::read(manifest)?)?;
     let report = run(input)?;
     println!("{}", serde_json::to_string(&report)?);
