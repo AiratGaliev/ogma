@@ -4,3 +4,7 @@ function ogm62_source_branch() {
     else
         return 13.0;
 }
+
+function ogm62_native_dispatch() {
+    return ogm62_native_branch();
+}

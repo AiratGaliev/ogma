@@ -29,6 +29,7 @@ ogma-core-ir = { path = "../../crates/ogma-core-ir" }
 ogma-frontend = { path = "../../crates/ogma-frontend" }
 ogma-interpreter = { path = "../../crates/ogma-interpreter" }
 ogma-runtime = { path = "../../crates/ogma-runtime" }
+ogma-embedding = { path = "../../crates/ogma-embedding" }
 oxc_allocator = "=0.158.0"
 
 [profile.release]

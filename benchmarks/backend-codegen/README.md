@@ -88,6 +88,10 @@ The SIMD experiment is an explicit `--simd-probe` opt-in. The OGM-30 benchmark C
 
 The OGM-62 report is separate from the OGM-30 M0 fixture metrics. It records the production source pipeline boundary, source hash and production interpreter oracle. It does not change the OGM-31 semantic observation map; that map remains byte-for-byte compatible with the portable interpreter baseline.
 
+The source workload also includes a thin JavaScript wrapper that calls the generated native branch through a real ogma-embedding host Function. For each backend, the same compiler-produced OGMB module is loaded into a production Engine / Runtime / Context; the direct branch is executed by the production interpreter and the wrapper dispatches to the backend function through Context::register_c_host_function. The callback creates its return Number through ogma_context_create_number and forces a collection with ogma_context_collect_unrooted before returning the callback-scoped handle. The benchmark records 101 paired/interleaved timing samples for the whole Context::execute routes.
+
+This is intentionally a feasibility probe, not a production AOT execution pipeline: only one exact-profile no-argument Number/F64 branch is emitted, native code is entered through a JavaScript wrapper/host callback, and compiler-inserted native frame roots/stack maps, direct Runtime dispatch, general Core IR lowering and object/link orchestration remain outside this scope. The native and interpreter timing scopes are not equivalent at the call boundary (the native route includes the wrapper and C host dispatch), so they are reported independently and are not used as a backend winner threshold.
+
 ## OGM-62 SIMD/vectorization probe
 
 The OGM-30 job opts into a separate C codegen microkernel comparison using \`--simd-probe\`. It is not canonical Core IR, JavaScript or TypedArray semantics. The operation is \`dst[i] = a[i] * scale + b[i]\`, with an explicit disjoint-buffer contract and no alignment assumptions.
