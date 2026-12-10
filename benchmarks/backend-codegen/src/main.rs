@@ -3474,7 +3474,6 @@ fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Res
     }))
 }
 
-
 struct ProductionNativeCallbackState {
     native_function: SourceBranch,
     invocation_count: u64,
@@ -3802,7 +3801,7 @@ fn run_production_runtime_proof(
     };
     unregister_result?;
     release_result?;
-    proof_result?)
+    proof_result?
 }
 
 fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<BackendReport> {
