@@ -284,18 +284,29 @@ fn assert_same_number(expected: f64, actual: f64, context: &str) -> Result<()> {
     Ok(())
 }
 
+fn update_checksum(checksum: u64, result_bits: u64, iteration: u64) -> u64 {
+    checksum.rotate_left(9)
+        ^ result_bits.wrapping_add(iteration.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
 fn benchmark_native(
     entry: &LoadedNative,
-    arguments: &[f64],
+    cases: &[Vec<f64>],
     iterations: u64,
 ) -> Result<(u128, u64)> {
-    for _ in 0..100 {
-        std::hint::black_box(entry.invoke(arguments)?);
+    if cases.is_empty() {
+        bail!("native benchmark requires at least one input case");
+    }
+    for index in 0..100_u64 {
+        let arguments = &cases[(index % cases.len() as u64) as usize];
+        std::hint::black_box(entry.invoke(std::hint::black_box(arguments))?);
     }
     let started = Instant::now();
     let mut checksum = 0_u64;
-    for _ in 0..iterations {
-        checksum ^= std::hint::black_box(entry.invoke(arguments)?).to_bits();
+    for index in 0..iterations {
+        let arguments = &cases[(index % cases.len() as u64) as usize];
+        let result = std::hint::black_box(entry.invoke(std::hint::black_box(arguments))?);
+        checksum = update_checksum(checksum, result.to_bits(), index);
     }
     Ok((started.elapsed().as_nanos(), checksum))
 }
@@ -303,9 +314,12 @@ fn benchmark_native(
 fn benchmark_interpreter(
     documents: &[FunctionDocument],
     function_name: &str,
-    arguments: &[f64],
+    cases: &[Vec<f64>],
     iterations: u64,
 ) -> Result<(u128, u64)> {
+    if cases.is_empty() {
+        bail!("interpreter benchmark requires at least one input case");
+    }
     let module = compile_portable_module(documents)?;
     let function_id = module
         .functions()
@@ -315,17 +329,24 @@ fn benchmark_interpreter(
         .with_context(|| format!("portable module has no function named {function_name}"))?;
     let mut heap = Heap::new(HeapConfig::default())
         .context("create production Runtime heap for interpreter benchmark")?;
-    let values = arguments
+    let value_cases = cases
         .iter()
-        .copied()
-        .map(Value::number)
+        .map(|arguments| {
+            arguments
+                .iter()
+                .copied()
+                .map(Value::number)
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
-    for _ in 0..100 {
+
+    for index in 0..100_u64 {
+        let values = &value_cases[(index % value_cases.len() as u64) as usize];
         let warmup = module
             .execute_without_host(
                 &mut heap,
                 &function_id,
-                &values,
+                std::hint::black_box(values),
                 ExecutionOptions::default(),
             )
             .map_err(|error| anyhow!("production interpreter warmup failed: {error:?}"))?;
@@ -333,23 +354,26 @@ fn benchmark_interpreter(
             bail!("production interpreter warmup did not return normally");
         }
     }
+
     let started = Instant::now();
     let mut checksum = 0_u64;
-    for _ in 0..iterations {
+    for index in 0..iterations {
+        let values = &value_cases[(index % value_cases.len() as u64) as usize];
         let report = module
             .execute_without_host(
                 &mut heap,
                 &function_id,
-                &values,
+                std::hint::black_box(values),
                 ExecutionOptions::default(),
             )
             .map_err(|error| anyhow!("production interpreter benchmark failed: {error:?}"))?;
         match report.completion {
             ExecutionCompletion::Return(value) => {
-                checksum ^= value
+                let result_bits = value
                     .as_number()
                     .context("production interpreter benchmark returned a non-Number")?
-                    .to_bits()
+                    .to_bits();
+                checksum = update_checksum(checksum, result_bits, index);
             }
             ExecutionCompletion::Throw(value) => {
                 bail!("production interpreter benchmark threw: {value:?}")
@@ -438,19 +462,16 @@ fn run_native_comparison(
                 "matches_interpreter": true
             }));
         }
-        let benchmark_arguments = cases
-            .first()
-            .context("at least one native case is required")?;
         let iterations = 20_000_u64;
-        let (native_elapsed_ns, native_checksum) =
-            benchmark_native(&entry, benchmark_arguments, iterations)?;
+        let (native_elapsed_ns, native_checksum) = benchmark_native(&entry, cases, iterations)?;
         let oracle_iterations = iterations;
-        let (interpreter_elapsed_ns, interpreter_checksum) = benchmark_interpreter(
-            documents,
-            function_name,
-            benchmark_arguments,
-            oracle_iterations,
-        )?;
+        let (interpreter_elapsed_ns, interpreter_checksum) =
+            benchmark_interpreter(documents, function_name, cases, oracle_iterations)?;
+        if native_checksum != interpreter_checksum {
+            bail!(
+                "{backend}/{function_name} benchmark input schedule diverged from interpreter oracle: native checksum 0x{native_checksum:016x}, interpreter checksum 0x{interpreter_checksum:016x}"
+            );
+        }
         candidates.push(json!({
             "backend": backend,
             "optimization_profile": if backend == "cranelift" { "Cranelift speed; PIC" } else { "LLVM Default; PIC" },
@@ -460,12 +481,18 @@ fn run_native_comparison(
             "verified_case_results": checked_results,
             "native_benchmark": {
                 "iterations": iterations,
+                "input_case_count": cases.len(),
+                "input_schedule": "round_robin_verified_cases",
+                "checksum_mode": "rotate_xor_result_bits_and_iteration",
                 "elapsed_ns": native_elapsed_ns,
                 "nanoseconds_per_call": native_elapsed_ns as f64 / iterations as f64,
                 "checksum": native_checksum
             },
             "interpreter_benchmark": {
                 "iterations": oracle_iterations,
+                "input_case_count": cases.len(),
+                "input_schedule": "round_robin_verified_cases",
+                "checksum_mode": "rotate_xor_result_bits_and_iteration",
                 "elapsed_ns": interpreter_elapsed_ns,
                 "nanoseconds_per_call": interpreter_elapsed_ns as f64 / oracle_iterations as f64,
                 "checksum": interpreter_checksum
