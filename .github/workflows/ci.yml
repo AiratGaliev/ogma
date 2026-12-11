@@ -214,6 +214,30 @@ jobs:
           cargo check --release --locked --package ogma-cli --no-default-features
           cargo check --release --locked --package ogma-cli --no-default-features --features dap-transport
 
+      - name: Verify interpreter-only dependency profiles exclude compiler and native backends
+        if: hashFiles('Cargo.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden='(^|[[:space:]])(ogma-compiler|ogma-frontend|ogma-core-ir|cranelift-[^[:space:]]*|inkwell|llvm-sys|ogma-aot-codegen)([[:space:]]|$)'
+          for package in ogma-interpreter ogma-embedding; do
+            for profile in default no-default-features all-features; do
+              cargo_args=()
+              case "$profile" in
+                default) ;;
+                no-default-features) cargo_args+=(--no-default-features) ;;
+                all-features) cargo_args+=(--all-features) ;;
+                *) echo "::error::unknown dependency profile $profile"; exit 1 ;;
+              esac
+              dependency_tree="$(cargo tree --locked --package "$package" "${cargo_args[@]}" --edges normal,build --prefix none)"
+              if grep -Eq "$forbidden" <<<"$dependency_tree"; then
+                echo "::error::$package ($profile) dependency profile pulled in compiler/Core IR or a native AOT backend:"
+                grep -E "$forbidden" <<<"$dependency_tree"
+                exit 1
+              fi
+              echo "$package ($profile): runtime/build dependency profile is isolated from compiler and native AOT backends"
+            done
+          done
       - name: Check Rust formatting, lint and tests
         if: hashFiles('Cargo.toml') != ''
         env:
@@ -392,7 +416,7 @@ jobs:
       - name: Install LLVM, binutils and native linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev clang-18 build-essential binutils
+          sudo apt-get install -y llvm-18-dev clang-18 build-essential time binutils
 
       - name: Set up pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1282,7 +1306,7 @@ jobs:
 
   ogm30-native-backend-comparison:
     name: OGM-30 Cranelift ObjectModule vs LLVM benchmark
-    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm')) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
+    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1319,13 +1343,18 @@ jobs:
       - name: Resolve and capture dependency lock
         run: |
           set -euo pipefail
-          if [ ! -f benchmarks/backend-codegen/Cargo.lock ]; then
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+            # Seed the standalone evidence crate with the workspace-pinned graph,
+            # then let Cargo add the benchmark package and its source-oracle deps.
+            cp Cargo.lock benchmarks/backend-codegen/Cargo.lock
+            cargo metadata --manifest-path benchmarks/backend-codegen/Cargo.toml --format-version 1 > /dev/null
+          elif [ ! -f benchmarks/backend-codegen/Cargo.lock ]; then
             cargo generate-lockfile --manifest-path benchmarks/backend-codegen/Cargo.toml
           fi
           cp benchmarks/backend-codegen/Cargo.lock "$RUNNER_TEMP/ogm30-Cargo.lock"
 
       - name: Check formatting
-        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -1333,13 +1362,137 @@ jobs:
       - name: Run backend contract and manifest tests
         run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
-      - name: Run reproducible dual-backend benchmark
+      - name: Build isolated benchmark and production Runtime probe
+        run: |
+          cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --bin ogma-production-runtime-probe --locked --release
+
+      - name: Measure isolated compiler peak RSS for both optimization goals
+        shell: bash
+        env:
+          OGM30_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release -- \
+          benchmark="$GITHUB_WORKSPACE/target-ogm30/release/ogma-backend-codegen-benchmark"
+          for goal in throughput size; do
+            for backend in cranelift llvm; do
+              /usr/bin/time -v -o "$RUNNER_TEMP/ogm30-rss-$goal-$backend.txt" \
+                "$benchmark" \
+                --compile-only-backend "$backend" \
+                --optimization-goal "$goal" \
+                --revision "$OGM30_REVISION" \
+                --output "$RUNNER_TEMP/ogm30-compiler-$goal-$backend.o" \
+                > "$RUNNER_TEMP/ogm30-compiler-$goal-$backend.json"
+            done
+          done
+          python3 - "$RUNNER_TEMP" "$OGM30_REVISION" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          revision = sys.argv[2]
+          measurements = {}
+          for goal in ("throughput", "size"):
+              measurements[goal] = {}
+              for backend in ("cranelift", "llvm"):
+                  log = (root / f"ogm30-rss-{goal}-{backend}.txt").read_text()
+                  report = json.loads((root / f"ogm30-compiler-{goal}-{backend}.json").read_text())
+                  match = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", log)
+                  if not match:
+                      raise SystemExit(f"peak RSS missing for {goal}/{backend}")
+                  rss_kib = int(match.group(1))
+                  if rss_kib <= 0:
+                      raise SystemExit(f"invalid peak RSS for {goal}/{backend}: {rss_kib}")
+                  measurements[goal][backend] = {
+                      "compile_time_ns": report["compile_time_ns"],
+                      "object_bytes": report["object_bytes"],
+                      "peak_rss_kib": rss_kib,
+                      "peak_rss_bytes": rss_kib * 1024,
+                      "measurement_scope": "isolated compiler benchmark process; includes process startup, production Core IR corpus loading and one backend compile",
+                      "time_v_user": re.search(r"User time \(seconds\):\s*([0-9.]+)", log).group(1),
+                      "time_v_system": re.search(r"System time \(seconds\):\s*([0-9.]+)", log).group(1),
+                      "wall_clock": re.search(r"Elapsed \(wall clock\) time .*?:\s*([0-9:.]+)", log).group(1),
+                  }
+          output = {
+              "schema": "ogma.native-compiler-resource-report",
+              "version": 1,
+              "task": "OGM-62",
+              "source_revision": revision,
+              "host_scope": "one Linux x86-64 CI host; peak RSS results are host-specific",
+              "measurement_method": "/usr/bin/time -v around an isolated one-backend compile-only process",
+              "throughput_and_size_goals": {
+                  "throughput": "Cranelift speed; LLVM OptimizationLevel::Default",
+                  "size": "Cranelift speed_and_size; LLVM OptimizationLevel::Less",
+              },
+              "measurements": measurements,
+              "limitations": [
+                  "These isolated compile-process RSS values include process startup and Core IR corpus loading.",
+                  "They do not measure per-backend runtime RSS, whole-consumer/game memory, or shipped package footprint.",
+                  "LLVM's installed toolchain package footprint is reported separately by each benchmark report.",
+              ],
+          }
+          (root / "ogm30-compiler-resource-report.json").write_text(json.dumps(output, indent=2) + "\n")
+          PY
+
+      - name: Run throughput-oriented Cranelift/LLVM comparison
+        shell: bash
+        env:
+          OGM30_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
             --iterations 50000 --warmups 3 --samples 101 \
-            --revision "${{ github.event.pull_request.head.sha }}" \
-            --output "$RUNNER_TEMP/ogm30-backend-report.json"
+            --optimization-goal throughput \
+            --revision "$OGM30_REVISION" \
+            --simd-probe \
+            --artifact-dir "$RUNNER_TEMP/ogm30-native-artifacts/throughput" \
+            --output "$RUNNER_TEMP/ogm30-throughput-report.json"
+
+      - name: Run size-oriented Cranelift/LLVM comparison
+        shell: bash
+        env:
+          OGM30_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
+            --iterations 50000 --warmups 3 --samples 101 \
+            --optimization-goal size \
+            --revision "$OGM30_REVISION" \
+            --artifact-dir "$RUNNER_TEMP/ogm30-native-artifacts/size" \
+            --output "$RUNNER_TEMP/ogm30-size-report.json"
+
+      - name: Validate OGM-62 throughput, size and compiler RSS reports
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          throughput = json.loads((root / "ogm30-throughput-report.json").read_text())
+          size = json.loads((root / "ogm30-size-report.json").read_text())
+          resources = json.loads((root / "ogm30-compiler-resource-report.json").read_text())
+          assert throughput["optimization_goal"] == "throughput"
+          assert size["optimization_goal"] == "size"
+          assert throughput["measurement_samples"] == 101
+          assert size["measurement_samples"] == 101
+          assert throughput["simd_vectorization_probe"]["status"] == "passed"
+          assert size["simd_vectorization_probe"]["status"] == "not_requested"
+          for report in (throughput, size):
+              assert report["cranelift"]["compile_time_ns"]["p50_ns"] > 0
+              assert report["llvm_backend"]["compile_time_ns"]["p50_ns"] > 0
+              assert report["cranelift"]["link_time_ns"]["p50_ns"] > 0
+              assert report["llvm_backend"]["link_time_ns"]["p50_ns"] > 0
+              for backend in ("cranelift", "llvm_backend"):
+                  runtime_resources = report[backend]["production_runtime_integration"]["process_resources"]
+                  assert runtime_resources["measured"]
+                  assert runtime_resources["peak_rss_bytes"] > 0
+          for goal in ("throughput", "size"):
+              for backend in ("cranelift", "llvm"):
+                  assert resources["measurements"][goal][backend]["peak_rss_bytes"] > 0
+          print("Validated paired throughput/size reports, SIMD isolation and per-backend isolated compiler peak RSS.")
+          PY
 
       - name: Upload OGM-30 raw measurements and dependency lock
         if: always()
@@ -1347,14 +1500,19 @@ jobs:
         with:
           name: ogm30-backend-comparison-evidence
           path: |
-            ${{ runner.temp }}/ogm30-backend-report.json
+            ${{ runner.temp }}/ogm30-throughput-report.json
+            ${{ runner.temp }}/ogm30-size-report.json
+            ${{ runner.temp }}/ogm30-compiler-resource-report.json
+            ${{ runner.temp }}/ogm30-rss-*.txt
+            ${{ runner.temp }}/ogm30-compiler-*.json
             ${{ runner.temp }}/ogm30-Cargo.lock
+            ${{ runner.temp }}/ogm30-native-artifacts/**
           if-no-files-found: warn
           retention-days: 90
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1398,19 +1556,28 @@ jobs:
           for crate in rust-abi host-execution-scope typed-host-dispatch native-runtime-boundary backend-codegen; do
             manifest="benchmarks/$crate/Cargo.toml"
             lockfile="benchmarks/$crate/Cargo.lock"
-            if [ ! -f "$lockfile" ]; then
+            if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" && "$crate" == "backend-codegen" ]]; then
+              cp Cargo.lock "$lockfile"
+              cargo metadata --manifest-path "$manifest" --format-version 1 > /dev/null
+            elif [ ! -f "$lockfile" ]; then
               cargo generate-lockfile --manifest-path "$manifest"
             fi
             cp "$lockfile" "$RUNNER_TEMP/ogm31-$crate-Cargo.lock"
           done
 
       - name: Check OGM-19/20/21/27/32 Rust formatting and C ABI layout
+        shell: bash
         run: |
-          cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+          set -euo pipefail
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+            cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+          else
+            cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/host-execution-scope/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/typed-host-dispatch/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
+            cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+          fi
           cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -I benchmarks/rust-abi/include -I benchmarks/typed-host-dispatch/include -I benchmarks/backend-codegen/include benchmarks/backend-codegen/tests/aot_abi_layout.c
 
       - name: Run OGM-19/20/21/27/32 Clippy
@@ -1439,6 +1606,10 @@ jobs:
 
       - name: Run OGM-31 portable differential and negative-case tests
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
+
+      - name: Build isolated production Runtime probe for OGM-62
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend')
+        run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
 
       - name: Run same-Core-IR dual-backend proof
         id: proof

@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
-        AbiParam, InstBuilder, Signature, UserFuncName, Value,
+        AbiParam, InstBuilder, MemFlagsData, Signature, UserFuncName, Value,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -20,9 +20,14 @@ use inkwell::{
     values::{FloatValue, IntValue},
 };
 use libloading::Library;
+use ogma_core_ir::{FunctionDocument, Representation, SemanticType, Terminator, verify_document};
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
+use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
 use ogma_native_runtime_boundary_proof as boundary;
+use ogma_runtime::{Heap, HeapConfig};
 use ogma_rust_abi_proof as abi;
 use ogma_typed_host_dispatch_proof::HostFunctionRegistry;
+use oxc_allocator::Allocator;
 
 mod aot_host_abi;
 use aot_host_abi::{
@@ -59,6 +64,7 @@ type AotDispatchHandles = unsafe extern "C" fn(i64, i32, i64, i64, u64) -> i64;
 type AotMetric = unsafe extern "C" fn() -> u64;
 type AotDetails = unsafe extern "C" fn() -> u64;
 type AotNumber = unsafe extern "C" fn() -> f64;
+type SourceBranch = unsafe extern "C" fn() -> f64;
 
 type ProofSafepointCallback = unsafe extern "C" fn(u32, *mut c_void) -> i32;
 type BindProofAbi = unsafe extern "C" fn(
@@ -123,6 +129,7 @@ struct NativeProofState {
     native_frame_token: boundary::NativeFrameToken,
     sentinel: boundary::GcRef,
     budget: boundary::BudgetMeter,
+    budget_limit: u64,
     safepoint_counts: BTreeMap<u32, u64>,
     callback_count: u64,
     callback_trace: Vec<JsonValue>,
@@ -138,7 +145,7 @@ struct NativeProofState {
 }
 
 impl NativeProofState {
-    fn new() -> Result<Box<Self>> {
+    fn new(budget_limit: u64) -> Result<Box<Self>> {
         let mut heap = boundary::GcHeap::default();
         let sentinel = heap.allocate();
         let maps = (1_u32..=5)
@@ -162,7 +169,7 @@ impl NativeProofState {
             .native
             .enter(frame)
             .map_err(|error| anyhow!("push OGM-27 native shadow frame: {error:?}"))?;
-        let budget = boundary::BudgetMeter::new(10_000_000, 64)
+        let budget = boundary::BudgetMeter::new(budget_limit, 64)
             .map_err(|error| anyhow!("create OGM-27 execution budget: {error:?}"))?;
         Ok(Box::new(Self {
             heap,
@@ -170,6 +177,7 @@ impl NativeProofState {
             native_frame_token,
             sentinel,
             budget,
+            budget_limit,
             safepoint_counts: BTreeMap::new(),
             callback_count: 0,
             callback_trace: Vec::new(),
@@ -437,6 +445,8 @@ impl NativeProofState {
                 "live_managed_root_survived_every_collection": true
             },
             "execution_budget": {
+                "scope": "aggregate benchmark safepoint accounting across independent invocations",
+                "configured_limit": self.budget_limit,
                 "work_units": self.budget.spent(),
                 "max_unpolled_work": self.budget.max_unpolled_work(),
                 "polls": self.budget.poll_trace().len()
@@ -607,7 +617,67 @@ fn callback_entry(
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptimizationGoal {
+    Throughput,
+    Size,
+}
+
+fn cranelift_flags(goal: OptimizationGoal) -> Result<settings::Flags> {
+    let mut builder = settings::builder();
+    builder.set("opt_level", goal.cranelift_opt_level())?;
+    // LLVM uses RelocMode::PIC; ObjectModule artifacts must use the same
+    // relocation model rather than inheriting Cranelift's non-PIC default.
+    builder.set("is_pic", "true")?;
+    let flags = settings::Flags::new(builder);
+    if !flags.is_pic() {
+        bail!("Cranelift backend comparison requires position-independent code");
+    }
+    Ok(flags)
+}
+
+impl OptimizationGoal {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "throughput" => Ok(Self::Throughput),
+            "size" => Ok(Self::Size),
+            _ => bail!("optimization goal must be 'throughput' or 'size', got {value}"),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Throughput => "throughput",
+            Self::Size => "size",
+        }
+    }
+
+    fn cranelift_opt_level(self) -> &'static str {
+        match self {
+            Self::Throughput => "speed",
+            Self::Size => "speed_and_size",
+        }
+    }
+
+    fn llvm_optimization_level(self) -> OptimizationLevel {
+        match self {
+            Self::Throughput => OptimizationLevel::Default,
+            Self::Size => OptimizationLevel::Less,
+        }
+    }
+
+    fn build_configuration(self) -> &'static str {
+        match self {
+            Self::Throughput => {
+                "release; throughput goal; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC"
+            }
+            Self::Size => {
+                "release; size goal; Cranelift opt_level=speed_and_size; LLVM OptimizationLevel::Less; host CPU/features matched; PIC"
+            }
+        }
+    }
+}
+
 struct Options {
     iterations: u64,
     warmups: usize,
@@ -616,6 +686,9 @@ struct Options {
     output: PathBuf,
     artifact_dir: Option<PathBuf>,
     startup_probe: bool,
+    simd_probe: bool,
+    optimization_goal: OptimizationGoal,
+    compile_only_backend: Option<String>,
 }
 fn options() -> Result<Options> {
     let mut args = env::args().skip(1);
@@ -627,6 +700,9 @@ fn options() -> Result<Options> {
         output: PathBuf::from("ogm30-report.json"),
         artifact_dir: None,
         startup_probe: false,
+        simd_probe: false,
+        optimization_goal: OptimizationGoal::Throughput,
+        compile_only_backend: None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -641,6 +717,14 @@ fn options() -> Result<Options> {
                 ));
             }
             "--startup-probe" => o.startup_probe = true,
+            "--simd-probe" => o.simd_probe = true,
+            "--optimization-goal" => {
+                o.optimization_goal =
+                    OptimizationGoal::parse(&args.next().context("missing optimization goal")?)?;
+            }
+            "--compile-only-backend" => {
+                o.compile_only_backend = Some(args.next().context("missing backend name")?);
+            }
             _ => bail!("unknown argument: {a}"),
         }
     }
@@ -648,6 +732,31 @@ fn options() -> Result<Options> {
         bail!("iterations must be positive and samples >= 101");
     }
     Ok(o)
+}
+
+const BENCHMARK_WORKLOAD_COUNT: u64 = 9;
+const MAX_SAFEPOINTS_PER_WORKLOAD_INVOCATION: u64 = 8;
+const PROOF_BUDGET_SAFETY_MARGIN: u64 = 1_024;
+
+/// The native proof callback counts safepoints across all benchmark samples.
+/// Each sampled native call is a separate execution, so the proof budget must
+/// cover the aggregate measurement run rather than impose one runtime's quota
+/// on millions of independent invocations.
+fn aggregate_proof_budget_limit(options: &Options) -> Result<u64> {
+    let warmups = u64::try_from(options.warmups).context("warmup count does not fit u64")?;
+    let samples = u64::try_from(options.samples).context("sample count does not fit u64")?;
+    let repetitions = warmups
+        .checked_add(samples)
+        .context("benchmark repetition count overflow")?;
+    let invocations_per_workload = options
+        .iterations
+        .checked_mul(repetitions)
+        .context("benchmark invocation count overflow")?;
+    invocations_per_workload
+        .checked_mul(BENCHMARK_WORKLOAD_COUNT)
+        .and_then(|count| count.checked_mul(MAX_SAFEPOINTS_PER_WORKLOAD_INVOCATION))
+        .and_then(|count| count.checked_add(PROOF_BUDGET_SAFETY_MARGIN))
+        .context("aggregate OGM-27 proof budget limit overflow")
 }
 
 #[derive(Clone)]
@@ -661,9 +770,22 @@ struct CoreFixture {
     exception_edge: bool,
     host_symbol: Option<String>,
 }
+struct SourceBranchWorkload {
+    document: FunctionDocument,
+    source_path: &'static str,
+    source_sha256: String,
+    portable_artifacts: Vec<Vec<u8>>,
+    left: f64,
+    right: f64,
+    then_value: f64,
+    else_value: f64,
+    expected: f64,
+}
+
 struct CoreCorpus {
     fixtures: Vec<CoreFixture>,
     native_exports: BTreeMap<String, String>,
+    source_branch: SourceBranchWorkload,
 }
 impl CoreCorpus {
     fn get(&self, label: &str) -> Result<&CoreFixture> {
@@ -682,6 +804,523 @@ impl CoreCorpus {
             .ok_or_else(|| anyhow!("missing native export {label}"))
     }
 }
+const BRICK_BREAKER_SOURCE_SHA256: &str =
+    "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2";
+
+fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
+    if report["upstream_repository"] != "AiratGaliev/cge-experiments"
+        || report["upstream_revision"] != "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c"
+        || report["upstream_path"] != "rust-brick-breaker/scripts/game.ts"
+        || report["source_sha256"].as_str() != Some(BRICK_BREAKER_SOURCE_SHA256)
+    {
+        bail!("pinned Brick Breaker source provenance or content digest changed");
+    }
+    for field in [
+        "frontend_accepted",
+        "core_ir_compilation_accepted",
+        "portable_ogmb_compilation_accepted",
+        "portable_interpreter_loadable",
+    ] {
+        if report[field] != true {
+            bail!(
+                "pinned OGM-100 Brick Breaker audit failed at {field}: {}",
+                report["diagnostic"]
+            );
+        }
+    }
+    for field in [
+        "core_ir_function_count",
+        "portable_ogmb_function_count",
+        "portable_interpreter_function_count",
+    ] {
+        if report[field].as_u64() != Some(16) {
+            bail!(
+                "pinned OGM-100 Brick Breaker audit expected 16 functions at {field}, got {}",
+                report[field]
+            );
+        }
+    }
+    if report["functions"]
+        .as_array()
+        .is_none_or(|functions| functions.len() != 16)
+    {
+        bail!("pinned OGM-100 Brick Breaker audit did not report all 16 function documents");
+    }
+    if report["native_probe"]["selection_status"] != "not_assessed"
+        || report["native_probe"]["assessment_complete"] != false
+        || report["native_probe"]["eligible_functions"]
+            .as_array()
+            .is_none_or(|functions| !functions.is_empty())
+    {
+        bail!(
+            "pinned OGM-100 Brick Breaker functions must remain unpromoted by the bounded native probe"
+        );
+    }
+    if report["execution"]["game_lifecycle_executed"] != false
+        || report["fallback"]["verified_portable_artifact_count"].as_u64() != Some(16)
+    {
+        bail!("pinned OGM-100 Brick Breaker portable fallback boundary is inconsistent");
+    }
+    let Some(source_functions) = report["functions"].as_array() else {
+        bail!("pinned OGM-100 Brick Breaker function inventory is missing");
+    };
+    let Some(fallback_functions) = report["fallback"]["functions"].as_array() else {
+        bail!("pinned OGM-100 Brick Breaker per-function fallback inventory is missing");
+    };
+    if source_functions.len() != 16 || fallback_functions.len() != 16 {
+        bail!("pinned OGM-100 Brick Breaker must report all 16 per-function fallback decisions");
+    }
+    for (source, fallback) in source_functions.iter().zip(fallback_functions) {
+        if source["id"] != fallback["function_id"]
+            || source["name"] != fallback["function_name"]
+            || fallback["native_eligibility"] != "not_assessed"
+            || fallback["selected_execution_path"] != "portable_ogmb_interpreter"
+            || fallback["reason"].as_str().is_none_or(str::is_empty)
+        {
+            bail!(
+                "pinned OGM-100 Brick Breaker fallback decision is incomplete or inconsistent for {}",
+                source["id"]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn audit_brick_breaker_consumer() -> JsonValue {
+    const SOURCE_PATH: &str =
+        "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
+    const UPSTREAM_REPOSITORY: &str = "AiratGaliev/cge-experiments";
+    const UPSTREAM_REVISION: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
+    const UPSTREAM_PATH: &str = "rust-brick-breaker/scripts/game.ts";
+    let source_text = include_str!("../sources/cge-experiments-brick-breaker-game.ts");
+    let source = match SourceFile::new(
+        "ogm62-cge-brick-breaker",
+        SOURCE_PATH,
+        Some(UPSTREAM_REVISION.into()),
+        source_text,
+    ) {
+        Ok(source) => source,
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": null,
+                "frontend_accepted": false,
+                "failure_stage": "source_file",
+                "diagnostic": format!("{error:?}")
+            });
+        }
+    };
+    let source_sha256 = source.content_sha256().to_owned();
+    let allocator = Allocator::default();
+    let parsed = match parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+    {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": false,
+                "failure_stage": "typescript_frontend",
+                "diagnostic": format!("{error:?}")
+            });
+        }
+    };
+    let compiled = match ogma_compiler::compile(&parsed) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": true,
+                "core_ir_compilation_accepted": false,
+                "failure_stage": "core_ir_lowering",
+                "diagnostic": format!("{error:?}"),
+                "claim_boundary": "A Core IR compilation failure is not evidence that a future production AOT backend cannot support this consumer; it records the current M1 frontend/compiler boundary."
+            });
+        }
+    };
+
+    let mut operation_histogram = BTreeMap::<String, u64>::new();
+    let mut function_summaries = Vec::with_capacity(compiled.functions.len());
+    for document in &compiled.functions {
+        let mut function_operations = BTreeMap::<String, u64>::new();
+        for block in &document.function.blocks {
+            for instruction in &block.instructions {
+                *operation_histogram
+                    .entry(instruction.op.clone())
+                    .or_default() += 1;
+                *function_operations
+                    .entry(instruction.op.clone())
+                    .or_default() += 1;
+            }
+        }
+        function_summaries.push(serde_json::json!({
+            "id": document.function.id,
+            "name": document.function.name,
+            "parameters": document.function.parameters.len(),
+            "captures": document.function.captures.len(),
+            "blocks": document.function.blocks.len(),
+            "operations": function_operations,
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "fallback_reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; this function is retained on the verified portable path without claiming it is inherently AOT-ineligible."
+        }));
+    }
+
+    let portable = match ogma_compiler::bytecode::compile_functions(&compiled.functions) {
+        Ok(portable) => portable,
+        Err(errors) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": true,
+                "core_ir_compilation_accepted": true,
+                "core_ir_function_count": compiled.functions.len(),
+                "functions": function_summaries,
+                "operation_histogram": operation_histogram,
+                "portable_ogmb_compilation_accepted": false,
+                "failure_stage": "core_ir_to_ogmb",
+                "diagnostic": format!("{errors:?}")
+            });
+        }
+    };
+    let executable = match ExecutableModule::load(
+        portable
+            .iter()
+            .map(|function| function.artifact.bytes.as_slice()),
+    ) {
+        Ok(executable) => executable,
+        Err(error) => {
+            return serde_json::json!({
+                "upstream_repository": UPSTREAM_REPOSITORY,
+                "upstream_revision": UPSTREAM_REVISION,
+                "upstream_path": UPSTREAM_PATH,
+                "vendored_path": SOURCE_PATH,
+                "source_sha256": source_sha256,
+                "frontend_accepted": true,
+                "core_ir_compilation_accepted": true,
+                "core_ir_function_count": compiled.functions.len(),
+                "portable_ogmb_compilation_accepted": true,
+                "portable_ogmb_function_count": portable.len(),
+                "functions": function_summaries,
+                "operation_histogram": operation_histogram,
+                "portable_interpreter_loadable": false,
+                "failure_stage": "portable_interpreter_load",
+                "diagnostic": format!("{error:?}")
+            });
+        }
+    };
+    let interpreter_functions = executable.functions();
+    let function_fallbacks: Vec<JsonValue> = function_summaries
+        .iter()
+        .map(|function| {
+            serde_json::json!({
+                "function_id": function["id"],
+                "function_name": function["name"],
+                "native_eligibility": function["native_eligibility"],
+                "selected_execution_path": function["selected_execution_path"],
+                "reason": function["fallback_reason"]
+            })
+        })
+        .collect();
+    let _ = parsed;
+    serde_json::json!({
+        "upstream_repository": UPSTREAM_REPOSITORY,
+        "upstream_revision": UPSTREAM_REVISION,
+        "upstream_path": UPSTREAM_PATH,
+        "upstream_url": format!("https://github.com/{UPSTREAM_REPOSITORY}/blob/{UPSTREAM_REVISION}/{UPSTREAM_PATH}"),
+        "vendored_path": SOURCE_PATH,
+        "source_sha256": source_sha256,
+        "frontend_accepted": true,
+        "core_ir_compilation_accepted": true,
+        "core_ir_function_count": compiled.functions.len(),
+        "portable_ogmb_compilation_accepted": true,
+        "portable_ogmb_function_count": portable.len(),
+        "portable_interpreter_loadable": true,
+        "portable_interpreter_function_count": interpreter_functions.len(),
+        "functions": function_summaries,
+        "operation_histogram": operation_histogram,
+        "native_probe": {
+            "eligible_functions": [],
+            "selection_status": "not_assessed",
+            "assessment_complete": false,
+            "reason": "The current OGM-62 native probe recognizes only the isolated no-argument Number/F64 branch profile. It is not a general Core IR lowerer and does not claim Brick Breaker method eligibility."
+        },
+        "execution": {
+            "game_lifecycle_executed": false,
+            "reason": "The consumer requires its EngineApi host implementation for entity, physics, input, audio and time capabilities; this audit checks source/compiler/OGMB/interpreter loading only."
+        },
+        "fallback": {
+            "current_comparison_policy": "retain all consumer functions on portable OGMB/interpreter; no native promotion is claimed by this bounded probe",
+            "verified_portable_artifact_count": portable.len(),
+            "functions": function_fallbacks
+        }
+    })
+}
+
+fn source_number_constant(instruction: &ogma_core_ir::Instruction, context: &str) -> Result<f64> {
+    if instruction.op != "js.constant"
+        || !instruction.operands.is_empty()
+        || instruction.effects.is_effectful()
+        || instruction.effect_in.is_some()
+        || instruction.effect_out.is_some()
+        || instruction.exception.is_some()
+        || instruction
+            .attributes
+            .get("literal")
+            .and_then(JsonValue::as_str)
+            != Some("number")
+    {
+        bail!("{context}: expected a pure numeric js.constant from production Core IR");
+    }
+    let result = instruction
+        .result
+        .as_ref()
+        .context("numeric constant result missing")?;
+    if result.semantic_type != SemanticType::Number || result.representation != Representation::F64
+    {
+        bail!("{context}: numeric constant must have Number/F64 representation");
+    }
+    instruction
+        .attributes
+        .get("value")
+        .and_then(JsonValue::as_f64)
+        .context("numeric constant payload is not a finite JSON number")
+}
+
+fn source_return_constant(block: &ogma_core_ir::BasicBlock, context: &str) -> Result<f64> {
+    if !block.parameters.is_empty()
+        || block.exception_parameter.is_some()
+        || block.instructions.len() != 1
+    {
+        bail!("{context}: source branch return block is outside the bounded profile");
+    }
+    let value = source_number_constant(&block.instructions[0], context)?;
+    match &block.terminator {
+        Terminator::Return {
+            value: Some(returned),
+            ..
+        } if block.instructions[0]
+            .result
+            .as_ref()
+            .is_some_and(|result| result.id.as_str() == returned.as_str()) => {}
+        _ => bail!("{context}: return terminator does not return its numeric constant"),
+    }
+    Ok(value)
+}
+
+fn compile_source_branch_workload() -> Result<SourceBranchWorkload> {
+    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-source-branch.js";
+    let source_text = include_str!("../sources/ogm62-source-branch.js");
+    let allocator = Allocator::default();
+    let source = SourceFile::new("ogm62-source-branch", SOURCE_PATH, None, source_text)
+        .context("construct OGM-62 source workload")?;
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).map_err(|error| {
+        anyhow!("OGM-62 production frontend rejected source workload: {error:?}")
+    })?;
+    let compiled = ogma_compiler::compile(&parsed).map_err(|error| {
+        anyhow!("OGM-62 production compiler rejected source workload: {error:?}")
+    })?;
+    let source_documents = compiled.functions;
+    let document = source_documents
+        .iter()
+        .find(|document| document.function.name == "ogm62_source_branch")
+        .cloned()
+        .context("production compiler did not emit ogm62_source_branch")?;
+    let dispatch_document = source_documents
+        .iter()
+        .find(|document| document.function.name == "ogm62_native_dispatch")
+        .context("production compiler did not emit ogm62_native_dispatch")?;
+    let dispatch_diagnostics = verify_document(dispatch_document);
+    if !dispatch_diagnostics.is_empty()
+        || dispatch_document.function.parameters.len() != 1
+        || !dispatch_document.function.captures.is_empty()
+    {
+        bail!(
+            "ogm62_native_dispatch must be a verified one-argument, no-capture function: diagnostics={dispatch_diagnostics:?}, parameters={}, captures={}",
+            dispatch_document.function.parameters.len(),
+            dispatch_document.function.captures.len()
+        );
+    }
+    let diagnostics = verify_document(&document);
+    if !diagnostics.is_empty() {
+        bail!("production compiler emitted invalid OGM-62 Core IR: {diagnostics:?}");
+    }
+
+    let function = &document.function;
+    if !function.parameters.is_empty()
+        || !function.captures.is_empty()
+        || function.effect_entry.is_some()
+        || function.return_signature.as_ref().is_none_or(|signature| {
+            signature.semantic_type != SemanticType::Number
+                || signature.representation != Representation::F64
+        })
+        || function.blocks.len() != 3
+    {
+        bail!("ogm62_source_branch does not match the bounded no-argument Number/F64 profile");
+    }
+    let entry = function
+        .blocks
+        .iter()
+        .find(|block| block.id == function.entry_block)
+        .context("source branch entry block missing")?;
+    if !entry.parameters.is_empty()
+        || entry.exception_parameter.is_some()
+        || entry.instructions.len() != 3
+    {
+        bail!("source branch entry block has unsupported parameters or instruction shape");
+    }
+    let left = source_number_constant(&entry.instructions[0], "source branch left")?;
+    let right = source_number_constant(&entry.instructions[1], "source branch right")?;
+    let comparison = &entry.instructions[2];
+    let comparison_result = comparison
+        .result
+        .as_ref()
+        .context("source strict-equality result missing")?;
+    let left_id = entry.instructions[0]
+        .result
+        .as_ref()
+        .context("left constant result missing")?
+        .id
+        .as_str();
+    let right_id = entry.instructions[1]
+        .result
+        .as_ref()
+        .context("right constant result missing")?
+        .id
+        .as_str();
+    if comparison.op != "js.strict_equal"
+        || comparison.operands.len() != 2
+        || comparison.operands[0] != left_id
+        || comparison.operands[1] != right_id
+        || comparison_result.semantic_type != SemanticType::Boolean
+        || comparison_result.representation != Representation::I1
+        || comparison.effects.is_effectful()
+        || comparison.effect_in.is_some()
+        || comparison.effect_out.is_some()
+        || comparison.exception.is_some()
+    {
+        bail!("source strict-equality operation is outside the pure Boolean/I1 profile");
+    }
+    let (then_target, else_target) = match &entry.terminator {
+        Terminator::Branch {
+            condition,
+            then_edge,
+            else_edge,
+            ..
+        } if condition == &comparison_result.id
+            && then_edge.arguments.is_empty()
+            && else_edge.arguments.is_empty() =>
+        {
+            (then_edge.target.as_str(), else_edge.target.as_str())
+        }
+        _ => bail!("source strict-equality block does not branch to two argument-free successors"),
+    };
+    let then_block = function
+        .blocks
+        .iter()
+        .find(|block| block.id == then_target)
+        .context("source branch then block missing")?;
+    let else_block = function
+        .blocks
+        .iter()
+        .find(|block| block.id == else_target)
+        .context("source branch else block missing")?;
+    let then_value = source_return_constant(then_block, "source branch then")?;
+    let else_value = source_return_constant(else_block, "source branch else")?;
+    if function
+        .blocks
+        .iter()
+        .any(|block| block.id != entry.id && block.id != then_target && block.id != else_target)
+    {
+        bail!("source branch contains an unexpected basic block");
+    }
+    let source_sha256 = function
+        .source_files
+        .iter()
+        .find(|file| file.path == SOURCE_PATH)
+        .and_then(|file| file.sha256.clone())
+        .context("source-generated Core IR has no SHA-256 source identity")?;
+
+    // Use the same canonical FunctionDocument to create portable OGMB and
+    // establish the production interpreter's observable result.
+    // Preserve the complete Program/function compilation unit. The selected
+    // child function refers to its lexical parent environment, so compiling
+    // only that child as a standalone artifact would discard required metadata.
+    let portable =
+        ogma_compiler::bytecode::compile_functions(&source_documents).map_err(|errors| {
+            anyhow!("source-generated Core IR module did not compile to OGMB: {errors:?}")
+        })?;
+    let portable_artifacts = portable
+        .iter()
+        .map(|function| function.artifact.bytes.clone())
+        .collect::<Vec<_>>();
+    let executable = ExecutableModule::load(
+        portable
+            .iter()
+            .map(|function| function.artifact.bytes.as_slice()),
+    )
+    .map_err(|error| {
+        anyhow!("load source-generated OGMB module into production interpreter: {error:?}")
+    })?;
+    let function_id = executable
+        .functions()
+        .into_iter()
+        .find(|function| function.name == "ogm62_source_branch")
+        .context("portable interpreter did not expose source-generated function")?
+        .id;
+    let mut heap =
+        Heap::new(HeapConfig::default()).context("create source workload oracle heap")?;
+    let report = executable
+        .execute_without_host(&mut heap, &function_id, &[], ExecutionOptions::default())
+        .map_err(|error| {
+            anyhow!("execute source-generated OGMB in production interpreter: {error:?}")
+        })?;
+    let interpreter_value = match report.completion {
+        ExecutionCompletion::Return(value) => value
+            .as_number()
+            .context("source branch interpreter returned a non-number")?,
+        ExecutionCompletion::Throw(_) => bail!("source branch interpreter unexpectedly threw"),
+        ExecutionCompletion::Interrupted(reason) => {
+            bail!("source branch interpreter was interrupted: {reason:?}")
+        }
+    };
+    let expected = if left == right {
+        then_value
+    } else {
+        else_value
+    };
+    if interpreter_value.to_bits() != expected.to_bits() {
+        bail!(
+            "source Core IR and portable interpreter disagree: expected {expected}, got {interpreter_value}"
+        );
+    }
+
+    Ok(SourceBranchWorkload {
+        document,
+        source_path: SOURCE_PATH,
+        source_sha256,
+        portable_artifacts,
+        left,
+        right,
+        then_value,
+        else_value,
+        expected: interpreter_value,
+    })
+}
+
 fn parse_fixture(label: &'static str, raw: &str) -> Result<CoreFixture> {
     let doc: JsonValue = serde_json::from_str(raw)?;
     if doc["contract"] != "ogma.core-ir" || doc["version"] != "1.0.0" {
@@ -1135,9 +1774,11 @@ fn load_corpus() -> Result<CoreCorpus> {
     {
         bail!("workload manifest must declare each OGM-32 generated native export exactly once");
     }
+    let source_branch = compile_source_branch_workload()?;
     let c = CoreCorpus {
         fixtures,
         native_exports: native_export_symbols,
+        source_branch,
     };
     expect_signature(&c, "branch", &["f64", "f64"], "f64")?;
     expect_signature(&c, "loop", &["f64", "f64", "f64"], "f64")?;
@@ -1240,15 +1881,21 @@ fn emit_clif_safepoint(
     let _ = builder.ins().call(reference, &[argument]);
 }
 
-fn compile_cranelift(path: &Path, c: &CoreCorpus) -> Result<u64> {
+fn compile_cranelift(path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
     let start = Instant::now();
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed")?;
+    let flags = cranelift_flags(goal)?;
     let isa = cranelift_native::builder()
         .map_err(|e| anyhow!(e))?
-        .finish(settings::Flags::new(flags))?;
+        .finish(flags)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "ogma-30", default_libcall_names())?);
     let branch_sig = binary_f64_sig(&mut m);
+    let mut source_branch_sig = m.make_signature();
+    source_branch_sig.returns.push(AbiParam::new(types::F64));
+    let source_branch = m.declare_function(
+        "ogma_ogm62_source_branch",
+        Linkage::Export,
+        &source_branch_sig,
+    )?;
     let loop_sig = ternary_f64_sig(&mut m);
     let exception_sig = binary_i64_sig(&mut m);
     let host_sig = unary_i64_sig(&mut m);
@@ -1355,6 +2002,24 @@ fn compile_cranelift(path: &Path, c: &CoreCorpus) -> Result<u64> {
         b.ins().return_(&[p[0]]);
         b.switch_to_block(no);
         b.ins().return_(&[p[1]]);
+        Ok(())
+    })?;
+    // This bounded function is emitted from the FunctionDocument produced by
+    // the production frontend/compiler above, not from a handwritten fixture.
+    let source_profile = &c.source_branch;
+    define_clif(&mut m, source_branch, source_branch_sig, |_m, b, _p| {
+        let left = b.ins().f64const(source_profile.left);
+        let right = b.ins().f64const(source_profile.right);
+        let comparison = b.ins().fcmp(FloatCC::Equal, left, right);
+        let then_block = b.create_block();
+        let else_block = b.create_block();
+        b.ins().brif(comparison, then_block, &[], else_block, &[]);
+        b.switch_to_block(then_block);
+        let then_value = b.ins().f64const(source_profile.then_value);
+        b.ins().return_(&[then_value]);
+        b.switch_to_block(else_block);
+        let else_value = b.ins().f64const(source_profile.else_value);
+        b.ins().return_(&[else_value]);
         Ok(())
     })?;
     define_clif(&mut m, loop_fn, loop_sig, |m, b, p| {
@@ -1503,7 +2168,7 @@ fn llvm_safepoint<'ctx>(
     Ok(())
 }
 
-fn compile_llvm(path: &Path, c: &CoreCorpus) -> Result<u64> {
+fn compile_llvm(path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
     let start = Instant::now();
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
@@ -1521,7 +2186,7 @@ fn compile_llvm(path: &Path, c: &CoreCorpus) -> Result<u64> {
             &triple,
             cpu_name,
             cpu_features,
-            OptimizationLevel::Default,
+            goal.llvm_optimization_level(),
             RelocMode::PIC,
             CodeModel::Default,
         )
@@ -1577,6 +2242,29 @@ fn compile_llvm(path: &Path, c: &CoreCorpus) -> Result<u64> {
     );
 
     let branch = module.add_function(&c.symbol("branch")?, branch_type, None);
+    let source_profile = &c.source_branch;
+    let source_branch_type = f64t.fn_type(&[], false);
+    let source_branch = module.add_function("ogma_ogm62_source_branch", source_branch_type, None);
+    let source_entry = cx.append_basic_block(source_branch, "entry");
+    let source_then = cx.append_basic_block(source_branch, "then");
+    let source_else = cx.append_basic_block(source_branch, "else");
+    b.position_at_end(source_entry);
+    let source_left = f64t.const_float(source_profile.left);
+    let source_right = f64t.const_float(source_profile.right);
+    let source_condition = b.build_float_compare(
+        FloatPredicate::OEQ,
+        source_left,
+        source_right,
+        "source_strict_equal",
+    )?;
+    b.build_conditional_branch(source_condition, source_then, source_else)?;
+    b.position_at_end(source_then);
+    let source_then_value = f64t.const_float(source_profile.then_value);
+    b.build_return(Some(&source_then_value))?;
+    b.position_at_end(source_else);
+    let source_else_value = f64t.const_float(source_profile.else_value);
+    b.build_return(Some(&source_else_value))?;
+
     let entry = cx.append_basic_block(branch, "entry");
     let yes = cx.append_basic_block(branch, "equal");
     let no = cx.append_basic_block(branch, "not_equal");
@@ -2276,6 +2964,7 @@ fn bench<F: FnMut(u64)>(o: &Options, mut f: F) -> Distribution {
     }
     distribution(samples)
 }
+
 #[derive(Serialize)]
 struct BackendReport {
     first_compile_ns: u64,
@@ -2286,63 +2975,868 @@ struct BackendReport {
     shared_library_bytes: u64,
     native_object_path: Option<String>,
     semantic_observations: JsonValue,
+    /// Bounded execution through the production ogma-embedding Runtime and C host ABI.
+    production_runtime_integration: JsonValue,
+    /// Extra evidence from the production source -> Core IR -> portable interpreter
+    /// profile. Kept separate so the OGM-31 canonical fixture observation map
+    /// remains structurally identical to its portable register baseline.
+    source_derived_profile: JsonValue,
     runtime_helper_calls: JsonValue,
     runtime_integration: JsonValue,
     workloads: JsonValue,
 }
-fn compile_once(backend: &str, path: &Path, c: &CoreCorpus) -> Result<u64> {
-    if backend == "cranelift" {
-        compile_cranelift(path, c)
-    } else {
-        compile_llvm(path, c)
+fn compile_once(backend: &str, path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
+    match backend {
+        "cranelift" => compile_cranelift(path, c, goal),
+        "llvm" => compile_llvm(path, c, goal),
+        _ => bail!("unknown native backend: {backend}"),
     }
 }
 
-fn compile_rounds(
-    backend: &str,
+struct BackendBuildMeasurements {
+    first_compile_ns: u64,
+    compile_samples_ns: Vec<f64>,
+    object: PathBuf,
+    first_link_ns: u64,
+    link_samples_ns: Vec<f64>,
+}
+
+fn compile_and_link_rounds(
     root: &Path,
     c: &CoreCorpus,
     o: &Options,
-) -> Result<(u64, Vec<f64>, PathBuf)> {
-    let first_path = root.join(format!("{backend}-compile-first.o"));
-    let first_compile_ns = compile_once(backend, &first_path, c)?;
+) -> Result<(BackendBuildMeasurements, BackendBuildMeasurements)> {
+    let cranelift_first = root.join("cranelift-compile-first.o");
+    let llvm_first = root.join("llvm-compile-first.o");
+    let cranelift_first_compile_ns =
+        compile_once("cranelift", &cranelift_first, c, o.optimization_goal)?;
+    let llvm_first_compile_ns = compile_once("llvm", &llvm_first, c, o.optimization_goal)?;
 
-    for n in 0..o.warmups {
-        let path = root.join(format!("{backend}-compile-warmup-{n}.o"));
-        compile_once(backend, &path, c)?;
+    for warmup in 0..o.warmups {
+        if warmup % 2 == 0 {
+            compile_once(
+                "cranelift",
+                &root.join(format!("cranelift-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+            compile_once(
+                "llvm",
+                &root.join(format!("llvm-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+        } else {
+            compile_once(
+                "llvm",
+                &root.join(format!("llvm-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+            compile_once(
+                "cranelift",
+                &root.join(format!("cranelift-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+        }
     }
 
-    let mut samples = Vec::with_capacity(o.samples);
-    let mut last = PathBuf::new();
-    for n in 0..o.samples {
-        last = root.join(format!("{backend}-compile-{n}.o"));
-        samples.push(compile_once(backend, &last, c)? as f64);
+    let mut cranelift_compile_samples = Vec::with_capacity(o.samples);
+    let mut llvm_compile_samples = Vec::with_capacity(o.samples);
+    let mut cranelift_object = cranelift_first;
+    let mut llvm_object = llvm_first;
+    for sample in 0..o.samples {
+        let cranelift_path = root.join(format!("cranelift-compile-{sample}.o"));
+        let llvm_path = root.join(format!("llvm-compile-{sample}.o"));
+        if sample % 2 == 0 {
+            cranelift_compile_samples.push(compile_once(
+                "cranelift",
+                &cranelift_path,
+                c,
+                o.optimization_goal,
+            )? as f64);
+            llvm_compile_samples
+                .push(compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64);
+        } else {
+            llvm_compile_samples
+                .push(compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64);
+            cranelift_compile_samples.push(compile_once(
+                "cranelift",
+                &cranelift_path,
+                c,
+                o.optimization_goal,
+            )? as f64);
+        }
+        cranelift_object = cranelift_path;
+        llvm_object = llvm_path;
     }
-    Ok((first_compile_ns, samples, last))
+
+    let cranelift_shared = root.join("cranelift.so");
+    let llvm_shared = root.join("llvm.so");
+    let cranelift_helper = root.join("cranelift.c");
+    let llvm_helper = root.join("llvm.c");
+    let cranelift_first_link_ns = link(&cranelift_object, &cranelift_shared, &cranelift_helper)?;
+    let llvm_first_link_ns = link(&llvm_object, &llvm_shared, &llvm_helper)?;
+
+    for warmup in 0..o.warmups {
+        if warmup % 2 == 0 {
+            link(&cranelift_object, &cranelift_shared, &cranelift_helper)?;
+            link(&llvm_object, &llvm_shared, &llvm_helper)?;
+        } else {
+            link(&llvm_object, &llvm_shared, &llvm_helper)?;
+            link(&cranelift_object, &cranelift_shared, &cranelift_helper)?;
+        }
+    }
+
+    let mut cranelift_link_samples = Vec::with_capacity(o.samples);
+    let mut llvm_link_samples = Vec::with_capacity(o.samples);
+    for sample in 0..o.samples {
+        if sample % 2 == 0 {
+            cranelift_link_samples.push(link(
+                &cranelift_object,
+                &cranelift_shared,
+                &cranelift_helper,
+            )? as f64);
+            llvm_link_samples.push(link(&llvm_object, &llvm_shared, &llvm_helper)? as f64);
+        } else {
+            llvm_link_samples.push(link(&llvm_object, &llvm_shared, &llvm_helper)? as f64);
+            cranelift_link_samples.push(link(
+                &cranelift_object,
+                &cranelift_shared,
+                &cranelift_helper,
+            )? as f64);
+        }
+    }
+
+    Ok((
+        BackendBuildMeasurements {
+            first_compile_ns: cranelift_first_compile_ns,
+            compile_samples_ns: cranelift_compile_samples,
+            object: cranelift_object,
+            first_link_ns: cranelift_first_link_ns,
+            link_samples_ns: cranelift_link_samples,
+        },
+        BackendBuildMeasurements {
+            first_compile_ns: llvm_first_compile_ns,
+            compile_samples_ns: llvm_compile_samples,
+            object: llvm_object,
+            first_link_ns: llvm_first_link_ns,
+            link_samples_ns: llvm_link_samples,
+        },
+    ))
+}
+type SimdKernel = unsafe extern "C" fn(*const f64, *const f64, *mut f64, u64, f64) -> u64;
+
+fn define_clif_scale_add(
+    module: &mut ObjectModule,
+    function: FuncId,
+    signature: Signature,
+    vector_lanes: u64,
+) -> Result<()> {
+    define_clif(module, function, signature, |_module, builder, params| {
+        // Pass empty memory flags: no alignment, no-trap, noalias or motion assumptions.
+        let vector_loop = builder.create_block();
+        let vector_body = builder.create_block();
+        let scalar_tail = builder.create_block();
+        let scalar_tail_body = builder.create_block();
+        let done = builder.create_block();
+
+        let index = builder.append_block_param(vector_loop, types::I64);
+        let tail_index = builder.append_block_param(scalar_tail, types::I64);
+        let zero = builder.ins().iconst(types::I64, 0);
+        let step = builder.ins().iconst(types::I64, vector_lanes as i64);
+        let vector_end = if vector_lanes == 1 {
+            params[3]
+        } else {
+            let mask = builder.ins().iconst(types::I64, -(vector_lanes as i64));
+            builder.ins().band(params[3], mask)
+        };
+        let byte_shift = builder.ins().iconst(types::I64, 3);
+
+        builder.ins().jump(vector_loop, &[BlockArg::Value(zero)]);
+        builder.switch_to_block(vector_loop);
+        let has_vector_work = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, vector_end);
+        builder.ins().brif(
+            has_vector_work,
+            vector_body,
+            &[],
+            scalar_tail,
+            &[BlockArg::Value(index)],
+        );
+
+        builder.switch_to_block(vector_body);
+        let byte_offset = builder.ins().ishl(index, byte_shift);
+        let left_address = builder.ins().iadd(params[0], byte_offset);
+        let right_address = builder.ins().iadd(params[1], byte_offset);
+        let output_address = builder.ins().iadd(params[2], byte_offset);
+        let memory_type = if vector_lanes == 1 {
+            types::F64
+        } else {
+            types::F64X2
+        };
+        let left = builder
+            .ins()
+            .load(memory_type, MemFlagsData::new(), left_address, 0);
+        let right = builder
+            .ins()
+            .load(memory_type, MemFlagsData::new(), right_address, 0);
+        let scale = if vector_lanes == 1 {
+            params[4]
+        } else {
+            builder.ins().splat(memory_type, params[4])
+        };
+        let scaled = builder.ins().fmul(left, scale);
+        let result = builder.ins().fadd(scaled, right);
+        builder
+            .ins()
+            .store(MemFlagsData::new(), result, output_address, 0);
+        let next_index = builder.ins().iadd(index, step);
+        builder
+            .ins()
+            .jump(vector_loop, &[BlockArg::Value(next_index)]);
+
+        builder.switch_to_block(scalar_tail);
+        let has_tail = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, tail_index, params[3]);
+        builder
+            .ins()
+            .brif(has_tail, scalar_tail_body, &[], done, &[]);
+
+        builder.switch_to_block(scalar_tail_body);
+        let tail_byte_offset = builder.ins().ishl(tail_index, byte_shift);
+        let tail_left_address = builder.ins().iadd(params[0], tail_byte_offset);
+        let tail_right_address = builder.ins().iadd(params[1], tail_byte_offset);
+        let tail_output_address = builder.ins().iadd(params[2], tail_byte_offset);
+        let tail_left = builder
+            .ins()
+            .load(types::F64, MemFlagsData::new(), tail_left_address, 0);
+        let tail_right = builder
+            .ins()
+            .load(types::F64, MemFlagsData::new(), tail_right_address, 0);
+        let tail_scaled = builder.ins().fmul(tail_left, params[4]);
+        let tail_result = builder.ins().fadd(tail_scaled, tail_right);
+        builder
+            .ins()
+            .store(MemFlagsData::new(), tail_result, tail_output_address, 0);
+        let one = builder.ins().iconst(types::I64, 1);
+        let tail_next = builder.ins().iadd(tail_index, one);
+        builder
+            .ins()
+            .jump(scalar_tail, &[BlockArg::Value(tail_next)]);
+
+        builder.switch_to_block(done);
+        builder.ins().return_(&[params[3]]);
+        Ok(())
+    })
 }
 
-fn link_rounds(
-    object: &Path,
-    shared: &Path,
-    helper: &Path,
+fn compile_cranelift_simd_probe(object_path: &Path) -> Result<()> {
+    let flags = cranelift_flags(OptimizationGoal::Throughput)?;
+    let isa = cranelift_native::builder()
+        .map_err(|error| anyhow!(error))?
+        .finish(flags)?;
+    let mut module = ObjectModule::new(ObjectBuilder::new(
+        isa,
+        "ogma-62-simd-probe",
+        default_libcall_names(),
+    )?);
+    let mut signature = module.make_signature();
+    signature.params.extend(
+        [types::I64, types::I64, types::I64, types::I64, types::F64]
+            .into_iter()
+            .map(AbiParam::new),
+    );
+    signature.returns.push(AbiParam::new(types::I64));
+    let scalar = module.declare_function("ogma_clif_simd_scalar", Linkage::Export, &signature)?;
+    let explicit_vector =
+        module.declare_function("ogma_clif_simd_vector2", Linkage::Export, &signature)?;
+    define_clif_scale_add(&mut module, scalar, signature.clone(), 1)?;
+    define_clif_scale_add(&mut module, explicit_vector, signature, 2)?;
+    fs::write(object_path, module.finish().emit()?)?;
+    Ok(())
+}
+
+fn run_clang(args: &[&str]) -> Result<std::process::Output> {
+    let output = Command::new("clang-18")
+        .args(args)
+        .output()
+        .context("run pinned Clang 18 SIMD probe")?;
+    if !output.status.success() {
+        bail!(
+            "Clang SIMD probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output)
+}
+
+fn function_assembly(text: &str, symbol: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let marker_angle = format!("<{symbol}>:");
+    let marker_plain = format!("{symbol}:");
+    let Some(start) = lines
+        .iter()
+        .position(|line| line.trim().ends_with(&marker_angle) || line.trim() == marker_plain)
+    else {
+        return String::new();
+    };
+    let mut selected = Vec::new();
+    for line in lines.iter().skip(start + 1) {
+        let trimmed = line.trim();
+        if selected.len() >= max_lines
+            || (trimmed.is_empty() && !selected.is_empty())
+            || trimmed.starts_with(".Lfunc_end")
+            || trimmed.starts_with(".size")
+        {
+            break;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with(".cfi") && !trimmed.starts_with(".p2align") {
+            selected.push(*line);
+        }
+    }
+    selected.join("\n")
+}
+
+fn packed_f64_instruction_mnemonics(assembly: &str) -> Vec<String> {
+    let mut mnemonics = BTreeSet::new();
+    for line in assembly.lines() {
+        // GNU objdump formats an instruction as "<address>: <mnemonic> <operands>".
+        // Parse only the mnemonic; substring matching the entire line would
+        // incorrectly classify scalar FMA (for example, vfmadd213sd) as SIMD.
+        let Some((_, instruction)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(mnemonic) = instruction.split_whitespace().next() else {
+            continue;
+        };
+        let mnemonic = mnemonic.to_ascii_lowercase();
+        let operation = mnemonic.trim_start_matches('v');
+        if mnemonic.ends_with("pd")
+            && [
+                "mul", "add", "sub", "div", "fmadd", "fmsub", "fnmadd", "fnmsub", "sqrt", "min",
+                "max",
+            ]
+            .iter()
+            .any(|prefix| operation.starts_with(prefix))
+        {
+            mnemonics.insert(mnemonic);
+        }
+    }
+    mnemonics.into_iter().collect()
+}
+
+fn has_packed_f64_instructions(assembly: &str) -> bool {
+    !packed_f64_instruction_mnemonics(assembly).is_empty()
+}
+
+fn verify_simd_kernel(kernel: SimdKernel, name: &str, scale: f64) -> Result<JsonValue> {
+    let lengths = [0_usize, 1, 2, 3, 4, 5, 7, 15, 16, 17, 257];
+    for length in lengths {
+        let left: Vec<f64> = (0..length)
+            .map(|index| index as f64 * 1.125 - 17.5)
+            .collect();
+        let right: Vec<f64> = (0..length)
+            .map(|index| index as f64 * -0.375 + 3.25)
+            .collect();
+        let mut output = vec![f64::NAN; length];
+        let written = unsafe {
+            kernel(
+                left.as_ptr(),
+                right.as_ptr(),
+                output.as_mut_ptr(),
+                length as u64,
+                scale,
+            )
+        };
+        if written != length as u64 {
+            bail!("{name}: SIMD probe returned {written} elements for length {length}");
+        }
+        for index in 0..length {
+            let expected = left[index] * scale + right[index];
+            if output[index].to_bits() != expected.to_bits() {
+                bail!(
+                    "{name}: SIMD probe mismatch at length {length}, index {index}: {} != {expected}",
+                    output[index]
+                );
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "passed": true,
+        "lengths": lengths,
+        "checks": lengths.len(),
+        "compares_f64_bits": true
+    }))
+}
+
+fn measure_simd_kernel(
+    kernel: SimdKernel,
+    name: &str,
+    left: &[f64],
+    right: &[f64],
+    output: &mut [f64],
+    scale: f64,
+) -> Result<JsonValue> {
+    const WARMUPS: usize = 3;
+    const SAMPLES: usize = 101;
+    const ITERATIONS_PER_SAMPLE: usize = 64;
+    let length = left.len();
+    if length == 0 || right.len() != length || output.len() != length {
+        bail!("{name}: invalid SIMD benchmark buffer lengths");
+    }
+    let mut invoke = || {
+        let written = unsafe {
+            kernel(
+                black_box(left.as_ptr()),
+                black_box(right.as_ptr()),
+                black_box(output.as_mut_ptr()),
+                length as u64,
+                scale,
+            )
+        };
+        black_box(written);
+    };
+    for _ in 0..WARMUPS {
+        for _ in 0..ITERATIONS_PER_SAMPLE {
+            invoke();
+        }
+    }
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        for _ in 0..ITERATIONS_PER_SAMPLE {
+            invoke();
+        }
+        let elements = (ITERATIONS_PER_SAMPLE as u128) * (length as u128);
+        samples.push(start.elapsed().as_nanos() as f64 / elements as f64);
+    }
+    let distribution = latency_distribution(samples);
+    let elements_per_second = 1.0e9 / distribution.p50_ns;
+    Ok(serde_json::json!({
+        "name": name,
+        "elements": length,
+        "warmups": WARMUPS,
+        "iterations_per_sample": ITERATIONS_PER_SAMPLE,
+        "measurement_samples": SAMPLES,
+        "ns_per_element": distribution,
+        "elements_per_second": elements_per_second,
+        "effective_gb_per_second": elements_per_second * 24.0 / 1.0e9
+    }))
+}
+
+fn run_simd_vectorization_probe(root: &Path, artifact_dir: Option<&Path>) -> Result<JsonValue> {
+    const SCALE: f64 = -0.625;
+    const ELEMENTS: usize = 65_536;
+    let source_path = root.join("ogma-62-simd-scale-add.c");
+    let llvm_auto_library = root.join("llvm-simd-auto.so");
+    let llvm_scalar_library = root.join("llvm-simd-scalar.so");
+    let llvm_auto_assembly_path = root.join("llvm-simd-auto.s");
+    let clif_object = root.join("cranelift-simd.o");
+    let clif_library = root.join("cranelift-simd.so");
+    fs::write(
+        &source_path,
+        include_str!("../sources/ogm62-simd-scale-add.c"),
+    )?;
+
+    let auto_output = run_clang(&[
+        "-std=c11",
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-fPIC",
+        "-shared",
+        "-Rpass=loop-vectorize",
+        "-Rpass-missed=loop-vectorize",
+        "-Rpass-analysis=loop-vectorize",
+        source_path
+            .to_str()
+            .context("SIMD source path is not UTF-8")?,
+        "-o",
+        llvm_auto_library
+            .to_str()
+            .context("LLVM SIMD library path is not UTF-8")?,
+    ])?;
+    let llvm_remarks = String::from_utf8_lossy(&auto_output.stderr).into_owned();
+    if !llvm_remarks.contains("vectorized loop") {
+        bail!(
+            "LLVM 18 loop vectorizer did not report vectorizing the scalar scale/add loop: {llvm_remarks}"
+        );
+    }
+    let _scalar_output = run_clang(&[
+        "-std=c11",
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-fno-vectorize",
+        "-fno-slp-vectorize",
+        "-fPIC",
+        "-shared",
+        source_path
+            .to_str()
+            .context("SIMD source path is not UTF-8")?,
+        "-o",
+        llvm_scalar_library
+            .to_str()
+            .context("LLVM scalar library path is not UTF-8")?,
+    ])?;
+    let _assembly_output = run_clang(&[
+        "-std=c11",
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-Rpass=loop-vectorize",
+        "-Rpass-missed=loop-vectorize",
+        "-Rpass-analysis=loop-vectorize",
+        "-S",
+        source_path
+            .to_str()
+            .context("SIMD source path is not UTF-8")?,
+        "-o",
+        llvm_auto_assembly_path
+            .to_str()
+            .context("LLVM SIMD assembly path is not UTF-8")?,
+    ])?;
+    let llvm_auto_assembly = fs::read_to_string(&llvm_auto_assembly_path)?;
+
+    compile_cranelift_simd_probe(&clif_object)?;
+    let link_output = Command::new("clang-18")
+        .args(["-shared", "-fPIC"])
+        .arg(&clif_object)
+        .arg("-o")
+        .arg(&clif_library)
+        .output()
+        .context("link Cranelift SIMD object with Clang 18")?;
+    if !link_output.status.success() {
+        bail!(
+            "link Cranelift SIMD probe failed: {}",
+            String::from_utf8_lossy(&link_output.stderr)
+        );
+    }
+
+    let llvm_disassembly_output = Command::new("objdump")
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(&llvm_auto_library)
+        .output()
+        .context("disassemble LLVM SIMD library")?;
+    if !llvm_disassembly_output.status.success() {
+        bail!(
+            "disassemble LLVM SIMD library failed: {}",
+            String::from_utf8_lossy(&llvm_disassembly_output.stderr)
+        );
+    }
+    let clif_disassembly_output = Command::new("objdump")
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(&clif_object)
+        .output()
+        .context("disassemble Cranelift SIMD object")?;
+    if !clif_disassembly_output.status.success() {
+        bail!(
+            "disassemble Cranelift SIMD object failed: {}",
+            String::from_utf8_lossy(&clif_disassembly_output.stderr)
+        );
+    }
+    let llvm_disassembly = String::from_utf8_lossy(&llvm_disassembly_output.stdout).into_owned();
+    let clif_disassembly = String::from_utf8_lossy(&clif_disassembly_output.stdout).into_owned();
+    let llvm_auto_excerpt = function_assembly(&llvm_auto_assembly, "ogma_simd_scale_add", 80);
+    let llvm_auto_disassembly = function_assembly(&llvm_disassembly, "ogma_simd_scale_add", 80);
+    let llvm_scalar_disassembly_output = Command::new("objdump")
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(&llvm_scalar_library)
+        .output()
+        .context("disassemble LLVM scalar baseline")?;
+    if !llvm_scalar_disassembly_output.status.success() {
+        bail!("disassemble LLVM scalar baseline failed");
+    }
+    let llvm_scalar_disassembly = String::from_utf8_lossy(&llvm_scalar_disassembly_output.stdout);
+    let llvm_scalar_excerpt =
+        function_assembly(&llvm_scalar_disassembly, "ogma_simd_scale_add", 80);
+    let clif_scalar_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_scalar", 80);
+    let clif_vector_excerpt = function_assembly(&clif_disassembly, "ogma_clif_simd_vector2", 80);
+    let llvm_auto_vectorized = has_packed_f64_instructions(&llvm_auto_disassembly);
+    let llvm_scalar_vectorized = has_packed_f64_instructions(&llvm_scalar_excerpt);
+    let clif_scalar_vectorized = has_packed_f64_instructions(&clif_scalar_excerpt);
+    let clif_explicit_vectorized = has_packed_f64_instructions(&clif_vector_excerpt);
+    if !llvm_auto_vectorized
+        || llvm_scalar_vectorized
+        || clif_scalar_vectorized
+        || !clif_explicit_vectorized
+    {
+        bail!(
+            "SIMD codegen assertions failed: llvm_auto={llvm_auto_vectorized}, llvm_scalar={llvm_scalar_vectorized}, clif_scalar={clif_scalar_vectorized}, clif_explicit={clif_explicit_vectorized}; llvm remarks={llvm_remarks}"
+        );
+    }
+
+    let llvm_auto_lib = unsafe { Library::new(&llvm_auto_library)? };
+    let llvm_scalar_lib = unsafe { Library::new(&llvm_scalar_library)? };
+    let clif_lib = unsafe { Library::new(&clif_library)? };
+    let llvm_auto: SimdKernel = unsafe { *llvm_auto_lib.get(b"ogma_simd_scale_add\0")? };
+    let llvm_scalar: SimdKernel = unsafe { *llvm_scalar_lib.get(b"ogma_simd_scale_add\0")? };
+    let clif_scalar: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_scalar\0")? };
+    let clif_vector: SimdKernel = unsafe { *clif_lib.get(b"ogma_clif_simd_vector2\0")? };
+
+    let correct = serde_json::json!({
+        "llvm_auto": verify_simd_kernel(llvm_auto, "LLVM auto-vectorized", SCALE)?,
+        "llvm_scalar": verify_simd_kernel(llvm_scalar, "LLVM scalar baseline", SCALE)?,
+        "cranelift_scalar": verify_simd_kernel(clif_scalar, "Cranelift scalar", SCALE)?,
+        "cranelift_explicit_vector2": verify_simd_kernel(clif_vector, "Cranelift F64X2", SCALE)?
+    });
+    let left: Vec<f64> = (0..ELEMENTS)
+        .map(|index| (index as f64 * 0.125).sin() + (index % 17) as f64)
+        .collect();
+    let right: Vec<f64> = (0..ELEMENTS)
+        .map(|index| (index as f64 * 0.0625).cos() - (index % 31) as f64)
+        .collect();
+    let mut output = vec![0.0_f64; ELEMENTS];
+    let benchmark = serde_json::json!({
+        "llvm_auto": measure_simd_kernel(llvm_auto, "LLVM auto-vectorized", &left, &right, &mut output, SCALE)?,
+        "llvm_scalar": measure_simd_kernel(llvm_scalar, "LLVM vectorization disabled", &left, &right, &mut output, SCALE)?,
+        "cranelift_scalar": measure_simd_kernel(clif_scalar, "Cranelift scalar CLIF", &left, &right, &mut output, SCALE)?,
+        "cranelift_explicit_vector2": measure_simd_kernel(clif_vector, "Cranelift explicit F64X2 CLIF", &left, &right, &mut output, SCALE)?
+    });
+    let vector_width = llvm_remarks
+        .split("vectorization width:")
+        .nth(1)
+        .and_then(|text| {
+            text.trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+        });
+    let mut artifacts = serde_json::json!({
+        "cranelift_object_bytes": fs::metadata(&clif_object)?.len(),
+        "cranelift_shared_library_bytes": fs::metadata(&clif_library)?.len(),
+        "llvm_auto_shared_library_bytes": fs::metadata(&llvm_auto_library)?.len(),
+        "llvm_scalar_shared_library_bytes": fs::metadata(&llvm_scalar_library)?.len(),
+        "llvm_vectorizer_remarks": llvm_remarks,
+        "llvm_auto_assembly": llvm_auto_excerpt,
+        "llvm_auto_disassembly": llvm_auto_disassembly,
+        "llvm_scalar_disassembly": llvm_scalar_excerpt,
+        "cranelift_scalar_disassembly": clif_scalar_excerpt,
+        "cranelift_explicit_vector2_disassembly": clif_vector_excerpt,
+        "llvm_auto_packed_fp_instructions": llvm_auto_vectorized,
+        "llvm_scalar_packed_fp_instructions": llvm_scalar_vectorized,
+        "cranelift_scalar_packed_fp_instructions": clif_scalar_vectorized,
+        "cranelift_explicit_packed_fp_instructions": clif_explicit_vectorized,
+        "packed_f64_instruction_mnemonics": {
+            "llvm_auto": packed_f64_instruction_mnemonics(&llvm_auto_disassembly),
+            "llvm_scalar": packed_f64_instruction_mnemonics(&llvm_scalar_excerpt),
+            "cranelift_scalar": packed_f64_instruction_mnemonics(&clif_scalar_excerpt),
+            "cranelift_explicit_vector2": packed_f64_instruction_mnemonics(&clif_vector_excerpt)
+        }
+    });
+    if let Some(vector_width) = vector_width {
+        artifacts["llvm_vectorization_width"] = serde_json::json!(vector_width);
+    }
+    let copies = [
+        (&clif_object, "cranelift-simd.o"),
+        (&clif_library, "cranelift-simd.so"),
+        (&llvm_auto_library, "llvm-simd-auto.so"),
+        (&llvm_scalar_library, "llvm-simd-scalar.so"),
+        (&llvm_auto_assembly_path, "llvm-simd-auto.s"),
+        (&source_path, "ogma-62-simd-scale-add.c"),
+    ];
+    let mut committed_artifacts = Vec::new();
+    if let Some(directory) = artifact_dir {
+        fs::create_dir_all(directory)?;
+        for (source, name) in copies {
+            let destination = directory.join(name);
+            fs::copy(source, &destination)?;
+            committed_artifacts.push(destination.display().to_string());
+        }
+    }
+    Ok(serde_json::json!({
+        "status": "passed",
+        "profile": "isolated codegen feasibility probe; not canonical Core IR and not JavaScript/TypedArray semantics",
+        "operation": "dst[i] = a[i] * scale + b[i]",
+        "alias_contract": "a, b and dst are disjoint buffers; LLVM C source expresses restrict; Cranelift receives the same proven-disjoint caller contract without noalias metadata",
+        "alignment": "no alignment assumption is attached to the Cranelift loads; LLVM is compiled without an assume-aligned contract",
+        "tails": "Cranelift uses an explicit F64 scalar epilogue for 0-3 remainder elements; LLVM loop vectorizer handles its own scalar epilogue",
+        "guards": "no runtime overlap guards are emitted because the probe contract requires disjoint buffers; a production JS caller must prove disjointness or add guards and a portable fallback",
+        "auto_vectorizer": {
+            "llvm_clang": "Clang 18 -O3 -march=native; LLVM loop vectorizer enabled with Rpass diagnostics",
+            "vectorized": llvm_auto_vectorized,
+            "vectorization_width": vector_width,
+            "cranelift": "not used; Cranelift probe deliberately compares scalar CLIF against explicit F64X2 vector instructions"
+        },
+        "explicit_vector_lowering": {
+            "backend": "Cranelift 0.137.2",
+            "type": "F64X2",
+            "width_bits": 128,
+            "vectorized": clif_explicit_vectorized,
+            "automatic_vectorization_claim": false,
+            "width_limit": "Cranelift 0.137.2 x64 lowering accepted the 128-bit F64X2 path; the initial 256-bit F64X4 probe was rejected as an unsupported SSA value type."
+        },
+        "correctness": correct,
+        "benchmark": benchmark,
+        "codegen_artifacts": artifacts,
+        "artifact_paths": committed_artifacts,
+        "measurement_limits": {
+            "samples": 101,
+            "warmups": 3,
+            "iterations_per_sample": 64,
+            "elements_per_iteration": ELEMENTS,
+            "peak_rss_measured": false,
+            "per_target_measured": "only the current x86-64 CI host"
+        },
+        "production_integration": {
+            "canonical_core_ir_changed": false,
+            "general_js_lowering_added": false,
+            "native_eligible_js_functions": [],
+            "production_runtime_executed": false,
+            "production_fallback": "portable interpreter remains the only production execution path"
+        }
+    }))
+}
+
+fn run_production_runtime_proof(
+    backend_name: &str,
+    root: &Path,
+    shared_library: &Path,
+    function_symbol: &str,
+    portable_artifacts: &[Vec<u8>],
+    expected: f64,
+) -> Result<JsonValue> {
+    let directory = root.join(format!("{backend_name}-production-runtime-probe"));
+    fs::create_dir_all(&directory)?;
+    let mut artifact_paths = Vec::with_capacity(portable_artifacts.len());
+    for (index, artifact) in portable_artifacts.iter().enumerate() {
+        let path = directory.join(format!("source-module-{index:04}.ogmb"));
+        fs::write(&path, artifact)?;
+        artifact_paths.push(path.display().to_string());
+    }
+    let manifest_path = directory.join("probe-input.json");
+    let manifest = serde_json::json!({
+        "library_path": shared_library.display().to_string(),
+        "function_symbol": function_symbol,
+        "artifact_paths": artifact_paths,
+        "expected": expected
+    });
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+
+    // The production embedding crate and M0 mock OGM-19 crate export identical
+    // canonical C ABI symbols, so the authentic proof paths must be process-isolated.
+    let executable = env::current_exe()?.with_file_name(format!(
+        "ogma-production-runtime-probe{}",
+        env::consts::EXE_SUFFIX
+    ));
+    if !executable.is_file() {
+        bail!(
+            "production Runtime probe executable is missing: {}",
+            executable.display()
+        );
+    }
+    let time_report_path = directory.join("production-runtime-time.txt");
+    let timed_output = Command::new("/usr/bin/time")
+        .args(["-v", "-o"])
+        .arg(&time_report_path)
+        .arg(&executable)
+        .arg(&manifest_path)
+        .output();
+    let (output, process_resources) = match timed_output {
+        Ok(output) => {
+            if !output.status.success() {
+                bail!(
+                    "production Runtime/ABI probe failed under /usr/bin/time ({}):\\nstdout:\\n{}\\nstderr:\\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let timing = fs::read_to_string(&time_report_path)
+                .context("read production Runtime /usr/bin/time report")?;
+            let peak_rss_kib = timing
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("Maximum resident set size (kbytes):")
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+                .context("production Runtime probe /usr/bin/time did not report peak RSS")?;
+            if peak_rss_kib == 0 {
+                bail!("production Runtime probe reported zero peak RSS");
+            }
+            (
+                output,
+                serde_json::json!({
+                    "measured": true,
+                    "method": "/usr/bin/time -v around the isolated production Runtime probe child process",
+                    "peak_rss_kib": peak_rss_kib,
+                    "peak_rss_bytes": peak_rss_kib * 1024,
+                    "user_time_seconds": timing.lines().find_map(|line| line.trim().strip_prefix("User time (seconds):").map(str::trim)),
+                    "system_time_seconds": timing.lines().find_map(|line| line.trim().strip_prefix("System time (seconds):").map(str::trim)),
+                    "elapsed_wall_clock": timing.lines().find_map(|line| line.trim().strip_prefix("Elapsed (wall clock) time (h:mm:ss or m:ss):").map(str::trim))
+                }),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let output = Command::new(&executable)
+                .arg(&manifest_path)
+                .output()
+                .with_context(|| {
+                    format!("run production Runtime probe {}", executable.display())
+                })?;
+            (
+                output,
+                serde_json::json!({
+                    "measured": false,
+                    "reason": "GNU time is unavailable on this host; production Runtime correctness probe still runs without peak RSS measurement."
+                }),
+            )
+        }
+        Err(error) => return Err(error).context("start GNU time for production Runtime probe"),
+    };
+    if !output.status.success() {
+        bail!(
+            "production Runtime/ABI probe failed ({}):\\nstdout:\\n{}\\nstderr:\\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut report: JsonValue = serde_json::from_slice(&output.stdout)
+        .context("parse production Runtime probe JSON report")?;
+    report["process_resources"] = process_resources;
+    Ok(report)
+}
+
+fn run_backend(
+    name: &str,
     o: &Options,
-) -> Result<(u64, Vec<f64>)> {
-    let first_link_ns = link(object, shared, helper)?;
-    for _ in 0..o.warmups {
-        link(object, shared, helper)?;
-    }
-    let mut samples = Vec::with_capacity(o.samples);
-    for _ in 0..o.samples {
-        samples.push(link(object, shared, helper)? as f64);
-    }
-    Ok((first_link_ns, samples))
-}
-fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<BackendReport> {
-    let (first_compile_ns, compile, object) = compile_rounds(name, root, c, o)?;
+    root: &Path,
+    c: &CoreCorpus,
+    build: BackendBuildMeasurements,
+) -> Result<BackendReport> {
+    let first_compile_ns = build.first_compile_ns;
+    let compile = build.compile_samples_ns;
+    let object = build.object;
+    let first_link_ns = build.first_link_ns;
+    let link_samples = build.link_samples_ns;
     let shared = root.join(format!("{name}.so"));
-    let helper = root.join(format!("{name}.c"));
-    let (first_link_ns, link_samples) = link_rounds(&object, &shared, &helper, o)?;
     let lib = unsafe { Library::new(&shared)? };
+
+    let source_branch: SourceBranch = unsafe { *lib.get(b"ogma_ogm62_source_branch\0")? };
+    let source_branch_result = unsafe { source_branch() };
+    if source_branch_result.to_bits() != c.source_branch.expected.to_bits() {
+        bail!(
+            "{name}: production-source Core IR native result {} differs from interpreter oracle {}",
+            source_branch_result,
+            c.source_branch.expected
+        );
+    }
+    let production_runtime_integration = run_production_runtime_proof(
+        name,
+        root,
+        &shared,
+        "ogma_ogm62_source_branch",
+        &c.source_branch.portable_artifacts,
+        c.source_branch.expected,
+    )?;
 
     type ResetCounters = unsafe extern "C" fn();
     type CountHelper = unsafe extern "C" fn(u32) -> u64;
@@ -2404,7 +3898,7 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         bail!("{name}: OGM-19 context creation failed: {status:?}");
     }
 
-    let mut proof_state = NativeProofState::new()?;
+    let mut proof_state = NativeProofState::new(aggregate_proof_budget_limit(o)?)?;
     let aot_table = AotHostFunctionTable::new(proof_state.budget.cancellation_token())
         .map_err(|error| anyhow!("{name}: create OGM-32 host table: {error:?}"))?;
     let aot_registry = aot_table.registry();
@@ -2838,6 +4332,9 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         }
     }
 
+    // Do not add source-profile-only keys here: OGM-31 compares this exact
+    // fixture observation map with the portable register interpreter. Extra
+    // OGM-62 evidence is serialized in BackendReport::source_derived_profile.
     let semantic_observations = serde_json::json!({
         "branch_equal": {"return": branch_equal, "host_trace": []},
         "branch_unequal": {"return": branch_unequal, "host_trace": []},
@@ -2881,19 +4378,41 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
     }
 
     let workloads = serde_json::json!({
-      "core_ir_ssa_branch":bench(o,|n|{black_box(unsafe{branch((n%17)as f64,(n%13)as f64)});}),
-      "core_ir_loop_js_add_to_number":bench(o,|_|{black_box(unsafe{loop_fn(0.0,5.0,1.0)});}),
-      "core_ir_dynamic_add_normal_completion":bench(o,|n|{black_box(unsafe{exception((n%100)as i64,7)});}),
-      "core_ir_dynamic_add_throw_completion":bench(o,|_|{black_box(unsafe{exception(i64::MIN,7)});}),
-      "core_ir_js_add_js_call_boundary":bench(o,|_|{black_box(unsafe{call(callee,2,text_handle,4,4,5.0)});}),
-      "core_ir_host_call":bench(o,|n|{black_box(unsafe{host(n as i64)});}),
-      "direct_js_add_number_helper":bench(o,|n|{black_box(unsafe{to_number(add_number(n as f64,1.0))});}),
-      "direct_dynamic_completion_helper":bench(o,|n|{black_box(unsafe{add_completion(n as i64,7)});}),
-      "direct_host_helper":bench(o,|n|{black_box(unsafe{host_direct(n as i64)});})
+        "core_ir_ssa_branch": bench(o, |n| {
+            black_box(unsafe { branch((n % 17) as f64, (n % 13) as f64) });
+        }),
+        "source_core_ir_numeric_branch": bench(o, |_| {
+            black_box(unsafe { source_branch() });
+        }),
+        "core_ir_loop_js_add_to_number": bench(o, |_| {
+            black_box(unsafe { loop_fn(0.0, 5.0, 1.0) });
+        }),
+        "core_ir_dynamic_add_normal_completion": bench(o, |n| {
+            black_box(unsafe { exception((n % 100) as i64, 7) });
+        }),
+        "core_ir_dynamic_add_throw_completion": bench(o, |_| {
+            black_box(unsafe { exception(i64::MIN, 7) });
+        }),
+        "core_ir_js_add_js_call_boundary": bench(o, |_| {
+            black_box(unsafe { call(callee, 2, text_handle, 4, 4, 5.0) });
+        }),
+        "core_ir_host_call": bench(o, |n| {
+            black_box(unsafe { host(n as i64) });
+        }),
+        "direct_js_add_number_helper": bench(o, |n| {
+            black_box(unsafe { to_number(add_number(n as f64, 1.0)) });
+        }),
+        "direct_dynamic_completion_helper": bench(o, |n| {
+            black_box(unsafe { add_completion(n as i64, 7) });
+        }),
+        "direct_host_helper": bench(o, |n| {
+            black_box(unsafe { host_direct(n as i64) });
+        })
     });
 
-    // Cancellation is deliberately the final generated native call: subsequent
-    // OGM-27 budget polls must observe the cancelled token and reject execution.
+    // Cancellation is deliberately the final generated native call. The AOT
+    // generic callback shares the OGM-27 BudgetMeter token; the native completion
+    // must observe that cancellation and return a Cancelled Throw.
     proof_state.set_aot_root_checks_enabled(true);
     let aot_cancel_result =
         unsafe { aot_host_f64(aot_table_ptr, 1, 99.0, 1.0, AOT_CAPABILITY_MATH) };
@@ -2909,7 +4428,11 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         || proof_state.aot_root_checks != 18
     {
         bail!(
-            "{name}: OGM-32 cancellation did not propagate through native completion and OGM-27 budget"
+            "{name}: OGM-32 cancellation contract mismatch: result={aot_cancel_result}, status={aot_cancel_status}, completion={aot_cancel_kind}, error={aot_cancel_error}, budget_cancelled={aot_cancelled}, root_checks={}/18, budget_work_units={}, budget_limit={}, prior_safepoint_failure={:?}",
+            proof_state.aot_root_checks,
+            proof_state.budget.spent(),
+            proof_state.budget_limit,
+            proof_state.failure
         );
     }
     proof_state.set_aot_root_checks_enabled(false);
@@ -3092,8 +4615,20 @@ fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<B
         shared_library_bytes: fs::metadata(&shared)?.len(),
         native_object_path,
         semantic_observations,
+        source_derived_profile: serde_json::json!({
+            "source_path": c.source_branch.source_path,
+            "source_sha256": c.source_branch.source_sha256,
+            "core_ir_function": c.source_branch.document.function.id,
+            "native_return": source_branch_result,
+            "portable_interpreter_reference": c.source_branch.expected,
+            "native_matches_portable": source_branch_result.to_bits() == c.source_branch.expected.to_bits(),
+            "profile": "bounded no-argument Number/F64 branch; numeric constants; strict equality; two returns",
+            "lowering": "production compiler FunctionDocument shape checked, then lowered by profile-specific Cranelift/LLVM adapter",
+            "general_core_ir_lowering": false
+        }),
         runtime_helper_calls,
         runtime_integration,
+        production_runtime_integration,
         workloads,
     })
 }
@@ -3113,7 +4648,9 @@ struct Report {
     host_arch: &'static str,
     native_target_triple: String,
     cpu_model: String,
-    build_configuration: &'static str,
+    optimization_goal: &'static str,
+    build_configuration: String,
+    measurement_design: &'static str,
     iterations_per_sample: u64,
     warmup_rounds: usize,
     measurement_samples: usize,
@@ -3135,6 +4672,8 @@ struct Report {
     cranelift_build_artifact_bytes: u64,
     llvm_binding_build_artifact_bytes: u64,
     integration_notes: JsonValue,
+    brick_breaker_consumer_audit: JsonValue,
+    simd_vectorization_probe: JsonValue,
     cranelift: BackendReport,
     llvm_backend: BackendReport,
 }
@@ -3299,6 +4838,33 @@ fn cargo_artifact_summary(target_directory: &Path, crate_names: &[&str]) -> Buil
 }
 fn main() -> Result<()> {
     let o = options()?;
+    if let Some(backend) = o.compile_only_backend.as_deref() {
+        if !matches!(backend, "cranelift" | "llvm") {
+            bail!("compile-only backend must be cranelift or llvm, got {backend}");
+        }
+        let c = load_corpus()?;
+        if let Some(parent) = o.output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let elapsed_ns = compile_once(backend, &o.output, &c, o.optimization_goal)?;
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schema": "ogma.native-compiler-rss-probe",
+                "version": 1,
+                "backend": backend,
+                "optimization_goal": o.optimization_goal.as_str(),
+                "compile_time_ns": elapsed_ns,
+                "object_path": o.output,
+                "object_bytes": fs::metadata(&o.output)?.len(),
+                "target": command("rustc", &["-vV"])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+                    .unwrap_or_else(|| "unavailable".into())
+            }))?
+        );
+        return Ok(());
+    }
     if o.startup_probe {
         let stdout = std::io::stdout();
         let mut output = stdout.lock();
@@ -3309,8 +4875,9 @@ fn main() -> Result<()> {
     let c = load_corpus()?;
     let root = env::temp_dir().join(format!("ogm30-{}", std::process::id()));
     fs::create_dir_all(&root)?;
-    let cranelift = run_backend("cranelift", &o, &root, &c)?;
-    let llvm_backend = run_backend("llvm", &o, &root, &c)?;
+    let (cranelift_build, llvm_build) = compile_and_link_rounds(&root, &c, &o)?;
+    let cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
+    let llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
     let llvm_package_sizes_kib = Command::new("dpkg-query")
         .args([
             "-W",
@@ -3341,8 +4908,18 @@ fn main() -> Result<()> {
     let cargo_target_directory = cargo_target_directory();
     let cranelift_artifacts = cargo_artifact_summary(&cargo_target_directory, &["cranelift"]);
     let llvm_artifacts = cargo_artifact_summary(&cargo_target_directory, &["inkwell", "llvm_sys"]);
+    let brick_breaker_consumer_audit = audit_brick_breaker_consumer();
+    validate_brick_breaker_consumer_audit(&brick_breaker_consumer_audit)?;
+    let simd_vectorization_probe = if o.simd_probe {
+        run_simd_vectorization_probe(&root, o.artifact_dir.as_deref())?
+    } else {
+        serde_json::json!({
+            "status": "not_requested",
+            "reason": "The SIMD codegen experiment is opt-in and runs only in the OGM-30 comparison job; portable/native semantic equivalence proofs do not execute an unrelated vector-kernel probe."
+        })
+    };
     let report = Report {
-        schema_version: 1,
+        schema_version: 2,
         task: "OGM-30",
         source_revision: o.revision.clone(),
         tested_revision: o.revision.clone(),
@@ -3355,7 +4932,9 @@ fn main() -> Result<()> {
         host_arch: env::consts::ARCH,
         native_target_triple,
         cpu_model: cpu_model(),
-        build_configuration: "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC",
+        optimization_goal: o.optimization_goal.as_str(),
+        build_configuration: o.optimization_goal.build_configuration().to_owned(),
+        measurement_design: "Cranelift and LLVM compile/link warmups and 101 steady-state samples are interleaved in alternating AB/BA order. Fixture runtime workload distributions remain serial backend-by-backend inside each candidate's initialized OGM-19 proof Runtime; the production Runtime probe interleaves interpreter/native samples per candidate. Compiler and production Runtime peak RSS are collected from isolated backend processes.",
         iterations_per_sample: o.iterations,
         warmup_rounds: o.warmups,
         measurement_samples: o.samples,
@@ -3378,14 +4957,27 @@ fn main() -> Result<()> {
         cranelift_build_artifact_bytes: cranelift_artifacts.bytes,
         llvm_binding_build_artifact_bytes: llvm_artifacts.bytes,
         integration_notes: serde_json::json!({
-            "core_ir":"both backends lower the same canonical ogma.core-ir/1.0.0 fixture inputs",
+            "core_ir":"both legacy adapters consume the same canonical ogma.core-ir/1.0.0 fixture inputs",
+            "source_driven_profile":{
+                "source_path":c.source_branch.source_path,
+                "source_sha256":c.source_branch.source_sha256,
+                "core_ir_function":c.source_branch.document.function.id,
+                "pipeline":"production ogma-frontend::parse -> ogma-compiler::compile -> canonical FunctionDocument -> both native backend adapters",
+                "oracle":"the same FunctionDocument is compiled to OGMB and executed by the production ogma-interpreter",
+                "profile":"one no-argument Number/F64 branch using numeric constants and strict equality only",
+                "limitation":"bounded source-derived profile recognition, not general Core IR lowering"
+            },
             "cranelift":"Rust crates and in-process ObjectModule; no external LLVM toolchain",
             "llvm":"Inkwell/llvm-sys and system LLVM 18 development toolchain; in-process target-machine emission",
             "ogm19":"dynamic addition and host echo call through the versioned mock C ABI function table, opaque handles, registered Rust callbacks, root scopes and explicit completions",
             "ogm27":"generated code calls modeled shadow-frame safepoints for entry, loop, allocation, call and host-call boundaries; the model verifies roots, transitions and execution-budget polls",
+            "ogm47_production_runtime_probe":"the exact-profile source branch is loaded from production compiler OGMB into ogma-embedding Engine/Runtime/Context; the native backend function is invoked through a registered production C host callback, converts its result with ogma_context_create_number, and forces collection through ogma_context_collect_unrooted",
+            "ogm47_probe_limit":"one no-argument Number/F64 branch behind a JavaScript wrapper; not a production native dispatcher, general Core IR lowering, compiler-inserted roots/stack maps or target linker pipeline",
             "fixture_adapters":"string/object call-boundary conversion and the reserved Symbol failure sentinel remain exact-fixture test adapters",
-            "status":"M0 fixture proof; not a production source compiler, Runtime, ABI implementation or machine-register stack-map encoder"
+            "status":"M0 fixture proof plus a bounded production Runtime/ABI feasibility probe; not a production native compiler or machine-register stack-map encoder"
         }),
+        brick_breaker_consumer_audit,
+        simd_vectorization_probe,
         cranelift,
         llvm_backend,
     };
@@ -3401,6 +4993,166 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn brick_breaker_consumer_audit_is_provenance_pinned_and_fail_closed() {
+        let report = audit_brick_breaker_consumer();
+        assert_eq!(report["upstream_repository"], "AiratGaliev/cge-experiments");
+        assert_eq!(
+            report["upstream_revision"],
+            "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c"
+        );
+        assert_eq!(
+            report["upstream_path"],
+            "rust-brick-breaker/scripts/game.ts"
+        );
+        assert_eq!(report["source_sha256"].as_str().map(str::len), Some(64));
+        validate_brick_breaker_consumer_audit(&report).unwrap();
+        assert_eq!(
+            report["fallback"]["functions"].as_array().unwrap().len(),
+            16
+        );
+        assert!(
+            report["fallback"]["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|function| {
+                    function["native_eligibility"] == "not_assessed"
+                        && function["selected_execution_path"] == "portable_ogmb_interpreter"
+                })
+        );
+
+        let mut rejected = report.clone();
+        rejected["fallback"]["functions"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report.clone();
+        rejected["fallback"]["functions"][0]["selected_execution_path"] =
+            JsonValue::String("native".into());
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report.clone();
+        rejected["source_sha256"] = JsonValue::String("0".repeat(64));
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report.clone();
+        rejected["portable_interpreter_loadable"] = JsonValue::Bool(false);
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report;
+        rejected["native_probe"]["eligible_functions"] = serde_json::json!(["unverified"]);
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+    }
+
+    #[test]
+    fn source_workload_uses_production_frontend_compiler_and_interpreter() {
+        let source = compile_source_branch_workload().unwrap();
+        assert_eq!(
+            source.source_path,
+            "benchmarks/backend-codegen/sources/ogm62-source-branch.js"
+        );
+        assert_eq!(source.source_sha256.len(), 64);
+        assert_eq!(source.document.function.name, "ogm62_source_branch");
+        assert_eq!(source.document.function.parameters.len(), 0);
+        assert!(source.document.function.captures.is_empty());
+        assert_eq!(source.expected, 11.0);
+        assert_eq!(source.left, source.right);
+        assert_eq!(source.then_value, 11.0);
+        assert_eq!(source.else_value, 13.0);
+    }
+
+    #[test]
+    fn packed_f64_instruction_detection_distinguishes_scalar_and_vector_fma() {
+        let assembly = [
+            "  10: vfmadd213sd %xmm1, %xmm2, %xmm0",
+            "  14: vmulpd %ymm1, %ymm2, %ymm0",
+            "  18: vaddpd %ymm3, %ymm0, %ymm0",
+        ]
+        .join("\n");
+        let mnemonics = packed_f64_instruction_mnemonics(&assembly);
+        assert_eq!(mnemonics, vec!["vaddpd", "vmulpd"]);
+        assert!(has_packed_f64_instructions(&assembly));
+        assert!(!has_packed_f64_instructions(
+            "  10: vfmadd213sd %xmm1, %xmm2, %xmm0"
+        ));
+    }
+
+    #[test]
+    fn cranelift_comparison_profiles_use_position_independent_code() {
+        for goal in [OptimizationGoal::Throughput, OptimizationGoal::Size] {
+            let flags = cranelift_flags(goal).unwrap();
+            assert!(flags.is_pic());
+            assert_eq!(flags.opt_level().to_string(), goal.cranelift_opt_level());
+        }
+    }
+
+    #[test]
+    fn optimization_goals_map_to_equivalent_backend_profiles() {
+        assert_eq!(
+            OptimizationGoal::parse("throughput").unwrap(),
+            OptimizationGoal::Throughput
+        );
+        assert_eq!(
+            OptimizationGoal::parse("size").unwrap(),
+            OptimizationGoal::Size
+        );
+        assert!(OptimizationGoal::parse("fastest").is_err());
+        assert_eq!(OptimizationGoal::Throughput.cranelift_opt_level(), "speed");
+        assert_eq!(
+            OptimizationGoal::Size.cranelift_opt_level(),
+            "speed_and_size"
+        );
+        assert_eq!(
+            OptimizationGoal::Throughput.llvm_optimization_level(),
+            OptimizationLevel::Default
+        );
+        assert_eq!(
+            OptimizationGoal::Size.llvm_optimization_level(),
+            OptimizationLevel::Less
+        );
+    }
+
+    #[test]
+    fn aggregate_proof_budget_covers_all_warmups_and_samples() {
+        let options = Options {
+            iterations: 50_000,
+            warmups: 3,
+            samples: 101,
+            revision: "test".into(),
+            output: PathBuf::new(),
+            artifact_dir: None,
+            startup_probe: false,
+            simd_probe: false,
+            optimization_goal: OptimizationGoal::Throughput,
+            compile_only_backend: None,
+        };
+        assert_eq!(
+            aggregate_proof_budget_limit(&options).unwrap(),
+            50_000 * 104 * BENCHMARK_WORKLOAD_COUNT * MAX_SAFEPOINTS_PER_WORKLOAD_INVOCATION
+                + PROOF_BUDGET_SAFETY_MARGIN
+        );
+    }
+
+    #[test]
+    fn aggregate_proof_budget_rejects_overflow() {
+        let options = Options {
+            iterations: u64::MAX,
+            warmups: 3,
+            samples: 101,
+            revision: "test".into(),
+            output: PathBuf::new(),
+            artifact_dir: None,
+            startup_probe: false,
+            simd_probe: false,
+            optimization_goal: OptimizationGoal::Throughput,
+            compile_only_backend: None,
+        };
+        assert!(aggregate_proof_budget_limit(&options).is_err());
+    }
+
+    #[test]
     fn lowering_profile_rejects_core_ir_operand_drift() {
         let mut document: JsonValue = serde_json::from_str(include_str!(
             "../../../tests/core-ir/fixtures/positive-call-boundary.json"
@@ -3413,7 +5165,7 @@ mod tests {
 
     #[test]
     fn ogm31_composes_native_safepoints_and_completion_roots() {
-        let mut state = NativeProofState::new().unwrap();
+        let mut state = NativeProofState::new(1_024).unwrap();
         for site in 1..=5 {
             state.on_safepoint(site).unwrap();
         }
