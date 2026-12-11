@@ -3036,7 +3036,6 @@ fn load_workload_functions(shared: &Path, corpus: &CoreCorpus) -> Result<Workloa
     let add_number: AddNumber = unsafe { *library.get(b"ogma_js_add_number\0")? };
     let to_number: ToNumber = unsafe { *library.get(b"ogma_js_to_number\0")? };
     let add_completion: BinaryI64 = unsafe { *library.get(b"ogma_js_add_completion\0")? };
-    let host_direct: UnaryI64 = unsafe { *library.get(b"ogma_host_echo\0")? };
 
     Ok(WorkloadFunctions {
         branch,
