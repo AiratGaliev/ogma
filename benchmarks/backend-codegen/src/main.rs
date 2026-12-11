@@ -3719,19 +3719,76 @@ fn run_production_runtime_proof(
             executable.display()
         );
     }
-    let output = Command::new(&executable)
+    let time_report_path = directory.join("production-runtime-time.txt");
+    let timed_output = Command::new("/usr/bin/time")
+        .args(["-v", "-o"])
+        .arg(&time_report_path)
+        .arg(&executable)
         .arg(&manifest_path)
-        .output()
-        .with_context(|| format!("run production Runtime probe {}", executable.display()))?;
+        .output();
+    let (output, process_resources) = match timed_output {
+        Ok(output) => {
+            if !output.status.success() {
+                bail!(
+                    "production Runtime/ABI probe failed under /usr/bin/time ({}):\\nstdout:\\n{}\\nstderr:\\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let timing = fs::read_to_string(&time_report_path)
+                .context("read production Runtime /usr/bin/time report")?;
+            let peak_rss_kib = timing
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("Maximum resident set size (kbytes):")
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+                .context("production Runtime probe /usr/bin/time did not report peak RSS")?;
+            if peak_rss_kib == 0 {
+                bail!("production Runtime probe reported zero peak RSS");
+            }
+            (
+                output,
+                serde_json::json!({
+                    "measured": true,
+                    "method": "/usr/bin/time -v around the isolated production Runtime probe child process",
+                    "peak_rss_kib": peak_rss_kib,
+                    "peak_rss_bytes": peak_rss_kib * 1024,
+                    "user_time_seconds": timing.lines().find_map(|line| line.trim().strip_prefix("User time (seconds):").map(str::trim)),
+                    "system_time_seconds": timing.lines().find_map(|line| line.trim().strip_prefix("System time (seconds):").map(str::trim)),
+                    "elapsed_wall_clock": timing.lines().find_map(|line| line.trim().strip_prefix("Elapsed (wall clock) time (h:mm:ss or m:ss):").map(str::trim))
+                }),
+            )
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let output = Command::new(&executable)
+                .arg(&manifest_path)
+                .output()
+                .with_context(|| format!("run production Runtime probe {}", executable.display()))?;
+            (
+                output,
+                serde_json::json!({
+                    "measured": false,
+                    "reason": "GNU time is unavailable on this host; production Runtime correctness probe still runs without peak RSS measurement."
+                }),
+            )
+        }
+        Err(error) => return Err(error).context("start GNU time for production Runtime probe"),
+    };
     if !output.status.success() {
         bail!(
-            "production Runtime/ABI probe failed ({}):\nstdout:\n{}\nstderr:\n{}",
+            "production Runtime/ABI probe failed ({}):\\nstdout:\\n{}\\nstderr:\\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    serde_json::from_slice(&output.stdout).context("parse production Runtime probe JSON report")
+    let mut report: JsonValue =
+        serde_json::from_slice(&output.stdout).context("parse production Runtime probe JSON report")?;
+    report["process_resources"] = process_resources;
+    Ok(report)
 }
 
 fn run_backend(
