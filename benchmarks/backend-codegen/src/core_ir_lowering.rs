@@ -1676,7 +1676,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         | NativeOperation::Constant {
                             constant: NativeConstant::I1 { .. },
                         },
-                    )
+                    ) => true,
                     _ => false,
                 };
                 if !proof_allowed {
