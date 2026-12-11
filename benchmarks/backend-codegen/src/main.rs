@@ -3022,8 +3022,7 @@ struct WorkloadFunctions {
 fn load_workload_functions(shared: &Path, corpus: &CoreCorpus) -> Result<WorkloadFunctions> {
     let library = unsafe { Library::new(shared)? };
     let branch: BinaryF64 = unsafe { *library.get(sym(&corpus.symbol("branch")?).as_slice())? };
-    let source_branch: SourceBranch =
-        unsafe { *library.get(b"ogma_ogm62_source_branch\0")? };
+    let source_branch: SourceBranch = unsafe { *library.get(b"ogma_ogm62_source_branch\0")? };
     let loop_fn: TernaryF64 = unsafe { *library.get(sym(&corpus.symbol("loop")?).as_slice())? };
     let exception: BinaryI64 =
         unsafe { *library.get(sym(&corpus.symbol("dynamic_exception")?).as_slice())? };
@@ -3971,7 +3970,9 @@ fn run_production_runtime_proof(
             let output = Command::new(&executable)
                 .arg(&manifest_path)
                 .output()
-                .with_context(|| format!("run production Runtime probe {}", executable.display()))?;
+                .with_context(|| {
+                    format!("run production Runtime probe {}", executable.display())
+                })?;
             (
                 output,
                 serde_json::json!({
@@ -3990,8 +3991,8 @@ fn run_production_runtime_proof(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let mut report: JsonValue =
-        serde_json::from_slice(&output.stdout).context("parse production Runtime probe JSON report")?;
+    let mut report: JsonValue = serde_json::from_slice(&output.stdout)
+        .context("parse production Runtime probe JSON report")?;
     report["process_resources"] = process_resources;
     Ok(report)
 }
@@ -5050,8 +5051,7 @@ fn main() -> Result<()> {
     let (cranelift_build, llvm_build) = compile_and_link_rounds(&root, &c, &o)?;
     let mut cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
     let mut llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
-    let (cranelift_workloads, llvm_workloads) =
-        measure_paired_runtime_workloads(&o, &root, &c)?;
+    let (cranelift_workloads, llvm_workloads) = measure_paired_runtime_workloads(&o, &root, &c)?;
     cranelift.workloads["paired_runtime_workloads"] = cranelift_workloads["workloads"].clone();
     cranelift.workloads["runtime_pairing_design"] = cranelift_workloads["pairing_design"].clone();
     llvm_backend.workloads["paired_runtime_workloads"] = llvm_workloads["workloads"].clone();
