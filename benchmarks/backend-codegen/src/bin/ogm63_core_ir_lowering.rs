@@ -88,7 +88,10 @@ impl LoadedNative {
 }
 
 fn repo_root() -> Result<PathBuf> {
-    env::current_dir().context("resolve repository working directory")
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .context("resolve repository root from the backend-codegen manifest directory")
 }
 
 fn load_fixture(root: &Path, relative: &str) -> Result<FunctionDocument> {
