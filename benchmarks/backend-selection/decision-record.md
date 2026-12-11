@@ -5,8 +5,8 @@
 **Repository:** AiratGaliev/ogma
 **Baseline revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
 **Historical M0 evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
-**Latest measured source revision:** `0d38adc5a3a36b5007f6651e502472678fb6d52d`
-**Latest OGM-62 measurement/verification CI run:** [48621884089](https://github.com/AiratGaliev/ogma/actions/runs/48621884089) (Fast CI, OGM-30 and OGM-31 successful)
+**Latest measured source revision:** `adbc258e8b6e5ca443182102b8bf424bd6801ef8`
+**Latest OGM-62 measurement/verification CI run:** [48624869459](https://github.com/AiratGaliev/ogma/actions/runs/48624869459) (Fast CI, OGM-30 and OGM-31 successful)
 **Working branch:** feat/ogm-62-select-production-native-backend
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
@@ -118,7 +118,7 @@ The exact pinned TypeScript source at \`cge-experiments\` revision \`91dfa48300f
 
 The game lifecycle is not executed because the benchmark does not provide its EngineApi host implementation for entities, physics, input, audio and time. Native eligibility is \`not_assessed\`; no Brick Breaker functions are promoted and all 16 remain on portable OGMB/interpreter fallback. This is source-to-portable coverage, not native eligibility or whole-game parity.
 
-Run 48601795738 / revision `b6d75b7d194412f4d40b92a064d897a2fbecd001` is the previous OGM-62 production-probe run, now superseded by [48621884089](https://github.com/AiratGaliev/ogma/actions/runs/48621884089). The committed gzip archives remain historical; current arrays and the run-specific lock are retained in [OGM-30 artifact 16444300987](https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16444300987). SHA-256 values are in the evidence manifest.
+Run 48601795738 / revision `b6d75b7d194412f4d40b92a064d897a2fbecd001` is superseded by the latest current-head evidence in [48624869459](https://github.com/AiratGaliev/ogma/actions/runs/48624869459). The committed gzip archives remain historical; current arrays and the run-specific lock are retained in [OGM-30 artifact 16444617947](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947). SHA-256 values are in the evidence manifest.
 
 ### OGM-31/32 integration proof
 
@@ -150,7 +150,7 @@ The game source includes class-based state, Set-backed collections, object/array
 
 ## Latest OGM-62 production Runtime/ABI feasibility run
 
-The current measured source revision is `0d38adc5a3a36b5007f6651e502472678fb6d52d`. Fast CI, OGM-30 and OGM-31 passed in [workflow 48621884089](https://github.com/AiratGaliev/ogma/actions/runs/48621884089). Complete OGM-30 reports/raw arrays: [artifact 16444300987](https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16444300987); OGM-31 same-Core-IR proof: [artifact 16445340257](https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16445340257). Both artifacts are retained for 90 days. Committed gzip samples and dependency-lock archives remain historical.
+The latest measured source revision is `adbc258e8b6e5ca443182102b8bf424bd6801ef8`. Fast CI, OGM-30 and OGM-31 passed in [workflow 48624869459](https://github.com/AiratGaliev/ogma/actions/runs/48624869459). Complete OGM-30 reports/raw arrays: [artifact 16444617947](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947); OGM-31 same-Core-IR proof: [artifact 16442559530](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16442559530). Both artifacts are retained for 90 days. Committed gzip samples and dependency-lock archives remain historical.
 
 ### Production Runtime path
 
@@ -160,27 +160,27 @@ Both Cranelift and LLVM return `11.0`. Each records 104,001 callback invocations
 
 | Route | Cranelift p50 / p95 / p99 | LLVM p50 / p95 / p99 |
 |---|---:|---:|
-| Direct production interpreter, ns/call | 2,242.498 / 2,313.322 / 2,334.392 | 2,154.629 / 2,262.337 / 2,285.977 |
-| Native via JS wrapper + production host ABI, ns/call | 13,507.755 / 13,918.382 / 15,716.338 | 13,414.190 / 13,812.177 / 13,842.968 |
+| Direct production interpreter, ns/call | 1,756.994 / 1,843.311 / 1,872.469 | 1,737.621 / 1,819.237 / 1,848.109 |
+| Native via JS wrapper + production host ABI, ns/call | 8,934.228 / 10,411.742 / 10,750.757 | 8,912.809 / 11,648.437 / 11,777.839 |
 
 Native includes JavaScript wrapper and production host callback; interpreter is a direct call. These are different call boundaries, not an AOT speed comparison. Only one no-argument Number/F64 profile is covered; direct native Runtime dispatch, native frame lifecycle and compiler-inserted GC stack maps remain absent.
 
 ### Latest backend and toolchain measurements
 
-Environment: Linux 7.0.0-1020-azure, INTEL(R) XEON(R) PLATINUM 8573C, LLVM target CPU `sapphirerapids`, target `x86_64-unknown-linux-gnu`; Rust 1.100.0, LLVM/Clang 18.1.3; 50,000 iterations/sample, 3 warmups and 101 samples. Cranelift uses speed optimization; LLVM uses default optimization. Both use matched host CPU/features and PIC.
+Environment: Linux 7.0.0-1018-aws, Intel(R) Xeon(R) 6975P-C, LLVM target CPU `graniterapids`, target `x86_64-unknown-linux-gnu`; Rust 1.100.0, LLVM/Clang 18.1.3; 50,000 iterations/sample, 3 warmups and 101 samples. Cranelift uses speed optimization; LLVM uses default optimization. Both use matched host CPU/features and PIC.
 
 | Metric | Cranelift | LLVM 18 |
 |---|---:|---:|
-| Compile p50 | 558,008 ns | 6,192,850 ns |
-| Compile p95 / p99 | 594,163 / 607,333 ns | 6,301,353 / 6,429,586 ns |
-| Link p50 | 56,792,597 ns | 56,254,816 ns |
-| Link p95 / p99 | 57,732,794 / 59,410,853 ns | 58,376,789 / 59,299,437 ns |
+| Compile p50 | 411,127 ns | 5,165,252 ns |
+| Compile p95 / p99 | 431,746 / 440,418 ns | 5,253,672 / 5,296,278 ns |
+| Link p50 | 46,654,700 ns | 46,530,943 ns |
+| Link p95 / p99 | 47,646,526 / 47,940,988 ns | 47,745,789 / 47,842,518 ns |
 | Object size | 3,104 B | 3,368 B |
 | Shared library size | 30,632 B | 26,624 B |
 
-Cranelift profile-adapter compile p50 is 11.10× lower; its object is 7.8% smaller. Link p50 is 0.96% slower, while the shared library is 15.1% larger. LLVM packages installed on the runner total 446,670 KiB (~436.2 MiB): llvm-18-dev 329,066 KiB, llvm-18 117,229 KiB, clang-18 375 KiB. This is toolchain footprint, not deployed runtime size.
+Cranelift profile-adapter compile p50 is 12.57× lower; its object is 7.8% smaller. Link p50 is 0.27% slower, while the shared library is 15.1% larger. Cold first invocation (single diagnostic, not a distribution): compile/link 887,788 / 354,118,483 ns for Cranelift and 453,284,478 / 48,594,575 ns for LLVM. LLVM packages installed on the runner total 446,670 KiB (~436.2 MiB): llvm-18-dev 329,066 KiB, llvm-18 117,229 KiB, clang-18 375 KiB. This is toolchain footprint, not deployed runtime size.
 
-The separate C SIMD microkernel reports LLVM auto-vectorization at four f64 lanes / 256 bit (p50 0.31737 ns/element) and Cranelift explicit F64X2 at two lanes (p50 0.35892), scalar baselines 0.47151 / 0.66828. Exact f64-bit correctness passes over 11 lengths. Widths differ, buffers are disjoint by contract without runtime alias guards, and this is not Core IR/JavaScript/TypedArray semantics.
+The separate C SIMD microkernel reports LLVM auto-vectorization at four f64 lanes / 256 bit (p50 0.23415 ns/element) and Cranelift explicit F64X2 at two lanes (p50 0.28303), scalar baselines 0.38041 / 0.53669. Exact f64-bit correctness passes over 11 lengths. Widths differ, buffers are disjoint by contract without runtime alias guards, and this is not Core IR/JavaScript/TypedArray semantics.
 
 Target lookup succeeds for AArch64 Linux, Windows MSVC x86-64 and Apple Silicon triples; this is lookup only. Native object/link/execute evidence remains x86-64 Linux. No physical ARM64 or peak compiler RSS measurement was performed.
 
@@ -194,12 +194,12 @@ The decision therefore remains **NO-GO**. No production backend is selected and 
 
 | Gate | State | Evidence and reason |
 |---|---|---|
-| Review M0 results and preserve their limitations | Verified | Historical OGM-30/31 reports and caveats were reviewed; OGM-62 repeats key comparisons without relabelling M0 mock evidence as production Runtime evidence. |
+| Review M0 results and preserve their limitations | Verified | Historical OGM-30/31 reports and caveats were reviewed; the current-head Fast CI, OGM-30 and OGM-31 artifacts in run 48624869459 are linked in the evidence manifest. Bounded mock/source probes are not relabelled as general production AOT evidence. |
 | Same production-produced Core IR to both backends | Partial | Both adapters consume the same single verified production-produced FunctionDocument for one restricted Number/F64 branch profile; five other measured cases remain pre-authored fixture profiles. This is not general Core IR lowering. |
 | Same production Runtime helpers and host ABI | Partial | The OGM-30 child-process probe loads compiler-produced OGMB into production `Engine -> Runtime -> Context`, invokes each backend through a registered host Function, creates a Number with `ogma_context_create_number`, and forces collection with `ogma_context_collect_unrooted`. Both return 11.0 and pass 104,001 callbacks/collections per backend. It remains one exact-profile JS-wrapper/host-callback route, not direct Runtime-native dispatch, general lowering or native frame/stack-map integration. |
 | Representative consumer source coverage and fallback | Partial | The pinned Brick Breaker source compiles to 16 Core IR documents and 16 loadable OGMB artifacts. The game lifecycle is not executed; per-function native eligibility is not assessed; all 16 functions remain on portable fallback. |
 | Calls, closures, dynamic objects, effects, exceptions and host boundary | Partial | Eight OGM-31 observation cases cover selected branch/loop/Throw/call/host-call profiles with matching traces; Brick Breaker inventory exposes dynamic object/call/closure operations but is not native-executed. General language lowering is not present. |
-| SIMD/vectorization comparison | Partial | The current C microkernel reports LLVM width-4 auto-vectorization (p50 0.31737 ns/element) and Cranelift explicit F64X2 (0.35892), with scalar baselines 0.47151 / 0.66828. It is not production Core IR/JS/TypedArray semantics, widths are not matched, no alias guards exist and only x86-64 ran; the production SIMD gate remains unmet. |
+| SIMD/vectorization comparison | Partial | The current C microkernel reports LLVM width-4 auto-vectorization (p50 0.23415 ns/element) and Cranelift explicit F64X2 (0.28303), with scalar baselines 0.38041 / 0.53669. It is not production Core IR/JS/TypedArray semantics, widths are not matched, no alias guards exist and only x86-64 ran; the production SIMD gate remains unmet. |
 | Fair throughput- and size-oriented Release profiles | Not met | OGM-62 measured Cranelift speed vs LLVM default at one Release configuration. A paired size-oriented profile was not run. |
 | Repeated samples and complete cost model | Partial | 101 samples and raw per-workload distributions exist for compile/link/runtime on one runner. Samples are sequential rather than interleaved; no compiler peak RSS, whole-consumer runtime, runtime memory/GC or complete package cost model exists. |
 | Explicit target matrix with real object/link/execute proof | Not met | Native objects were emitted/linked/executed only for x86-64 Linux. Other targets and linkers are not validated. |
