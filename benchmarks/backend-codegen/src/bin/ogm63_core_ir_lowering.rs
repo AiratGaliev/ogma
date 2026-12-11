@@ -124,10 +124,12 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
         .iter_mut()
         .find(|block| block.id == "entry")
         .context("effectful numeric comparison entry block missing")?;
-    entry.parameters.push(BlockParameter::Effect(EffectDefinition {
-        id: "e0".to_owned(),
-        kind: "effect".to_owned(),
-    }));
+    entry
+        .parameters
+        .push(BlockParameter::Effect(EffectDefinition {
+            id: "e0".to_owned(),
+            kind: "effect".to_owned(),
+        }));
 
     let comparison = entry
         .instructions
@@ -165,15 +167,18 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
             .iter_mut()
             .find(|block| block.id == block_id)
             .with_context(|| format!("effectful comparison successor {block_id} missing"))?;
-        block.parameters.push(BlockParameter::Effect(EffectDefinition {
-            id: effect_id.to_owned(),
-            kind: "effect".to_owned(),
-        }));
+        block
+            .parameters
+            .push(BlockParameter::Effect(EffectDefinition {
+                id: effect_id.to_owned(),
+                kind: "effect".to_owned(),
+            }));
     }
 
     let serialized = serde_json::to_string(&document)?;
-    parse_and_verify(&serialized)
-        .map_err(|diagnostics| anyhow!("effectful Number/F64 less-than fixture is invalid: {diagnostics:?}"))
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("effectful Number/F64 less-than fixture is invalid: {diagnostics:?}")
+    })
 }
 
 fn compile_portable_module(documents: &[FunctionDocument]) -> Result<ExecutableModule> {

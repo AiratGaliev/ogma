@@ -2097,10 +2097,12 @@ mod tests {
             .iter_mut()
             .find(|block| block.id == "entry")
             .unwrap();
-        entry.parameters.push(BlockParameter::Effect(EffectDefinition {
-            id: "e0".to_owned(),
-            kind: "effect".to_owned(),
-        }));
+        entry
+            .parameters
+            .push(BlockParameter::Effect(EffectDefinition {
+                id: "e0".to_owned(),
+                kind: "effect".to_owned(),
+            }));
 
         let comparison = entry.instructions.first_mut().unwrap();
         comparison.op = "js.less_than".to_owned();
@@ -2135,10 +2137,12 @@ mod tests {
                 .iter_mut()
                 .find(|block| block.id == block_id)
                 .unwrap();
-            block.parameters.push(BlockParameter::Effect(EffectDefinition {
-                id: effect_id.to_owned(),
-                kind: "effect".to_owned(),
-            }));
+            block
+                .parameters
+                .push(BlockParameter::Effect(EffectDefinition {
+                    id: effect_id.to_owned(),
+                    kind: "effect".to_owned(),
+                }));
         }
 
         let serialized = serde_json::to_string(&document).unwrap();
