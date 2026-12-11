@@ -1059,11 +1059,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 
             let elided_effects = if matches!(
                 instruction.op.as_str(),
-                "js.to_number"
-                    | "js.less_than"
-                    | "js.greater_than"
-                    | "js.subtract"
-                    | "js.multiply"
+                "js.to_number" | "js.less_than" | "js.greater_than" | "js.subtract" | "js.multiply"
             ) && proof.is_some()
             {
                 elided_effect_names(instruction.effects)
@@ -2138,14 +2134,24 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                         right,
                     } => {
                         let left_value = *values.get(left).with_context(|| {
-                            format!("Cranelift arithmetic left operand missing in {}", instruction.id)
+                            format!(
+                                "Cranelift arithmetic left operand missing in {}",
+                                instruction.id
+                            )
                         })?;
                         let right_value = *values.get(right).with_context(|| {
-                            format!("Cranelift arithmetic right operand missing in {}", instruction.id)
+                            format!(
+                                "Cranelift arithmetic right operand missing in {}",
+                                instruction.id
+                            )
                         })?;
                         match arithmetic {
-                            NativeArithmetic::Subtract => builder.ins().fsub(left_value, right_value),
-                            NativeArithmetic::Multiply => builder.ins().fmul(left_value, right_value),
+                            NativeArithmetic::Subtract => {
+                                builder.ins().fsub(left_value, right_value)
+                            }
+                            NativeArithmetic::Multiply => {
+                                builder.ins().fmul(left_value, right_value)
+                            }
                         }
                     }
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
@@ -2742,10 +2748,22 @@ mod tests {
         assert_eq!(document, original);
         assert_eq!(function.elided_effect_operation_count, 2);
         assert_eq!(function.effect_entry.as_deref(), Some("e0"));
-        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        let entry = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "entry")
+            .unwrap();
         assert_eq!(entry.effect_parameters, vec!["e0".to_owned()]);
-        let subtract = entry.instructions.iter().find(|item| item.id == "subtract").unwrap();
-        let multiply = entry.instructions.iter().find(|item| item.id == "multiply").unwrap();
+        let subtract = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "subtract")
+            .unwrap();
+        let multiply = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "multiply")
+            .unwrap();
 
         assert_eq!(subtract.core_ir_operation, "js.subtract");
         assert_eq!(
@@ -2779,7 +2797,8 @@ mod tests {
 
         let NativeTerminator::Jump {
             effect_arguments, ..
-        } = &entry.terminator else {
+        } = &entry.terminator
+        else {
             panic!("numeric arithmetic result must forward its effect token to the return block");
         };
         assert_eq!(effect_arguments, &vec!["e2".to_owned()]);

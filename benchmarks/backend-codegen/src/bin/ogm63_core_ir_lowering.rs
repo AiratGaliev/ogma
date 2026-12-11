@@ -310,8 +310,9 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
 
     function.blocks = vec![entry, return_block];
     let serialized = serde_json::to_string(&document)?;
-    parse_and_verify(&serialized)
-        .map_err(|diagnostics| anyhow!("effectful Number/F64 arithmetic fixture is invalid: {diagnostics:?}"))
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("effectful Number/F64 arithmetic fixture is invalid: {diagnostics:?}")
+    })
 }
 
 fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
@@ -918,9 +919,21 @@ mod tests {
             panic!("proven Number/F64 arithmetic must lower natively");
         };
         core_ir_lowering::verify_native_function(&function).unwrap();
-        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
-        let subtract = entry.instructions.iter().find(|item| item.id == "subtract").unwrap();
-        let multiply = entry.instructions.iter().find(|item| item.id == "multiply").unwrap();
+        let entry = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "entry")
+            .unwrap();
+        let subtract = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "subtract")
+            .unwrap();
+        let multiply = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "multiply")
+            .unwrap();
         assert!(matches!(
             subtract.operation,
             core_ir_lowering::NativeOperation::Arithmetic {
