@@ -101,7 +101,7 @@
         "llvm": 1.55014
       }
     },
-    "interpretation": "On one Linux x86-64 Intel Xeon Platinum 8573C runner, throughput compile p50 is 0.756 ms for Cranelift and 6.193 ms for LLVM; size-goal compile p50 is 0.739 ms and 6.189 ms respectively. Paired compile deltas strongly favour Cranelift on these bounded adapters, but paired link confidence intervals include zero. Both goals emit the same object/shared-library sizes for each backend (CRL 3,104/30,632 B; LLVM 3,368/26,624 B). Runtime fixture p50s are mixed. Production Runtime probe is one callback/wrapper profile, not a direct AOT performance comparison.",
+    "interpretation": "On one Linux x86-64 AMD EPYC 9V45 runner, the PIC-corrected Cranelift compile p50 is 0.463 ms (throughput) / 0.489 ms (size), compared with LLVM 3.991 / 4.184 ms. Paired compile confidence intervals favour Cranelift on this bounded adapter corpus. Paired link intervals include zero in both profiles. Object size is 3,032 B vs 3,368 B and PIC shared-library size is 26,536 B vs 26,624 B; the size goal did not change these exact-profile sizes. Runtime fixture timings are mixed and not cross-backend paired. The production Runtime callback/wrapper probe is one narrow feasibility path, not a direct AOT speed comparison. LLVM reports host CPU name generic with detected host feature flags; exact CPU scheduler-tuning parity is not claimed.",
     "comparability_limits": [
       "One Linux x86-64 runner and target; no cross-host repeat or physical low-/mid-range ARM64 data.",
       "LLVM reports target CPU name generic while host feature list is host-detected; Cranelift uses cranelift_native host feature autodetection. Same host and target triple, but exact CPU-model scheduler tuning parity is not claimed.",
@@ -476,7 +476,8 @@
         }
       },
       "limitation": "First invocation timings are diagnostics only; link follows the compile series and is not a cold-link measurement."
-    }
+    },
+    "simd_interpretation": "In a separate C microkernel, LLVM auto-vectorizes to eight f64 lanes (512 bit) and Cranelift is measured with explicit F64X2 (two lanes); widths are not matched, Cranelift auto-vectorization is not assessed, and this is not production Core IR or JS/TypedArray semantics."
   },
   "source_derived_profile": {
     "source": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
