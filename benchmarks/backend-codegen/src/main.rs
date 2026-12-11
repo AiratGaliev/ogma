@@ -742,7 +742,6 @@ fn aggregate_proof_budget_limit(options: &Options) -> Result<u64> {
 }
 
 #[derive(Clone)]
-#[derive(Clone)]
 struct CoreFixture {
     label: &'static str,
     id: String,
@@ -2968,12 +2967,7 @@ struct BackendReport {
     runtime_integration: JsonValue,
     workloads: JsonValue,
 }
-fn compile_once(
-    backend: &str,
-    path: &Path,
-    c: &CoreCorpus,
-    goal: OptimizationGoal,
-) -> Result<u64> {
+fn compile_once(backend: &str, path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
     match backend {
         "cranelift" => compile_cranelift(path, c, goal),
         "llvm" => compile_llvm(path, c, goal),
@@ -2998,8 +2992,7 @@ fn compile_and_link_rounds(
     let llvm_first = root.join("llvm-compile-first.o");
     let cranelift_first_compile_ns =
         compile_once("cranelift", &cranelift_first, c, o.optimization_goal)?;
-    let llvm_first_compile_ns =
-        compile_once("llvm", &llvm_first, c, o.optimization_goal)?;
+    let llvm_first_compile_ns = compile_once("llvm", &llvm_first, c, o.optimization_goal)?;
 
     for warmup in 0..o.warmups {
         if warmup % 2 == 0 {
@@ -3039,19 +3032,23 @@ fn compile_and_link_rounds(
         let cranelift_path = root.join(format!("cranelift-compile-{sample}.o"));
         let llvm_path = root.join(format!("llvm-compile-{sample}.o"));
         if sample % 2 == 0 {
-            cranelift_compile_samples.push(
-                compile_once("cranelift", &cranelift_path, c, o.optimization_goal)? as f64,
-            );
-            llvm_compile_samples.push(
-                compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64,
-            );
+            cranelift_compile_samples.push(compile_once(
+                "cranelift",
+                &cranelift_path,
+                c,
+                o.optimization_goal,
+            )? as f64);
+            llvm_compile_samples
+                .push(compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64);
         } else {
-            llvm_compile_samples.push(
-                compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64,
-            );
-            cranelift_compile_samples.push(
-                compile_once("cranelift", &cranelift_path, c, o.optimization_goal)? as f64,
-            );
+            llvm_compile_samples
+                .push(compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64);
+            cranelift_compile_samples.push(compile_once(
+                "cranelift",
+                &cranelift_path,
+                c,
+                o.optimization_goal,
+            )? as f64);
         }
         cranelift_object = cranelift_path;
         llvm_object = llvm_path;
@@ -3078,19 +3075,19 @@ fn compile_and_link_rounds(
     let mut llvm_link_samples = Vec::with_capacity(o.samples);
     for sample in 0..o.samples {
         if sample % 2 == 0 {
-            cranelift_link_samples.push(
-                link(&cranelift_object, &cranelift_shared, &cranelift_helper)? as f64,
-            );
-            llvm_link_samples.push(
-                link(&llvm_object, &llvm_shared, &llvm_helper)? as f64,
-            );
+            cranelift_link_samples.push(link(
+                &cranelift_object,
+                &cranelift_shared,
+                &cranelift_helper,
+            )? as f64);
+            llvm_link_samples.push(link(&llvm_object, &llvm_shared, &llvm_helper)? as f64);
         } else {
-            llvm_link_samples.push(
-                link(&llvm_object, &llvm_shared, &llvm_helper)? as f64,
-            );
-            cranelift_link_samples.push(
-                link(&cranelift_object, &cranelift_shared, &cranelift_helper)? as f64,
-            );
+            llvm_link_samples.push(link(&llvm_object, &llvm_shared, &llvm_helper)? as f64);
+            cranelift_link_samples.push(link(
+                &cranelift_object,
+                &cranelift_shared,
+                &cranelift_helper,
+            )? as f64);
         }
     }
 
@@ -4971,7 +4968,10 @@ mod tests {
         );
         assert!(OptimizationGoal::parse("fastest").is_err());
         assert_eq!(OptimizationGoal::Throughput.cranelift_opt_level(), "speed");
-        assert_eq!(OptimizationGoal::Size.cranelift_opt_level(), "speed_and_size");
+        assert_eq!(
+            OptimizationGoal::Size.cranelift_opt_level(),
+            "speed_and_size"
+        );
         assert_eq!(
             OptimizationGoal::Throughput.llvm_optimization_level(),
             OptimizationLevel::Default
