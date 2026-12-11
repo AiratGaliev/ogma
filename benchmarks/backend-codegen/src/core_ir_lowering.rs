@@ -3035,6 +3035,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn proven_boolean_to_number_and_mixed_primitive_strict_equality_lower_natively() {
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let mut entry = document.function.blocks[0].clone();
+        let source = entry.instructions[0].source.clone();
+
+        let mut to_boolean = entry.instructions[0].clone();
+        to_boolean.id = "to_boolean".to_owned();
+        to_boolean.op = "js.to_boolean".to_owned();
+        to_boolean.operands = vec!["arg_left".to_owned()];
+        to_boolean.result.as_mut().unwrap().id = "truthy".to_owned();
+        to_boolean.attributes.clear();
+
+        let mut to_number = to_boolean.clone();
+        to_number.id = "to_number".to_owned();
+        to_number.op = "js.to_number".to_owned();
+        to_number.operands = vec!["truthy".to_owned()];
+        to_number.result.as_mut().unwrap().id = "boolean_number".to_owned();
+        to_number.result.as_mut().unwrap().semantic_type = SemanticType::Number;
+        to_number.result.as_mut().unwrap().representation = Representation::F64;
+
+        let mut strict_equal = to_boolean.clone();
+        strict_equal.id = "mixed_strict_equal".to_owned();
+        strict_equal.op = "js.strict_equal".to_owned();
+        strict_equal.operands = vec!["truthy".to_owned(), "arg_right".to_owned()];
+        strict_equal.result.as_mut().unwrap().id = "mixed_equal".to_owned();
+
+        entry.instructions = vec![to_boolean, to_number, strict_equal];
+        entry.terminator = Terminator::Return {
+            value: Some("boolean_number".to_owned()),
+            source,
+        };
+        document.function.blocks = vec![entry];
+
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("proven Boolean ToNumber and mixed primitive strict equality must lower natively");
+        };
+        verify_native_function(&function).unwrap();
+
+        let entry = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "entry")
+            .unwrap();
+        let to_number = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "to_number")
+            .unwrap();
+        assert_eq!(
+            to_number.operation,
+            NativeOperation::ToNumberBoolean {
+                value: "truthy".to_owned(),
+            }
+        );
+        let mixed_equal = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "mixed_strict_equal")
+            .unwrap();
+        assert_eq!(
+            mixed_equal.operation,
+            NativeOperation::Constant {
+                constant: NativeConstant::I1 { value: false },
+            }
+        );
+    }
+
     fn dynamic_property_access_document(operation: &str) -> FunctionDocument {
         assert!(matches!(operation, "js.get_property" | "js.get_element"));
         let mut document = load_fixture("tests/core-ir/fixtures/positive-dynamic-exception.json");
