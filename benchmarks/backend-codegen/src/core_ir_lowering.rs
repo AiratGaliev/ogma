@@ -1090,10 +1090,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     .iter()
                     .find(|candidate| candidate.id == else_edge.target)
                     .ok_or_else(|| anyhow!("verified Core IR else target disappeared"))?;
-                let then_effect_arguments =
-                    edge_effect_arguments(then_block, &then_edge.arguments);
-                let else_effect_arguments =
-                    edge_effect_arguments(else_block, &else_edge.arguments);
+                let then_effect_arguments = edge_effect_arguments(then_block, &then_edge.arguments);
+                let else_effect_arguments = edge_effect_arguments(else_block, &else_edge.arguments);
                 let then_arguments = match edge_values(then_block, &then_edge.arguments, &facts) {
                     Ok(arguments) => arguments,
                     Err(error) => {
@@ -1379,10 +1377,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                 if !effect_tokens.insert(token.clone()) {
                     bail!("native verifier: duplicate effect-token definition {token}");
                 }
-                effect_locations.insert(
-                    token.clone(),
-                    (Some(block.id.clone()), index as isize),
-                );
+                effect_locations.insert(token.clone(), (Some(block.id.clone()), index as isize));
             }
         }
     }
@@ -1639,7 +1634,10 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     instruction.id
                 );
             }
-            if matches!(instruction.exception.as_ref(), Some(ExceptionFlow::Edge { .. })) {
+            if matches!(
+                instruction.exception.as_ref(),
+                Some(ExceptionFlow::Edge { .. })
+            ) {
                 bail!(
                     "native verifier: local exception edge in {} cannot be erased from a native plan",
                     instruction.id
@@ -1653,10 +1651,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     instruction.core_ir_operation.as_str(),
                     &instruction.operation,
                 ) {
-                    (
-                        "js.to_number",
-                        NativeOperation::Copy { .. },
-                    )
+                    ("js.to_number", NativeOperation::Copy { .. })
                     | (
                         "js.less_than",
                         NativeOperation::Compare {
@@ -2439,9 +2434,17 @@ mod tests {
         assert_eq!(document, original);
         assert_eq!(function.elided_effect_operation_count, 1);
         assert_eq!(function.effect_entry.as_deref(), Some("e0"));
-        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        let entry = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "entry")
+            .unwrap();
         assert_eq!(entry.effect_parameters, vec!["e0"]);
-        let comparison = entry.instructions.iter().find(|item| item.id == "cmp").unwrap();
+        let comparison = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "cmp")
+            .unwrap();
         assert_eq!(comparison.core_ir_operation, "js.less_than");
         assert_eq!(comparison.effect_in.as_deref(), Some("e0"));
         assert_eq!(comparison.effect_out.as_deref(), Some("e1"));
@@ -2462,7 +2465,8 @@ mod tests {
             then_effect_arguments,
             else_effect_arguments,
             ..
-        } = &entry.terminator else {
+        } = &entry.terminator
+        else {
             panic!("effect-token comparison should preserve its branch");
         };
         assert_eq!(then_effect_arguments, &vec!["e1".to_owned()]);

@@ -467,8 +467,7 @@ fn run_native_comparison(
         let mut native_samples = Vec::with_capacity(sample_count);
         let mut interpreter_samples = Vec::with_capacity(sample_count);
         for sample in 0..sample_count {
-            let (native_elapsed_ns, native_checksum) =
-                benchmark_native(&entry, cases, iterations)?;
+            let (native_elapsed_ns, native_checksum) = benchmark_native(&entry, cases, iterations)?;
             let (interpreter_elapsed_ns, interpreter_checksum) =
                 benchmark_interpreter(documents, function_name, cases, iterations)?;
             if native_checksum != interpreter_checksum {
@@ -501,11 +500,14 @@ fn run_native_comparison(
         interpreter_elapsed.sort_unstable();
         let native_median_ns = native_elapsed[native_elapsed.len() / 2];
         let interpreter_median_ns = interpreter_elapsed[interpreter_elapsed.len() / 2];
-        let native_p95_ns = native_elapsed[((native_elapsed.len() * 95).div_ceil(100)).saturating_sub(1)];
+        let native_p95_ns =
+            native_elapsed[((native_elapsed.len() * 95).div_ceil(100)).saturating_sub(1)];
         let interpreter_p95_ns =
             interpreter_elapsed[((interpreter_elapsed.len() * 95).div_ceil(100)).saturating_sub(1)];
         let native_checksum = native_samples[0]["checksum"].as_u64().unwrap_or_default();
-        let interpreter_checksum = interpreter_samples[0]["checksum"].as_u64().unwrap_or_default();
+        let interpreter_checksum = interpreter_samples[0]["checksum"]
+            .as_u64()
+            .unwrap_or_default();
         candidates.push(json!({
             "backend": backend,
             "optimization_profile": if backend == "cranelift" { "Cranelift speed; PIC" } else { "LLVM Default; PIC" },
