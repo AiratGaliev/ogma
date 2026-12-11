@@ -190,6 +190,11 @@ fn boolean_to_number_and_mixed_equality_document(root: &Path) -> Result<Function
         .context("Boolean ToNumber source instruction missing")?
         .source
         .clone();
+    document.function.effect_entry = Some("e0".to_owned());
+    entry.parameters.push(BlockParameter::Effect(EffectDefinition {
+        id: "e0".to_owned(),
+        kind: "effect".to_owned(),
+    }));
 
     let mut to_boolean = entry.instructions[0].clone();
     to_boolean.id = "to_boolean".to_owned();
@@ -205,6 +210,18 @@ fn boolean_to_number_and_mixed_equality_document(root: &Path) -> Result<Function
     to_number.result.as_mut().unwrap().id = "boolean_number".to_owned();
     to_number.result.as_mut().unwrap().semantic_type = ogma_core_ir::SemanticType::Number;
     to_number.result.as_mut().unwrap().representation = ogma_core_ir::Representation::F64;
+    to_number.effects = Effects {
+        may_allocate: true,
+        may_gc: true,
+        may_throw: true,
+        may_suspend: false,
+        may_call_host: true,
+        may_reenter: true,
+        may_mutate_shape: true,
+    };
+    to_number.effect_in = Some("e0".to_owned());
+    to_number.effect_out = Some("e1".to_owned());
+    to_number.exception = Some(ExceptionFlow::Propagate);
 
     let mut strict_equal = to_boolean.clone();
     strict_equal.id = "mixed_strict_equal".to_owned();
