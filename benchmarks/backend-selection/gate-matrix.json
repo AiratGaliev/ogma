@@ -1,37 +1,37 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
-  "final_verified_head": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
+  "audited_revision": "4458bd6c62901420bc1481b111d468860516a4d4",
+  "final_verified_head": "4458bd6c62901420bc1481b111d468860516a4d4",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
   "candidates": {
-    "cranelift": "Leading M0 candidate, not selected: 11.10x lower exact-profile adapter compile p50 and 7.8% smaller object on one Intel x86-64 runner; link p50 is 0.96% slower and shared library 15.1% larger. The bounded Runtime bridge passes, but does not prove direct AOT Runtime dispatch.",
-    "llvm": "Benchmark/reference adapter only, not selected: similar link latency and smaller shared library. LLVM auto-vectorizes the separate C microkernel to four f64 lanes / 256 bit; this is not production Core IR or JavaScript semantics and is not width-matched to Cranelift F64X2."
+    "cranelift": "Not selected. Across two bounded Release goals, the exact-profile compile p50 is substantially lower than LLVM; link latency is statistically indistinguishable, object files are 7.8% smaller but linked libraries are 15.1% larger. Runtime fixture results are mixed. This is not general production Core IR or consumer evidence.",
+    "llvm": "Reference adapter only. Runtime fixture results are mixed; LLVM auto-vectorizes the separate C microkernel to 4 f64 lanes while Cranelift uses explicit 2-lane F64X2. Neither candidate meets production semantic, GC/root and cross-target hard gates."
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
-      "workflow_run_id": 48624869459,
-      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
-      "runner": "Linux 7.0.0-1018-aws, Intel(R) Xeon(R) 6975P-C",
-      "rust": "1.100.0",
+      "tested_revision": "4458bd6c62901420bc1481b111d468860516a4d4",
+      "workflow_run_id": 48740999115,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115",
+      "runner": "Linux 7.0.0-1020-azure, INTEL(R) XEON(R) PLATINUM 8573C",
+      "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
       "llvm": "18.1.3",
       "clang": "18.1.3",
-      "llvm_target_cpu": "graniterapids",
+      "llvm_target_cpu": "sapphirerapids",
       "target": "x86_64-unknown-linux-gnu",
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC",
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947",
-      "raw_artifact_id": 16444617947,
+      "build_configuration": "Release throughput and size goals; CRL speed / LLVM Default and CRL speed_and_size / LLVM Less; matched host CPU/features; PIC",
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498688962",
+      "raw_artifact_id": 16498688962,
       "raw_artifact_retention_days": 90,
-      "generated_lock_sha256": "11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094",
+      "generated_lock_sha256": "7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f",
       "compile_time_ns_p50": {
         "cranelift": 411127,
         "llvm": 5165252,
@@ -68,172 +68,483 @@
       "production_runtime_probe": {
         "status": "passed",
         "runtime": "production ogma-embedding Engine -> Runtime -> Context",
-        "path": "same production-compiler OGMB module; native backend function invoked via explicit host Function argument through Context::register_c_host_function",
-        "abi": "production ABI v1; ogma_context_create_number; ogma_context_collect_unrooted",
         "both_backends_return_match_interpreter": true,
         "return_value": 11,
         "callback_invocations_per_backend": 104001,
         "validation_calls_per_backend": 1,
         "measurement_calls_per_backend": 104000,
         "forced_collections_per_backend": 104001,
-        "interpreter_ns_per_call_p50": {
-          "cranelift": 1756.994,
-          "llvm": 1737.621
+        "host_abi": "production ABI v1 via Context::register_c_host_function; result conversion ogma_context_create_number; forced collection ogma_context_collect_unrooted",
+        "native_call_boundary": "compiled JavaScript wrapper -> explicit host Function -> registered C callback -> native backend pointer",
+        "per_backend_peak_rss_kib": {
+          "throughput": {
+            "cranelift": 4968,
+            "llvm": 4860
+          },
+          "size": {
+            "cranelift": 4860,
+            "llvm": 4860
+          }
         },
-        "interpreter_ns_per_call_p95": {
-          "cranelift": 1843.311,
-          "llvm": 1819.237
+        "throughput_timing_ns_per_call": {
+          "cranelift": {
+            "interpreter": {
+              "p50": 2242.184,
+              "p95": 2372.154,
+              "p99": 2452.334
+            },
+            "native_via_abi": {
+              "p50": 13601.501,
+              "p95": 13997.685,
+              "p99": 14045.938
+            }
+          },
+          "llvm": {
+            "interpreter": {
+              "p50": 2129.271,
+              "p95": 2252.596,
+              "p99": 2306.151
+            },
+            "native_via_abi": {
+              "p50": 13520.135,
+              "p95": 13857.304,
+              "p99": 14522.018
+            }
+          }
         },
-        "interpreter_ns_per_call_p99": {
-          "cranelift": 1872.469,
-          "llvm": 1848.109
+        "size_timing_ns_per_call": {
+          "cranelift": {
+            "interpreter": {
+              "p50": 2216.754,
+              "p95": 2314.687,
+              "p99": 2358.129
+            },
+            "native_via_abi": {
+              "p50": 13571.338,
+              "p95": 14042.594,
+              "p99": 14190.332
+            }
+          },
+          "llvm": {
+            "interpreter": {
+              "p50": 2139.513,
+              "p95": 2256.863,
+              "p99": 2484.195
+            },
+            "native_via_abi": {
+              "p50": 13393.374,
+              "p95": 13867.643,
+              "p99": 14054.73
+            }
+          }
         },
-        "native_via_production_abi_ns_per_call_p50": {
-          "cranelift": 8934.228,
-          "llvm": 8912.809
-        },
-        "native_via_production_abi_ns_per_call_p95": {
-          "cranelift": 10411.742,
-          "llvm": 11648.437
-        },
-        "native_via_production_abi_ns_per_call_p99": {
-          "cranelift": 10750.757,
-          "llvm": 11777.839
-        },
-        "interpretation": "Native route includes a JavaScript wrapper and production C host-call dispatch; the direct interpreter route does not. This is a bridge feasibility measurement, not an AOT speed comparison."
+        "limitation": "one no-argument Number/F64 profile through JS wrapper and host callback; this does not prove direct Runtime native dispatch, general Core IR lowering or compiler-generated roots/stack maps"
       },
       "source_derived_profile": {
         "source_path": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
         "source_sha256": "ed6cf939617272c7489e41ba9ac6072f74e8026fa11b76e4ce5596f30bbcfedf",
         "function": "ogm62_source_branch",
-        "native_dispatch_wrapper": "ogm62_native_dispatch(native_branch)",
         "same_production_core_ir_and_ogmb": true,
         "production_runtime_probe_passed": true,
         "both_native_backends_match_interpreter": true,
         "return_value": 11,
-        "general_core_ir_lowering": false
+        "general_core_ir_lowering": false,
+        "limitation": "one shape-checked no-argument Number/F64 branch only"
       },
       "brick_breaker_consumer_audit": {
         "upstream_revision": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+        "upstream_source_sha256": "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2",
         "core_ir_functions": 16,
         "ogmb_artifacts": 16,
-        "frontend_and_compile_accepted": true,
-        "interpreter_loadable": true,
+        "interpreter_loadable_functions": 16,
         "game_lifecycle_executed": false,
         "native_eligibility": "not_assessed",
-        "native_eligible_functions": 0,
-        "portable_fallback_functions": 16,
-        "source_sha256": "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2"
+        "assessment_complete": false,
+        "per_function_fallback_decisions": [
+          {
+            "function_id": "fn_program",
+            "function_name": "<program>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_2",
+            "function_name": "<function@3838>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_3",
+            "function_name": "<function@5220>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_6",
+            "function_name": "<function@5617>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_7",
+            "function_name": "<function@5752>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_8",
+            "function_name": "<function@5931>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_9",
+            "function_name": "<function@6351>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_14",
+            "function_name": "<function@7079>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_20",
+            "function_name": "<function@8241>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_22",
+            "function_name": "<function@9076>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_23",
+            "function_name": "<function@9201>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_27",
+            "function_name": "<function@9903>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_30",
+            "function_name": "<function@10419>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_33",
+            "function_name": "<function@11073>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_34",
+            "function_name": "<function@11191>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          },
+          {
+            "function_id": "fn_class_default_ctor_binding_1",
+            "function_name": "BrickBreakerGame::<constructor>",
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+          }
+        ],
+        "selected_path": "portable_ogmb_interpreter",
+        "limitation": "EngineApi host implementation (entities, physics, input, audio, time) is absent; no general native eligibility classifier exists"
       },
       "simd_vectorization_probe": {
         "status": "passed",
-        "profile": "isolated C feasibility microkernel, not canonical Core IR or JavaScript/TypedArray semantics",
+        "profile": "isolated C codegen microkernel; not canonical Core IR or JavaScript/TypedArray semantics",
         "operation": "dst[i] = a[i] * scale + b[i]",
-        "llvm_auto": {
+        "alias_contract": "a, b and dst are disjoint buffers; LLVM C source expresses restrict; Cranelift uses the same proven-disjoint caller contract without noalias metadata",
+        "llvm_vectorizer": {
           "vectorized": true,
           "width_lanes": 4,
           "width_bits": 256,
-          "p50_ns_per_element": 0.23415160179138184,
-          "p95": 0.2374706268310547,
-          "p99": 0.23832058906555176,
-          "effective_gb_per_second": 102.49769728836995
+          "interleave_count": 4,
+          "packed_fp_instructions": [
+            "vmulpd",
+            "vaddpd"
+          ]
         },
-        "llvm_scalar": {
-          "p50_ns_per_element": 0.3804137706756592,
-          "p95": 0.3869938850402832,
-          "p99": 0.39202141761779785,
-          "effective_gb_per_second": 63.08919878839613
+        "cranelift_vectorizer": {
+          "automatic_vectorization": false,
+          "explicit_vector_width_lanes": 2,
+          "explicit_vector_width_bits": 128,
+          "packed_fp_instructions": [
+            "vmulpd",
+            "vaddpd"
+          ]
         },
-        "cranelift_explicit_f64x2": {
-          "vectorized": true,
-          "width_lanes": 2,
-          "width_bits": 128,
-          "p50_ns_per_element": 0.28302526473999023,
-          "p95": 0.28815531730651855,
-          "p99": 0.3203458786010742,
-          "effective_gb_per_second": 84.79808338682531
+        "benchmark": {
+          "llvm_auto": {
+            "vector_lanes": 4,
+            "vector_bits": 256,
+            "p50_ns_per_element": 0.3205885887145996,
+            "p95_ns_per_element": 0.33080220222473145,
+            "p99_ns_per_element": 0.33420705795288086,
+            "effective_gb_per_second": 74.8623027919616
+          },
+          "llvm_scalar": {
+            "vector_lanes": 0,
+            "p50_ns_per_element": 0.4614524841308594,
+            "p95_ns_per_element": 0.47669124603271484,
+            "p99_ns_per_element": 0.545933723449707,
+            "effective_gb_per_second": 52.0096885927567
+          },
+          "cranelift_explicit_f64x2": {
+            "vector_lanes": 2,
+            "vector_bits": 128,
+            "p50_ns_per_element": 0.4219086170196533,
+            "p95_ns_per_element": 0.43839550018310547,
+            "p99_ns_per_element": 0.44159531593322754,
+            "effective_gb_per_second": 56.884356071073164
+          },
+          "cranelift_scalar": {
+            "vector_lanes": 0,
+            "p50_ns_per_element": 0.6739833354949951,
+            "p95_ns_per_element": 0.9572350978851318,
+            "p99_ns_per_element": 0.9706263542175293,
+            "effective_gb_per_second": 35.60918903487966
+          }
         },
-        "cranelift_scalar": {
-          "p50_ns_per_element": 0.5366904735565186,
-          "p95": 0.5464432239532471,
-          "p99": 0.5522973537445068,
-          "effective_gb_per_second": 44.71851315145912
+        "correctness": {
+          "variants": 4,
+          "checks_per_variant": 11,
+          "lengths": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            7,
+            15,
+            16,
+            17,
+            257
+          ],
+          "exact_f64_bit_checks_passed": true
         },
-        "cranelift_automatic_vectorization": false,
-        "correctness_lengths": [
-          0,
-          1,
-          2,
-          3,
-          4,
-          5,
-          7,
-          15,
-          16,
-          17,
-          257
-        ],
-        "exact_f64_bit_checks_passed": true,
+        "codegen_artifacts": {
+          "cranelift_object_bytes": 880,
+          "cranelift_shared_library_bytes": 15144,
+          "llvm_auto_shared_library_bytes": 15264,
+          "llvm_scalar_shared_library_bytes": 15264,
+          "llvm_auto_packed_fp_instructions": true,
+          "llvm_scalar_packed_fp_instructions": false,
+          "cranelift_explicit_packed_fp_instructions": true,
+          "cranelift_scalar_packed_fp_instructions": false
+        },
         "limitations": [
-          "LLVM auto-vectorizer emits four f64 lanes / 256 bit while Cranelift explicit F64X2 emits two lanes / 128 bit; widths are not matched.",
+          "LLVM auto-vectorizer emits four f64 lanes / 256 bit; Cranelift explicit F64X2 emits two lanes / 128 bit. Widths are not matched.",
           "Separate C microkernel, not canonical Core IR or JavaScript/TypedArray semantics.",
-          "Disjoint buffers are a caller precondition; runtime alias guards are absent.",
-          "Only x86-64 measured; no physical ARM64 or peak RSS."
+          "Disjoint buffers are a caller precondition; no runtime alias guards.",
+          "Only x86-64 measured; no physical ARM64."
         ]
       },
       "llvm_installed_package_footprint_kib": 446670,
       "llvm_installed_package_sizes_kib": {
-        "clang-18": 375,
+        "llvm-18-dev": 329066,
         "llvm-18": 117229,
-        "llvm-18-dev": 329066
+        "clang-18": 375
       },
       "target_lookup": [
         {
           "triple": "x86_64-unknown-linux-gnu",
-          "cranelift": true,
-          "llvm": true,
-          "scope": "target lookup only"
+          "status": "object emitted, linked and executed"
         },
         {
           "triple": "aarch64-unknown-linux-gnu",
-          "cranelift": true,
-          "llvm": true,
-          "scope": "target lookup only"
+          "status": "target lookup only"
         },
         {
           "triple": "x86_64-pc-windows-msvc",
-          "cranelift": true,
-          "llvm": true,
-          "scope": "target lookup only"
+          "status": "target lookup only"
         },
         {
           "triple": "aarch64-apple-darwin",
-          "cranelift": true,
-          "llvm": true,
-          "scope": "target lookup only"
+          "status": "target lookup only"
         }
-      ]
+      ],
+      "optimization_profiles": {
+        "throughput": {
+          "cranelift": {
+            "compile_ns": {
+              "p50": 755561,
+              "p95": 826366,
+              "p99": 859338
+            },
+            "link_ns": {
+              "p50": 59590354,
+              "p95": 60637684,
+              "p99": 62012757
+            },
+            "object_bytes": 3104,
+            "shared_library_bytes": 30632
+          },
+          "llvm": {
+            "compile_ns": {
+              "p50": 6193388,
+              "p95": 6371676,
+              "p99": 6459565
+            },
+            "link_ns": {
+              "p50": 59826775,
+              "p95": 61092691,
+              "p99": 63302578
+            },
+            "object_bytes": 3368,
+            "shared_library_bytes": 26624
+          },
+          "compiler_peak_rss_kib": {
+            "cranelift": 78500,
+            "llvm": 78464
+          },
+          "production_runtime_peak_rss_kib": {
+            "cranelift": 4968,
+            "llvm": 4860
+          }
+        },
+        "size": {
+          "cranelift": {
+            "compile_ns": {
+              "p50": 738548,
+              "p95": 823364,
+              "p99": 872448
+            },
+            "link_ns": {
+              "p50": 58631497,
+              "p95": 59952201,
+              "p99": 71865264
+            },
+            "object_bytes": 3104,
+            "shared_library_bytes": 30632
+          },
+          "llvm": {
+            "compile_ns": {
+              "p50": 6188714,
+              "p95": 6633603,
+              "p99": 6808859
+            },
+            "link_ns": {
+              "p50": 58656971,
+              "p95": 60669136,
+              "p99": 65193215
+            },
+            "object_bytes": 3368,
+            "shared_library_bytes": 26624
+          },
+          "compiler_peak_rss_kib": {
+            "cranelift": 78464,
+            "llvm": 78504
+          },
+          "production_runtime_peak_rss_kib": {
+            "cranelift": 4860,
+            "llvm": 4860
+          }
+        }
+      },
+      "paired_compile_link_statistics": {
+        "sample_count": 101,
+        "delta_definition": "LLVM sample minus Cranelift sample at the same interleaved sample index; compile/link only",
+        "method": "paired Student t 95% confidence interval, df=100",
+        "throughput": {
+          "compile_ns": {
+            "mean_delta": 5505813.3663,
+            "sample_sd": 141453.8826,
+            "ci95_lower": 5477902.2697,
+            "ci95_upper": 5533724.4629,
+            "cranelift_mean": 710075.5941,
+            "llvm_mean": 6215888.9604
+          },
+          "link_ns": {
+            "mean_delta": 70601.4356,
+            "sample_sd": 1237666.2754,
+            "ci95_lower": -173609.7682,
+            "ci95_upper": 314812.6395,
+            "cranelift_mean": 59726245.4554,
+            "llvm_mean": 59796846.8911
+          }
+        },
+        "size": {
+          "compile_ns": {
+            "mean_delta": 5545135.495,
+            "sample_sd": 180424.4265,
+            "ci95_lower": 5509534.8915,
+            "ci95_upper": 5580736.0986,
+            "cranelift_mean": 704144.9802,
+            "llvm_mean": 6249280.4752
+          },
+          "link_ns": {
+            "mean_delta": -49918.7723,
+            "sample_sd": 2874278.6006,
+            "ci95_lower": -617059.5688,
+            "ci95_upper": 517222.0243,
+            "cranelift_mean": 58960677.3069,
+            "llvm_mean": 58910758.5347
+          }
+        },
+        "limitation": "Compile/link samples are paired/interleaved. Fixture runtime workloads are serial backend-by-backend inside independent OGM-19 proof Runtime contexts; do not interpret their cross-backend differences as paired statistics."
+      },
+      "compiler_peak_rss": {
+        "measurement_method": "/usr/bin/time -v around an isolated one-backend compile-only benchmark process; includes executable process and production Core IR corpus loading",
+        "throughput_kib": {
+          "cranelift": 78500,
+          "llvm": 78464
+        },
+        "size_kib": {
+          "cranelift": 78464,
+          "llvm": 78504
+        },
+        "scope_limitation": "one Linux x86-64 CI host; not incremental backend-only RSS or whole-consumer/runtime memory"
+      }
     },
     "ogm31": {
-      "tested_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
-      "workflow_run_id": 48624869459,
-      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
+      "tested_revision": "4458bd6c62901420bc1481b111d468860516a4d4",
+      "workflow_run_id": 48740999115,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115",
       "target": "x86_64-unknown-linux-gnu",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16442559530",
-      "raw_artifact_id": 16442559530,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498364386",
+      "raw_artifact_id": 16498364386,
       "raw_artifact_retention_days": 90,
       "native_objects": {
         "cranelift_bytes": 3104,
         "llvm_bytes": 3368
       },
-      "production_runtime_probe_binary_built_and_used": false,
-      "limitations": "OGM-19/27/32 equivalence, host callbacks, root maps and safepoints remain mock ABI/value-store and modeled shadow-frame proofs; not production collector/native stack-map integration.",
       "production_runtime_probe_binary_built": true,
-      "production_runtime_probe_execution": "The OGM-31 job builds the isolated probe binary; the separate production Engine/Runtime/Context probe is executed by the OGM-30 job."
+      "production_runtime_probe_binary_built_and_used": false,
+      "production_runtime_probe_execution": "Production embedding Engine/Runtime/Context callback and collection probe is executed by OGM-30; OGM-31 builds the probe binary and separately validates the same-Core-IR fixture/mock-ABI semantics.",
+      "limitations": "OGM-19/27/32 proof validates the mock C ABI/value store and modeled shadow frames; it is not production collector/native stack-map integration."
     },
     "source_branch": {
       "function": "ogm62_source_branch",
@@ -246,55 +557,219 @@
     },
     "brick_breaker": {
       "upstream_revision": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+      "upstream_source_sha256": "95f3eadb9cb4963c42f63d6e3cf357957e4ee4d9f81f3fc98d18f742a82d8dc2",
       "core_ir_functions": 16,
       "ogmb_artifacts": 16,
-      "interpreter_loadable": true,
+      "interpreter_loadable_functions": 16,
       "game_lifecycle_executed": false,
       "native_eligibility": "not_assessed",
-      "native_eligible_functions": 0,
-      "portable_fallback_functions": 16
+      "assessment_complete": false,
+      "per_function_fallback_decisions": [
+        {
+          "function_id": "fn_program",
+          "function_name": "<program>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_2",
+          "function_name": "<function@3838>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_3",
+          "function_name": "<function@5220>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_6",
+          "function_name": "<function@5617>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_7",
+          "function_name": "<function@5752>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_8",
+          "function_name": "<function@5931>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_9",
+          "function_name": "<function@6351>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_14",
+          "function_name": "<function@7079>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_20",
+          "function_name": "<function@8241>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_22",
+          "function_name": "<function@9076>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_23",
+          "function_name": "<function@9201>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_27",
+          "function_name": "<function@9903>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_30",
+          "function_name": "<function@10419>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_33",
+          "function_name": "<function@11073>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_34",
+          "function_name": "<function@11191>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        },
+        {
+          "function_id": "fn_class_default_ctor_binding_1",
+          "function_name": "BrickBreakerGame::<constructor>",
+          "native_eligibility": "not_assessed",
+          "selected_execution_path": "portable_ogmb_interpreter",
+          "reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; retained on the portable path without claiming inherent AOT ineligibility."
+        }
+      ],
+      "selected_path": "portable_ogmb_interpreter",
+      "limitation": "EngineApi host implementation (entities, physics, input, audio, time) is absent; no general native eligibility classifier exists"
     },
     "simd_probe": {
-      "profile": "isolated C feasibility microkernel; not Core IR/JavaScript/TypedArray semantics",
+      "status": "passed",
+      "profile": "isolated C codegen microkernel; not canonical Core IR or JavaScript/TypedArray semantics",
       "operation": "dst[i] = a[i] * scale + b[i]",
-      "llvm": {
+      "alias_contract": "a, b and dst are disjoint buffers; LLVM C source expresses restrict; Cranelift uses the same proven-disjoint caller contract without noalias metadata",
+      "llvm_vectorizer": {
         "vectorized": true,
-        "width_lanes": 8,
-        "width_bits": 512,
-        "p50_ns_per_element": 0.2594294548,
-        "p95_ns_per_element": 0.2632069588,
-        "p99_ns_per_element": 0.2692048548
+        "width_lanes": 4,
+        "width_bits": 256,
+        "interleave_count": 4,
+        "packed_fp_instructions": [
+          "vmulpd",
+          "vaddpd"
+        ]
       },
-      "cranelift": {
+      "cranelift_vectorizer": {
         "automatic_vectorization": false,
-        "explicit_vector_type": "F64X2",
-        "width_lanes": 2,
-        "width_bits": 128,
-        "p50_ns_per_element": 0.4129991531,
-        "p95_ns_per_element": 0.4165639877,
-        "p99_ns_per_element": 0.4249854088
+        "explicit_vector_width_lanes": 2,
+        "explicit_vector_width_bits": 128,
+        "packed_fp_instructions": [
+          "vmulpd",
+          "vaddpd"
+        ]
       },
-      "llvm_scalar_p50_ns_per_element": 0.3449008465,
-      "cranelift_scalar_p50_ns_per_element": 0.8222947121,
-      "correctness_lengths": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        7,
-        15,
-        16,
-        17,
-        257
-      ],
-      "exact_f64_bit_checks_passed": true,
+      "benchmark": {
+        "llvm_auto": {
+          "vector_lanes": 4,
+          "vector_bits": 256,
+          "p50_ns_per_element": 0.3205885887145996,
+          "p95_ns_per_element": 0.33080220222473145,
+          "p99_ns_per_element": 0.33420705795288086,
+          "effective_gb_per_second": 74.8623027919616
+        },
+        "llvm_scalar": {
+          "vector_lanes": 0,
+          "p50_ns_per_element": 0.4614524841308594,
+          "p95_ns_per_element": 0.47669124603271484,
+          "p99_ns_per_element": 0.545933723449707,
+          "effective_gb_per_second": 52.0096885927567
+        },
+        "cranelift_explicit_f64x2": {
+          "vector_lanes": 2,
+          "vector_bits": 128,
+          "p50_ns_per_element": 0.4219086170196533,
+          "p95_ns_per_element": 0.43839550018310547,
+          "p99_ns_per_element": 0.44159531593322754,
+          "effective_gb_per_second": 56.884356071073164
+        },
+        "cranelift_scalar": {
+          "vector_lanes": 0,
+          "p50_ns_per_element": 0.6739833354949951,
+          "p95_ns_per_element": 0.9572350978851318,
+          "p99_ns_per_element": 0.9706263542175293,
+          "effective_gb_per_second": 35.60918903487966
+        }
+      },
+      "correctness": {
+        "variants": 4,
+        "checks_per_variant": 11,
+        "lengths": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          7,
+          15,
+          16,
+          17,
+          257
+        ],
+        "exact_f64_bit_checks_passed": true
+      },
+      "codegen_artifacts": {
+        "cranelift_object_bytes": 880,
+        "cranelift_shared_library_bytes": 15144,
+        "llvm_auto_shared_library_bytes": 15264,
+        "llvm_scalar_shared_library_bytes": 15264,
+        "llvm_auto_packed_fp_instructions": true,
+        "llvm_scalar_packed_fp_instructions": false,
+        "cranelift_explicit_packed_fp_instructions": true,
+        "cranelift_scalar_packed_fp_instructions": false
+      },
       "limitations": [
-        "Not width-matched (8 versus 2 f64 lanes).",
-        "Not canonical Core IR or JavaScript/TypedArray semantics.",
+        "LLVM auto-vectorizer emits four f64 lanes / 256 bit; Cranelift explicit F64X2 emits two lanes / 128 bit. Widths are not matched.",
+        "Separate C microkernel, not canonical Core IR or JavaScript/TypedArray semantics.",
         "Disjoint buffers are a caller precondition; no runtime alias guards.",
-        "Only x86-64; no ARM64 or peak RSS."
+        "Only x86-64 measured; no physical ARM64."
       ]
     }
   },
@@ -303,91 +778,89 @@
       "id": "m0-evidence-review",
       "status": "verified",
       "required_for_go": true,
-      "reason": "Decision evidence is tied to adbc258e8b6e5ca443182102b8bf424bd6801ef8; Fast CI, OGM-30 and OGM-31 passed in run 48624869459. Full OGM-30/31 artifacts are retained for 90 days."
+      "reason": "OGM-30/31 M0 caveats were reviewed and preserved. The current measurement run 48740999115 and artifacts 16498688962/16498364386 are linked; the decision remains an explicit NO-GO."
     },
     {
       "id": "production-source-core-ir",
       "status": "partial",
       "required_for_go": true,
-      "reason": "One actual source-produced, shape-checked Number/F64 Core IR function is compiled to OGMB and run through the production interpreter; both backend outputs match it. A separate production Engine/Runtime/Context probe invokes each native function through an explicit registered host Function and production ABI. This remains one narrow profile; no general Core IR lowering exists."
+      "reason": "Both candidates consume the same production-produced, verifier-checked FunctionDocument and match the production interpreter/OGMB for one no-argument Number/F64 branch. The remaining fixture corpus uses pre-authored, exact-profile Core IR adapters; no general production Core IR lowerer exists (OGM-63)."
     },
     {
       "id": "production-runtime-host-abi",
       "status": "partial",
       "required_for_go": true,
-      "reason": "A bounded production Engine/Runtime/Context probe passes for both backends: both return 11.0 and record 104,001 C host callbacks plus forced production collections. Native execution still travels through a JS wrapper and host callback, not direct AOT dispatch or compiler-generated roots/stack maps."
+      "reason": "The OGM-30 child-process probe runs a production Engine/Runtime/Context for each candidate, registers a production ABI-v1 host Function, forces collection per callback and compares return values with the production interpreter. It remains one JS-wrapper/host-callback profile, not direct Runtime-native dispatch or a native frame/root/stack-map integration."
     },
     {
       "id": "brick-breaker-consumer-source-and-fallback",
       "status": "partial",
       "required_for_go": true,
-      "reason": "Pinned TypeScript consumer compiles into 16 Core IR documents and 16 loadable OGMB artifacts. Its EngineApi game lifecycle is not executed; the narrow native recognizer marks no functions eligible, so all 16 remain on portable fallback."
+      "reason": "The pinned consumer compiles to 16 production Core IR documents and 16 loadable OGMB artifacts. All 16 now have explicit per-function fallback records; eligibility is not assessed because no general recognizer exists. EngineApi lifecycle is not executed; all functions remain portable."
     },
     {
       "id": "calls-dynamic-operations-exceptions-effects",
       "status": "partial",
       "required_for_go": true,
-      "reason": "Selected fixed profiles and inventory only; no general native lowering for the full operation set."
+      "reason": "Eight OGM-31 observation cases cover branch, loops, normal/Throw completions, indirect call and host-call traces across portable register/stack and both native adapters. Dynamic Brick Breaker operations are inventoried, but full semantics are not natively executed."
     },
     {
       "id": "simd-vectorization",
       "status": "partial",
       "required_for_go": true,
-      "reason": "Separate C microkernel: LLVM auto-vectorizes to four f64 lanes / 256 bit (p50 0.23415 ns/element); Cranelift uses explicit F64X2 / 128 bit (p50 0.28303); scalar baselines 0.38041 / 0.53669. Exact f64-bit checks pass 11 lengths. This is not Core IR/JS TypedArray semantics, widths differ, disjoint buffers are a caller precondition, no alias guards or physical ARM64."
+      "reason": "Throughput-only C scale/add microkernel: LLVM auto width 4/f64 p50 0.32059 ns/element; Cranelift explicit F64X2 width 2 p50 0.42191; scalar baselines 0.46145/0.67398. All 4 variants pass exact f64-bit checks for 11 lengths; machine code confirms packed instructions and scalar tails. Not canonical Core IR/TypedArray semantics, widths differ, disjoint-buffer precondition/no runtime alias guard, x86-64 only."
     },
     {
       "id": "matched-throughput-and-size-profiles",
-      "status": "not_met",
+      "status": "verified",
       "required_for_go": true,
-      "reason": "Main Cranelift speed vs LLVM default at one Release configuration; the SIMD microkernel uses Clang -O3 vs Cranelift speed, but no paired size-oriented Release profile exists."
+      "reason": "Two bounded Release optimization goals were run with 101 compile/link samples and 101 runtime workload samples per backend. Throughput maps CRL speed / LLVM Default; size maps CRL speed_and_size / LLVM Less. Compile/link warmups and samples are AB/BA interleaved. Size mode did not change object or shared-library size on this exact-profile corpus; this is not whole-consumer size evidence."
     },
     {
       "id": "paired-cost-model-and-rss",
       "status": "partial",
       "required_for_go": true,
-      "reason": "101 compile/link/runtime and SIMD samples on one Intel Xeon 6975P-C x86-64 host. LLVM toolchain footprint is measured, but it is not a production runtime package size. Native runtime includes wrapper/host dispatch. Peak compiler RSS, size-oriented profile, interleaved candidate compile/link samples, whole-consumer execution and full deployment cost remain absent."
+      "reason": "Paired/interleaved compile/link distributions include raw samples and paired 95% confidence intervals. Isolated compiler peak RSS is 78,464–78,504 KiB per profile/backend; production Runtime probe child RSS is 4,860–4,968 KiB. Fixture runtime workloads remain serial inside independent OGM-19 proof contexts. No whole Brick Breaker lifecycle, end-user package/runtime memory, production heap/GC cost or full deployment cost model exists."
     },
     {
       "id": "target-object-link-execution",
       "status": "not_met",
       "required_for_go": true,
-      "reason": "Only x86_64-unknown-linux-gnu has native object/link/execute evidence. Target lookup succeeds for AArch64 Linux, Windows MSVC x86_64 and Apple Silicon triples, but lookup does not prove cross-compilation, ABI compatibility or execution."
+      "reason": "Native object emission, link and execution are proven only for x86_64-unknown-linux-gnu on the CI runner. AArch64 Linux, Windows MSVC and Apple Silicon are target-lookup-only and are not claimed as production-supported."
     },
     {
       "id": "physical-low-mid-range-arm64",
-      "status": "not_met",
+      "status": "not_met / conditional",
       "required_for_go": true,
-      "reason": "No physical ARM64 measurements; low-end support remains conditional."
+      "reason": "No physical low-/mid-range ARM64 device measurement exists. ARM64 support remains conditional and is not claimed."
     },
     {
       "id": "abi-roots-safepoints-exceptions-debug",
       "status": "partial",
       "required_for_go": true,
-      "reason": "Production C ABI registration, Number result creation and forced collection now pass through real embedding Runtime for one no-argument Number/F64 route. OGM-19/27/32 broader roots, safepoints, cancellation and host semantics remain mock/model proofs; compiler-inserted native stack maps, native frame lifecycle, general exception transitions and debug metadata remain unverified."
+      "reason": "Production ABI-v1 callback, Number conversion and forced collector calls pass in one bounded Runtime probe. OGM-31's wider OGM-19/27/32 roots, completion and cancellation cases are model/mock proofs. Compiler-inserted native roots/stack maps, frame lifecycle, general exception and debug metadata remain unverified; owners OGM-63/64/65/69/70/71/81."
     },
     {
       "id": "interpreter-only-dependency-isolation",
       "status": "verified",
       "required_for_go": true,
-      "reason": "Fast CI asserts normal interpreter/embedding dependencies exclude compiler/Core IR/native backend; proof deps stay in isolated benchmark crate."
+      "reason": "Fast CI checked normal+build dependency edges for ogma-interpreter and ogma-embedding under default, no-default-features and all-features; all profiles exclude compiler/Core IR/native backend packages."
     }
   ],
   "reopen_when": [
-    "General semantics-preserving lowering of representative production-produced Core IR for both candidates, not one exact Number/F64 profile.",
-    "Direct production Runtime native dispatch and a production-managed native frame/root path, beyond the JS wrapper/host-callback feasibility probe.",
-    "Native frame/root lifecycle and compiler-inserted stack maps/safepoints integrated with the production collector; close exception/debug transitions via owning M3 tasks.",
-    "Run pinned Brick Breaker through a host-backed EngineApi and report per-function AOT eligibility/fallback; no function is currently native eligible.",
-    "Production SIMD/vectorization over identical scalar Core IR/JS semantics, matching widths/targets, alias/type guards and costs, plus ARM64 evidence.",
-    "Matched throughput- and size-oriented optimization goals, paired/interleaved candidate compile/link measurements, peak RSS and full consumer/package cost model.",
-    "Real object emission, relocation, linking and execution for every claimed supported target; physical low-/mid-range ARM64 evidence or explicitly conditional support.",
-    "Dependency/license/MSRV/toolchain risks reviewed against owning M3 tasks."
+    "General semantics-preserving lowering of representative production-produced Core IR for both candidates, plus direct production Runtime native dispatch and a production-managed native frame/root lifecycle (OGM-63/65).",
+    "Run the pinned Brick Breaker lifecycle through a host-backed EngineApi and determine per-function native eligibility using the selected production lowerer; retain fail-closed portable fallback for unsupported functions.",
+    "Production SIMD/vectorization over identical scalar Core IR/JS semantics, matching widths/targets, numerical checks, alias/type guards and costs; keep SIMD details out of canonical Core IR.",
+    "Whole-consumer runtime latency, heap/GC/helper/boxing costs and deployed package/runtime footprint; current cost model is limited to selected fixtures and isolated processes.",
+    "Real object emission, relocation, linking and execution for each additional target claimed as supported; low-/mid-range ARM64 support remains conditional until physical-device measurements exist.",
+    "Production native roots/stack maps/safepoints, exception transitions, debug metadata, toolchain/licensing/MSRV and cross-target limitations are validated against owning M3 tasks."
   ],
   "target_matrix": {
     "production_support_claimed": false,
     "production_backend_selected": false,
     "proof_target": {
       "triple": "x86_64-unknown-linux-gnu",
-      "status": "object emitted, linked and executed on CI host"
+      "status": "Cranelift and LLVM objects emitted, linked and executed on CI host; this is proof-host evidence only"
     },
     "unverified_targets": [
       "aarch64-unknown-linux-gnu",
