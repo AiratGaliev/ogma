@@ -10,13 +10,13 @@ This is a deliberate NO-GO, not a claim that the candidates are unusable or equi
 
 ## Latest PIC-corrected evidence
 
-The measured source revision is 4c4c80e570bf557c372aeb4dbf115c78c3fb6a02. Fast CI, OGM-30 and OGM-31 passed in [workflow 48753605130](https://github.com/AiratGaliev/ogma/actions/runs/48753605130).
+The measured source revision is 866bfb74fb2f112830a0b10b45ef00cc40402253. Fast CI, OGM-30 and OGM-31 passed in [workflow 48757105392](https://github.com/AiratGaliev/ogma/actions/runs/48757105392).
 
-- OGM-30 throughput and size reports, raw arrays, compiler/Runtime peak RSS, SIMD artifacts and exact Cargo.lock: [artifact 16505975377](https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16505975377).
-- OGM-31 same-Core-IR portable/native proof and PIC native objects: [artifact 16503679478](https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16503679478).
+- OGM-30 throughput and size reports, raw arrays, compiler/Runtime peak RSS, SIMD artifacts and exact Cargo.lock: [artifact 16507504360](https://github.com/AiratGaliev/ogma/actions/runs/48757105392/artifacts/16507504360).
+- OGM-31 same-Core-IR portable/native proof and PIC native objects: [artifact 16506158599](https://github.com/AiratGaliev/ogma/actions/runs/48757105392/artifacts/16506158599).
 - Both artifacts have 90-day retention. The committed gzip raw-sample archive is historical; the latest PIC-corrected arrays are in the workflow artifacts.
 
-Environment: Linux 7.0.0-1020-azure, AMD EPYC 9V45 96-Core Processor, x86_64-unknown-linux-gnu; Rust 1.100.0, LLVM/Clang 18.1.3; 3 warmups, 101 samples and 50,000 iterations/sample. Both object backends explicitly emit position-independent code: Cranelift is_pic=true, LLVM RelocMode::PIC.
+Environment: Linux 7.0.0-1020-azure, Intel(R) Xeon(R) 6975P-C, x86_64-unknown-linux-gnu; Rust 1.100.0, LLVM/Clang 18.1.3; 3 warmups, 101 samples and 50,000 iterations/sample. Both object backends explicitly emit position-independent code: Cranelift is_pic=true, LLVM RelocMode::PIC.
 
 CPU tuning caveat: Cranelift uses cranelift_native host feature autodetection. LLVM get_host_cpu_name() returned generic on this runner while get_host_cpu_features() returned the detected host feature set (including AVX-512). The candidates use the same runner and target triple, but exact microarchitecture-specific scheduler tuning parity is not claimed.
 
@@ -33,10 +33,10 @@ These are representative mappings of equivalent goals, not identical backend fla
 
 | Goal / metric | Cranelift | LLVM |
 |---|---:|---:|
-| Throughput compile p50 | 463,373 ns | 3,990,839 ns |
-| Throughput link p50 | 43,746,549 ns | 43,711,776 ns |
-| Size compile p50 | 489,131 ns | 4,183,950 ns |
-| Size link p50 | 43,793,755 ns | 44,033,108 ns |
+| Throughput compile p50 | 570,731 ns | 5,008,998 ns |
+| Throughput link p50 | 44,103,643 ns | 44,179,233 ns |
+| Size compile p50 | 575,175 ns | 5,009,720 ns |
+| Size link p50 | 42,745,247 ns | 42,694,392 ns |
 | Object size (both goals) | 3,032 B | 3,368 B |
 | Shared library size (both goals) | 26,536 B | 26,624 B |
 
@@ -48,8 +48,8 @@ Isolated peak RSS per process:
 
 | Process | Throughput CRL | Throughput LLVM | Size CRL | Size LLVM |
 |---|---:|---:|---:|---:|
-| Compiler benchmark process | 78,496 KiB | 78,432 KiB | 78,364 KiB | 78,312 KiB |
-| Production Runtime probe child | 4,972 KiB | 4,984 KiB | 4,840 KiB | 4,984 KiB |
+| Compiler benchmark process | 78,304 KiB | 78,368 KiB | 78,324 KiB | 78,368 KiB |
+| Production Runtime probe child | 4,916 KiB | 4,856 KiB | 4,848 KiB | 4,856 KiB |
 
 Production Runtime feasibility: both backends return 11.0, matching the production interpreter, and each performs 104,001 production host-callback invocations and forced collections. The probe enters native code through a JavaScript wrapper and registered C host callback; it is not direct native Runtime dispatch or an AOT speed comparison. It covers one no-argument Number/F64 branch only.
 
@@ -61,10 +61,10 @@ The throughput job runs an isolated C scale/add microkernel, dst[i] = a[i] * sca
 
 | Variant | Vector width | p50 ns/element | Bandwidth |
 |---|---:|---:|---:|
-| LLVM auto | 8 × f64 / 512 bit | 0.19380 | 123.84 GB/s |
-| LLVM scalar | Scalar | 0.29734 | 80.72 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.23759 | 101.01 GB/s |
-| Cranelift scalar CLIF | Scalar | 0.46960 | 51.11 GB/s |
+| LLVM auto | 4 × f64 / 256 bit | 0.25486 | 94.17 GB/s |
+| LLVM scalar | Scalar | 0.38665 | 62.07 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.29160 | 82.31 GB/s |
+| Cranelift scalar CLIF | Scalar | 0.52930 | 45.34 GB/s |
 
 All four variants pass exact f64-bit checks for 11 lengths. Widths differ, the Cranelift automatic vectorizer is not evaluated, disjoint buffers are a caller precondition without runtime alias guards, and only x86-64 ran. The production Core IR/JavaScript/TypedArray SIMD gate remains partial.
 
@@ -112,7 +112,7 @@ The CI workflow runs all four isolated compiler RSS combinations (both backends 
 - results/ogm62-evidence-summary.json — current bounded profile statistics, process RSS, consumer and gate summary.
 - results/ogm62-evidence-manifest.json — source revision, workflow/artifact IDs, lockfile and verification metadata.
 - results/ogm62-raw-samples.json.gz — historical raw samples; latest full arrays are in the workflow artifact.
-- results/ogm30-Cargo.lock.gz — historical lock archive; the exact latest run lock SHA-256 is recorded in the manifest and raw Cargo.lock is in artifact 16505975377.
+- results/ogm30-Cargo.lock.gz — historical lock archive; the exact latest run lock SHA-256 is recorded in the manifest and raw Cargo.lock is in artifact 16507504360.
 
 ## Reopening the decision
 
