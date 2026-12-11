@@ -2953,209 +2953,6 @@ fn bench<F: FnMut(u64)>(o: &Options, mut f: F) -> Distribution {
     distribution(samples)
 }
 
-fn bench_pair<F, G>(o: &Options, mut left: F, mut right: G) -> (Distribution, Distribution)
-where
-    F: FnMut(u64),
-    G: FnMut(u64),
-{
-    for warmup in 0..o.warmups {
-        if warmup % 2 == 0 {
-            for n in 0..o.iterations {
-                left(black_box(n));
-            }
-            for n in 0..o.iterations {
-                right(black_box(n));
-            }
-        } else {
-            for n in 0..o.iterations {
-                right(black_box(n));
-            }
-            for n in 0..o.iterations {
-                left(black_box(n));
-            }
-        }
-    }
-
-    let mut left_samples = Vec::with_capacity(o.samples);
-    let mut right_samples = Vec::with_capacity(o.samples);
-    for sample in 0..o.samples {
-        let mut measure_left = || {
-            let start = Instant::now();
-            for n in 0..o.iterations {
-                left(black_box(n));
-            }
-            start.elapsed().as_nanos() as f64 / o.iterations as f64
-        };
-        let mut measure_right = || {
-            let start = Instant::now();
-            for n in 0..o.iterations {
-                right(black_box(n));
-            }
-            start.elapsed().as_nanos() as f64 / o.iterations as f64
-        };
-        if sample % 2 == 0 {
-            left_samples.push(measure_left());
-            right_samples.push(measure_right());
-        } else {
-            right_samples.push(measure_right());
-            left_samples.push(measure_left());
-        }
-    }
-    (distribution(left_samples), distribution(right_samples))
-}
-
-struct WorkloadFunctions {
-    branch: BinaryF64,
-    source_branch: SourceBranch,
-    loop_fn: TernaryF64,
-    exception: BinaryI64,
-    call: CallBoundary,
-    callee: i64,
-    text_handle: i64,
-    add_number: AddNumber,
-    to_number: ToNumber,
-    add_completion: BinaryI64,
-    _text: CString,
-    _library: Library,
-}
-
-fn load_workload_functions(shared: &Path, corpus: &CoreCorpus) -> Result<WorkloadFunctions> {
-    let library = unsafe { Library::new(shared)? };
-    let branch: BinaryF64 = unsafe { *library.get(sym(&corpus.symbol("branch")?).as_slice())? };
-    let source_branch: SourceBranch = unsafe { *library.get(b"ogma_ogm62_source_branch\0")? };
-    let loop_fn: TernaryF64 = unsafe { *library.get(sym(&corpus.symbol("loop")?).as_slice())? };
-    let exception: BinaryI64 =
-        unsafe { *library.get(sym(&corpus.symbol("dynamic_exception")?).as_slice())? };
-    let call: CallBoundary =
-        unsafe { *library.get(sym(&corpus.symbol("call_boundary")?).as_slice())? };
-    let call_target: CallTarget = unsafe { *library.get(b"ogma_js_call_target\0")? };
-    let callee = call_target as usize as i64;
-    let text = CString::new("item=")?;
-    let text_handle = text.as_ptr() as usize as i64;
-    let add_number: AddNumber = unsafe { *library.get(b"ogma_js_add_number\0")? };
-    let to_number: ToNumber = unsafe { *library.get(b"ogma_js_to_number\0")? };
-    let add_completion: BinaryI64 = unsafe { *library.get(b"ogma_js_add_completion\0")? };
-
-    Ok(WorkloadFunctions {
-        branch,
-        source_branch,
-        loop_fn,
-        exception,
-        call,
-        callee,
-        text_handle,
-        add_number,
-        to_number,
-        add_completion,
-        _text: text,
-        _library: library,
-    })
-}
-
-fn measure_paired_runtime_workloads(
-    options: &Options,
-    root: &Path,
-    corpus: &CoreCorpus,
-) -> Result<(JsonValue, JsonValue)> {
-    let cranelift = load_workload_functions(&root.join("cranelift.so"), corpus)?;
-    let llvm = load_workload_functions(&root.join("llvm.so"), corpus)?;
-    let mut cranelift_workloads = BTreeMap::<String, JsonValue>::new();
-    let mut llvm_workloads = BTreeMap::<String, JsonValue>::new();
-
-    macro_rules! measure_pair {
-        ($key:literal, $left:expr, $right:expr) => {{
-            let (left, right) = bench_pair(options, $left, $right);
-            cranelift_workloads.insert($key.to_owned(), serde_json::json!(left));
-            llvm_workloads.insert($key.to_owned(), serde_json::json!(right));
-        }};
-    }
-
-    measure_pair!(
-        "core_ir_ssa_branch",
-        |n| {
-            black_box(unsafe { (cranelift.branch)((n % 17) as f64, (n % 13) as f64) });
-        },
-        |n| {
-            black_box(unsafe { (llvm.branch)((n % 17) as f64, (n % 13) as f64) });
-        }
-    );
-    measure_pair!(
-        "source_core_ir_numeric_branch",
-        |_| {
-            black_box(unsafe { (cranelift.source_branch)() });
-        },
-        |_| {
-            black_box(unsafe { (llvm.source_branch)() });
-        }
-    );
-    measure_pair!(
-        "core_ir_loop_js_add_to_number",
-        |_| {
-            black_box(unsafe { (cranelift.loop_fn)(0.0, 5.0, 1.0) });
-        },
-        |_| {
-            black_box(unsafe { (llvm.loop_fn)(0.0, 5.0, 1.0) });
-        }
-    );
-    measure_pair!(
-        "core_ir_dynamic_add_normal_completion",
-        |n| {
-            black_box(unsafe { (cranelift.exception)((n % 100) as i64, 7) });
-        },
-        |n| {
-            black_box(unsafe { (llvm.exception)((n % 100) as i64, 7) });
-        }
-    );
-    measure_pair!(
-        "core_ir_dynamic_add_throw_completion",
-        |_| {
-            black_box(unsafe { (cranelift.exception)(i64::MIN, 7) });
-        },
-        |_| {
-            black_box(unsafe { (llvm.exception)(i64::MIN, 7) });
-        }
-    );
-    measure_pair!(
-        "core_ir_js_add_js_call_boundary",
-        |_| {
-            black_box(unsafe {
-                (cranelift.call)(cranelift.callee, 2, cranelift.text_handle, 4, 4, 5.0)
-            });
-        },
-        |_| {
-            black_box(unsafe { (llvm.call)(llvm.callee, 2, llvm.text_handle, 4, 4, 5.0) });
-        }
-    );
-    measure_pair!(
-        "direct_js_add_number_helper",
-        |n| {
-            black_box(unsafe { (cranelift.to_number)((cranelift.add_number)(n as f64, 1.0)) });
-        },
-        |n| {
-            black_box(unsafe { (llvm.to_number)((llvm.add_number)(n as f64, 1.0)) });
-        }
-    );
-    measure_pair!(
-        "direct_dynamic_completion_helper",
-        |n| {
-            black_box(unsafe { (cranelift.add_completion)(n as i64, 7) });
-        },
-        |n| {
-            black_box(unsafe { (llvm.add_completion)(n as i64, 7) });
-        }
-    );
-
-    Ok((
-        serde_json::json!({
-            "pairing_design": "identical inputs and iteration counts; AB/BA order alternated for every warmup and each of 101 samples",
-            "workloads": cranelift_workloads
-        }),
-        serde_json::json!({
-            "pairing_design": "identical inputs and iteration counts; AB/BA order alternated for every warmup and each of 101 samples",
-            "workloads": llvm_workloads
-        }),
-    ))
-}
 #[derive(Serialize)]
 struct BackendReport {
     first_compile_ns: u64,
@@ -4569,18 +4366,37 @@ fn run_backend(
         }
     }
 
-    let sequential_host_workloads = serde_json::json!({
+    let workloads = serde_json::json!({
+        "core_ir_ssa_branch": bench(o, |n| {
+            black_box(unsafe { branch((n % 17) as f64, (n % 13) as f64) });
+        }),
+        "source_core_ir_numeric_branch": bench(o, |_| {
+            black_box(unsafe { source_branch() });
+        }),
+        "core_ir_loop_js_add_to_number": bench(o, |_| {
+            black_box(unsafe { loop_fn(0.0, 5.0, 1.0) });
+        }),
+        "core_ir_dynamic_add_normal_completion": bench(o, |n| {
+            black_box(unsafe { exception((n % 100) as i64, 7) });
+        }),
+        "core_ir_dynamic_add_throw_completion": bench(o, |_| {
+            black_box(unsafe { exception(i64::MIN, 7) });
+        }),
+        "core_ir_js_add_js_call_boundary": bench(o, |_| {
+            black_box(unsafe { call(callee, 2, text_handle, 4, 4, 5.0) });
+        }),
         "core_ir_host_call": bench(o, |n| {
             black_box(unsafe { host(n as i64) });
+        }),
+        "direct_js_add_number_helper": bench(o, |n| {
+            black_box(unsafe { to_number(add_number(n as f64, 1.0)) });
+        }),
+        "direct_dynamic_completion_helper": bench(o, |n| {
+            black_box(unsafe { add_completion(n as i64, 7) });
         }),
         "direct_host_helper": bench(o, |n| {
             black_box(unsafe { host_direct(n as i64) });
         })
-    });
-    let workloads = serde_json::json!({
-        "sequential_host_workloads": sequential_host_workloads,
-        "paired_runtime_workloads": {},
-        "runtime_pairing_design": "non-host native kernels are paired AB/BA; host callback kernels are measured sequentially because each backend has an independent, registered OGM-19 proof Runtime and callback state"
     });
 
     // Cancellation is deliberately the final generated native call. The AOT
@@ -5049,13 +4865,8 @@ fn main() -> Result<()> {
     let root = env::temp_dir().join(format!("ogm30-{}", std::process::id()));
     fs::create_dir_all(&root)?;
     let (cranelift_build, llvm_build) = compile_and_link_rounds(&root, &c, &o)?;
-    let mut cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
-    let mut llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
-    let (cranelift_workloads, llvm_workloads) = measure_paired_runtime_workloads(&o, &root, &c)?;
-    cranelift.workloads["paired_runtime_workloads"] = cranelift_workloads["workloads"].clone();
-    cranelift.workloads["runtime_pairing_design"] = cranelift_workloads["pairing_design"].clone();
-    llvm_backend.workloads["paired_runtime_workloads"] = llvm_workloads["workloads"].clone();
-    llvm_backend.workloads["runtime_pairing_design"] = llvm_workloads["pairing_design"].clone();
+    let cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
+    let llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
     let llvm_package_sizes_kib = Command::new("dpkg-query")
         .args([
             "-W",
@@ -5112,7 +4923,7 @@ fn main() -> Result<()> {
         cpu_model: cpu_model(),
         optimization_goal: o.optimization_goal.as_str(),
         build_configuration: o.optimization_goal.build_configuration().to_owned(),
-        measurement_design: "Cranelift and LLVM compile/link and non-host runtime-kernel warmups/101 steady-state samples use identical inputs and alternate AB/BA order by sample index. Host callback kernels are measured serially inside each candidate's independently registered OGM-19 proof Runtime. Compiler and production Runtime peak RSS are collected from isolated backend processes.",
+        measurement_design: "Cranelift and LLVM compile/link warmups and 101 steady-state samples are interleaved in alternating AB/BA order. Fixture runtime workload distributions remain serial backend-by-backend inside each candidate's initialized OGM-19 proof Runtime; the production Runtime probe interleaves interpreter/native samples per candidate. Compiler and production Runtime peak RSS are collected from isolated backend processes.",
         iterations_per_sample: o.iterations,
         warmup_rounds: o.warmups,
         measurement_samples: o.samples,
@@ -5281,36 +5092,6 @@ mod tests {
             OptimizationGoal::Size.llvm_optimization_level(),
             OptimizationLevel::Less
         );
-    }
-
-    #[test]
-    fn runtime_benchmarks_alternate_candidate_order_and_keep_paired_samples() {
-        use std::{cell::RefCell, rc::Rc};
-
-        let options = Options {
-            iterations: 1,
-            warmups: 2,
-            samples: 101,
-            revision: "test".into(),
-            output: PathBuf::new(),
-            artifact_dir: None,
-            startup_probe: false,
-            simd_probe: false,
-            optimization_goal: OptimizationGoal::Throughput,
-            compile_only_backend: None,
-        };
-        let order = Rc::new(RefCell::new(Vec::new()));
-        let left_order = Rc::clone(&order);
-        let right_order = Rc::clone(&order);
-        let (left, right) = bench_pair(
-            &options,
-            move |_| left_order.borrow_mut().push('L'),
-            move |_| right_order.borrow_mut().push('R'),
-        );
-
-        assert_eq!(&order.borrow()[..6], &['L', 'R', 'R', 'L', 'L', 'R']);
-        assert_eq!(left.raw_ns_per_call_samples.len(), 101);
-        assert_eq!(right.raw_ns_per_call_samples.len(), 101);
     }
 
     #[test]
