@@ -1,11 +1,11 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "task": "OGM-62",
   "decision": "NO_GO",
-  "source_revision": "4458bd6c62901420bc1481b111d468860516a4d4",
+  "source_revision": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
   "workflow_run": {
-    "id": 48740999115,
-    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115",
+    "id": 48753605130,
+    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130",
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
@@ -17,120 +17,98 @@
     "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
     "os": "Linux 7.0.0-1020-azure",
     "target": "x86_64-unknown-linux-gnu",
-    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
-    "llvm_target_cpu": "sapphirerapids",
+    "cpu": "AMD EPYC 9V45 96-Core Processor",
+    "llvm_target_cpu": "generic",
     "iterations_per_sample": 50000,
     "warmups": 3,
     "samples": 101,
-    "build_configuration": "Release; throughput goal CRL speed / LLVM Default; size goal CRL speed_and_size / LLVM Less; host CPU/features matched; PIC"
+    "build_configuration": "Release; throughput: Cranelift speed / LLVM Default; size: Cranelift speed_and_size / LLVM Less; both use PIC (Cranelift is_pic=true; LLVM RelocMode::PIC)",
+    "cpu_tuning_comparability": "Same x86-64 runner and target triple. Cranelift uses cranelift_native host feature autodetection. LLVM get_host_cpu_name() returned generic while get_host_cpu_features() returned host features including AVX-512; exact model-specific scheduler tuning parity is not claimed."
   },
   "benchmark": {
     "compile_ns": {
       "cranelift": {
-        "p50": 755561,
-        "p95": 826366,
-        "p99": 859338
+        "p50": 463373,
+        "p95": 508361,
+        "p99": 550864
       },
       "llvm": {
-        "p50": 6193388,
-        "p95": 6371676,
-        "p99": 6459565
+        "p50": 3990839,
+        "p95": 4173422,
+        "p99": 4922276
       },
-      "p50_ratio_llvm_over_cranelift": 8.19707210933333
+      "p50_ratio_llvm_over_cranelift": 8.612584246384662
     },
     "link_ns": {
       "cranelift": {
-        "p50": 59590354,
-        "p95": 60637684,
-        "p99": 62012757
+        "p50": 43746549,
+        "p95": 49085096,
+        "p99": 62107746
       },
       "llvm": {
-        "p50": 59826775,
-        "p95": 61092691,
-        "p99": 63302578
+        "p50": 43711776,
+        "p95": 48023898,
+        "p99": 56419101
       }
     },
     "object_bytes": {
-      "cranelift": 3104,
+      "cranelift": 3032,
       "llvm": 3368
     },
     "shared_library_bytes": {
-      "cranelift": 30632,
+      "cranelift": 26536,
       "llvm": 26624
-    },
-    "cold_first_invocation_ns": {
-      "throughput": {
-        "cranelift": {
-          "compile": 1089247,
-          "link": 82037730
-        },
-        "llvm": {
-          "compile": 8645113,
-          "link": 59692793
-        }
-      },
-      "size": {
-        "cranelift": {
-          "compile": 1098021,
-          "link": 59812970
-        },
-        "llvm": {
-          "compile": 8550270,
-          "link": 61091215
-        }
-      },
-      "limitation": "Single first invocation diagnostic samples; do not compare as steady-state distributions."
     },
     "workload_p50_ns_per_call": {
       "core_ir_dynamic_add_normal_completion": {
-        "cranelift": 1811.37432,
-        "llvm": 1819.035
+        "cranelift": 1234.77864,
+        "llvm": 1207.73372
       },
       "core_ir_dynamic_add_throw_completion": {
-        "cranelift": 1975.49258,
-        "llvm": 2000.514
+        "cranelift": 1312.77664,
+        "llvm": 1288.4307
       },
       "core_ir_host_call": {
-        "cranelift": 1681.194,
-        "llvm": 1685.992
+        "cranelift": 1084.09566,
+        "llvm": 1124.31308
       },
       "core_ir_js_add_js_call_boundary": {
-        "cranelift": 532.197,
-        "llvm": 537.399
+        "cranelift": 289.88752,
+        "llvm": 289.0944
       },
       "core_ir_loop_js_add_to_number": {
-        "cranelift": 794.529,
-        "llvm": 817.572
+        "cranelift": 488.75832,
+        "llvm": 465.97684
       },
       "core_ir_ssa_branch": {
-        "cranelift": 126.466,
-        "llvm": 123.547
+        "cranelift": 78.18528,
+        "llvm": 73.55272
       },
       "direct_dynamic_completion_helper": {
-        "cranelift": 1580.905,
-        "llvm": 1573.886
+        "cranelift": 1012.19324,
+        "llvm": 1045.74678
       },
       "direct_host_helper": {
-        "cranelift": 1404.931,
-        "llvm": 1413.243
+        "cranelift": 940.8417,
+        "llvm": 973.6964
       },
       "direct_js_add_number_helper": {
-        "cranelift": 5.173,
-        "llvm": 5.82
+        "cranelift": 2.61056,
+        "llvm": 2.51398
       },
       "source_core_ir_numeric_branch": {
-        "cranelift": 2.587,
-        "llvm": 1.946
+        "cranelift": 1.63388,
+        "llvm": 1.55014
       }
     },
     "interpretation": "On one Linux x86-64 Intel Xeon Platinum 8573C runner, throughput compile p50 is 0.756 ms for Cranelift and 6.193 ms for LLVM; size-goal compile p50 is 0.739 ms and 6.189 ms respectively. Paired compile deltas strongly favour Cranelift on these bounded adapters, but paired link confidence intervals include zero. Both goals emit the same object/shared-library sizes for each backend (CRL 3,104/30,632 B; LLVM 3,368/26,624 B). Runtime fixture p50s are mixed. Production Runtime probe is one callback/wrapper profile, not a direct AOT performance comparison.",
     "comparability_limits": [
-      "One Linux x86-64 runner/CPU; no cross-host repeat or physical low-/mid-range ARM data.",
-      "Optimizer goals are representative mappings (CRL speed vs LLVM Default; CRL speed_and_size vs LLVM Less), not identical backend flags.",
-      "Compile/link samples are AB/BA interleaved and paired by sample index; runtime fixture kernels run serially inside separate OGM-19 proof Runtime contexts.",
-      "Peak RSS is measured in isolated benchmark/compiler and production Runtime child processes; it does not measure incremental backend-only memory, entire consumer/game heap or shipped package.",
-      "No whole Brick Breaker EngineApi lifecycle or end-user production package/runtime cost model.",
-      "Source-derived native profile is one shape-checked FunctionDocument; other fixture adapters are not a general production Core IR lowerer."
+      "One Linux x86-64 runner and target; no cross-host repeat or physical low-/mid-range ARM64 data.",
+      "LLVM reports target CPU name generic while host feature list is host-detected; Cranelift uses cranelift_native host feature autodetection. Same host and target triple, but exact CPU-model scheduler tuning parity is not claimed.",
+      "Optimization goals map to equivalent intent (speed vs default, speed_and_size vs Less), not identical backend flags.",
+      "Compile/link arrays are paired and interleaved; runtime fixture distributions are serial in separate initialized OGM-19 proof contexts.",
+      "Peak RSS is isolated process RSS including startup and Core IR corpus loading; not incremental backend-only memory or whole-consumer heap.",
+      "No full Brick Breaker EngineApi lifecycle or shipped package/deployment cost."
     ],
     "production_runtime_probe": {
       "status": "passed",
@@ -143,42 +121,66 @@
       "validation_calls_per_backend": 1,
       "measurement_calls_per_backend": 104000,
       "forced_collections_per_backend": 104001,
-      "interpreter_ns_per_call_p50": {
-        "cranelift": 2242.184,
-        "llvm": 2129.271
-      },
-      "interpreter_ns_per_call_p95": {
-        "cranelift": 2372.154,
-        "llvm": 2252.596
-      },
-      "interpreter_ns_per_call_p99": {
-        "cranelift": 2452.334,
-        "llvm": 2306.151
-      },
-      "native_via_production_abi_ns_per_call_p50": {
-        "cranelift": 13601.501,
-        "llvm": 13520.135
-      },
-      "native_via_production_abi_ns_per_call_p95": {
-        "cranelift": 13997.685,
-        "llvm": 13857.304
-      },
-      "native_via_production_abi_ns_per_call_p99": {
-        "cranelift": 14045.938,
-        "llvm": 14522.018
-      },
-      "peak_rss_kib": {
+      "timing_by_goal": {
         "throughput": {
-          "cranelift": 4968,
-          "llvm": 4860
+          "cranelift": {
+            "interpreter": {
+              "p50": 1562.095,
+              "p95": 1608.024,
+              "p99": 1775.557
+            },
+            "native_via_abi": {
+              "p50": 8635.7,
+              "p95": 8924.235,
+              "p99": 9211.378
+            },
+            "peak_rss_kib": 4972
+          },
+          "llvm": {
+            "interpreter": {
+              "p50": 1402.82,
+              "p95": 1464.843,
+              "p99": 1473.576
+            },
+            "native_via_abi": {
+              "p50": 8270.964,
+              "p95": 8694.505,
+              "p99": 8750.339
+            },
+            "peak_rss_kib": 4984
+          }
         },
         "size": {
-          "cranelift": 4860,
-          "llvm": 4860
+          "cranelift": {
+            "interpreter": {
+              "p50": 1497.914,
+              "p95": 1531.243,
+              "p99": 1566.697
+            },
+            "native_via_abi": {
+              "p50": 8654.067,
+              "p95": 9012.759,
+              "p99": 9120.081
+            },
+            "peak_rss_kib": 4840
+          },
+          "llvm": {
+            "interpreter": {
+              "p50": 1486.585,
+              "p95": 1527.337,
+              "p99": 1623.032
+            },
+            "native_via_abi": {
+              "p50": 8291.717,
+              "p95": 8616.747,
+              "p99": 8676.217
+            },
+            "peak_rss_kib": 4984
+          }
         }
       },
-      "timing_scope": "Whole Context::execute; native includes JS wrapper and C host callback, interpreter is a direct call. Not a direct AOT comparison.",
-      "limitation": "one exact-profile no-argument Number/F64 function; no direct Runtime dispatch, general Core IR lowering or compiler-inserted native roots/stack maps"
+      "timing_scope": "Whole Context::execute; native includes a JavaScript wrapper and production C host callback, interpreter is a direct call. Different call boundaries, not an AOT speed comparison.",
+      "limitation": "one no-argument Number/F64 profile through JS wrapper and host callback; no direct Runtime dispatch, general Core IR lowering or compiler-inserted native roots/stack maps"
     },
     "llvm_package_footprint_kib": 446670,
     "llvm_package_sizes_kib": {
@@ -216,77 +218,77 @@
       "throughput": {
         "cranelift": {
           "compile_ns": {
-            "p50": 755561,
-            "p95": 826366,
-            "p99": 859338
+            "p50": 463373,
+            "p95": 508361,
+            "p99": 550864
           },
           "link_ns": {
-            "p50": 59590354,
-            "p95": 60637684,
-            "p99": 62012757
+            "p50": 43746549,
+            "p95": 49085096,
+            "p99": 62107746
           },
-          "object_bytes": 3104,
-          "shared_library_bytes": 30632
+          "object_bytes": 3032,
+          "shared_library_bytes": 26536
         },
         "llvm": {
           "compile_ns": {
-            "p50": 6193388,
-            "p95": 6371676,
-            "p99": 6459565
+            "p50": 3990839,
+            "p95": 4173422,
+            "p99": 4922276
           },
           "link_ns": {
-            "p50": 59826775,
-            "p95": 61092691,
-            "p99": 63302578
+            "p50": 43711776,
+            "p95": 48023898,
+            "p99": 56419101
           },
           "object_bytes": 3368,
           "shared_library_bytes": 26624
         },
         "compiler_peak_rss_kib": {
-          "cranelift": 78500,
-          "llvm": 78464
+          "cranelift": 78496,
+          "llvm": 78432
         },
         "production_runtime_peak_rss_kib": {
-          "cranelift": 4968,
-          "llvm": 4860
+          "cranelift": 4972,
+          "llvm": 4984
         }
       },
       "size": {
         "cranelift": {
           "compile_ns": {
-            "p50": 738548,
-            "p95": 823364,
-            "p99": 872448
+            "p50": 489131,
+            "p95": 521650,
+            "p99": 552908
           },
           "link_ns": {
-            "p50": 58631497,
-            "p95": 59952201,
-            "p99": 71865264
+            "p50": 43793755,
+            "p95": 44993008,
+            "p99": 45626074
           },
-          "object_bytes": 3104,
-          "shared_library_bytes": 30632
+          "object_bytes": 3032,
+          "shared_library_bytes": 26536
         },
         "llvm": {
           "compile_ns": {
-            "p50": 6188714,
-            "p95": 6633603,
-            "p99": 6808859
+            "p50": 4183950,
+            "p95": 4280937,
+            "p99": 4647633
           },
           "link_ns": {
-            "p50": 58656971,
-            "p95": 60669136,
-            "p99": 65193215
+            "p50": 44033108,
+            "p95": 45750853,
+            "p99": 48708373
           },
           "object_bytes": 3368,
           "shared_library_bytes": 26624
         },
         "compiler_peak_rss_kib": {
-          "cranelift": 78464,
-          "llvm": 78504
+          "cranelift": 78364,
+          "llvm": 78312
         },
         "production_runtime_peak_rss_kib": {
-          "cranelift": 4860,
-          "llvm": 4860
+          "cranelift": 4840,
+          "llvm": 4984
         }
       }
     },
@@ -296,147 +298,147 @@
       "method": "paired Student t 95% confidence interval, df=100",
       "throughput": {
         "compile_ns": {
-          "mean_delta": 5505813.3663,
-          "sample_sd": 141453.8826,
-          "ci95_lower": 5477902.2697,
-          "ci95_upper": 5533724.4629,
-          "cranelift_mean": 710075.5941,
-          "llvm_mean": 6215888.9604
+          "mean_delta": 3601630.822,
+          "sample_sd": 212239.338,
+          "ci95_lower": 3559732.114,
+          "ci95_upper": 3643529.53,
+          "cranelift_mean": 437273.653,
+          "llvm_mean": 4038904.475
         },
         "link_ns": {
-          "mean_delta": 70601.4356,
-          "sample_sd": 1237666.2754,
-          "ci95_lower": -173609.7682,
-          "ci95_upper": 314812.6395,
-          "cranelift_mean": 59726245.4554,
-          "llvm_mean": 59796846.8911
+          "mean_delta": -210724.812,
+          "sample_sd": 4256876.571,
+          "ci95_lower": -1051085.647,
+          "ci95_upper": 629636.024,
+          "cranelift_mean": 44558201.05,
+          "llvm_mean": 44347476.238
         }
       },
       "size": {
         "compile_ns": {
-          "mean_delta": 5545135.495,
-          "sample_sd": 180424.4265,
-          "ci95_lower": 5509534.8915,
-          "ci95_upper": 5580736.0986,
-          "cranelift_mean": 704144.9802,
-          "llvm_mean": 6249280.4752
+          "mean_delta": 3742793.921,
+          "sample_sd": 110571.661,
+          "ci95_lower": 3720965.688,
+          "ci95_upper": 3764622.154,
+          "cranelift_mean": 455745.119,
+          "llvm_mean": 4198539.04
         },
         "link_ns": {
-          "mean_delta": -49918.7723,
-          "sample_sd": 2874278.6006,
-          "ci95_lower": -617059.5688,
-          "ci95_upper": 517222.0243,
-          "cranelift_mean": 58960677.3069,
-          "llvm_mean": 58910758.5347
+          "mean_delta": 623368.96,
+          "sample_sd": 3291984.32,
+          "ci95_lower": -26510.041,
+          "ci95_upper": 1273247.962,
+          "cranelift_mean": 43614362.693,
+          "llvm_mean": 44237731.653
         }
       },
-      "limitation": "Compile/link samples are paired/interleaved. Fixture runtime workloads are serial backend-by-backend inside independent OGM-19 proof Runtime contexts; do not interpret their cross-backend differences as paired statistics."
+      "limitation": "Compile/link distributions are paired by interleaved sample index. Fixture runtime workloads are serial per backend inside independent OGM-19 Runtime contexts; they are not paired across candidates."
     },
     "compiler_peak_rss_kib": {
       "throughput": {
-        "cranelift": 78500,
-        "llvm": 78464
+        "cranelift": 78496,
+        "llvm": 78432
       },
       "size": {
-        "cranelift": 78464,
-        "llvm": 78504
+        "cranelift": 78364,
+        "llvm": 78312
       },
-      "scope": "Isolated one-backend compiler benchmark process including startup and production Core IR corpus loading."
+      "scope": "Isolated one-backend compile-only process including startup and production Core IR corpus loading."
     },
     "production_runtime_peak_rss_kib": {
       "throughput": {
-        "cranelift": 4968,
-        "llvm": 4860
+        "cranelift": 4972,
+        "llvm": 4984
       },
       "size": {
-        "cranelift": 4860,
-        "llvm": 4860
+        "cranelift": 4840,
+        "llvm": 4984
       },
       "scope": "Isolated production Runtime probe child process per backend."
     },
     "workload_p50_ns_per_call_by_goal": {
       "throughput": {
         "core_ir_dynamic_add_normal_completion": {
-          "cranelift": 1811.37432,
-          "llvm": 1819.035
+          "cranelift": 1234.77864,
+          "llvm": 1207.73372
         },
         "core_ir_dynamic_add_throw_completion": {
-          "cranelift": 1975.49258,
-          "llvm": 2000.514
+          "cranelift": 1312.77664,
+          "llvm": 1288.4307
         },
         "core_ir_host_call": {
-          "cranelift": 1681.194,
-          "llvm": 1685.992
+          "cranelift": 1084.09566,
+          "llvm": 1124.31308
         },
         "core_ir_js_add_js_call_boundary": {
-          "cranelift": 532.197,
-          "llvm": 537.399
+          "cranelift": 289.88752,
+          "llvm": 289.0944
         },
         "core_ir_loop_js_add_to_number": {
-          "cranelift": 794.529,
-          "llvm": 817.572
+          "cranelift": 488.75832,
+          "llvm": 465.97684
         },
         "core_ir_ssa_branch": {
-          "cranelift": 126.466,
-          "llvm": 123.547
+          "cranelift": 78.18528,
+          "llvm": 73.55272
         },
         "direct_dynamic_completion_helper": {
-          "cranelift": 1580.905,
-          "llvm": 1573.886
+          "cranelift": 1012.19324,
+          "llvm": 1045.74678
         },
         "direct_host_helper": {
-          "cranelift": 1404.931,
-          "llvm": 1413.243
+          "cranelift": 940.8417,
+          "llvm": 973.6964
         },
         "direct_js_add_number_helper": {
-          "cranelift": 5.173,
-          "llvm": 5.82
+          "cranelift": 2.61056,
+          "llvm": 2.51398
         },
         "source_core_ir_numeric_branch": {
-          "cranelift": 2.587,
-          "llvm": 1.946
+          "cranelift": 1.63388,
+          "llvm": 1.55014
         }
       },
       "size": {
         "core_ir_dynamic_add_normal_completion": {
-          "cranelift": 1834.57,
-          "llvm": 1833.315
+          "cranelift": 1182.2678,
+          "llvm": 1180.15446
         },
         "core_ir_dynamic_add_throw_completion": {
-          "cranelift": 2005.08,
-          "llvm": 2007.078
+          "cranelift": 1340.25242,
+          "llvm": 1328.51968
         },
         "core_ir_host_call": {
-          "cranelift": 1681.753,
-          "llvm": 1686.397
+          "cranelift": 1173.39508,
+          "llvm": 1129.55706
         },
         "core_ir_js_add_js_call_boundary": {
-          "cranelift": 531.532,
-          "llvm": 534.108
+          "cranelift": 302.68452,
+          "llvm": 307.06032
         },
         "core_ir_loop_js_add_to_number": {
-          "cranelift": 796.543,
-          "llvm": 805.129
+          "cranelift": 487.98218,
+          "llvm": 472.7538
         },
         "core_ir_ssa_branch": {
-          "cranelift": 126.199,
-          "llvm": 123.63
+          "cranelift": 77.5532,
+          "llvm": 73.89964
         },
         "direct_dynamic_completion_helper": {
-          "cranelift": 1585.328,
-          "llvm": 1588.006
+          "cranelift": 1078.85406,
+          "llvm": 1130.57888
         },
         "direct_host_helper": {
-          "cranelift": 1415.142,
-          "llvm": 1424.841
+          "cranelift": 937.0689,
+          "llvm": 976.66318
         },
         "direct_js_add_number_helper": {
-          "cranelift": 5.173,
-          "llvm": 5.82
+          "cranelift": 2.5132,
+          "llvm": 2.63598
         },
         "source_core_ir_numeric_branch": {
-          "cranelift": 2.587,
-          "llvm": 1.947
+          "cranelift": 1.62366,
+          "llvm": 1.5834
         }
       }
     },
@@ -451,7 +453,30 @@
       },
       "equivalence_note": "Representative optimization-goal mappings, not identical backend flags."
     },
-    "measurement_design": "Compile/link warmups and 101 steady-state samples are AB/BA interleaved. Fixture runtime workload distributions remain serial backend-by-backend inside each candidate's initialized OGM-19 proof Runtime. The production Runtime probe interleaves interpreter/native calls per candidate."
+    "measurement_design": "Compile/link warmups and 101 steady-state samples use alternating AB/BA order and are paired by sample index. Fixture runtime distributions are serial inside independent OGM-19 proof Runtime contexts. Production interpreter/native probe calls are interleaved within each candidate process.",
+    "first_invocation_diagnostic_ns": {
+      "throughput": {
+        "cranelift": {
+          "compile": 869500,
+          "link": 74593141
+        },
+        "llvm": {
+          "compile": 6458750,
+          "link": 43554540
+        }
+      },
+      "size": {
+        "cranelift": {
+          "compile": 867334,
+          "link": 46275356
+        },
+        "llvm": {
+          "compile": 6450906,
+          "link": 43920157
+        }
+      },
+      "limitation": "First invocation timings are diagnostics only; link follows the compile series and is not a cold-link measurement."
+    }
   },
   "source_derived_profile": {
     "source": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
@@ -577,8 +602,8 @@
         "selected_execution_path": "portable_ogmb_interpreter"
       }
     ],
-    "current_fallback": "all 16 functions explicitly retained on portable_ogmb_interpreter",
-    "reason": "No general eligibility classifier/lowerer exists and the EngineApi host implementation (entities, physics, input, audio, time) is absent; not assessed does not mean inherently AOT-ineligible."
+    "current_fallback": "all 16 functions have explicit per-function portable_ogmb_interpreter decisions",
+    "reason": "No general eligibility classifier/lowerer exists and the EngineApi host implementation is absent; not_assessed does not mean inherently AOT-ineligible."
   },
   "ogm31": {
     "all_equal": true,
@@ -594,67 +619,67 @@
     "acceptance_checks_passed": 10,
     "acceptance_checks_total": 10,
     "native_objects": {
-      "cranelift_bytes": 3104,
+      "cranelift_bytes": 3032,
       "llvm_bytes": 3368
     },
-    "tested_revision": "4458bd6c62901420bc1481b111d468860516a4d4",
-    "workflow_run_id": 48740999115,
-    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115",
-    "raw_artifact_id": 16498364386,
-    "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498364386",
-    "limitations": "OGM-19/27/32 wider ABI/root/safepoint/cancellation proofs use the mock ABI/value store and modeled shadow frames; not production collector or machine-register stack-map integration."
+    "tested_revision": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
+    "workflow_run_id": 48753605130,
+    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130",
+    "raw_artifact_id": 16503679478,
+    "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16503679478",
+    "limitations": "OGM-19/27/32 proof validates mock C ABI/value store and modeled shadow frames, not the production collector or machine-register stack-map integration."
   },
   "hard_gates_unmet": [
-    "General semantics-preserving Core IR native lowering for representative source-produced programs (OGM-63).",
+    "General semantics-preserving Core IR lowering for representative source-produced programs (OGM-63).",
     "Direct production Runtime native dispatch and native frame/root lifecycle; the bounded wrapper/host callback probe is feasibility evidence only.",
     "Production native GC roots/stack maps/safepoints integrated with the collector (OGM-65).",
     "Production SIMD/vectorization over canonical Core IR and JS/TypedArray semantics with matching widths, alias/type guards and fallback.",
-    "Full pinned Brick Breaker EngineApi lifecycle and meaningful per-function AOT eligibility via a general lowerer; all 16 currently stay on portable fallback and eligibility remains not_assessed.",
-    "Whole-consumer runtime/heap/GC/helper cost and shipped package/deployment size; current evidence covers bounded fixtures and isolated processes.",
+    "Full pinned Brick Breaker EngineApi lifecycle and general per-function AOT eligibility; all 16 stay on portable fallback and eligibility is not assessed.",
+    "Whole-consumer runtime/heap/GC/helper cost and shipped package/deployment size.",
     "Cross-target object emission/relocation/link/execute beyond x86-64 Linux; physical low-/mid-range ARM64 remains conditional.",
     "Production exception transitions and debug metadata (OGM-64/69/70/71)."
   ],
-  "final_verified_head": "4458bd6c62901420bc1481b111d468860516a4d4",
+  "final_verified_head": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
   "final_verification": {
-    "run_id": 48740999115,
+    "run_id": 48753605130,
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
     "ogm31": "success",
-    "head_sha": "4458bd6c62901420bc1481b111d468860516a4d4"
+    "head_sha": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02"
   },
   "simd_probe": {
-    "profile": "isolated C scale/add codegen microkernel; not canonical Core IR/JS TypedArray",
+    "profile": "isolated C codegen microkernel; not canonical Core IR or JavaScript/TypedArray semantics",
     "operation": "dst[i] = a[i] * scale + b[i]",
     "llvm_auto": {
-      "vector_lanes": 4,
-      "vector_bits": 256,
-      "p50_ns_per_element": 0.3205885887145996,
-      "p95": 0.33080220222473145,
-      "p99": 0.33420705795288086,
-      "effective_gb_per_second": 74.8623027919616
+      "vector_lanes": 8,
+      "vector_bits": 512,
+      "p50_ns_per_element": 0.1938037872314453,
+      "p95": 0.1970653533935547,
+      "p99": 0.19809222221374512,
+      "effective_gb_per_second": 123.83658927850878
     },
     "llvm_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.4614524841308594,
-      "p95": 0.47669124603271484,
-      "p99": 0.545933723449707,
-      "effective_gb_per_second": 52.0096885927567
+      "p50_ns_per_element": 0.2973365783691406,
+      "p95": 0.3018472194671631,
+      "p99": 0.3030433654785156,
+      "effective_gb_per_second": 80.71660786451986
     },
     "cranelift_explicit_f64x2": {
       "vector_lanes": 2,
       "vector_bits": 128,
-      "p50_ns_per_element": 0.4219086170196533,
-      "p95": 0.43839550018310547,
-      "p99": 0.44159531593322754,
-      "effective_gb_per_second": 56.884356071073164
+      "p50_ns_per_element": 0.23759126663208008,
+      "p95": 0.24073362350463867,
+      "p99": 0.24215936660766602,
+      "effective_gb_per_second": 101.0138139343522
     },
     "cranelift_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.6739833354949951,
-      "p95": 0.9572350978851318,
-      "p99": 0.9706263542175293,
-      "effective_gb_per_second": 35.60918903487966
+      "p50_ns_per_element": 0.46959733963012695,
+      "p95": 0.474318265914917,
+      "p99": 0.48309326171875,
+      "effective_gb_per_second": 51.1076149172892
     },
     "correctness": {
       "all_four_variants_pass_11_exact_f64_bit_lengths": true,
@@ -673,10 +698,11 @@
       ]
     },
     "limitations": [
-      "Widths differ (4 vs 2 f64 lanes)",
-      "Not Core IR/JavaScript/TypedArray semantics",
-      "Disjoint-buffer caller precondition; no runtime alias guards",
-      "x86-64 only; no physical ARM64"
+      "LLVM auto-vectorizes to eight f64 lanes / 512 bit; Cranelift uses explicit F64X2 at two lanes / 128 bit. Widths are not matched.",
+      "Cranelift automatic vectorization is not assessed in this microkernel; only explicit F64X2 is compared.",
+      "Separate C microkernel, not canonical Core IR or JavaScript/TypedArray semantics.",
+      "Disjoint buffers are a caller precondition; no runtime alias guards.",
+      "Only x86-64 measured; no physical ARM64."
     ]
   },
   "raw_samples_committed": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
@@ -695,58 +721,58 @@
   "raw_samples_compressed_bytes": 14129,
   "artifacts": {
     "ogm30": {
-      "id": 16498688962,
-      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498688962"
+      "id": 16505975377,
+      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16505975377"
     },
     "ogm31": {
-      "id": 16498364386,
-      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498364386"
+      "id": 16503679478,
+      "url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16503679478"
     },
     "retention_days": 90
   },
   "raw_samples_committed_revision": "3f9c58e490b4858642439232e5624cd5c5de9a4a",
   "raw_samples_committed_run_id": 48498285503,
-  "raw_samples_committed_archive_note": "Committed raw gzip samples remain historical; current run reports and raw arrays are retained in the linked workflow artifacts.",
+  "raw_samples_committed_archive_note": "Committed gzip raw samples remain historical (run 48498285503 / revision 3f9c58e). Current PIC-corrected throughput/size raw arrays and resource reports are in OGM-30 artifact 16505975377; OGM-31 proof is in artifact 16503679478.",
   "raw_samples_latest_artifact": {
-    "run_id": 48740999115,
-    "artifact_id": 16498688962,
-    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498688962",
-    "measured_revision": "4458bd6c62901420bc1481b111d468860516a4d4",
-    "format": "101-sample throughput and size compile/link/runtime reports; compiler and production Runtime RSS; SIMD throughput probe; native artifacts",
+    "run_id": 48753605130,
+    "artifact_id": 16505975377,
+    "url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16505975377",
+    "measured_revision": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
+    "format": "101-sample throughput and size compile/link/runtime reports; paired compile/link raw arrays; compiler and production Runtime RSS; SIMD throughput proof; PIC native objects and libraries",
     "retention_days": 90
   },
   "simd": {
-    "profile": "isolated C scale/add codegen microkernel; not canonical Core IR/JS TypedArray",
+    "profile": "isolated C codegen microkernel; not canonical Core IR or JavaScript/TypedArray semantics",
     "operation": "dst[i] = a[i] * scale + b[i]",
     "llvm_auto": {
-      "vector_lanes": 4,
-      "vector_bits": 256,
-      "p50_ns_per_element": 0.3205885887145996,
-      "p95": 0.33080220222473145,
-      "p99": 0.33420705795288086,
-      "effective_gb_per_second": 74.8623027919616
+      "vector_lanes": 8,
+      "vector_bits": 512,
+      "p50_ns_per_element": 0.1938037872314453,
+      "p95": 0.1970653533935547,
+      "p99": 0.19809222221374512,
+      "effective_gb_per_second": 123.83658927850878
     },
     "llvm_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.4614524841308594,
-      "p95": 0.47669124603271484,
-      "p99": 0.545933723449707,
-      "effective_gb_per_second": 52.0096885927567
+      "p50_ns_per_element": 0.2973365783691406,
+      "p95": 0.3018472194671631,
+      "p99": 0.3030433654785156,
+      "effective_gb_per_second": 80.71660786451986
     },
     "cranelift_explicit_f64x2": {
       "vector_lanes": 2,
       "vector_bits": 128,
-      "p50_ns_per_element": 0.4219086170196533,
-      "p95": 0.43839550018310547,
-      "p99": 0.44159531593322754,
-      "effective_gb_per_second": 56.884356071073164
+      "p50_ns_per_element": 0.23759126663208008,
+      "p95": 0.24073362350463867,
+      "p99": 0.24215936660766602,
+      "effective_gb_per_second": 101.0138139343522
     },
     "cranelift_scalar": {
       "vector_lanes": 0,
-      "p50_ns_per_element": 0.6739833354949951,
-      "p95": 0.9572350978851318,
-      "p99": 0.9706263542175293,
-      "effective_gb_per_second": 35.60918903487966
+      "p50_ns_per_element": 0.46959733963012695,
+      "p95": 0.474318265914917,
+      "p99": 0.48309326171875,
+      "effective_gb_per_second": 51.1076149172892
     },
     "correctness": {
       "all_four_variants_pass_11_exact_f64_bit_lengths": true,
@@ -765,10 +791,11 @@
       ]
     },
     "limitations": [
-      "Widths differ (4 vs 2 f64 lanes)",
-      "Not Core IR/JavaScript/TypedArray semantics",
-      "Disjoint-buffer caller precondition; no runtime alias guards",
-      "x86-64 only; no physical ARM64"
+      "LLVM auto-vectorizes to eight f64 lanes / 512 bit; Cranelift uses explicit F64X2 at two lanes / 128 bit. Widths are not matched.",
+      "Cranelift automatic vectorization is not assessed in this microkernel; only explicit F64X2 is compared.",
+      "Separate C microkernel, not canonical Core IR or JavaScript/TypedArray semantics.",
+      "Disjoint buffers are a caller precondition; no runtime alias guards.",
+      "Only x86-64 measured; no physical ARM64."
     ]
   },
   "statistics": {
