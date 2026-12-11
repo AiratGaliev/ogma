@@ -1569,7 +1569,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" || "${GITHUB_HEAD_REF:-}" == "feat/ogm-63-semantics-preserving-native-lowering" ]]; then
             cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
           else
             cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check

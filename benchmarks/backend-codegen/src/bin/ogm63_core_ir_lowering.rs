@@ -46,12 +46,13 @@ impl LoadedNative {
     fn load(path: &Path, function: &NativeFunction) -> Result<Self> {
         let library = unsafe { Library::new(path) }
             .with_context(|| format!("load native library {}", path.display()))?;
-        let symbol = function.symbol.as_bytes();
+        let mut symbol = function.symbol.as_bytes().to_vec();
+        symbol.push(0);
         let entry = unsafe {
             match function.parameters.len() {
-                0 => NativeEntry::Zero(*library.get::<NativeFn0>(symbol)
+                0 => NativeEntry::Zero(*library.get::<NativeFn0>(symbol.as_slice())
                     .with_context(|| format!("resolve {}", function.symbol))?),
-                2 => NativeEntry::Two(*library.get::<NativeFn2>(symbol)
+                2 => NativeEntry::Two(*library.get::<NativeFn2>(symbol.as_slice())
                     .with_context(|| format!("resolve {}", function.symbol))?),
                 count => bail!("test harness has no native invocation ABI for {count} parameters"),
             }
