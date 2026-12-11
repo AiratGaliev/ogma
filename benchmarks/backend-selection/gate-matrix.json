@@ -33,29 +33,29 @@
       "raw_artifact_retention_days": 90,
       "generated_lock_sha256": "7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f",
       "compile_time_ns_p50": {
-        "cranelift": 411127,
-        "llvm": 5165252,
-        "llvm_over_cranelift_ratio": 12.56364091874287
+        "cranelift": 755561,
+        "llvm": 6193388,
+        "llvm_over_cranelift_ratio": 8.19707210933333
       },
       "compile_time_ns_p95": {
-        "cranelift": 431746,
-        "llvm": 5253672
+        "cranelift": 826366,
+        "llvm": 6371676
       },
       "compile_time_ns_p99": {
-        "cranelift": 440418,
-        "llvm": 5296278
+        "cranelift": 859338,
+        "llvm": 6459565
       },
       "link_time_ns_p50": {
-        "cranelift": 46654700,
-        "llvm": 46530943
+        "cranelift": 59590354,
+        "llvm": 59826775
       },
       "link_time_ns_p95": {
-        "cranelift": 47646526,
-        "llvm": 47745789
+        "cranelift": 60637684,
+        "llvm": 61092691
       },
       "link_time_ns_p99": {
-        "cranelift": 47940988,
-        "llvm": 47842518
+        "cranelift": 62012757,
+        "llvm": 63302578
       },
       "object_bytes": {
         "cranelift": 3104,
@@ -138,7 +138,17 @@
             }
           }
         },
-        "limitation": "one no-argument Number/F64 profile through JS wrapper and host callback; this does not prove direct Runtime native dispatch, general Core IR lowering or compiler-generated roots/stack maps"
+        "limitation": "one no-argument Number/F64 profile through JS wrapper and host callback; this does not prove direct Runtime native dispatch, general Core IR lowering or compiler-generated roots/stack maps",
+        "process_peak_rss_kib": {
+          "throughput": {
+            "cranelift": 4968,
+            "llvm": 4860
+          },
+          "size": {
+            "cranelift": 4860,
+            "llvm": 4860
+          }
+        }
       },
       "source_derived_profile": {
         "source_path": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
@@ -513,16 +523,48 @@
         "limitation": "Compile/link samples are paired/interleaved. Fixture runtime workloads are serial backend-by-backend inside independent OGM-19 proof Runtime contexts; do not interpret their cross-backend differences as paired statistics."
       },
       "compiler_peak_rss": {
-        "measurement_method": "/usr/bin/time -v around an isolated one-backend compile-only benchmark process; includes executable process and production Core IR corpus loading",
-        "throughput_kib": {
-          "cranelift": 78500,
-          "llvm": 78464
+        "throughput": {
+          "cranelift_kib": 78500,
+          "llvm_kib": 78464
         },
-        "size_kib": {
-          "cranelift": 78464,
-          "llvm": 78504
+        "size": {
+          "cranelift_kib": 78464,
+          "llvm_kib": 78504
         },
-        "scope_limitation": "one Linux x86-64 CI host; not incremental backend-only RSS or whole-consumer/runtime memory"
+        "measurement": "/usr/bin/time -v around one-backend compile-only benchmark process",
+        "limitation": "Includes benchmark executable/process startup and Core IR corpus loading; one x86-64 CI host."
+      },
+      "build_configurations_by_goal": {
+        "throughput": "Release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; matched host CPU/features; PIC",
+        "size": "Release; Cranelift opt_level=speed_and_size; LLVM OptimizationLevel::Less; matched host CPU/features; PIC"
+      },
+      "cold_first_invocation_ns": {
+        "throughput": {
+          "cranelift": {
+            "compile": 1089247,
+            "link": 82037730
+          },
+          "llvm": {
+            "compile": 8645113,
+            "link": 59692793
+          }
+        },
+        "size": {
+          "cranelift": {
+            "compile": 1098021,
+            "link": 59812970
+          },
+          "llvm": {
+            "compile": 8550270,
+            "link": 61091215
+          }
+        },
+        "limitation": "Single first invocation diagnostic samples, not steady-state distributions."
+      },
+      "ogm30_artifacts": {
+        "throughput": "ogm30-throughput-report.json",
+        "size": "ogm30-size-report.json",
+        "resource_report": "ogm30-compiler-resource-report.json"
       }
     },
     "ogm31": {
