@@ -1712,11 +1712,12 @@ jobs:
               block for block in branch_native["native_plan"]["blocks"]
               if block["id"] == "entry"
           )
-          native_comparison = next(
+          native_constant = next(
               item for item in native_entry["instructions"]
-              if item["id"] == "cmp"
+              if item["id"] == "source_attr_constant"
           )
-          assert native_comparison["attributes"]["ogm63_diagnostic_tag"] == "native-ssa-source-attributes"
+          assert native_constant["attributes"]["literal"] == "number"
+          assert native_constant["attributes"]["value"] == 42
 
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
@@ -1784,7 +1785,10 @@ jobs:
                   reason for reason in property_fallback["reasons"]
                   if reason["operation"] == operation
               )
-              assert diagnostic["attributes"]["ogm63_diagnostic_tag"] == "shape-sensitive-dynamic-read"
+              if operation == "js.get_property":
+                  assert diagnostic["attributes"]["key"] == "label"
+              else:
+                  assert diagnostic["attributes"] == {}
               assert diagnostic["code"] == (
                   "native.object_shape_guard_fallback"
                   if operation == "js.get_property"

@@ -2375,12 +2375,25 @@ mod tests {
     #[test]
     fn representative_branch_document_lowers_to_native_ssa_and_preserves_attributes() {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
-        document.function.blocks[0].instructions[0]
-            .attributes
-            .insert(
-                "ogm63_diagnostic_tag".to_owned(),
-                JsonValue::String("native-ssa-source-attributes".to_owned()),
-            );
+        let mut constant = document.function.blocks[0].instructions[0].clone();
+        constant.id = "source_attr_constant".to_owned();
+        constant.op = "js.constant".to_owned();
+        constant.operands.clear();
+        constant.result = Some(ogma_core_ir::ValueDefinition {
+            id: "source_attr_value".to_owned(),
+            kind: "value".to_owned(),
+            semantic_type: SemanticType::Number,
+            representation: Representation::F64,
+        });
+        constant.attributes = BTreeMap::from([
+            ("literal".to_owned(), JsonValue::String("number".to_owned())),
+            ("value".to_owned(), JsonValue::Number(42.into())),
+        ]);
+        constant.effects = Effects::default();
+        constant.effect_in = None;
+        constant.effect_out = None;
+        constant.exception = None;
+        document.function.blocks[0].instructions.push(constant);
         let serialized = serde_json::to_string(&document).unwrap();
         let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
         let original_attributes = document.function.blocks[0].instructions[0]
@@ -2396,10 +2409,16 @@ mod tests {
             .find(|instruction| instruction.id == "cmp")
             .unwrap();
         assert_eq!(instruction.attributes, original_attributes);
+        let constant = function.blocks[0]
+            .instructions
+            .iter()
+            .find(|instruction| instruction.id == "source_attr_constant")
+            .unwrap();
         assert_eq!(
-            instruction.attributes["ogm63_diagnostic_tag"],
-            JsonValue::String("native-ssa-source-attributes".to_owned())
+            constant.attributes["literal"],
+            JsonValue::String("number".to_owned())
         );
+        assert_eq!(constant.attributes["value"], JsonValue::Number(42.into()));
         assert!(!function.source_map.is_empty());
         assert!(function.inline_operation_count > 0);
     }
@@ -2420,10 +2439,13 @@ mod tests {
         } else {
             vec!["lhs".to_owned(), "rhs".to_owned()]
         };
-        instruction.attributes.insert(
-            "ogm63_diagnostic_tag".to_owned(),
-            JsonValue::String("shape-sensitive-dynamic-read".to_owned()),
-        );
+        instruction.attributes.clear();
+        if operation == "js.get_property" {
+            instruction.attributes.insert(
+                "key".to_owned(),
+                JsonValue::String("label".to_owned()),
+            );
+        }
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
     }
@@ -2595,10 +2617,14 @@ mod tests {
                 .iter()
                 .find(|item| item.operation.as_deref() == Some(operation))
                 .expect("dynamic read fallback diagnostic is missing");
-            assert_eq!(
-                diagnostic.attributes.as_ref().unwrap()["ogm63_diagnostic_tag"],
-                JsonValue::String("shape-sensitive-dynamic-read".to_owned())
-            );
+            if operation == "js.get_property" {
+                assert_eq!(
+                    diagnostic.attributes.as_ref().unwrap()["key"],
+                    JsonValue::String("label".to_owned())
+                );
+            } else {
+                assert!(diagnostic.attributes.as_ref().unwrap().is_empty());
+            }
             assert!(diagnostic.effects.is_some_and(Effects::is_effectful));
             assert!(diagnostic.effect_in.is_some());
             assert!(diagnostic.effect_out.is_some());

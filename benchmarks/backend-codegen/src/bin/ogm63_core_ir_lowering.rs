@@ -123,10 +123,25 @@ fn native_branch_document(root: &Path) -> Result<FunctionDocument> {
         .first_mut()
         .and_then(|block| block.instructions.first_mut())
         .context("native branch comparison fixture missing")?;
-    comparison.attributes.insert(
-        "ogm63_diagnostic_tag".to_owned(),
-        JsonValue::String("native-ssa-source-attributes".to_owned()),
-    );
+    let mut constant = comparison.clone();
+    constant.id = "source_attr_constant".to_owned();
+    constant.op = "js.constant".to_owned();
+    constant.operands.clear();
+    constant.result = Some(ogma_core_ir::ValueDefinition {
+        id: "source_attr_value".to_owned(),
+        kind: "value".to_owned(),
+        semantic_type: ogma_core_ir::SemanticType::Number,
+        representation: ogma_core_ir::Representation::F64,
+    });
+    constant.attributes = BTreeMap::from([
+        ("literal".to_owned(), JsonValue::String("number".to_owned())),
+        ("value".to_owned(), JsonValue::Number(42.into())),
+    ]);
+    constant.effects = Effects::default();
+    constant.effect_in = None;
+    constant.effect_out = None;
+    constant.exception = None;
+    document.function.blocks[0].instructions.push(constant);
     let serialized = serde_json::to_string(&document)?;
     parse_and_verify(&serialized).map_err(|diagnostics| {
         anyhow!("native branch fixture with source attributes is invalid: {diagnostics:?}")
@@ -225,10 +240,13 @@ fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<Func
     } else {
         vec!["lhs".to_owned(), "rhs".to_owned()]
     };
-    instruction.attributes.insert(
-        "ogm63_diagnostic_tag".to_owned(),
-        JsonValue::String("shape-sensitive-dynamic-read".to_owned()),
-    );
+    instruction.attributes.clear();
+    if operation == "js.get_property" {
+        instruction.attributes.insert(
+            "key".to_owned(),
+            JsonValue::String("label".to_owned()),
+        );
+    }
     let serialized = serde_json::to_string(&document)?;
     parse_and_verify(&serialized)
         .map_err(|diagnostics| anyhow!("synthetic {operation} Core IR is invalid: {diagnostics:?}"))
@@ -764,10 +782,16 @@ mod tests {
             panic!("expected native lowering");
         };
         core_ir_lowering::verify_native_function(&function).unwrap();
+        let constant = function.blocks[0]
+            .instructions
+            .iter()
+            .find(|instruction| instruction.id == "source_attr_constant")
+            .unwrap();
         assert_eq!(
-            function.blocks[0].instructions[0].attributes["ogm63_diagnostic_tag"],
-            JsonValue::String("native-ssa-source-attributes".to_owned())
+            constant.attributes["literal"],
+            JsonValue::String("number".to_owned())
         );
+        assert_eq!(constant.attributes["value"], JsonValue::Number(42.into()));
     }
 
     #[test]
@@ -783,10 +807,14 @@ mod tests {
                 .iter()
                 .find(|item| item.operation.as_deref() == Some(operation))
                 .expect("dynamic property diagnostic missing");
-            assert_eq!(
-                reason.attributes.as_ref().unwrap()["ogm63_diagnostic_tag"],
-                JsonValue::String("shape-sensitive-dynamic-read".to_owned())
-            );
+            if operation == "js.get_property" {
+                assert_eq!(
+                    reason.attributes.as_ref().unwrap()["key"],
+                    JsonValue::String("label".to_owned())
+                );
+            } else {
+                assert!(reason.attributes.as_ref().unwrap().is_empty());
+            }
             assert!(reason.effects.is_some_and(Effects::is_effectful));
             assert!(reason.effect_in.is_some());
             assert!(reason.effect_out.is_some());
