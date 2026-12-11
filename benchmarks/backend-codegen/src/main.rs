@@ -623,6 +623,19 @@ enum OptimizationGoal {
     Size,
 }
 
+fn cranelift_flags(goal: OptimizationGoal) -> Result<settings::Flags> {
+    let mut builder = settings::builder();
+    builder.set("opt_level", goal.cranelift_opt_level())?;
+    // LLVM uses RelocMode::PIC; ObjectModule artifacts must use the same
+    // relocation model rather than inheriting Cranelift's non-PIC default.
+    builder.set("is_pic", "true")?;
+    let flags = settings::Flags::new(builder);
+    if !flags.is_pic() {
+        bail!("Cranelift backend comparison requires position-independent code");
+    }
+    Ok(flags)
+}
+
 impl OptimizationGoal {
     fn parse(value: &str) -> Result<Self> {
         match value {
@@ -1870,11 +1883,10 @@ fn emit_clif_safepoint(
 
 fn compile_cranelift(path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
     let start = Instant::now();
-    let mut flags = settings::builder();
-    flags.set("opt_level", goal.cranelift_opt_level())?;
+    let flags = cranelift_flags(goal)?;
     let isa = cranelift_native::builder()
         .map_err(|e| anyhow!(e))?
-        .finish(settings::Flags::new(flags))?;
+        .finish(flags)?;
     let mut m = ObjectModule::new(ObjectBuilder::new(isa, "ogma-30", default_libcall_names())?);
     let branch_sig = binary_f64_sig(&mut m);
     let mut source_branch_sig = m.make_signature();
@@ -3223,11 +3235,10 @@ fn define_clif_scale_add(
 }
 
 fn compile_cranelift_simd_probe(object_path: &Path) -> Result<()> {
-    let mut flags = settings::builder();
-    flags.set("opt_level", "speed")?;
+    let flags = cranelift_flags(OptimizationGoal::Throughput)?;
     let isa = cranelift_native::builder()
         .map_err(|error| anyhow!(error))?
-        .finish(settings::Flags::new(flags))?;
+        .finish(flags)?;
     let mut module = ObjectModule::new(ObjectBuilder::new(
         isa,
         "ogma-62-simd-probe",
@@ -5066,6 +5077,15 @@ mod tests {
         assert!(!has_packed_f64_instructions(
             "  10: vfmadd213sd %xmm1, %xmm2, %xmm0"
         ));
+    }
+
+    #[test]
+    fn cranelift_comparison_profiles_use_position_independent_code() {
+        for goal in [OptimizationGoal::Throughput, OptimizationGoal::Size] {
+            let flags = cranelift_flags(goal).unwrap();
+            assert!(flags.is_pic());
+            assert_eq!(flags.opt_level().to_string(), goal.cranelift_opt_level());
+        }
     }
 
     #[test]
