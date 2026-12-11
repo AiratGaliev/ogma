@@ -1623,6 +1623,29 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
 
     let mut expected_source_ids = HashSet::<String>::new();
     for block in &function.blocks {
+        let mut current_effect = match (
+            function.effect_entry.as_deref(),
+            block.effect_parameters.as_slice(),
+        ) {
+            (Some(_), [token]) => Some(token.as_str()),
+            (Some(_), _) => {
+                bail!(
+                    "native verifier: effectful block {} must have exactly one effect parameter",
+                    block.id
+                );
+            }
+            (None, []) => None,
+            (None, _) => {
+                bail!(
+                    "native verifier: pure function block {} cannot declare effect parameters",
+                    block.id
+                );
+            }
+        };
+        if block.id == function.entry_block && current_effect != function.effect_entry.as_deref() {
+            bail!("native verifier: entry block effect parameter does not match the function effect entry");
+        }
+
         for (index, instruction) in block.instructions.iter().enumerate() {
             if !expected_source_ids.insert(instruction.id.clone()) {
                 bail!(
@@ -1731,6 +1754,36 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     }
                 }
             }
+            if instruction.effects.is_effectful() {
+                let expected_effect = current_effect.ok_or_else(|| {
+                    anyhow!(
+                        "native verifier: effectful instruction {} has no current effect token",
+                        instruction.id
+                    )
+                })?;
+                if instruction.effect_in.as_deref() != Some(expected_effect) {
+                    bail!(
+                        "native verifier: instruction {} consumes {:?}, expected current effect token {}",
+                        instruction.id,
+                        instruction.effect_in,
+                        expected_effect
+                    );
+                }
+                current_effect = Some(
+                    instruction.effect_out.as_deref().ok_or_else(|| {
+                        anyhow!(
+                            "native verifier: effectful instruction {} has no effect output",
+                            instruction.id
+                        )
+                    })?,
+                );
+            } else if instruction.effect_in.is_some() || instruction.effect_out.is_some() {
+                bail!(
+                    "native verifier: pure instruction {} cannot define or consume effect tokens",
+                    instruction.id
+                );
+            }
+
             if let Some(effect_in) = &instruction.effect_in {
                 if !effect_tokens.contains(effect_in) {
                     bail!(
@@ -1878,6 +1931,29 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         }
 
         for (target, effect_arguments) in native_effect_edges(&block.terminator) {
+            match current_effect {
+                Some(expected_effect)
+                    if effect_arguments.len() == 1
+                        && effect_arguments[0] == expected_effect => {}
+                Some(expected_effect) => {
+                    bail!(
+                        "native verifier: edge from {} to {} must forward current effect token {}, got {:?}",
+                        block.id,
+                        target,
+                        expected_effect,
+                        effect_arguments
+                    );
+                }
+                None if effect_arguments.is_empty() => {}
+                None => {
+                    bail!(
+                        "native verifier: pure function edge from {} to {} cannot carry effect tokens",
+                        block.id,
+                        target
+                    );
+                }
+            }
+
             let target_block = block_by_id
                 .get(target)
                 .ok_or_else(|| anyhow!("native verifier: unknown effect-edge target {target}"))?;
@@ -2991,6 +3067,61 @@ mod tests {
             .find(|item| item.id == "cmp")
             .unwrap();
         instruction.effect_in = Some("e_left".to_owned());
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_skipping_a_dominating_effect_token() {
+        let document = effectful_numeric_arithmetic_document();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected proven numeric arithmetic to lower natively");
+        };
+        let multiply = function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|item| item.id == "multiply")
+            .unwrap();
+
+        // e0 still dominates this operation, but the previous operation has
+        // already advanced the chain to e1. Dominance alone is not sufficient.
+        multiply.effect_in = Some("e0".to_owned());
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_branch_edges_that_skip_the_current_effect_token() {
+        let document = effectful_numeric_less_than_document();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected effect-proven numeric comparison to lower natively");
+        };
+        let entry = function
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == "entry")
+            .unwrap();
+        let NativeTerminator::Branch {
+            then_effect_arguments,
+            ..
+        } = &mut entry.terminator
+        else {
+            panic!("expected a conditional branch");
+        };
+
+        // The entry token e0 dominates the branch, but cmp has advanced the
+        // chain to e1 and both successors must receive e1.
+        *then_effect_arguments = vec!["e0".to_owned()];
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_effect_tokens_on_pure_instructions() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected the pure branch fixture to lower natively");
+        };
+        let first = function.blocks[0].instructions.first_mut().unwrap();
+        first.effect_in = Some("invented".to_owned());
         assert!(verify_native_function(&function).is_err());
     }
 
