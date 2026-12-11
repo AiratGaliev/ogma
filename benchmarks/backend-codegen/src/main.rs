@@ -618,6 +618,54 @@ fn callback_entry(
 }
 
 #[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptimizationGoal {
+    Throughput,
+    Size,
+}
+
+impl OptimizationGoal {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "throughput" => Ok(Self::Throughput),
+            "size" => Ok(Self::Size),
+            _ => bail!("optimization goal must be 'throughput' or 'size', got {value}"),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Throughput => "throughput",
+            Self::Size => "size",
+        }
+    }
+
+    fn cranelift_opt_level(self) -> &'static str {
+        match self {
+            Self::Throughput => "speed",
+            Self::Size => "speed_and_size",
+        }
+    }
+
+    fn llvm_optimization_level(self) -> OptimizationLevel {
+        match self {
+            Self::Throughput => OptimizationLevel::Default,
+            Self::Size => OptimizationLevel::Less,
+        }
+    }
+
+    fn build_configuration(self) -> &'static str {
+        match self {
+            Self::Throughput => {
+                "release; throughput goal; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC"
+            }
+            Self::Size => {
+                "release; size goal; Cranelift opt_level=speed_and_size; LLVM OptimizationLevel::Less; host CPU/features matched; PIC"
+            }
+        }
+    }
+}
+
 struct Options {
     iterations: u64,
     warmups: usize,
@@ -627,6 +675,7 @@ struct Options {
     artifact_dir: Option<PathBuf>,
     startup_probe: bool,
     simd_probe: bool,
+    optimization_goal: OptimizationGoal,
 }
 fn options() -> Result<Options> {
     let mut args = env::args().skip(1);
@@ -639,6 +688,7 @@ fn options() -> Result<Options> {
         artifact_dir: None,
         startup_probe: false,
         simd_probe: false,
+        optimization_goal: OptimizationGoal::Throughput,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -654,6 +704,10 @@ fn options() -> Result<Options> {
             }
             "--startup-probe" => o.startup_probe = true,
             "--simd-probe" => o.simd_probe = true,
+            "--optimization-goal" => {
+                o.optimization_goal =
+                    OptimizationGoal::parse(&args.next().context("missing optimization goal")?)?;
+            }
             _ => bail!("unknown argument: {a}"),
         }
     }
@@ -1810,10 +1864,10 @@ fn emit_clif_safepoint(
     let _ = builder.ins().call(reference, &[argument]);
 }
 
-fn compile_cranelift(path: &Path, c: &CoreCorpus) -> Result<u64> {
+fn compile_cranelift(path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
     let start = Instant::now();
     let mut flags = settings::builder();
-    flags.set("opt_level", "speed")?;
+    flags.set("opt_level", goal.cranelift_opt_level())?;
     let isa = cranelift_native::builder()
         .map_err(|e| anyhow!(e))?
         .finish(settings::Flags::new(flags))?;
@@ -2098,7 +2152,7 @@ fn llvm_safepoint<'ctx>(
     Ok(())
 }
 
-fn compile_llvm(path: &Path, c: &CoreCorpus) -> Result<u64> {
+fn compile_llvm(path: &Path, c: &CoreCorpus, goal: OptimizationGoal) -> Result<u64> {
     let start = Instant::now();
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
@@ -2116,7 +2170,7 @@ fn compile_llvm(path: &Path, c: &CoreCorpus) -> Result<u64> {
             &triple,
             cpu_name,
             cpu_features,
-            OptimizationLevel::Default,
+            goal.llvm_optimization_level(),
             RelocMode::PIC,
             CodeModel::Default,
         )
@@ -2914,52 +2968,148 @@ struct BackendReport {
     runtime_integration: JsonValue,
     workloads: JsonValue,
 }
-fn compile_once(backend: &str, path: &Path, c: &CoreCorpus) -> Result<u64> {
-    if backend == "cranelift" {
-        compile_cranelift(path, c)
-    } else {
-        compile_llvm(path, c)
+fn compile_once(
+    backend: &str,
+    path: &Path,
+    c: &CoreCorpus,
+    goal: OptimizationGoal,
+) -> Result<u64> {
+    match backend {
+        "cranelift" => compile_cranelift(path, c, goal),
+        "llvm" => compile_llvm(path, c, goal),
+        _ => bail!("unknown native backend: {backend}"),
     }
 }
 
-fn compile_rounds(
-    backend: &str,
+struct BackendBuildMeasurements {
+    first_compile_ns: u64,
+    compile_samples_ns: Vec<f64>,
+    object: PathBuf,
+    first_link_ns: u64,
+    link_samples_ns: Vec<f64>,
+}
+
+fn compile_and_link_rounds(
     root: &Path,
     c: &CoreCorpus,
     o: &Options,
-) -> Result<(u64, Vec<f64>, PathBuf)> {
-    let first_path = root.join(format!("{backend}-compile-first.o"));
-    let first_compile_ns = compile_once(backend, &first_path, c)?;
+) -> Result<(BackendBuildMeasurements, BackendBuildMeasurements)> {
+    let cranelift_first = root.join("cranelift-compile-first.o");
+    let llvm_first = root.join("llvm-compile-first.o");
+    let cranelift_first_compile_ns =
+        compile_once("cranelift", &cranelift_first, c, o.optimization_goal)?;
+    let llvm_first_compile_ns =
+        compile_once("llvm", &llvm_first, c, o.optimization_goal)?;
 
-    for n in 0..o.warmups {
-        let path = root.join(format!("{backend}-compile-warmup-{n}.o"));
-        compile_once(backend, &path, c)?;
+    for warmup in 0..o.warmups {
+        if warmup % 2 == 0 {
+            compile_once(
+                "cranelift",
+                &root.join(format!("cranelift-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+            compile_once(
+                "llvm",
+                &root.join(format!("llvm-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+        } else {
+            compile_once(
+                "llvm",
+                &root.join(format!("llvm-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+            compile_once(
+                "cranelift",
+                &root.join(format!("cranelift-compile-warmup-{warmup}.o")),
+                c,
+                o.optimization_goal,
+            )?;
+        }
     }
 
-    let mut samples = Vec::with_capacity(o.samples);
-    let mut last = PathBuf::new();
-    for n in 0..o.samples {
-        last = root.join(format!("{backend}-compile-{n}.o"));
-        samples.push(compile_once(backend, &last, c)? as f64);
+    let mut cranelift_compile_samples = Vec::with_capacity(o.samples);
+    let mut llvm_compile_samples = Vec::with_capacity(o.samples);
+    let mut cranelift_object = cranelift_first;
+    let mut llvm_object = llvm_first;
+    for sample in 0..o.samples {
+        let cranelift_path = root.join(format!("cranelift-compile-{sample}.o"));
+        let llvm_path = root.join(format!("llvm-compile-{sample}.o"));
+        if sample % 2 == 0 {
+            cranelift_compile_samples.push(
+                compile_once("cranelift", &cranelift_path, c, o.optimization_goal)? as f64,
+            );
+            llvm_compile_samples.push(
+                compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64,
+            );
+        } else {
+            llvm_compile_samples.push(
+                compile_once("llvm", &llvm_path, c, o.optimization_goal)? as f64,
+            );
+            cranelift_compile_samples.push(
+                compile_once("cranelift", &cranelift_path, c, o.optimization_goal)? as f64,
+            );
+        }
+        cranelift_object = cranelift_path;
+        llvm_object = llvm_path;
     }
-    Ok((first_compile_ns, samples, last))
-}
 
-fn link_rounds(
-    object: &Path,
-    shared: &Path,
-    helper: &Path,
-    o: &Options,
-) -> Result<(u64, Vec<f64>)> {
-    let first_link_ns = link(object, shared, helper)?;
-    for _ in 0..o.warmups {
-        link(object, shared, helper)?;
+    let cranelift_shared = root.join("cranelift.so");
+    let llvm_shared = root.join("llvm.so");
+    let cranelift_helper = root.join("cranelift.c");
+    let llvm_helper = root.join("llvm.c");
+    let cranelift_first_link_ns = link(&cranelift_object, &cranelift_shared, &cranelift_helper)?;
+    let llvm_first_link_ns = link(&llvm_object, &llvm_shared, &llvm_helper)?;
+
+    for warmup in 0..o.warmups {
+        if warmup % 2 == 0 {
+            link(&cranelift_object, &cranelift_shared, &cranelift_helper)?;
+            link(&llvm_object, &llvm_shared, &llvm_helper)?;
+        } else {
+            link(&llvm_object, &llvm_shared, &llvm_helper)?;
+            link(&cranelift_object, &cranelift_shared, &cranelift_helper)?;
+        }
     }
-    let mut samples = Vec::with_capacity(o.samples);
-    for _ in 0..o.samples {
-        samples.push(link(object, shared, helper)? as f64);
+
+    let mut cranelift_link_samples = Vec::with_capacity(o.samples);
+    let mut llvm_link_samples = Vec::with_capacity(o.samples);
+    for sample in 0..o.samples {
+        if sample % 2 == 0 {
+            cranelift_link_samples.push(
+                link(&cranelift_object, &cranelift_shared, &cranelift_helper)? as f64,
+            );
+            llvm_link_samples.push(
+                link(&llvm_object, &llvm_shared, &llvm_helper)? as f64,
+            );
+        } else {
+            llvm_link_samples.push(
+                link(&llvm_object, &llvm_shared, &llvm_helper)? as f64,
+            );
+            cranelift_link_samples.push(
+                link(&cranelift_object, &cranelift_shared, &cranelift_helper)? as f64,
+            );
+        }
     }
-    Ok((first_link_ns, samples))
+
+    Ok((
+        BackendBuildMeasurements {
+            first_compile_ns: cranelift_first_compile_ns,
+            compile_samples_ns: cranelift_compile_samples,
+            object: cranelift_object,
+            first_link_ns: cranelift_first_link_ns,
+            link_samples_ns: cranelift_link_samples,
+        },
+        BackendBuildMeasurements {
+            first_compile_ns: llvm_first_compile_ns,
+            compile_samples_ns: llvm_compile_samples,
+            object: llvm_object,
+            first_link_ns: llvm_first_link_ns,
+            link_samples_ns: llvm_link_samples,
+        },
+    ))
 }
 type SimdKernel = unsafe extern "C" fn(*const f64, *const f64, *mut f64, u64, f64) -> u64;
 
@@ -3582,11 +3732,19 @@ fn run_production_runtime_proof(
     serde_json::from_slice(&output.stdout).context("parse production Runtime probe JSON report")
 }
 
-fn run_backend(name: &str, o: &Options, root: &Path, c: &CoreCorpus) -> Result<BackendReport> {
-    let (first_compile_ns, compile, object) = compile_rounds(name, root, c, o)?;
+fn run_backend(
+    name: &str,
+    o: &Options,
+    root: &Path,
+    c: &CoreCorpus,
+    build: BackendBuildMeasurements,
+) -> Result<BackendReport> {
+    let first_compile_ns = build.first_compile_ns;
+    let compile = build.compile_samples_ns;
+    let object = build.object;
+    let first_link_ns = build.first_link_ns;
+    let link_samples = build.link_samples_ns;
     let shared = root.join(format!("{name}.so"));
-    let helper = root.join(format!("{name}.c"));
-    let (first_link_ns, link_samples) = link_rounds(&object, &shared, &helper, o)?;
     let lib = unsafe { Library::new(&shared)? };
 
     let source_branch: SourceBranch = unsafe { *lib.get(b"ogma_ogm62_source_branch\0")? };
@@ -4397,7 +4555,9 @@ struct Report {
     host_arch: &'static str,
     native_target_triple: String,
     cpu_model: String,
-    build_configuration: &'static str,
+    optimization_goal: &'static str,
+    build_configuration: String,
+    measurement_design: &'static str,
     iterations_per_sample: u64,
     warmup_rounds: usize,
     measurement_samples: usize,
@@ -4595,8 +4755,9 @@ fn main() -> Result<()> {
     let c = load_corpus()?;
     let root = env::temp_dir().join(format!("ogm30-{}", std::process::id()));
     fs::create_dir_all(&root)?;
-    let cranelift = run_backend("cranelift", &o, &root, &c)?;
-    let llvm_backend = run_backend("llvm", &o, &root, &c)?;
+    let (cranelift_build, llvm_build) = compile_and_link_rounds(&root, &c, &o)?;
+    let cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
+    let llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
     let llvm_package_sizes_kib = Command::new("dpkg-query")
         .args([
             "-W",
@@ -4651,7 +4812,9 @@ fn main() -> Result<()> {
         host_arch: env::consts::ARCH,
         native_target_triple,
         cpu_model: cpu_model(),
-        build_configuration: "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC",
+        optimization_goal: o.optimization_goal.as_str(),
+        build_configuration: o.optimization_goal.build_configuration().to_owned(),
+        measurement_design: "Cranelift and LLVM compile/link warmups and 101 steady-state samples are interleaved in alternating order (ABBA by sample index). Runtime workload distributions are currently measured backend-by-backend and are not paired/interleaved.",
         iterations_per_sample: o.iterations,
         warmup_rounds: o.warmups,
         measurement_samples: o.samples,
@@ -4797,6 +4960,29 @@ mod tests {
     }
 
     #[test]
+    fn optimization_goals_map_to_equivalent_backend_profiles() {
+        assert_eq!(
+            OptimizationGoal::parse("throughput").unwrap(),
+            OptimizationGoal::Throughput
+        );
+        assert_eq!(
+            OptimizationGoal::parse("size").unwrap(),
+            OptimizationGoal::Size
+        );
+        assert!(OptimizationGoal::parse("fastest").is_err());
+        assert_eq!(OptimizationGoal::Throughput.cranelift_opt_level(), "speed");
+        assert_eq!(OptimizationGoal::Size.cranelift_opt_level(), "speed_and_size");
+        assert_eq!(
+            OptimizationGoal::Throughput.llvm_optimization_level(),
+            OptimizationLevel::Default
+        );
+        assert_eq!(
+            OptimizationGoal::Size.llvm_optimization_level(),
+            OptimizationLevel::Less
+        );
+    }
+
+    #[test]
     fn aggregate_proof_budget_covers_all_warmups_and_samples() {
         let options = Options {
             iterations: 50_000,
@@ -4807,6 +4993,7 @@ mod tests {
             artifact_dir: None,
             startup_probe: false,
             simd_probe: false,
+            optimization_goal: OptimizationGoal::Throughput,
         };
         assert_eq!(
             aggregate_proof_budget_limit(&options).unwrap(),
@@ -4826,6 +5013,7 @@ mod tests {
             artifact_dir: None,
             startup_probe: false,
             simd_probe: false,
+            optimization_goal: OptimizationGoal::Throughput,
         };
         assert!(aggregate_proof_budget_limit(&options).is_err());
     }
