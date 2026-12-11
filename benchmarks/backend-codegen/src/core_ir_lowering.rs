@@ -3126,7 +3126,11 @@ mod tests {
         assert_eq!(to_number.effect_out.as_deref(), Some("e1"));
         assert!(to_number.exception_flow_elided);
         assert_eq!(
-            to_number.elided_effects,
+            to_number
+                .elided_effects
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             vec![
                 "may_allocate",
                 "may_gc",
