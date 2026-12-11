@@ -1484,6 +1484,10 @@ jobs:
               assert report["llvm_backend"]["compile_time_ns"]["p50_ns"] > 0
               assert report["cranelift"]["link_time_ns"]["p50_ns"] > 0
               assert report["llvm_backend"]["link_time_ns"]["p50_ns"] > 0
+              for backend in ("cranelift", "llvm_backend"):
+                  runtime_resources = report[backend]["production_runtime_integration"]["process_resources"]
+                  assert runtime_resources["measured"]
+                  assert runtime_resources["peak_rss_bytes"] > 0
           for goal in ("throughput", "size"):
               for backend in ("cranelift", "llvm"):
                   assert resources["measurements"][goal][backend]["peak_rss_bytes"] > 0
