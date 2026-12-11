@@ -675,6 +675,7 @@ struct Options {
     startup_probe: bool,
     simd_probe: bool,
     optimization_goal: OptimizationGoal,
+    compile_only_backend: Option<String>,
 }
 fn options() -> Result<Options> {
     let mut args = env::args().skip(1);
@@ -688,6 +689,7 @@ fn options() -> Result<Options> {
         startup_probe: false,
         simd_probe: false,
         optimization_goal: OptimizationGoal::Throughput,
+        compile_only_backend: None,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -706,6 +708,9 @@ fn options() -> Result<Options> {
             "--optimization-goal" => {
                 o.optimization_goal =
                     OptimizationGoal::parse(&args.next().context("missing optimization goal")?)?;
+            }
+            "--compile-only-backend" => {
+                o.compile_only_backend = Some(args.next().context("missing backend name")?);
             }
             _ => bail!("unknown argument: {a}"),
         }
@@ -4742,6 +4747,33 @@ fn cargo_artifact_summary(target_directory: &Path, crate_names: &[&str]) -> Buil
 }
 fn main() -> Result<()> {
     let o = options()?;
+    if let Some(backend) = o.compile_only_backend.as_deref() {
+        if !matches!(backend, "cranelift" | "llvm") {
+            bail!("compile-only backend must be cranelift or llvm, got {backend}");
+        }
+        let c = load_corpus()?;
+        if let Some(parent) = o.output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let elapsed_ns = compile_once(backend, &o.output, &c, o.optimization_goal)?;
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "schema": "ogma.native-compiler-rss-probe",
+                "version": 1,
+                "backend": backend,
+                "optimization_goal": o.optimization_goal.as_str(),
+                "compile_time_ns": elapsed_ns,
+                "object_path": o.output,
+                "object_bytes": fs::metadata(&o.output)?.len(),
+                "target": command("rustc", &["-vV"])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
+                    .unwrap_or_else(|| "unavailable".into())
+            }))?
+        );
+        return Ok(());
+    }
     if o.startup_probe {
         let stdout = std::io::stdout();
         let mut output = stdout.lock();
@@ -4994,6 +5026,7 @@ mod tests {
             startup_probe: false,
             simd_probe: false,
             optimization_goal: OptimizationGoal::Throughput,
+            compile_only_backend: None,
         };
         assert_eq!(
             aggregate_proof_budget_limit(&options).unwrap(),
@@ -5014,6 +5047,7 @@ mod tests {
             startup_probe: false,
             simd_probe: false,
             optimization_goal: OptimizationGoal::Throughput,
+            compile_only_backend: None,
         };
         assert!(aggregate_proof_budget_limit(&options).is_err());
     }
