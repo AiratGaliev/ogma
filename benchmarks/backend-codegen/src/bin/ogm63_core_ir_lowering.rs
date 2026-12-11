@@ -173,6 +173,59 @@ fn number_truthiness_document(root: &Path) -> Result<FunctionDocument> {
     })
 }
 
+fn boolean_to_number_and_mixed_equality_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    document.function.id = "fn_boolean_to_number".to_owned();
+    document.function.name = "sample_boolean_to_number".to_owned();
+
+    let mut entry = document
+        .function
+        .blocks
+        .first()
+        .cloned()
+        .context("Boolean ToNumber entry block missing")?;
+    let source = entry
+        .instructions
+        .first()
+        .context("Boolean ToNumber source instruction missing")?
+        .source
+        .clone();
+
+    let mut to_boolean = entry.instructions[0].clone();
+    to_boolean.id = "to_boolean".to_owned();
+    to_boolean.op = "js.to_boolean".to_owned();
+    to_boolean.operands = vec!["arg_left".to_owned()];
+    to_boolean.result.as_mut().unwrap().id = "truthy".to_owned();
+    to_boolean.attributes.clear();
+
+    let mut to_number = to_boolean.clone();
+    to_number.id = "to_number".to_owned();
+    to_number.op = "js.to_number".to_owned();
+    to_number.operands = vec!["truthy".to_owned()];
+    to_number.result.as_mut().unwrap().id = "boolean_number".to_owned();
+    to_number.result.as_mut().unwrap().semantic_type = ogma_core_ir::SemanticType::Number;
+    to_number.result.as_mut().unwrap().representation = ogma_core_ir::Representation::F64;
+
+    let mut strict_equal = to_boolean.clone();
+    strict_equal.id = "mixed_strict_equal".to_owned();
+    strict_equal.op = "js.strict_equal".to_owned();
+    strict_equal.operands = vec!["truthy".to_owned(), "arg_right".to_owned()];
+    strict_equal.result.as_mut().unwrap().id = "mixed_equal".to_owned();
+    strict_equal.attributes.clear();
+
+    entry.instructions = vec![to_boolean, to_number, strict_equal];
+    entry.terminator = Terminator::Return {
+        value: Some("boolean_number".to_owned()),
+        source,
+    };
+    document.function.blocks = vec![entry];
+
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("Boolean ToNumber/mixed strict-equality Core IR is invalid: {diagnostics:?}")
+    })
+}
+
 fn boolean_truthiness_document(root: &Path) -> Result<FunctionDocument> {
     let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     document.function.id = "fn_boolean_truthiness".to_owned();
@@ -587,7 +640,7 @@ fn benchmark_interpreter(
     function_name: &str,
     cases: &[Vec<f64>],
     iterations: u64,
-) -> Result<(u128, u64)> {
+) -> Result<(u128, u64, serde_json::Value)> {
     if cases.is_empty() {
         bail!("interpreter benchmark requires at least one input case");
     }
@@ -626,6 +679,7 @@ fn benchmark_interpreter(
         }
     }
 
+    let heap_before = heap.stats();
     let started = Instant::now();
     let mut checksum = 0_u64;
     for index in 0..iterations {
@@ -654,7 +708,24 @@ fn benchmark_interpreter(
             }
         }
     }
-    Ok((started.elapsed().as_nanos(), checksum))
+    let elapsed_ns = started.elapsed().as_nanos();
+    let heap_after = heap.stats();
+    let heap_metrics = json!({
+        "source": "ogma_runtime::Heap::stats()",
+        "scope": "Runtime-managed heap cells and charged heap bytes; excludes Rust allocator metadata, process RSS and host-owned allocations",
+        "measurement_window": "timed interpreter iterations after 100 warm-up calls",
+        "iterations": iterations,
+        "managed_allocations": heap_after.allocations.saturating_sub(heap_before.allocations),
+        "reclaimed_objects": heap_after.reclaimed_objects.saturating_sub(heap_before.reclaimed_objects),
+        "collections": heap_after.collections.saturating_sub(heap_before.collections),
+        "live_objects_before": heap_before.live_objects,
+        "live_objects_after": heap_after.live_objects,
+        "used_bytes_before": heap_before.used_bytes,
+        "used_bytes_after": heap_after.used_bytes,
+        "peak_used_bytes_before": heap_before.peak_used_bytes,
+        "peak_used_bytes_after": heap_after.peak_used_bytes
+    });
+    Ok((elapsed_ns, checksum, heap_metrics))
 }
 
 fn native_plan(document: &FunctionDocument) -> Result<NativeFunction> {
@@ -739,7 +810,7 @@ fn run_native_comparison(
         let mut interpreter_samples = Vec::with_capacity(sample_count);
         for sample in 0..sample_count {
             let (native_elapsed_ns, native_checksum) = benchmark_native(&entry, cases, iterations)?;
-            let (interpreter_elapsed_ns, interpreter_checksum) =
+            let (interpreter_elapsed_ns, interpreter_checksum, interpreter_heap_metrics) =
                 benchmark_interpreter(documents, function_name, cases, iterations)?;
             if native_checksum != interpreter_checksum {
                 bail!(
@@ -756,7 +827,8 @@ fn run_native_comparison(
                 "sample": sample,
                 "elapsed_ns": interpreter_elapsed_ns,
                 "nanoseconds_per_call": interpreter_elapsed_ns as f64 / iterations as f64,
-                "checksum": interpreter_checksum
+                "checksum": interpreter_checksum,
+                "runtime_heap": interpreter_heap_metrics
             }));
         }
         let mut native_elapsed = native_samples
@@ -779,6 +851,19 @@ fn run_native_comparison(
         let interpreter_checksum = interpreter_samples[0]["checksum"]
             .as_u64()
             .unwrap_or_default();
+        let mut managed_allocation_samples = interpreter_samples
+            .iter()
+            .map(|sample| {
+                sample["runtime_heap"]["managed_allocations"]
+                    .as_u64()
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        managed_allocation_samples.sort_unstable();
+        let managed_allocations_median =
+            managed_allocation_samples[managed_allocation_samples.len() / 2];
+        let managed_allocations_p95 = managed_allocation_samples
+            [((managed_allocation_samples.len() * 95).div_ceil(100)).saturating_sub(1)];
         candidates.push(json!({
             "backend": backend,
             "optimization_profile": if backend == "cranelift" { "Cranelift speed; PIC" } else { "LLVM Default; PIC" },
@@ -799,6 +884,8 @@ fn run_native_comparison(
                 "median_elapsed_ns": native_median_ns,
                 "p95_elapsed_ns": native_p95_ns,
                 "median_nanoseconds_per_call": native_median_ns as f64 / iterations as f64,
+                "helper_calls": 0,
+                "runtime_managed_allocations": 0,
                 "checksum": native_checksum
             },
             "interpreter_benchmark": {
@@ -814,11 +901,20 @@ fn run_native_comparison(
                 "median_elapsed_ns": interpreter_median_ns,
                 "p95_elapsed_ns": interpreter_p95_ns,
                 "median_nanoseconds_per_call": interpreter_median_ns as f64 / iterations as f64,
+                "runtime_heap_allocation_metrics": {
+                    "source": "ogma_runtime::Heap::stats()",
+                    "scope": "managed cells and charged heap bytes only",
+                    "managed_allocations_samples": managed_allocation_samples,
+                    "median_managed_allocations_per_sample": managed_allocations_median,
+                    "p95_managed_allocations_per_sample": managed_allocations_p95,
+                    "median_managed_allocations_per_call": managed_allocations_median as f64 / iterations as f64,
+                    "per_sample": interpreter_samples.iter().map(|sample| sample["runtime_heap"].clone()).collect::<Vec<_>>()
+                },
                 "checksum": interpreter_checksum
             },
             "helper_calls_in_native_function": 0,
             "native_managed_allocation_operations": 0,
-            "interpreter_allocation_counts": "not_instrumented",
+            "interpreter_allocation_accounting": "production Runtime Heap::stats deltas; excludes Rust allocator metadata, process RSS and host-owned allocations",
             "gc_effects": "elided only for the explicitly proven Number/F64 operations; GC-capable Runtime operations remain on portable fallback"
         }));
     }
@@ -889,6 +985,22 @@ fn main() -> Result<()> {
             vec![7.0, 8.0],
             vec![-0.0, 0.0],
             vec![f64::NAN, f64::NAN],
+        ],
+    )?;
+
+    let boolean_to_number = boolean_to_number_and_mixed_equality_document(&root)?;
+    let boolean_to_number_results = run_native_comparison(
+        &work_directory,
+        std::slice::from_ref(&boolean_to_number),
+        "sample_boolean_to_number",
+        &[
+            vec![0.0, 2.0],
+            vec![-0.0, 2.0],
+            vec![f64::NAN, 2.0],
+            vec![1.0, 2.0],
+            vec![-1.0, 2.0],
+            vec![f64::INFINITY, 2.0],
+            vec![f64::NEG_INFINITY, 2.0],
         ],
     )?;
 
@@ -1018,6 +1130,7 @@ fn main() -> Result<()> {
             branch_results,
             number_truthiness_results,
             boolean_truthiness_results,
+            boolean_to_number_results,
             effectful_less_than_results,
             numeric_arithmetic_results,
             source_branch_results
@@ -1025,11 +1138,11 @@ fn main() -> Result<()> {
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "The current lowering profile covers primitive constants, strict equality, Number/F64 ToBoolean, Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
+            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic addition without a numeric proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
-            "The measured native subset contains no Runtime helper calls or managed allocations; interpreter allocation events are not instrumented by this harness. Throughput uses five samples over round-robin verified inputs and reports median and p95 latency."
+            "The measured native scalar subset contains no Runtime helper calls or managed allocations. Interpreter Runtime-managed cell allocations, collections and charged heap-byte counters are sampled through Heap::stats() after warm-up; these counters do not represent Rust allocator metadata, host-owned allocations or process RSS. Throughput uses five samples over round-robin verified inputs and reports median and p95 latency."
         ]
     });
 
