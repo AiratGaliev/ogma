@@ -3481,7 +3481,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("{path} is missing {operation}"));
                 let diagnostic = reasons
                     .iter()
-                    .find(|reason| reason.instruction_id.as_deref() == Some(&instruction.id))
+                    .find(|reason| reason.instruction_id.as_deref() == Some(instruction.id.as_str()))
                     .unwrap_or_else(|| panic!("{path} has no operation-scoped {operation} diagnostic"));
 
                 assert_eq!(diagnostic.code, *expected_code, "{path}/{operation}");
