@@ -4723,7 +4723,10 @@ mod tests {
         );
         assert_eq!(report["source_sha256"].as_str().map(str::len), Some(64));
         validate_brick_breaker_consumer_audit(&report).unwrap();
-        assert_eq!(report["fallback"]["functions"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            report["fallback"]["functions"].as_array().unwrap().len(),
+            16
+        );
         assert!(
             report["fallback"]["functions"]
                 .as_array()
@@ -4736,7 +4739,10 @@ mod tests {
         );
 
         let mut rejected = report.clone();
-        rejected["fallback"]["functions"].as_array_mut().unwrap().pop();
+        rejected["fallback"]["functions"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
         assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
 
         let mut rejected = report.clone();
