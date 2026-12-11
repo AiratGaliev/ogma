@@ -94,20 +94,20 @@ The source workload also includes a thin JavaScript wrapper that calls the gener
 
 This is intentionally a feasibility probe, not a production AOT execution pipeline: only one exact-profile no-argument Number/F64 branch is emitted, native code is entered through a JavaScript wrapper/host callback, and compiler-inserted native frame roots/stack maps, direct Runtime dispatch, general Core IR lowering and object/link orchestration remain outside this scope. The native and interpreter timing scopes are not equivalent at the call boundary (the native route includes the wrapper and C host dispatch), so they are reported independently and are not used as a backend winner threshold. The machine-readable per-backend report stores this independently as `production_runtime_integration`; the benchmark fails closed if source-module loading, callback dispatch, result equivalence, forced collection or callback accounting fails.
 
-### Latest production Runtime/ABI feasibility probe
+### Latest PIC-corrected production Runtime/ABI feasibility probe
 
-The OGM-30 job builds ogma-production-runtime-probe as a separate executable because the M0 mock proof crate and production ogma-embedding export identical canonical ABI C symbols. The child process loads the backend library and compiler-produced OGMB into production Engine -> Runtime -> Context. A JavaScript wrapper receives the registered host Function explicitly; the callback invokes the native function pointer, creates the Number with ogma_context_create_number, forces ogma_context_collect_unrooted, and returns the callback-scoped handle.
+The OGM-30 job builds ogma-production-runtime-probe as a separate executable because the M0 mock proof crate and production ogma-embedding export identical canonical ABI C symbols. The child process loads the backend library and the compiler-produced OGMB module into production Engine -> Runtime -> Context. A JavaScript wrapper receives the registered host Function explicitly; the callback invokes the native function pointer, creates the Number with ogma_context_create_number, forces ogma_context_collect_unrooted and returns the callback-scoped handle.
 
-Both candidates return 11.0, matching the production interpreter, and record 104,001 callbacks / forced collections per backend. The latest run is workflow 48740999115; OGM-30 artifact 16498688962 contains both optimizer reports and process RSS data.
+Both candidates return 11.0, matching the production interpreter, and record 104,001 callbacks / forced collections per backend. The PIC-corrected run is workflow 48753605130; OGM-30 artifact 16505975377 contains both optimizer reports and process RSS data.
 
 | Goal / route, ns per call | Cranelift p50 / p95 / p99 | LLVM p50 / p95 / p99 |
 |---|---:|---:|
-| Throughput interpreter | 2,242.184 / 2,372.154 / 2,452.334 | 2,129.271 / 2,252.596 / 2,306.151 |
-| Throughput native via wrapper / ABI | 13,601.501 / 13,997.685 / 14,045.938 | 13,520.135 / 13,857.304 / 14,522.018 |
-| Size interpreter | 2,216.754 / 2,314.687 / 2,358.129 | 2,139.513 / 2,256.863 / 2,484.195 |
-| Size native via wrapper / ABI | 13,571.338 / 14,042.594 / 14,190.332 | 13,393.374 / 13,867.643 / 14,054.730 |
+| Throughput interpreter | 1,562.095 / 1,608.024 / 1,775.557 | 1,402.820 / 1,464.843 / 1,473.576 |
+| Throughput native via wrapper / ABI | 8,635.700 / 8,924.235 / 9,211.378 | 8,270.964 / 8,694.505 / 8,750.339 |
+| Size interpreter | 1,497.914 / 1,531.243 / 1,566.697 | 1,486.585 / 1,527.337 / 1,623.032 |
+| Size native via wrapper / ABI | 8,654.067 / 9,012.759 / 9,120.081 | 8,291.717 / 8,616.747 / 8,676.217 |
 
-These measurements use whole Context::execute. The interpreter route is a direct call; the native route includes the JavaScript wrapper and production C host dispatch. They are not equivalent call boundaries or an AOT speed comparison. The probe covers one no-argument Number/F64 profile and forces one production collection in each callback. It does not prove direct native Runtime dispatch, general Core IR lowering, compiler-generated native roots/stack maps or native frame lifecycle.
+These measurements cover whole Context::execute. The interpreter route is a direct call; the native route includes the JavaScript wrapper and production C host dispatch. They are not equivalent call boundaries or an AOT speed comparison. The probe covers one no-argument Number/F64 profile and forces a production collection in each callback. It does not prove direct native Runtime dispatch, general Core IR lowering, compiler-generated native roots/stack maps or native frame lifecycle.
 
 ## OGM-62 throughput and size optimization profiles
 
@@ -118,18 +118,18 @@ CI runs the same bounded corpus under two representative Release optimization go
 | Throughput | opt_level=speed | OptimizationLevel::Default |
 | Size | opt_level=speed_and_size | OptimizationLevel::Less |
 
-These are goal-equivalent mappings rather than identical backend flags. Compile/link samples use alternating AB/BA order, with 3 warmups and 101 measured samples per backend. The full raw arrays, compile/link reports and source revision are stored in the OGM-30 artifact.
+Both candidates now emit position-independent objects: Cranelift uses is_pic=true and LLVM uses RelocMode::PIC. These are goal-equivalent mappings rather than identical backend flags. Compile/link samples use alternating AB/BA order, with 3 warmups and 101 measured samples per backend. The full raw arrays, paired statistics, report metadata and source revision are stored in the OGM-30 artifact.
 
 | Goal / metric | Cranelift | LLVM 18 |
 |---|---:|---:|
-| Throughput compile p50 | 755,561 ns | 6,193,388 ns |
-| Throughput link p50 | 59,590,354 ns | 59,826,775 ns |
-| Size compile p50 | 738,548 ns | 6,188,714 ns |
-| Size link p50 | 58,631,497 ns | 58,656,971 ns |
-| Object size, both goals | 3,104 B | 3,368 B |
-| Linked library size, both goals | 30,632 B | 26,624 B |
+| Throughput compile p50 | 463,373 ns | 3,990,839 ns |
+| Throughput link p50 | 43,746,549 ns | 43,711,776 ns |
+| Size compile p50 | 489,131 ns | 4,183,950 ns |
+| Size link p50 | 43,793,755 ns | 44,033,108 ns |
+| Object size, both goals | 3,032 B | 3,368 B |
+| Linked library size, both goals | 26,536 B | 26,624 B |
 
-Paired compile/link means, sample standard deviations and 95% confidence intervals are in the machine-readable OGM-62 evidence summary. The compile intervals favour Cranelift for these exact-profile adapters; link intervals include zero. The size goal did not change emitted object/shared-library sizes on this corpus.
+Paired compile/link means, sample standard deviations and 95% confidence intervals are in the machine-readable OGM-62 evidence summary. Both compile intervals favour Cranelift for these exact-profile adapters; both link intervals include zero. The size goal did not change emitted object/shared-library sizes for either candidate on this corpus.
 
 ### Isolated compiler and Runtime peak RSS
 
@@ -137,24 +137,23 @@ The CI job wraps each compile-only backend process with GNU time -v, separately 
 
 | Process peak RSS | Throughput CRL | Throughput LLVM | Size CRL | Size LLVM |
 |---|---:|---:|---:|---:|
-| Compiler benchmark process | 78,500 KiB | 78,464 KiB | 78,464 KiB | 78,504 KiB |
-| Production Runtime probe child | 4,968 KiB | 4,860 KiB | 4,860 KiB | 4,860 KiB |
+| Compiler benchmark process | 78,496 KiB | 78,432 KiB | 78,364 KiB | 78,312 KiB |
+| Production Runtime probe child | 4,972 KiB | 4,984 KiB | 4,840 KiB | 4,984 KiB |
 
 The installed LLVM/Clang packages total 446,670 KiB (~436.2 MiB) on this runner. This is build-machine toolchain footprint, not an end-user deployment package.
 
 ## OGM-62 SIMD/vectorization feasibility probe
 
-The throughput job runs a separate C microkernel, dst[i] = a[i] * scale + b[i], under a disjoint-buffer caller contract. It is not canonical Core IR, JavaScript or TypedArray semantics. LLVM uses auto-vectorization; Cranelift uses an explicit F64X2 vector lowering.
+The throughput job runs a separate C microkernel, dst[i] = a[i] * scale + b[i], under a disjoint-buffer caller contract. It is not canonical Core IR, JavaScript or TypedArray semantics. Clang 18 reports LLVM auto-vectorization width 8 and interleave count 4. Cranelift automatic vectorization is not evaluated in this microkernel; the explicit vector path uses F64X2 (two lanes).
 
 | Variant | Vector width | p50 ns/element | p95 | p99 | Bandwidth |
 |---|---:|---:|---:|---:|---:|
-| LLVM auto | 4 × f64 / 256 bit | 0.32059 | 0.33080 | 0.33421 | 74.86 GB/s |
-| LLVM scalar | Scalar | 0.46145 | 0.47669 | 0.54593 | 52.01 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.42191 | 0.43840 | 0.44160 | 56.88 GB/s |
-| Cranelift scalar CLIF | Scalar | 0.67398 | 0.95724 | 0.97063 | 35.61 GB/s |
+| LLVM auto | 8 × f64 / 512 bit | 0.19380 | 0.19707 | 0.19809 | 123.84 GB/s |
+| LLVM scalar | Scalar | 0.29734 | 0.30185 | 0.30304 | 80.72 GB/s |
+| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.23759 | 0.24073 | 0.24216 | 101.01 GB/s |
+| Cranelift scalar CLIF | Scalar | 0.46960 | 0.47432 | 0.48309 | 51.11 GB/s |
 
-Clang 18 -O3 -march=native reports LLVM width 4 and interleave count 4. Exact f64-bit checks pass for all four variants over lengths 0, 1, 2, 3, 4, 5, 7, 15, 16, 17 and 257. Machine-code inspection confirms packed vmulpd/vaddpd in LLVM auto and Cranelift explicit F64X2 output; scalar variants contain no packed FP instructions. LLVM has scalar tails. Buffers are disjoint by contract and no runtime alias guards are emitted. Widths differ; only x86-64 ran. This does not meet the production Core IR/JavaScript SIMD gate.
-
+Exact f64-bit checks pass for all four variants over lengths 0, 1, 2, 3, 4, 5, 7, 15, 16, 17 and 257. Machine-code inspection confirms packed vmulpd/vaddpd in LLVM auto and Cranelift explicit F64X2 output; scalar variants contain no packed FP instructions. LLVM has scalar tails. Buffers are disjoint by contract and no runtime alias guards are emitted. Widths differ, Cranelift auto-vectorization is not assessed, and only x86-64 ran. This does not meet the production Core IR/JavaScript SIMD gate.
 
 
 ## Reproduction
@@ -177,43 +176,31 @@ cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backe
   --revision "$(git rev-parse HEAD)" --output /tmp/ogm30-size.json
 
 # Isolated one-backend compiler RSS example; CI repeats for each backend and goal.
- /usr/bin/time -v -o /tmp/ogm30-rss-cranelift-throughput.txt \
+/usr/bin/time -v -o /tmp/ogm30-rss-cranelift-throughput.txt \
   target-ogm30/release/ogma-backend-codegen-benchmark \
   --compile-only-backend cranelift --optimization-goal throughput \
   --revision "$(git rev-parse HEAD)" --output /tmp/cranelift-throughput.o
 ~~~
 
-The OGM-30 CI workflow also builds the production Runtime probe, measures its child-process RSS per backend/profile, validates both JSON profile reports and all resource reports, and uploads raw arrays, time-v logs, objects, libraries, SIMD assembly and the resolved Cargo.lock. Compile/link samples are interleaved AB/BA. Runtime fixture distributions stay inside their per-backend initialized OGM-19 proof Runtime and are measured serially; the separate production interpreter/native probe interleaves those two routes within each candidate process.
+The OGM-30 CI workflow also builds the production Runtime probe, measures its child-process RSS per backend/profile, validates both JSON profile reports and all resource reports, and uploads raw arrays, time-v logs, objects, libraries, SIMD assembly and the resolved Cargo.lock. Compile/link samples are interleaved AB/BA. Runtime fixture distributions stay inside each backend's initialized OGM-19 proof Runtime and are measured serially; the separate production interpreter/native probe interleaves those two routes within each candidate process.
 
-Peak compiler RSS includes the benchmark executable process and Core IR corpus loading. Peak production Runtime RSS includes the isolated ogma-production-runtime-probe child. Neither metric is an incremental backend-only allocation measurement or a whole-consumer/game memory profile. Target lookup remains distinct from target object emission, relocation, linking and execution evidence.
-
-
+Peak compiler RSS includes benchmark process startup and Core IR corpus loading. Peak production Runtime RSS includes the isolated ogma-production-runtime-probe child. Neither metric is an incremental backend-only allocation measurement or a whole-consumer/game memory profile. Target lookup remains distinct from target object emission, relocation, linking and execution evidence.
 
 ## Committed evidence
 
-The raw machine-readable report is committed as
-`results/ogm30-report.json.gz` (gzip-compressed JSON, including all measurement samples).
-Inspect it with `gzip -dc benchmarks/backend-codegen/results/ogm30-report.json.gz`.
-The report's `tested_revision` identifies the exact source revision measured; the later
-commit that adds the evidence file and decision record does not alter that measured code.
-The CI artifact also retains the resolved `Cargo.lock` used for the run.
+The raw machine-readable M0 report is committed as results/ogm30-report.json.gz (gzip-compressed JSON, including its historical fixture samples). The current OGM-62 data is retained in the latest workflow artifacts:
 
-## OGM-62 committed reproducibility files
-
-The committed gzip raw-sample archive is historical; the latest complete OGM-62 101-sample backend/runtime/SIMD arrays and production Runtime probe results are retained in the current workflow artifact. The exact benchmark dependency lock remains committed in the backend-selection evidence directory:
-
-- `../backend-selection/results/ogm62-raw-samples.json.gz` — all raw measurement arrays.
-- `../backend-selection/results/ogm30-Cargo.lock.gz` — exact standalone lock used by OGM-30/31.
-
-The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The committed gzip archive is historical from source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; current throughput/size arrays and resource reports are in OGM-30 artifact [16498688962](https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498688962) and the OGM-31 proof is in [16498364386](https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498364386).
+- OGM-30 throughput/size reports and raw arrays: artifact 16505975377, run 48753605130.
+- OGM-31 same-Core-IR proof: artifact 16503679478, run 48753605130.
+- results/ogm62-raw-samples.json.gz remains historical (source revision 3f9c58e / run 48498285503).
+- results/ogm30-Cargo.lock.gz remains a historical lock archive; the exact lock SHA-256 for the current run is recorded in the evidence manifest and the raw Cargo.lock is in artifact 16505975377.
 
 ## Decision policy
 
-The [M0 decision record](decision-record.md) records historical candidate-screening evidence. OGM-62 now executes a bounded production Engine/Runtime/Context callback and collector feasibility probe, but it does not implement a general production native compiler or direct Runtime-native dispatch. The OGM-62 decision is an explicit NO-GO; neither Cranelift nor LLVM is selected for production.
-
+The M0 decision record records historical candidate-screening evidence. OGM-62 now executes a bounded production Engine/Runtime/Context callback and collector feasibility probe, but it does not implement a general production native compiler or direct Runtime-native dispatch. The OGM-62 decision is an explicit NO-GO; neither Cranelift nor LLVM is selected for production.
 
 ## OGM-62 latest decision snapshot
 
-The latest measured source revision is 4458bd6c62901420bc1481b111d468860516a4d4, verified by workflow 48740999115. Both optimization goals and per-process RSS measurements passed. Cranelift compile p50 is approximately 8.2–8.4× lower on this bounded exact-profile corpus; link confidence intervals include zero. Runtime workload results are mixed, and the size goal did not change object/shared-library sizes. The measured SIMD comparison is a separate C microkernel with mismatched vector widths and is not production Core IR or TypedArray evidence.
+The latest PIC-corrected measured source revision is 4c4c80e570bf557c372aeb4dbf115c78c3fb6a02, verified by workflow 48753605130. Both optimizer goals, paired compile/link measurements and per-process RSS probes passed. Compile p50 is approximately 8.6× lower for Cranelift on this bounded adapter corpus; link confidence intervals include zero. Runtime fixture results are mixed, and the size goal did not change object/shared-library sizes. The separate C SIMD microkernel uses different vector widths and is not production Core IR or TypedArray evidence.
 
-The decision remains NO-GO. Production source/Core IR lowering, direct Runtime-native dispatch, native roots/stack maps, full consumer execution, production SIMD semantics and non-x86 target evidence remain open. No production backend crate/dependency has been added.
+The outcome remains NO-GO. General source/Core IR lowering, direct native Runtime dispatch, native GC roots/stack maps, full consumer execution, production SIMD semantics and non-x86 target evidence remain open. No production backend crate or dependency has been added.
