@@ -126,6 +126,8 @@ pub enum NativeComparison {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeArithmetic {
+    /// ECMAScript Number addition.
+    Add,
     /// ECMAScript Number subtraction.
     Subtract,
     /// ECMAScript Number multiplication.
@@ -456,7 +458,7 @@ fn result_fact(
                 constant,
             })
         }
-        "js.subtract" | "js.multiply"
+        "js.add" | "js.subtract" | "js.multiply"
             if instruction.operands.len() == 2
                 && NativeType::from_declaration(result.semantic_type, result.representation)
                     == Some(NativeType::F64) =>
@@ -557,8 +559,10 @@ fn numeric_arithmetic_has_proven_f64_operands(
     instruction: &ogma_core_ir::Instruction,
     facts: &HashMap<String, ValueFact>,
 ) -> bool {
-    matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
-        && instruction.operands.len() == 2
+    matches!(
+        instruction.op.as_str(),
+        "js.add" | "js.subtract" | "js.multiply"
+    ) && instruction.operands.len() == 2
         && instruction.operands.iter().all(|operand| {
             facts
                 .get(operand)
@@ -847,10 +851,12 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 "native.dynamic_property_write_fallback",
                 "Property writes require descriptor/prototype semantics, mutation tracking and a generic Runtime helper path; retain the operation on portable OGMB.",
             )),
-            "js.add" => Some((
-                "native.dynamic_add_fallback",
-                "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; it requires a guarded numeric path and a semantics-preserving generic Runtime fallback.",
-            )),
+            "js.add" if !numeric_arithmetic_has_proven_f64_operands(instruction, &facts) => {
+                Some((
+                    "native.dynamic_add_fallback",
+                    "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; only proven Number/F64 operands can use the native numeric path. Dynamic or boxed values must retain the portable Runtime semantics.",
+                ))
+            }
             "js.call" | "js.construct" => Some((
                 "native.call_boundary_fallback",
                 "Calls and construction require the shared Runtime call convention, receiver/newTarget semantics, reentrancy and explicit completion propagation.",
@@ -934,7 +940,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     "This constant or copy uses a representation outside the initial native scalar profile.",
                 ))
             }
-            "js.subtract" | "js.multiply" => None, // The guarded-arithmetic diagnostic above is authoritative.
+            "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
             _ => Some((
@@ -1033,12 +1039,25 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 continue;
             }
 
-            if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
-                && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
+            if matches!(
+                instruction.op.as_str(),
+                "js.add" | "js.subtract" | "js.multiply"
+            ) && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
             {
+                let (code, message) = if instruction.op == "js.add" {
+                    (
+                        "native.dynamic_add_fallback",
+                        "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; dynamic or boxed values must retain the portable Runtime semantics.",
+                    )
+                } else {
+                    (
+                        "native.numeric_arithmetic_guard_fallback",
+                        "Specialized subtraction/multiplication requires both operands and the result to be proven Number/F64. Dynamic or boxed values, including failed caller guards, must use the portable Runtime semantics.",
+                    )
+                };
                 reasons.push(fallback(
-                    "native.numeric_arithmetic_guard_fallback",
-                    "Specialized subtraction/multiplication requires both operands and the result to be proven Number/F64. Dynamic or boxed values, including failed caller guards, must use the portable Runtime semantics.",
+                    code,
+                    message,
                     Some((instruction, instruction.op.as_str())),
                 ));
                 continue;
@@ -1119,16 +1138,17 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         ));
                     }
                 }
-                "js.subtract" | "js.multiply"
+                "js.add" | "js.subtract" | "js.multiply"
                     if operand_facts.len() == 2
                         && operand_facts[0].value_type == NativeType::F64
                         && operand_facts[1].value_type == NativeType::F64
                         && result_fact.value_type == NativeType::F64 =>
                 {
-                    let arithmetic = if instruction.op == "js.subtract" {
-                        NativeArithmetic::Subtract
-                    } else {
-                        NativeArithmetic::Multiply
+                    let arithmetic = match instruction.op.as_str() {
+                        "js.add" => NativeArithmetic::Add,
+                        "js.subtract" => NativeArithmetic::Subtract,
+                        "js.multiply" => NativeArithmetic::Multiply,
+                        _ => unreachable!("guarded arithmetic arm has a fixed operation set"),
                     };
                     operation = Some(NativeOperation::Arithmetic {
                         arithmetic,
@@ -2105,6 +2125,13 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                             }
                         )
                         | (
+                            "js.add",
+                            NativeOperation::Arithmetic {
+                                arithmetic: NativeArithmetic::Add,
+                                ..
+                            }
+                        )
+                        | (
                             "js.subtract",
                             NativeOperation::Arithmetic {
                                 arithmetic: NativeArithmetic::Subtract,
@@ -2496,6 +2523,7 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                             )
                         })?;
                         match arithmetic {
+                            NativeArithmetic::Add => builder.ins().fadd(left_value, right_value),
                             NativeArithmetic::Subtract => {
                                 builder.ins().fsub(left_value, right_value)
                             }
@@ -2775,6 +2803,8 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                         .with_context(|| format!("LLVM arithmetic right operand {right} missing"))?
                         .into_float_value();
                     match arithmetic {
+                        NativeArithmetic::Add => builder
+                            .build_float_add(left_value, right_value, &instruction.result)?,
                         NativeArithmetic::Subtract => builder
                             .build_float_sub(left_value, right_value, &instruction.result)?
                             .into(),
