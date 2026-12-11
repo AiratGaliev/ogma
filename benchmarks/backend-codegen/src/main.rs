@@ -617,7 +617,6 @@ fn callback_entry(
     }
 }
 
-#[derive(Clone)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OptimizationGoal {
     Throughput,
@@ -742,6 +741,7 @@ fn aggregate_proof_budget_limit(options: &Options) -> Result<u64> {
         .context("aggregate OGM-27 proof budget limit overflow")
 }
 
+#[derive(Clone)]
 #[derive(Clone)]
 struct CoreFixture {
     label: &'static str,
