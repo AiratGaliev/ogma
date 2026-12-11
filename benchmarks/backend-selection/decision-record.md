@@ -1,7 +1,7 @@
 # OGM-62 — production native backend decision record
 
 **Status:** NO-GO — production backend selection deferred; no production codegen crate or backend dependency is added.
-**Decision date:** 2026-12-10
+**Decision/evidence refresh date:** 2026-12-11
 **Repository:** AiratGaliev/ogma
 **Baseline revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
 **Historical M0 evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
