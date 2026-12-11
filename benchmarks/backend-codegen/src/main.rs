@@ -776,6 +776,7 @@ fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
         bail!("pinned OGM-100 Brick Breaker audit did not report all 16 function documents");
     }
     if report["native_probe"]["selection_status"] != "not_assessed"
+        || report["native_probe"]["assessment_complete"] != false
         || report["native_probe"]["eligible_functions"]
             .as_array()
             .is_none_or(|functions| !functions.is_empty())
@@ -788,6 +789,28 @@ fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
         || report["fallback"]["verified_portable_artifact_count"].as_u64() != Some(16)
     {
         bail!("pinned OGM-100 Brick Breaker portable fallback boundary is inconsistent");
+    }
+    let Some(source_functions) = report["functions"].as_array() else {
+        bail!("pinned OGM-100 Brick Breaker function inventory is missing");
+    };
+    let Some(fallback_functions) = report["fallback"]["functions"].as_array() else {
+        bail!("pinned OGM-100 Brick Breaker per-function fallback inventory is missing");
+    };
+    if source_functions.len() != 16 || fallback_functions.len() != 16 {
+        bail!("pinned OGM-100 Brick Breaker must report all 16 per-function fallback decisions");
+    }
+    for (source, fallback) in source_functions.iter().zip(fallback_functions) {
+        if source["id"] != fallback["function_id"]
+            || source["name"] != fallback["function_name"]
+            || fallback["native_eligibility"] != "not_assessed"
+            || fallback["selected_execution_path"] != "portable_ogmb_interpreter"
+            || fallback["reason"].as_str().is_none_or(str::is_empty)
+        {
+            bail!(
+                "pinned OGM-100 Brick Breaker fallback decision is incomplete or inconsistent for {}",
+                source["id"]
+            );
+        }
     }
     Ok(())
 }
@@ -875,7 +898,10 @@ fn audit_brick_breaker_consumer() -> JsonValue {
             "parameters": document.function.parameters.len(),
             "captures": document.function.captures.len(),
             "blocks": document.function.blocks.len(),
-            "operations": function_operations
+            "operations": function_operations,
+            "native_eligibility": "not_assessed",
+            "selected_execution_path": "portable_ogmb_interpreter",
+            "fallback_reason": "OGM-62 has no general Core IR eligibility classifier or native lowerer for this consumer; this function is retained on the verified portable path without claiming it is inherently AOT-ineligible."
         }));
     }
 
@@ -926,6 +952,18 @@ fn audit_brick_breaker_consumer() -> JsonValue {
         }
     };
     let interpreter_functions = executable.functions();
+    let function_fallbacks: Vec<JsonValue> = function_summaries
+        .iter()
+        .map(|function| {
+            serde_json::json!({
+                "function_id": function["id"],
+                "function_name": function["name"],
+                "native_eligibility": function["native_eligibility"],
+                "selected_execution_path": function["selected_execution_path"],
+                "reason": function["fallback_reason"]
+            })
+        })
+        .collect();
     let _ = parsed;
     serde_json::json!({
         "upstream_repository": UPSTREAM_REPOSITORY,
@@ -946,6 +984,7 @@ fn audit_brick_breaker_consumer() -> JsonValue {
         "native_probe": {
             "eligible_functions": [],
             "selection_status": "not_assessed",
+            "assessment_complete": false,
             "reason": "The current OGM-62 native probe recognizes only the isolated no-argument Number/F64 branch profile. It is not a general Core IR lowerer and does not claim Brick Breaker method eligibility."
         },
         "execution": {
@@ -954,7 +993,8 @@ fn audit_brick_breaker_consumer() -> JsonValue {
         },
         "fallback": {
             "current_comparison_policy": "retain all consumer functions on portable OGMB/interpreter; no native promotion is claimed by this bounded probe",
-            "verified_portable_artifact_count": portable.len()
+            "verified_portable_artifact_count": portable.len(),
+            "functions": function_fallbacks
         }
     })
 }
@@ -4683,6 +4723,26 @@ mod tests {
         );
         assert_eq!(report["source_sha256"].as_str().map(str::len), Some(64));
         validate_brick_breaker_consumer_audit(&report).unwrap();
+        assert_eq!(report["fallback"]["functions"].as_array().unwrap().len(), 16);
+        assert!(
+            report["fallback"]["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|function| {
+                    function["native_eligibility"] == "not_assessed"
+                        && function["selected_execution_path"] == "portable_ogmb_interpreter"
+                })
+        );
+
+        let mut rejected = report.clone();
+        rejected["fallback"]["functions"].as_array_mut().unwrap().pop();
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
+
+        let mut rejected = report.clone();
+        rejected["fallback"]["functions"][0]["selected_execution_path"] =
+            JsonValue::String("native".into());
+        assert!(validate_brick_breaker_consumer_audit(&rejected).is_err());
 
         let mut rejected = report.clone();
         rejected["source_sha256"] = JsonValue::String("0".repeat(64));
