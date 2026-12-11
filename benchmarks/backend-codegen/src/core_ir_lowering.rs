@@ -1643,7 +1643,9 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             }
         };
         if block.id == function.entry_block && current_effect != function.effect_entry.as_deref() {
-            bail!("native verifier: entry block effect parameter does not match the function effect entry");
+            bail!(
+                "native verifier: entry block effect parameter does not match the function effect entry"
+            );
         }
 
         for (index, instruction) in block.instructions.iter().enumerate() {
@@ -1769,14 +1771,12 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         expected_effect
                     );
                 }
-                current_effect = Some(
-                    instruction.effect_out.as_deref().ok_or_else(|| {
-                        anyhow!(
-                            "native verifier: effectful instruction {} has no effect output",
-                            instruction.id
-                        )
-                    })?,
-                );
+                current_effect = Some(instruction.effect_out.as_deref().ok_or_else(|| {
+                    anyhow!(
+                        "native verifier: effectful instruction {} has no effect output",
+                        instruction.id
+                    )
+                })?);
             } else if instruction.effect_in.is_some() || instruction.effect_out.is_some() {
                 bail!(
                     "native verifier: pure instruction {} cannot define or consume effect tokens",
@@ -1933,8 +1933,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         for (target, effect_arguments) in native_effect_edges(&block.terminator) {
             match current_effect {
                 Some(expected_effect)
-                    if effect_arguments.len() == 1
-                        && effect_arguments[0] == expected_effect => {}
+                    if effect_arguments.len() == 1 && effect_arguments[0] == expected_effect => {}
                 Some(expected_effect) => {
                     bail!(
                         "native verifier: edge from {} to {} must forward current effect token {}, got {:?}",
