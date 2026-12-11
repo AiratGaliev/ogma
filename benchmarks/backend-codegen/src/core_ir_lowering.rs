@@ -2897,6 +2897,72 @@ mod tests {
         assert!(function.inline_operation_count > 0);
     }
 
+    #[test]
+    fn proven_number_and_boolean_to_boolean_lower_to_native_scalar_operations() {
+        let mut number_document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let number_instruction = &mut number_document.function.blocks[0].instructions[0];
+        number_instruction.id = "number_truthiness".to_owned();
+        number_instruction.op = "js.to_boolean".to_owned();
+        number_instruction.operands = vec!["arg_left".to_owned()];
+        number_instruction.attributes.clear();
+        let serialized = serde_json::to_string(&number_document).unwrap();
+        let number_document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let LoweringDecision::Native {
+            function: number_function,
+        } = lower_function(&number_document).unwrap()
+        else {
+            panic!("proven Number/F64 ToBoolean must not fall back to portable execution");
+        };
+        verify_native_function(&number_function).unwrap();
+        let number_operation = number_function.blocks[0]
+            .instructions
+            .iter()
+            .find(|item| item.id == "number_truthiness")
+            .unwrap();
+        assert_eq!(
+            number_operation.operation,
+            NativeOperation::ToBoolean {
+                value: "arg_left".to_owned(),
+                input_type: NativeType::F64,
+            }
+        );
+
+        let mut boolean_document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let entry = &mut boolean_document.function.blocks[0];
+        let mut boolean_instruction = entry.instructions[0].clone();
+        boolean_instruction.id = "boolean_truthiness".to_owned();
+        boolean_instruction.op = "js.to_boolean".to_owned();
+        boolean_instruction.operands = vec!["same".to_owned()];
+        boolean_instruction.result.as_mut().unwrap().id = "truthy".to_owned();
+        boolean_instruction.attributes.clear();
+        entry.instructions.push(boolean_instruction);
+        match &mut entry.terminator {
+            Terminator::Branch { condition, .. } => *condition = "truthy".to_owned(),
+            _ => panic!("expected canonical branch terminator"),
+        }
+        let serialized = serde_json::to_string(&boolean_document).unwrap();
+        let boolean_document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let LoweringDecision::Native {
+            function: boolean_function,
+        } = lower_function(&boolean_document).unwrap()
+        else {
+            panic!("proven Boolean/I1 ToBoolean must not fall back to portable execution");
+        };
+        verify_native_function(&boolean_function).unwrap();
+        let boolean_operation = boolean_function.blocks[0]
+            .instructions
+            .iter()
+            .find(|item| item.id == "boolean_truthiness")
+            .unwrap();
+        assert_eq!(
+            boolean_operation.operation,
+            NativeOperation::ToBoolean {
+                value: "same".to_owned(),
+                input_type: NativeType::I1,
+            }
+        );
+    }
+
     fn dynamic_property_access_document(operation: &str) -> FunctionDocument {
         assert!(matches!(operation, "js.get_property" | "js.get_element"));
         let mut document = load_fixture("tests/core-ir/fixtures/positive-dynamic-exception.json");
