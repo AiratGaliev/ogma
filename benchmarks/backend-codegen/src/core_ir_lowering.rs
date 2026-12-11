@@ -530,10 +530,12 @@ fn result_fact(
                 NativeType::F64 => Some(input),
                 NativeType::I1 => Some(ValueFact {
                     value_type: NativeType::F64,
-                    constant: input.constant.map(|constant| match constant {
-                        NativeConstant::I1 { value } => NativeConstant::f64(u8::from(value) as f64),
-                        NativeConstant::F64 { .. } => unreachable!("I1 input cannot contain F64 constant"),
-                    }),
+                    constant: match input.constant {
+                        Some(NativeConstant::I1 { value }) => {
+                            Some(NativeConstant::f64(u8::from(value) as f64))
+                        }
+                        Some(NativeConstant::F64 { .. }) | None => None,
+                    },
                 }),
             }
         }
@@ -3040,6 +3042,11 @@ mod tests {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let mut entry = document.function.blocks[0].clone();
         let source = entry.instructions[0].source.clone();
+        document.function.effect_entry = Some("e0".to_owned());
+        entry.parameters.push(BlockParameter::Effect(EffectDefinition {
+            id: "e0".to_owned(),
+            kind: "effect".to_owned(),
+        }));
 
         let mut to_boolean = entry.instructions[0].clone();
         to_boolean.id = "to_boolean".to_owned();
@@ -3055,6 +3062,18 @@ mod tests {
         to_number.result.as_mut().unwrap().id = "boolean_number".to_owned();
         to_number.result.as_mut().unwrap().semantic_type = SemanticType::Number;
         to_number.result.as_mut().unwrap().representation = Representation::F64;
+        to_number.effects = Effects {
+            may_allocate: true,
+            may_gc: true,
+            may_throw: true,
+            may_suspend: false,
+            may_call_host: true,
+            may_reenter: true,
+            may_mutate_shape: true,
+        };
+        to_number.effect_in = Some("e0".to_owned());
+        to_number.effect_out = Some("e1".to_owned());
+        to_number.exception = Some(ExceptionFlow::Propagate);
 
         let mut strict_equal = to_boolean.clone();
         strict_equal.id = "mixed_strict_equal".to_owned();
@@ -3102,6 +3121,20 @@ mod tests {
             NativeOperation::Constant {
                 constant: NativeConstant::I1 { value: false },
             }
+        );
+        assert_eq!(to_number.effect_in.as_deref(), Some("e0"));
+        assert_eq!(to_number.effect_out.as_deref(), Some("e1"));
+        assert!(to_number.exception_flow_elided);
+        assert_eq!(
+            to_number.elided_effects,
+            vec![
+                "may_allocate",
+                "may_gc",
+                "may_throw",
+                "may_call_host",
+                "may_reenter",
+                "may_mutate_shape",
+            ]
         );
     }
 
