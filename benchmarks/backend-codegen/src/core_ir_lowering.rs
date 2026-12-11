@@ -32,7 +32,7 @@ use ogma_core_ir::{
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
     time::Instant,
@@ -149,6 +149,8 @@ pub struct NativeInstruction {
     pub result_type: NativeType,
     /// Input SSA identities in evaluation order.
     pub operands: Vec<String>,
+    /// Original operation-specific Core IR attributes.
+    pub attributes: BTreeMap<String, JsonValue>,
     /// Lowered operation.
     pub operation: NativeOperation,
     /// Source provenance from the original Core IR instruction.
@@ -257,6 +259,8 @@ pub struct FallbackDiagnostic {
     pub instruction_id: Option<String>,
     /// Original operation name, when applicable.
     pub operation: Option<String>,
+    /// Original operation-specific Core IR attributes.
+    pub attributes: Option<BTreeMap<String, JsonValue>>,
     /// Source provenance, when applicable.
     pub source: Option<Source>,
     /// Original conservative effect summary, when instruction-scoped.
@@ -326,6 +330,7 @@ fn fallback(
             message: message.into(),
             instruction_id: Some(item.id.clone()),
             operation: Some(operation.to_owned()),
+            attributes: Some(item.attributes.clone()),
             source: Some(item.source.clone()),
             effects: Some(item.effects),
             effect_in: item.effect_in.clone(),
@@ -337,6 +342,7 @@ fn fallback(
             message: message.into(),
             instruction_id: None,
             operation: None,
+            attributes: None,
             source: None,
             effects: None,
             effect_in: None,
@@ -728,6 +734,28 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         ));
     }
     if !reasons.is_empty() {
+        for instruction in function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+        {
+            let (code, message) = match instruction.op.as_str() {
+                "js.get_property" => (
+                    "native.object_shape_guard_fallback",
+                    "Named property reads require a verified object-shape/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
+                ),
+                "js.get_element" => (
+                    "native.element_shape_guard_fallback",
+                    "Computed element reads require a verified element-kind/bounds/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
+                ),
+                _ => continue,
+            };
+            reasons.push(fallback(
+                code,
+                message,
+                Some((instruction, instruction.op.as_str())),
+            ));
+        }
         return Ok(LoweringDecision::PortableFallback { reasons });
     }
 
@@ -1014,6 +1042,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 result: result.id.clone(),
                 result_type: result_fact.value_type,
                 operands: instruction.operands.clone(),
+                attributes: instruction.attributes.clone(),
                 operation,
                 source: instruction.source.clone(),
                 core_ir_operation: instruction.op.clone(),
@@ -2348,14 +2377,54 @@ mod tests {
     }
 
     #[test]
-    fn representative_branch_document_lowers_to_native_ssa() {
-        let document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+    fn representative_branch_document_lowers_to_native_ssa_and_preserves_attributes() {
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        document.function.blocks[0].instructions[0].attributes.insert(
+            "ogm63_diagnostic_tag".to_owned(),
+            JsonValue::String("native-ssa-source-attributes".to_owned()),
+        );
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let original_attributes = document.function.blocks[0].instructions[0]
+            .attributes
+            .clone();
         let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
             panic!("expected native lowering for branch fixture");
         };
         verify_native_function(&function).unwrap();
+        let instruction = function.blocks[0]
+            .instructions
+            .iter()
+            .find(|instruction| instruction.id == "cmp")
+            .unwrap();
+        assert_eq!(instruction.attributes, original_attributes);
+        assert_eq!(
+            instruction.attributes["ogm63_diagnostic_tag"],
+            JsonValue::String("native-ssa-source-attributes".to_owned())
+        );
         assert!(!function.source_map.is_empty());
         assert!(function.inline_operation_count > 0);
+    }
+
+    fn dynamic_property_access_document(operation: &str) -> FunctionDocument {
+        assert!(matches!(operation, "js.get_property" | "js.get_element"));
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-dynamic-exception.json");
+        let suffix = operation.strip_prefix("js.").unwrap_or(operation);
+        document.function.id = format!("fn_{suffix}");
+        document.function.name = format!("sample_{suffix}");
+        let instruction = document.function.blocks[0].instructions.first_mut().unwrap();
+        instruction.op = operation.to_owned();
+        instruction.operands = if operation == "js.get_property" {
+            vec!["lhs".to_owned()]
+        } else {
+            vec!["lhs".to_owned(), "rhs".to_owned()]
+        };
+        instruction.attributes.insert(
+            "ogm63_diagnostic_tag".to_owned(),
+            JsonValue::String("shape-sensitive-dynamic-read".to_owned()),
+        );
+        let serialized = serde_json::to_string(&document).unwrap();
+        ogma_core_ir::parse_and_verify(&serialized).unwrap()
     }
 
     fn effectful_numeric_less_than_document() -> FunctionDocument {
@@ -2511,6 +2580,30 @@ mod tests {
             .unwrap();
         instruction.elided_effects.pop();
         assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn dynamic_property_and_element_reads_fail_closed_with_original_metadata() {
+        for operation in ["js.get_property", "js.get_element"] {
+            let document = dynamic_property_access_document(operation);
+            let LoweringDecision::PortableFallback { reasons } =
+                lower_function(&document).unwrap()
+            else {
+                panic!("{operation} must remain on the portable Runtime path without shape guards");
+            };
+            let diagnostic = reasons
+                .iter()
+                .find(|item| item.operation.as_deref() == Some(operation))
+                .expect("dynamic read fallback diagnostic is missing");
+            assert_eq!(
+                diagnostic.attributes.as_ref().unwrap()["ogm63_diagnostic_tag"],
+                JsonValue::String("shape-sensitive-dynamic-read".to_owned())
+            );
+            assert!(diagnostic.effects.is_some_and(Effects::is_effectful));
+            assert!(diagnostic.effect_in.is_some());
+            assert!(diagnostic.effect_out.is_some());
+            assert!(matches!(diagnostic.exception, Some(ExceptionFlow::Edge { .. })));
+        }
     }
 
     #[test]

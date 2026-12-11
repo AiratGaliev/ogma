@@ -22,7 +22,7 @@ use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
 use ogma_runtime::{Heap, HeapConfig, Value};
 use oxc_allocator::Allocator;
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -115,6 +115,24 @@ fn compile_source_documents() -> Result<Vec<FunctionDocument>> {
     Ok(compiled.functions)
 }
 
+fn native_branch_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    let comparison = document
+        .function
+        .blocks
+        .first_mut()
+        .and_then(|block| block.instructions.first_mut())
+        .context("native branch comparison fixture missing")?;
+    comparison.attributes.insert(
+        "ogm63_diagnostic_tag".to_owned(),
+        JsonValue::String("native-ssa-source-attributes".to_owned()),
+    );
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("native branch fixture with source attributes is invalid: {diagnostics:?}")
+    })
+}
+
 fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument> {
     let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     let function = &mut document.function;
@@ -182,6 +200,41 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
     parse_and_verify(&serialized).map_err(|diagnostics| {
         anyhow!("effectful Number/F64 less-than fixture is invalid: {diagnostics:?}")
     })
+}
+
+fn dynamic_property_access_document(
+    root: &Path,
+    operation: &str,
+) -> Result<FunctionDocument> {
+    if !matches!(operation, "js.get_property" | "js.get_element") {
+        bail!("unsupported synthetic dynamic property operation {operation}");
+    }
+    let mut document = load_fixture(
+        root,
+        "tests/core-ir/fixtures/positive-dynamic-exception.json",
+    )?;
+    let suffix = operation.strip_prefix("js.").unwrap_or(operation);
+    document.function.id = format!("fn_{suffix}");
+    document.function.name = format!("sample_{suffix}");
+    let instruction = document
+        .function
+        .blocks
+        .first_mut()
+        .and_then(|block| block.instructions.first_mut())
+        .context("dynamic property fixture instruction missing")?;
+    instruction.op = operation.to_owned();
+    instruction.operands = if operation == "js.get_property" {
+        vec!["lhs".to_owned()]
+    } else {
+        vec!["lhs".to_owned(), "rhs".to_owned()]
+    };
+    instruction.attributes.insert(
+        "ogm63_diagnostic_tag".to_owned(),
+        JsonValue::String("shape-sensitive-dynamic-read".to_owned()),
+    );
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized)
+        .map_err(|diagnostics| anyhow!("synthetic {operation} Core IR is invalid: {diagnostics:?}"))
 }
 
 fn compile_portable_module(documents: &[FunctionDocument]) -> Result<ExecutableModule> {
@@ -579,7 +632,7 @@ fn main() -> Result<()> {
         env::temp_dir().join(format!("ogm63-native-lowering-{}", std::process::id()));
     fs::create_dir_all(&work_directory)?;
 
-    let branch = load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    let branch = native_branch_document(&root)?;
     let branch_results = run_native_comparison(
         &work_directory,
         std::slice::from_ref(&branch),
@@ -647,6 +700,24 @@ fn main() -> Result<()> {
         }
     }
 
+    for operation in ["js.get_property", "js.get_element"] {
+        let document = dynamic_property_access_document(&root, operation)?;
+        match lower_function(&document)? {
+            LoweringDecision::PortableFallback { reasons } => {
+                portable_fallbacks.push(json!({
+                    "fixture": format!("synthetic:{}", operation),
+                    "function": document.function.name,
+                    "decision": "portable_ogmb_interpreter",
+                    "reasons": reasons
+                }));
+            }
+            LoweringDecision::Native { function } => bail!(
+                "shape-sensitive dynamic read {operation} was incorrectly lowered as {}",
+                function.name
+            ),
+        }
+    }
+
     let report = json!({
         "schema": "ogma.ogm63.native-lowering-evidence",
         "version": 1,
@@ -669,7 +740,7 @@ fn main() -> Result<()> {
         "limitations": [
             "This initial lowering profile covers primitive constants, strict equality, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
-            "Dynamic addition without a numeric proof, property/element operations, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
+            "Dynamic addition without a numeric proof, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
             "The measured native subset contains no Runtime helper calls or managed allocations; interpreter allocation events are not instrumented by this harness. Throughput uses five samples over round-robin verified inputs and reports median and p95 latency."
         ]
@@ -691,12 +762,41 @@ mod tests {
     #[test]
     fn representative_branch_lowers_to_verified_native_ssa() {
         let root = repo_root().unwrap();
-        let document =
-            load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json").unwrap();
+        let document = native_branch_document(&root).unwrap();
         let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
             panic!("expected native lowering");
         };
         core_ir_lowering::verify_native_function(&function).unwrap();
+        assert_eq!(
+            function.blocks[0].instructions[0].attributes["ogm63_diagnostic_tag"],
+            JsonValue::String("native-ssa-source-attributes".to_owned())
+        );
+    }
+
+    #[test]
+    fn property_and_element_reads_without_shape_guards_stay_portable() {
+        let root = repo_root().unwrap();
+        for operation in ["js.get_property", "js.get_element"] {
+            let document = dynamic_property_access_document(&root, operation).unwrap();
+            let LoweringDecision::PortableFallback { reasons } =
+                lower_function(&document).unwrap()
+            else {
+                panic!("{operation} must remain portable without shape/prototype guards");
+            };
+            let reason = reasons
+                .iter()
+                .find(|item| item.operation.as_deref() == Some(operation))
+                .expect("dynamic property diagnostic missing");
+            assert_eq!(
+                reason.attributes.as_ref().unwrap()["ogm63_diagnostic_tag"],
+                JsonValue::String("shape-sensitive-dynamic-read".to_owned())
+            );
+            assert!(reason.effects.is_some_and(Effects::is_effectful));
+            assert!(reason.effect_in.is_some());
+            assert!(reason.effect_out.is_some());
+            assert!(reason.exception.is_some());
+            assert!(reason.source.is_some());
+        }
     }
 
     #[test]

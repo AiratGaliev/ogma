@@ -1704,6 +1704,20 @@ jobs:
           assert report["decision"]["production_codegen_crate_added"] is False
           assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
           assert len(report["native_functions"]) == 3
+          branch_native = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample"
+          )
+          native_entry = next(
+              block for block in branch_native["native_plan"]["blocks"]
+              if block["id"] == "entry"
+          )
+          native_comparison = next(
+              item for item in native_entry["instructions"]
+              if item["id"] == "cmp"
+          )
+          assert native_comparison["attributes"]["ogm63_diagnostic_tag"] == "native-ssa-source-attributes"
+
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
               assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
@@ -1750,13 +1764,41 @@ jobs:
           assert branch["then_effect_arguments"] == ["e1"]
           assert branch["else_effect_arguments"] == ["e1"]
 
-          assert len(report["explicit_portable_fallbacks"]) == 8
-          generic_add = report["explicit_portable_fallbacks"][0]
+          assert len(report["explicit_portable_fallbacks"]) == 10
+          generic_add = next(
+              item for item in report["explicit_portable_fallbacks"]
+              if item["function"] == "loop_carried_number"
+          )
           add_reason = next(reason for reason in generic_add["reasons"] if reason["operation"] == "js.add")
           assert add_reason["effects"]["may_allocate"]
           assert add_reason["effect_in"] is not None
           assert add_reason["effect_out"] is not None
           assert add_reason["exception"] == {"kind": "propagate"}
+
+          for operation in ("js.get_property", "js.get_element"):
+              property_fallback = next(
+                  item for item in report["explicit_portable_fallbacks"]
+                  if item["function"] == f"sample_{operation.removeprefix('js.')}"
+              )
+              diagnostic = next(
+                  reason for reason in property_fallback["reasons"]
+                  if reason["operation"] == operation
+              )
+              assert diagnostic["attributes"]["ogm63_diagnostic_tag"] == "shape-sensitive-dynamic-read"
+              assert diagnostic["code"] == (
+                  "native.object_shape_guard_fallback"
+                  if operation == "js.get_property"
+                  else "native.element_shape_guard_fallback"
+              )
+              assert diagnostic["effects"]["may_allocate"]
+              assert diagnostic["effects"]["may_gc"]
+              assert diagnostic["effects"]["may_throw"]
+              assert diagnostic["effects"]["may_call_host"]
+              assert diagnostic["effects"]["may_reenter"]
+              assert diagnostic["effects"]["may_mutate_shape"]
+              assert diagnostic["effect_in"] is not None
+              assert diagnostic["effect_out"] is not None
+              assert diagnostic["exception"]["kind"] == "edge"
           assert any(
               item["function"] == "ogm63_native_dispatch"
               and item["decision"] == "portable_ogmb_interpreter"
