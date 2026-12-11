@@ -814,16 +814,16 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         ));
     }
     for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
-            if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
-                && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
-            {
-                reasons.push(fallback(
-                    "native.numeric_arithmetic_guard_fallback",
-                    "Specialized subtraction/multiplication requires both operands and the result to be proven Number/F64. Dynamic or boxed values, including failed caller guards, must use the portable Runtime semantics.",
-                    Some((instruction, instruction.op.as_str())),
-                ));
-            }
-            let unsupported = match instruction.op.as_str() {
+        if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
+            && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
+        {
+            reasons.push(fallback(
+                "native.numeric_arithmetic_guard_fallback",
+                "Specialized subtraction/multiplication requires both operands and the result to be proven Number/F64. Dynamic or boxed values, including failed caller guards, must use the portable Runtime semantics.",
+                Some((instruction, instruction.op.as_str())),
+            ));
+        }
+        let unsupported = match instruction.op.as_str() {
                 "js.get_property" => Some((
                     "native.object_shape_guard_fallback",
                     "Named property reads require a verified object-shape/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
@@ -913,14 +913,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     "native.operation_requires_portable_runtime",
                     "The operation has no verified native lowering or Runtime helper adapter in this candidate profile.",
                 )),
-            };
-            if let Some((code, message)) = unsupported {
-                reasons.push(fallback(
-                    code,
-                    message,
-                    Some((instruction, instruction.op.as_str())),
-                ));
-            }
+        };
+        if let Some((code, message)) = unsupported {
+            reasons.push(fallback(
+                code,
+                message,
+                Some((instruction, instruction.op.as_str())),
+            ));
         }
     }
     if !reasons.is_empty() {
