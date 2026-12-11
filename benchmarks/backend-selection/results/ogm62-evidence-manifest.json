@@ -26,7 +26,7 @@
       "compressed_bytes": 9851,
       "uncompressed_bytes": 40368,
       "format": "gzip Cargo.lock (historical archive; latest run-specific lock is in current OGM-30 artifact)",
-      "generated_by": "historical archive; current run 48624869459 Cargo.lock SHA-256 11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094 is in artifact 16444617947"
+      "generated_by": "Current run 48740999115; Cargo.lock SHA-256 7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f is included in OGM-30 artifact 16498688962."
     },
     "compact_summary": {
       "path": "benchmarks/backend-selection/results/ogm62-evidence-summary.json",
