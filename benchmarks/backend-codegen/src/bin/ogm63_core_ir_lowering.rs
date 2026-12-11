@@ -149,6 +149,61 @@ fn native_branch_document(root: &Path) -> Result<FunctionDocument> {
     })
 }
 
+fn number_truthiness_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    document.function.id = "fn_number_truthiness".to_owned();
+    document.function.name = "sample_number_truthiness".to_owned();
+    let entry = document
+        .function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == "entry")
+        .context("number-truthiness entry block missing")?;
+    let instruction = entry
+        .instructions
+        .first_mut()
+        .context("number-truthiness comparison template missing")?;
+    instruction.id = "number_truthiness".to_owned();
+    instruction.op = "js.to_boolean".to_owned();
+    instruction.operands = vec!["arg_left".to_owned()];
+    instruction.attributes.clear();
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("number-truthiness Core IR fixture is invalid: {diagnostics:?}")
+    })
+}
+
+fn boolean_truthiness_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    document.function.id = "fn_boolean_truthiness".to_owned();
+    document.function.name = "sample_boolean_truthiness".to_owned();
+    let entry = document
+        .function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == "entry")
+        .context("boolean-truthiness entry block missing")?;
+    let mut instruction = entry
+        .instructions
+        .first()
+        .cloned()
+        .context("boolean-truthiness comparison template missing")?;
+    instruction.id = "boolean_truthiness".to_owned();
+    instruction.op = "js.to_boolean".to_owned();
+    instruction.operands = vec!["same".to_owned()];
+    instruction.result.as_mut().unwrap().id = "truthy".to_owned();
+    instruction.attributes.clear();
+    entry.instructions.push(instruction);
+    match &mut entry.terminator {
+        Terminator::Branch { condition, .. } => *condition = "truthy".to_owned(),
+        _ => bail!("boolean-truthiness fixture must retain its branch terminator"),
+    }
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("boolean-truthiness Core IR fixture is invalid: {diagnostics:?}")
+    })
+}
+
 fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument> {
     let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     let function = &mut document.function;
@@ -808,6 +863,35 @@ fn main() -> Result<()> {
         ],
     )?;
 
+    let number_truthiness = number_truthiness_document(&root)?;
+    let number_truthiness_results = run_native_comparison(
+        &work_directory,
+        std::slice::from_ref(&number_truthiness),
+        "sample_number_truthiness",
+        &[
+            vec![0.0, 11.0],
+            vec![-0.0, 11.0],
+            vec![f64::NAN, 11.0],
+            vec![1.0, 11.0],
+            vec![-1.0, 11.0],
+            vec![f64::INFINITY, 11.0],
+            vec![f64::NEG_INFINITY, 11.0],
+        ],
+    )?;
+
+    let boolean_truthiness = boolean_truthiness_document(&root)?;
+    let boolean_truthiness_results = run_native_comparison(
+        &work_directory,
+        std::slice::from_ref(&boolean_truthiness),
+        "sample_boolean_truthiness",
+        &[
+            vec![7.0, 7.0],
+            vec![7.0, 8.0],
+            vec![-0.0, 0.0],
+            vec![f64::NAN, f64::NAN],
+        ],
+    )?;
+
     let effectful_less_than = effectful_numeric_less_than_document(&root)?;
     let effectful_less_than_results = run_native_comparison(
         &work_directory,
@@ -932,6 +1016,8 @@ fn main() -> Result<()> {
         },
         "native_functions": [
             branch_results,
+            number_truthiness_results,
+            boolean_truthiness_results,
             effectful_less_than_results,
             numeric_arithmetic_results,
             source_branch_results
@@ -939,7 +1025,7 @@ fn main() -> Result<()> {
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "The current lowering profile covers primitive constants, strict equality, Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
+            "The current lowering profile covers primitive constants, strict equality, Number/F64 ToBoolean, Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic addition without a numeric proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
