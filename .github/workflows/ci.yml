@@ -1703,7 +1703,7 @@ jobs:
           assert report["decision"]["production_backend"] is None
           assert report["decision"]["production_codegen_crate_added"] is False
           assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
-          assert len(report["native_functions"]) == 4
+          assert len(report["native_functions"]) == 6
           branch_native = next(
               function for function in report["native_functions"]
               if function["function"] == "sample"
@@ -1718,6 +1718,32 @@ jobs:
           )
           assert native_constant["attributes"]["literal"] == "number"
           assert native_constant["attributes"]["value"] == 42
+
+          number_truthiness = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_number_truthiness"
+          )
+          number_truthiness_operation = next(
+              item for block in number_truthiness["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "number_truthiness"
+          )
+          assert number_truthiness_operation["core_ir_operation"] == "js.to_boolean"
+          assert number_truthiness_operation["operation"]["op"] == "to_boolean"
+          assert number_truthiness_operation["operation"]["input_type"] == "f64"
+
+          boolean_truthiness = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_boolean_truthiness"
+          )
+          boolean_truthiness_operation = next(
+              item for block in boolean_truthiness["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "boolean_truthiness"
+          )
+          assert boolean_truthiness_operation["core_ir_operation"] == "js.to_boolean"
+          assert boolean_truthiness_operation["operation"]["op"] == "to_boolean"
+          assert boolean_truthiness_operation["operation"]["input_type"] == "i1"
 
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
