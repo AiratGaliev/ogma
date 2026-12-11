@@ -518,14 +518,16 @@ fn numeric_arithmetic_has_proven_f64_operands(
 ) -> bool {
     matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
         && instruction.operands.len() == 2
-        && instruction
-            .operands
-            .iter()
-            .all(|operand| facts.get(operand).is_some_and(|fact| fact.value_type == NativeType::F64))
-        && instruction
-            .result
-            .as_ref()
-            .is_some_and(|result| facts.get(&result.id).is_some_and(|fact| fact.value_type == NativeType::F64))
+        && instruction.operands.iter().all(|operand| {
+            facts
+                .get(operand)
+                .is_some_and(|fact| fact.value_type == NativeType::F64)
+        })
+        && instruction.result.as_ref().is_some_and(|result| {
+            facts
+                .get(&result.id)
+                .is_some_and(|fact| fact.value_type == NativeType::F64)
+        })
 }
 
 /// Derive physical SSA facts from verified value definitions and proven
@@ -2805,8 +2807,7 @@ mod tests {
     fn dynamic_or_boxed_numeric_arithmetic_remains_on_portable_runtime() {
         for operation in ["js.subtract", "js.multiply"] {
             let document = dynamic_numeric_arithmetic_document(operation);
-            let LoweringDecision::PortableFallback { reasons } =
-                lower_function(&document).unwrap()
+            let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
             else {
                 panic!("{operation} with dynamic/boxed values must remain portable");
             };
@@ -2820,7 +2821,10 @@ mod tests {
             assert!(diagnostic.effects.is_some_and(Effects::is_effectful));
             assert_eq!(diagnostic.effect_in.as_deref(), Some("e0"));
             assert_eq!(diagnostic.effect_out.as_deref(), Some("e1"));
-            assert!(matches!(diagnostic.exception, Some(ExceptionFlow::Edge { .. })));
+            assert!(matches!(
+                diagnostic.exception,
+                Some(ExceptionFlow::Edge { .. })
+            ));
             assert!(diagnostic.source.is_some());
         }
     }

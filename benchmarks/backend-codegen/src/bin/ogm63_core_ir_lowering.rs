@@ -315,10 +315,7 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
     })
 }
 
-fn dynamic_numeric_arithmetic_document(
-    root: &Path,
-    operation: &str,
-) -> Result<FunctionDocument> {
+fn dynamic_numeric_arithmetic_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
     if !matches!(operation, "js.subtract" | "js.multiply") {
         bail!("unsupported synthetic numeric arithmetic operation {operation}");
     }
@@ -364,8 +361,9 @@ fn dynamic_numeric_arithmetic_document(
     return_value.semantic_type = ogma_core_ir::SemanticType::Number;
     return_value.representation = ogma_core_ir::Representation::Boxed;
     let serialized = serde_json::to_string(&document)?;
-    parse_and_verify(&serialized)
-        .map_err(|diagnostics| anyhow!("synthetic dynamic {operation} Core IR is invalid: {diagnostics:?}"))
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("synthetic dynamic {operation} Core IR is invalid: {diagnostics:?}")
+    })
 }
 
 fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
