@@ -1809,7 +1809,7 @@ jobs:
           assert arithmetic_return_edge["kind"] == "jump"
           assert arithmetic_return_edge["effect_arguments"] == ["e2"]
 
-          assert len(report["explicit_portable_fallbacks"]) == 10
+          assert len(report["explicit_portable_fallbacks"]) == 12
           generic_add = next(
               item for item in report["explicit_portable_fallbacks"]
               if item["function"] == "loop_carried_number"
@@ -1847,6 +1847,27 @@ jobs:
               assert diagnostic["effect_in"] is not None
               assert diagnostic["effect_out"] is not None
               assert diagnostic["exception"]["kind"] == "edge"
+
+          for operation in ("js.subtract", "js.multiply"):
+              numeric_fallback = next(
+                  item for item in report["explicit_portable_fallbacks"]
+                  if item["function"] == f"sample_dynamic_{operation.removeprefix('js.')}"
+              )
+              diagnostic = next(
+                  reason for reason in numeric_fallback["reasons"]
+                  if reason["operation"] == operation
+              )
+              assert diagnostic["code"] == "native.numeric_arithmetic_guard_fallback"
+              assert diagnostic["effects"]["may_allocate"]
+              assert diagnostic["effects"]["may_gc"]
+              assert diagnostic["effects"]["may_throw"]
+              assert diagnostic["effects"]["may_call_host"]
+              assert diagnostic["effects"]["may_reenter"]
+              assert diagnostic["effects"]["may_mutate_shape"]
+              assert diagnostic["effect_in"] == "e0"
+              assert diagnostic["effect_out"] == "e1"
+              assert diagnostic["exception"]["kind"] == "edge"
+
           assert any(
               item["function"] == "ogm63_native_dispatch"
               and item["decision"] == "portable_ogmb_interpreter"

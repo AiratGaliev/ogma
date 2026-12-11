@@ -512,6 +512,22 @@ fn result_fact(
     }
 }
 
+fn numeric_arithmetic_has_proven_f64_operands(
+    instruction: &ogma_core_ir::Instruction,
+    facts: &HashMap<String, ValueFact>,
+) -> bool {
+    matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
+        && instruction.operands.len() == 2
+        && instruction
+            .operands
+            .iter()
+            .all(|operand| facts.get(operand).is_some_and(|fact| fact.value_type == NativeType::F64))
+        && instruction
+            .result
+            .as_ref()
+            .is_some_and(|result| facts.get(&result.id).is_some_and(|fact| fact.value_type == NativeType::F64))
+}
+
 /// Derive physical SSA facts from verified value definitions and proven
 /// primitive operations. The canonical Core IR document is never rewritten.
 fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact> {
@@ -724,6 +740,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     }
 
     let function = &document.function;
+    let facts = analyse_value_facts(document);
     let mut reasons = Vec::new();
 
     if !function.captures.is_empty() {
@@ -766,6 +783,15 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     }
     if !reasons.is_empty() {
         for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+            if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
+                && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
+            {
+                reasons.push(fallback(
+                    "native.numeric_arithmetic_guard_fallback",
+                    "Specialized subtraction/multiplication requires both operands and the result to be proven Number/F64. Dynamic or boxed values, including failed caller guards, must use the portable Runtime semantics.",
+                    Some((instruction, instruction.op.as_str())),
+                ));
+            }
             let (code, message) = match instruction.op.as_str() {
                 "js.get_property" => (
                     "native.object_shape_guard_fallback",
@@ -786,7 +812,6 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         return Ok(LoweringDecision::PortableFallback { reasons });
     }
 
-    let facts = analyse_value_facts(document);
     let parameters = function
         .parameters
         .iter()
@@ -861,6 +886,17 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 reasons.push(fallback(
                     "native.suspension_fallback",
                     "Suspending operations cannot be lowered into this synchronous native profile.",
+                    Some((instruction, instruction.op.as_str())),
+                ));
+                continue;
+            }
+
+            if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
+                && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
+            {
+                reasons.push(fallback(
+                    "native.numeric_arithmetic_guard_fallback",
+                    "Specialized subtraction/multiplication requires both operands and the result to be proven Number/F64. Dynamic or boxed values, including failed caller guards, must use the portable Runtime semantics.",
                     Some((instruction, instruction.op.as_str())),
                 ));
                 continue;
@@ -2592,6 +2628,34 @@ mod tests {
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
     }
 
+    fn dynamic_numeric_arithmetic_document(operation: &str) -> FunctionDocument {
+        assert!(matches!(operation, "js.subtract" | "js.multiply"));
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-dynamic-exception.json");
+        let suffix = operation.strip_prefix("js.").unwrap_or(operation);
+        document.function.id = format!("fn_dynamic_{suffix}");
+        document.function.name = format!("sample_dynamic_{suffix}");
+        let return_signature = document.function.return_signature.as_mut().unwrap();
+        return_signature.semantic_type = SemanticType::Number;
+        return_signature.representation = Representation::Boxed;
+        let instruction = document.function.blocks[0]
+            .instructions
+            .first_mut()
+            .unwrap();
+        instruction.op = operation.to_owned();
+        instruction.operands = vec!["lhs".to_owned(), "rhs".to_owned()];
+        instruction.result.as_mut().unwrap().semantic_type = SemanticType::Number;
+        instruction.result.as_mut().unwrap().representation = Representation::Boxed;
+        instruction.attributes.clear();
+        let return_value = match &mut document.function.blocks[1].parameters[0] {
+            BlockParameter::Value(value) => value,
+            BlockParameter::Effect(_) => panic!("expected dynamic fixture return value parameter"),
+        };
+        return_value.semantic_type = SemanticType::Number;
+        return_value.representation = Representation::Boxed;
+        let serialized = serde_json::to_string(&document).unwrap();
+        ogma_core_ir::parse_and_verify(&serialized).unwrap()
+    }
+
     fn effectful_numeric_arithmetic_document() -> FunctionDocument {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let function = &mut document.function;
@@ -2735,6 +2799,30 @@ mod tests {
 
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
+    }
+
+    #[test]
+    fn dynamic_or_boxed_numeric_arithmetic_remains_on_portable_runtime() {
+        for operation in ["js.subtract", "js.multiply"] {
+            let document = dynamic_numeric_arithmetic_document(operation);
+            let LoweringDecision::PortableFallback { reasons } =
+                lower_function(&document).unwrap()
+            else {
+                panic!("{operation} with dynamic/boxed values must remain portable");
+            };
+            let diagnostic = reasons
+                .iter()
+                .find(|item| {
+                    item.operation.as_deref() == Some(operation)
+                        && item.code == "native.numeric_arithmetic_guard_fallback"
+                })
+                .expect("numeric arithmetic guard fallback diagnostic is missing");
+            assert!(diagnostic.effects.is_some_and(Effects::is_effectful));
+            assert_eq!(diagnostic.effect_in.as_deref(), Some("e0"));
+            assert_eq!(diagnostic.effect_out.as_deref(), Some("e1"));
+            assert!(matches!(diagnostic.exception, Some(ExceptionFlow::Edge { .. })));
+            assert!(diagnostic.source.is_some());
+        }
     }
 
     #[test]

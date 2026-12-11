@@ -315,6 +315,59 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
     })
 }
 
+fn dynamic_numeric_arithmetic_document(
+    root: &Path,
+    operation: &str,
+) -> Result<FunctionDocument> {
+    if !matches!(operation, "js.subtract" | "js.multiply") {
+        bail!("unsupported synthetic numeric arithmetic operation {operation}");
+    }
+    let mut document = load_fixture(
+        root,
+        "tests/core-ir/fixtures/positive-dynamic-exception.json",
+    )?;
+    let suffix = operation.strip_prefix("js.").unwrap_or(operation);
+    document.function.id = format!("fn_dynamic_{suffix}");
+    document.function.name = format!("sample_dynamic_{suffix}");
+    let return_signature = document
+        .function
+        .return_signature
+        .as_mut()
+        .context("dynamic arithmetic return signature missing")?;
+    return_signature.semantic_type = ogma_core_ir::SemanticType::Number;
+    return_signature.representation = ogma_core_ir::Representation::Boxed;
+    let instruction = document
+        .function
+        .blocks
+        .first_mut()
+        .and_then(|block| block.instructions.first_mut())
+        .context("dynamic arithmetic instruction missing")?;
+    instruction.op = operation.to_owned();
+    instruction.operands = vec!["lhs".to_owned(), "rhs".to_owned()];
+    let result = instruction
+        .result
+        .as_mut()
+        .context("dynamic arithmetic result missing")?;
+    result.semantic_type = ogma_core_ir::SemanticType::Number;
+    result.representation = ogma_core_ir::Representation::Boxed;
+    instruction.attributes.clear();
+    let return_value = match &mut document
+        .function
+        .blocks
+        .get_mut(1)
+        .context("dynamic arithmetic return block missing")?
+        .parameters[0]
+    {
+        BlockParameter::Value(value) => value,
+        BlockParameter::Effect(_) => bail!("dynamic arithmetic return block starts with an effect"),
+    };
+    return_value.semantic_type = ogma_core_ir::SemanticType::Number;
+    return_value.representation = ogma_core_ir::Representation::Boxed;
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized)
+        .map_err(|diagnostics| anyhow!("synthetic dynamic {operation} Core IR is invalid: {diagnostics:?}"))
+}
+
 fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
     if !matches!(operation, "js.get_property" | "js.get_element") {
         bail!("unsupported synthetic dynamic property operation {operation}");
@@ -845,6 +898,24 @@ fn main() -> Result<()> {
         }
     }
 
+    for operation in ["js.subtract", "js.multiply"] {
+        let document = dynamic_numeric_arithmetic_document(&root, operation)?;
+        match lower_function(&document)? {
+            LoweringDecision::PortableFallback { reasons } => {
+                portable_fallbacks.push(json!({
+                    "fixture": format!("synthetic:dynamic:{}", operation),
+                    "function": document.function.name,
+                    "decision": "portable_ogmb_interpreter",
+                    "reasons": reasons
+                }));
+            }
+            LoweringDecision::Native { function } => bail!(
+                "dynamic/boxed numeric operation {operation} was incorrectly lowered as {}",
+                function.name
+            ),
+        }
+    }
+
     let report = json!({
         "schema": "ogma.ogm63.native-lowering-evidence",
         "version": 1,
@@ -872,7 +943,7 @@ fn main() -> Result<()> {
         "limitations": [
             "The current lowering profile covers primitive constants, strict equality, Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
-            "Dynamic addition without a numeric proof, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
+            "Dynamic addition without a numeric proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
             "The measured native subset contains no Runtime helper calls or managed allocations; interpreter allocation events are not instrumented by this harness. Throughput uses five samples over round-robin verified inputs and reports median and p95 latency."
         ]
@@ -954,6 +1025,30 @@ mod tests {
         assert_eq!(multiply.effect_out.as_deref(), Some("e2"));
         assert!(subtract.exception_flow_elided);
         assert!(multiply.exception_flow_elided);
+    }
+
+    #[test]
+    fn dynamic_or_boxed_numeric_arithmetic_stays_portable_without_f64_proofs() {
+        let root = repo_root().unwrap();
+        for operation in ["js.subtract", "js.multiply"] {
+            let document = dynamic_numeric_arithmetic_document(&root, operation).unwrap();
+            let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
+            else {
+                panic!("{operation} with dynamic/boxed inputs must remain portable");
+            };
+            let reason = reasons
+                .iter()
+                .find(|item| {
+                    item.operation.as_deref() == Some(operation)
+                        && item.code == "native.numeric_arithmetic_guard_fallback"
+                })
+                .expect("numeric arithmetic guard fallback diagnostic missing");
+            assert!(reason.effects.is_some_and(Effects::is_effectful));
+            assert!(reason.effect_in.is_some());
+            assert!(reason.effect_out.is_some());
+            assert!(reason.exception.is_some());
+            assert!(reason.source.is_some());
+        }
     }
 
     #[test]
