@@ -26,7 +26,7 @@
       "compressed_bytes": 9851,
       "uncompressed_bytes": 40368,
       "format": "gzip Cargo.lock (historical archive; latest run-specific lock is in current OGM-30 artifact)",
-      "generated_by": "historical archive; current run 48621884089 Cargo.lock SHA-256 11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094 is in artifact 16444300987"
+      "generated_by": "historical archive; current run 48624869459 Cargo.lock SHA-256 11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094 is in artifact 16444300987"
     },
     "compact_summary": {
       "path": "benchmarks/backend-selection/results/ogm62-evidence-summary.json",
@@ -91,7 +91,7 @@
     "ogm31": "success",
     "head_sha": "adbc258e8b6e5ca443182102b8bf424bd6801ef8"
   },
-  "raw_samples_committed_archive_note": "Committed gzip raw samples are historical (run 48498285503, revision 3f9c58e). Current arrays are retained in OGM-30 artifact 16444300987.",
+  "raw_samples_committed_archive_note": "Committed gzip raw samples are historical (run 48498285503, revision 3f9c58e). Current arrays are retained in OGM-30 artifact 16444617947.",
   "latest_dependency_lock": {
     "workflow_run_id": 48624869459,
     "artifact_id": 16444617947,
