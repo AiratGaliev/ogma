@@ -1703,7 +1703,7 @@ jobs:
           assert report["decision"]["production_backend"] is None
           assert report["decision"]["production_codegen_crate_added"] is False
           assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
-          assert len(report["native_functions"]) == 6
+          assert len(report["native_functions"]) == 7
           branch_native = next(
               function for function in report["native_functions"]
               if function["function"] == "sample"
@@ -1745,6 +1745,28 @@ jobs:
           assert boolean_truthiness_operation["operation"]["op"] == "to_boolean"
           assert boolean_truthiness_operation["operation"]["input_type"] == "i1"
 
+          boolean_to_number = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_boolean_to_number"
+          )
+          conversion_plan = next(
+              item for block in boolean_to_number["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "to_number"
+          )
+          assert conversion_plan["core_ir_operation"] == "js.to_number"
+          assert conversion_plan["operation"]["op"] == "to_number_boolean"
+          assert conversion_plan["operation"]["value"] == "truthy"
+          mixed_equality = next(
+              item for block in boolean_to_number["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "mixed_strict_equal"
+          )
+          assert mixed_equality["core_ir_operation"] == "js.strict_equal"
+          assert mixed_equality["operation"]["op"] == "constant"
+          assert mixed_equality["operation"]["constant"]["kind"] == "i1"
+          assert mixed_equality["operation"]["constant"]["value"] is False
+
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
               assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
@@ -1755,6 +1777,20 @@ jobs:
                   assert candidate["object_bytes"] > 0
                   assert candidate["linked_shared_library_bytes"] > 0
                   assert all(result["matches_interpreter"] for result in candidate["verified_case_results"])
+                  assert candidate["native_benchmark"]["helper_calls"] == 0
+                  assert candidate["native_benchmark"]["runtime_managed_allocations"] == 0
+                  heap_accounting = candidate["interpreter_benchmark"]["runtime_heap_allocation_metrics"]
+                  assert heap_accounting["source"] == "ogma_runtime::Heap::stats()"
+                  assert len(heap_accounting["per_sample"]) == 5
+                  assert len(heap_accounting["managed_allocations_samples"]) == 5
+                  assert heap_accounting["median_managed_allocations_per_sample"] >= 0
+                  for sample in candidate["interpreter_benchmark"]["samples"]:
+                      heap = sample["runtime_heap"]
+                      assert heap["iterations"] == 20000
+                      assert heap["managed_allocations"] >= 0
+                      assert heap["reclaimed_objects"] >= 0
+                      assert heap["collections"] >= 0
+                      assert heap["used_bytes_after"] >= 0
                   for benchmark in (candidate["native_benchmark"], candidate["interpreter_benchmark"]):
                       assert benchmark["iterations"] == 20000
                       assert benchmark["sample_count"] == 5
