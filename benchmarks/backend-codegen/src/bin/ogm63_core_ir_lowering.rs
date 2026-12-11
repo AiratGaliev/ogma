@@ -191,10 +191,12 @@ fn boolean_to_number_and_mixed_equality_document(root: &Path) -> Result<Function
         .source
         .clone();
     document.function.effect_entry = Some("e0".to_owned());
-    entry.parameters.push(BlockParameter::Effect(EffectDefinition {
-        id: "e0".to_owned(),
-        kind: "effect".to_owned(),
-    }));
+    entry
+        .parameters
+        .push(BlockParameter::Effect(EffectDefinition {
+            id: "e0".to_owned(),
+            kind: "effect".to_owned(),
+        }));
 
     let mut to_boolean = entry.instructions[0].clone();
     to_boolean.id = "to_boolean".to_owned();
