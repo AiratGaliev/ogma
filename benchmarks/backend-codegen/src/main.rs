@@ -2936,21 +2936,233 @@ fn latency_distribution(samples: Vec<f64>) -> LatencyDistribution {
         raw_samples_ns: samples,
     }
 }
-fn bench<F: FnMut(u64)>(o: &Options, mut f: F) -> Distribution {
-    for _ in 0..o.warmups {
-        for n in 0..o.iterations {
-            f(black_box(n));
+fn bench_pair<F, G>(o: &Options, mut left: F, mut right: G) -> (Distribution, Distribution)
+where
+    F: FnMut(u64),
+    G: FnMut(u64),
+{
+    for warmup in 0..o.warmups {
+        if warmup % 2 == 0 {
+            for n in 0..o.iterations {
+                left(black_box(n));
+            }
+            for n in 0..o.iterations {
+                right(black_box(n));
+            }
+        } else {
+            for n in 0..o.iterations {
+                right(black_box(n));
+            }
+            for n in 0..o.iterations {
+                left(black_box(n));
+            }
         }
     }
-    let mut samples = Vec::with_capacity(o.samples);
-    for _ in 0..o.samples {
-        let start = Instant::now();
-        for n in 0..o.iterations {
-            f(black_box(n));
+
+    let mut left_samples = Vec::with_capacity(o.samples);
+    let mut right_samples = Vec::with_capacity(o.samples);
+    for sample in 0..o.samples {
+        let mut measure_left = || {
+            let start = Instant::now();
+            for n in 0..o.iterations {
+                left(black_box(n));
+            }
+            start.elapsed().as_nanos() as f64 / o.iterations as f64
+        };
+        let mut measure_right = || {
+            let start = Instant::now();
+            for n in 0..o.iterations {
+                right(black_box(n));
+            }
+            start.elapsed().as_nanos() as f64 / o.iterations as f64
+        };
+        if sample % 2 == 0 {
+            left_samples.push(measure_left());
+            right_samples.push(measure_right());
+        } else {
+            right_samples.push(measure_right());
+            left_samples.push(measure_left());
         }
-        samples.push(start.elapsed().as_nanos() as f64 / o.iterations as f64);
     }
-    distribution(samples)
+    (distribution(left_samples), distribution(right_samples))
+}
+
+struct WorkloadFunctions {
+    branch: BinaryF64,
+    source_branch: SourceBranch,
+    loop_fn: TernaryF64,
+    exception: BinaryI64,
+    call: CallBoundary,
+    callee: i64,
+    text_handle: i64,
+    host: UnaryI64,
+    add_number: AddNumber,
+    to_number: ToNumber,
+    add_completion: BinaryI64,
+    host_direct: UnaryI64,
+    _text: CString,
+    _library: Library,
+}
+
+fn load_workload_functions(shared: &Path, corpus: &CoreCorpus) -> Result<WorkloadFunctions> {
+    let library = unsafe { Library::new(shared)? };
+    let branch: BinaryF64 = unsafe { *library.get(sym(&corpus.symbol("branch")?).as_slice())? };
+    let source_branch: SourceBranch =
+        unsafe { *library.get(b"ogma_ogm62_source_branch\0")? };
+    let loop_fn: TernaryF64 = unsafe { *library.get(sym(&corpus.symbol("loop")?).as_slice())? };
+    let exception: BinaryI64 =
+        unsafe { *library.get(sym(&corpus.symbol("dynamic_exception")?).as_slice())? };
+    let call: CallBoundary =
+        unsafe { *library.get(sym(&corpus.symbol("call_boundary")?).as_slice())? };
+    let call_target: CallTarget = unsafe { *library.get(b"ogma_js_call_target\0")? };
+    let callee = call_target as usize as i64;
+    let text = CString::new("item=")?;
+    let text_handle = text.as_ptr() as usize as i64;
+    let host: UnaryI64 = unsafe { *library.get(sym(&corpus.symbol("host_call")?).as_slice())? };
+    let add_number: AddNumber = unsafe { *library.get(b"ogma_js_add_number\0")? };
+    let to_number: ToNumber = unsafe { *library.get(b"ogma_js_to_number\0")? };
+    let add_completion: BinaryI64 = unsafe { *library.get(b"ogma_js_add_completion\0")? };
+    let host_direct: UnaryI64 = unsafe { *library.get(b"ogma_host_echo\0")? };
+
+    Ok(WorkloadFunctions {
+        branch,
+        source_branch,
+        loop_fn,
+        exception,
+        call,
+        callee,
+        text_handle,
+        host,
+        add_number,
+        to_number,
+        add_completion,
+        host_direct,
+        _text: text,
+        _library: library,
+    })
+}
+
+fn measure_paired_runtime_workloads(
+    options: &Options,
+    root: &Path,
+    corpus: &CoreCorpus,
+) -> Result<(JsonValue, JsonValue)> {
+    let cranelift = load_workload_functions(&root.join("cranelift.so"), corpus)?;
+    let llvm = load_workload_functions(&root.join("llvm.so"), corpus)?;
+    let mut cranelift_workloads = BTreeMap::<String, JsonValue>::new();
+    let mut llvm_workloads = BTreeMap::<String, JsonValue>::new();
+
+    macro_rules! measure_pair {
+        ($key:literal, $left:expr, $right:expr) => {{
+            let (left, right) = bench_pair(options, $left, $right);
+            cranelift_workloads.insert($key.to_owned(), serde_json::json!(left));
+            llvm_workloads.insert($key.to_owned(), serde_json::json!(right));
+        }};
+    }
+
+    measure_pair!(
+        "core_ir_ssa_branch",
+        |n| {
+            black_box(unsafe { (cranelift.branch)((n % 17) as f64, (n % 13) as f64) });
+        },
+        |n| {
+            black_box(unsafe { (llvm.branch)((n % 17) as f64, (n % 13) as f64) });
+        }
+    );
+    measure_pair!(
+        "source_core_ir_numeric_branch",
+        |_| {
+            black_box(unsafe { (cranelift.source_branch)() });
+        },
+        |_| {
+            black_box(unsafe { (llvm.source_branch)() });
+        }
+    );
+    measure_pair!(
+        "core_ir_loop_js_add_to_number",
+        |_| {
+            black_box(unsafe { (cranelift.loop_fn)(0.0, 5.0, 1.0) });
+        },
+        |_| {
+            black_box(unsafe { (llvm.loop_fn)(0.0, 5.0, 1.0) });
+        }
+    );
+    measure_pair!(
+        "core_ir_dynamic_add_normal_completion",
+        |n| {
+            black_box(unsafe { (cranelift.exception)((n % 100) as i64, 7) });
+        },
+        |n| {
+            black_box(unsafe { (llvm.exception)((n % 100) as i64, 7) });
+        }
+    );
+    measure_pair!(
+        "core_ir_dynamic_add_throw_completion",
+        |_| {
+            black_box(unsafe { (cranelift.exception)(i64::MIN, 7) });
+        },
+        |_| {
+            black_box(unsafe { (llvm.exception)(i64::MIN, 7) });
+        }
+    );
+    measure_pair!(
+        "core_ir_js_add_js_call_boundary",
+        |_| {
+            black_box(unsafe {
+                (cranelift.call)(cranelift.callee, 2, cranelift.text_handle, 4, 4, 5.0)
+            });
+        },
+        |_| {
+            black_box(unsafe { (llvm.call)(llvm.callee, 2, llvm.text_handle, 4, 4, 5.0) });
+        }
+    );
+    measure_pair!(
+        "core_ir_host_call",
+        |n| {
+            black_box(unsafe { (cranelift.host)(n as i64) });
+        },
+        |n| {
+            black_box(unsafe { (llvm.host)(n as i64) });
+        }
+    );
+    measure_pair!(
+        "direct_js_add_number_helper",
+        |n| {
+            black_box(unsafe { (cranelift.to_number)((cranelift.add_number)(n as f64, 1.0)) });
+        },
+        |n| {
+            black_box(unsafe { (llvm.to_number)((llvm.add_number)(n as f64, 1.0)) });
+        }
+    );
+    measure_pair!(
+        "direct_dynamic_completion_helper",
+        |n| {
+            black_box(unsafe { (cranelift.add_completion)(n as i64, 7) });
+        },
+        |n| {
+            black_box(unsafe { (llvm.add_completion)(n as i64, 7) });
+        }
+    );
+    measure_pair!(
+        "direct_host_helper",
+        |n| {
+            black_box(unsafe { (cranelift.host_direct)(n as i64) });
+        },
+        |n| {
+            black_box(unsafe { (llvm.host_direct)(n as i64) });
+        }
+    );
+
+    Ok((
+        serde_json::json!({
+            "pairing_design": "identical inputs and iteration counts; AB/BA order alternated for every warmup and each of 101 samples",
+            "workloads": cranelift_workloads
+        }),
+        serde_json::json!({
+            "pairing_design": "identical inputs and iteration counts; AB/BA order alternated for every warmup and each of 101 samples",
+            "workloads": llvm_workloads
+        }),
+    ))
 }
 #[derive(Serialize)]
 struct BackendReport {
@@ -4363,18 +4575,7 @@ fn run_backend(
         }
     }
 
-    let workloads = serde_json::json!({
-      "core_ir_ssa_branch":bench(o,|n|{black_box(unsafe{branch((n%17)as f64,(n%13)as f64)});}),
-      "source_core_ir_numeric_branch":bench(o,|_|{black_box(unsafe{source_branch()});}),
-      "core_ir_loop_js_add_to_number":bench(o,|_|{black_box(unsafe{loop_fn(0.0,5.0,1.0)});}),
-      "core_ir_dynamic_add_normal_completion":bench(o,|n|{black_box(unsafe{exception((n%100)as i64,7)});}),
-      "core_ir_dynamic_add_throw_completion":bench(o,|_|{black_box(unsafe{exception(i64::MIN,7)});}),
-      "core_ir_js_add_js_call_boundary":bench(o,|_|{black_box(unsafe{call(callee,2,text_handle,4,4,5.0)});}),
-      "core_ir_host_call":bench(o,|n|{black_box(unsafe{host(n as i64)});}),
-      "direct_js_add_number_helper":bench(o,|n|{black_box(unsafe{to_number(add_number(n as f64,1.0))});}),
-      "direct_dynamic_completion_helper":bench(o,|n|{black_box(unsafe{add_completion(n as i64,7)});}),
-      "direct_host_helper":bench(o,|n|{black_box(unsafe{host_direct(n as i64)});})
-    });
+    let workloads = JsonValue::Null;
 
     // Cancellation is deliberately the final generated native call. The AOT
     // generic callback shares the OGM-27 BudgetMeter token; the native completion
@@ -4842,8 +5043,12 @@ fn main() -> Result<()> {
     let root = env::temp_dir().join(format!("ogm30-{}", std::process::id()));
     fs::create_dir_all(&root)?;
     let (cranelift_build, llvm_build) = compile_and_link_rounds(&root, &c, &o)?;
-    let cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
-    let llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
+    let mut cranelift = run_backend("cranelift", &o, &root, &c, cranelift_build)?;
+    let mut llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
+    let (cranelift_workloads, llvm_workloads) =
+        measure_paired_runtime_workloads(&o, &root, &c)?;
+    cranelift.workloads = cranelift_workloads;
+    llvm_backend.workloads = llvm_workloads;
     let llvm_package_sizes_kib = Command::new("dpkg-query")
         .args([
             "-W",
@@ -4900,7 +5105,7 @@ fn main() -> Result<()> {
         cpu_model: cpu_model(),
         optimization_goal: o.optimization_goal.as_str(),
         build_configuration: o.optimization_goal.build_configuration().to_owned(),
-        measurement_design: "Cranelift and LLVM compile/link warmups and 101 steady-state samples are interleaved in alternating order (ABBA by sample index). Runtime workload distributions are currently measured backend-by-backend and are not paired/interleaved.",
+        measurement_design: "Cranelift and LLVM compile/link and runtime workload warmups/101 steady-state samples use identical inputs and alternate AB/BA order by sample index. Compiler peak RSS is collected from isolated backend processes; production Runtime probe RSS is measured per backend child process.",
         iterations_per_sample: o.iterations,
         warmup_rounds: o.warmups,
         measurement_samples: o.samples,
