@@ -265,23 +265,23 @@ The outcome remains **NO-GO**: neither backend is selected for production, and n
 
 | Gate | State | Evidence and reason |
 |---|---|---|
-| Review M0 results and preserve their limitations | Verified | Historical OGM-30/31 reports and caveats were reviewed; the current-head Fast CI, OGM-30 and OGM-31 artifacts in run 48624869459 are linked in the evidence manifest. Bounded mock/source probes are not relabelled as general production AOT evidence. |
+| Review M0 results and preserve their limitations | Verified | Historical OGM-30/31 caveats are preserved; the current source revision and successful Fast CI/OGM-30/31 run 48740999115 are linked in the evidence manifest. M0/mock evidence is not relabelled as general production AOT evidence. |
 | Same production-produced Core IR to both backends | Partial | Both adapters consume the same single verified production-produced FunctionDocument for one restricted Number/F64 branch profile; five other measured cases remain pre-authored fixture profiles. This is not general Core IR lowering. |
 | Same production Runtime helpers and host ABI | Partial | The OGM-30 child-process probe loads compiler-produced OGMB into production `Engine -> Runtime -> Context`, invokes each backend through a registered host Function, creates a Number with `ogma_context_create_number`, and forces collection with `ogma_context_collect_unrooted`. Both return 11.0 and pass 104,001 callbacks/collections per backend. It remains one exact-profile JS-wrapper/host-callback route, not direct Runtime-native dispatch, general lowering or native frame/stack-map integration. |
-| Representative consumer source coverage and fallback | Partial | The pinned Brick Breaker source compiles to 16 Core IR documents and 16 loadable OGMB artifacts. The game lifecycle is not executed; per-function native eligibility is not assessed; all 16 functions remain on portable fallback. |
+| Representative consumer source coverage and fallback | Partial | The pinned Brick Breaker compiles to 16 Core IR documents and 16 loadable OGMB artifacts. All 16 now have per-function fallback records, explicitly native_eligibility=not_assessed and portable_ogmb_interpreter. The EngineApi lifecycle is not executed and a general eligibility classifier does not exist. |
 | Calls, closures, dynamic objects, effects, exceptions and host boundary | Partial | Eight OGM-31 observation cases cover selected branch/loop/Throw/call/host-call profiles with matching traces; Brick Breaker inventory exposes dynamic object/call/closure operations but is not native-executed. General language lowering is not present. |
-| SIMD/vectorization comparison | Partial | The current C microkernel reports LLVM width-4 auto-vectorization (p50 0.23415 ns/element) and Cranelift explicit F64X2 (0.28303), with scalar baselines 0.38041 / 0.53669. It is not production Core IR/JS/TypedArray semantics, widths are not matched, no alias guards exist and only x86-64 ran; the production SIMD gate remains unmet. |
-| Fair throughput- and size-oriented Release profiles | Not met | OGM-62 measured Cranelift speed vs LLVM default at one Release configuration. A paired size-oriented profile was not run. |
-| Repeated samples and complete cost model | Partial | 101 samples and raw per-workload distributions exist for compile/link/runtime on one runner. Samples are sequential rather than interleaved; no compiler peak RSS, whole-consumer runtime, runtime memory/GC or complete package cost model exists. |
+| SIMD/vectorization comparison | Partial | Throughput C microkernel: LLVM width-4 auto p50 0.32059 ns/element; Cranelift explicit F64X2 p50 0.42191; scalar 0.46145 / 0.67398. All variants pass exact f64-bit checks for 11 lengths and machine code shows packed instructions/tails. It is not production Core IR/JS/TypedArray semantics; widths differ, disjoint buffers are a caller precondition, no alias guards or ARM64. |
+| Fair throughput- and size-oriented Release profiles | Verified (bounded corpus) | Both goals are measured with 101 samples per backend: CRL speed / LLVM Default, then CRL speed_and_size / LLVM Less. Sizes did not change for these exact-profile adapters. Settings are comparable goal mappings, not identical backend flags or whole-program evidence. |
+| Repeated samples and complete cost model | Partial | 101-sample compile/link arrays are AB/BA interleaved with paired 95% intervals; fixture runtime arrays remain serial in independent proof runtimes. Compiler process peak RSS is 78,464–78,504 KiB and production Runtime probe RSS is 4,860–4,968 KiB. Full consumer heap/GC/runtime and deployed package costs remain absent. |
 | Explicit target matrix with real object/link/execute proof | Not met | Native objects were emitted/linked/executed only for x86-64 Linux. Other targets and linkers are not validated. |
 | Physical low-/mid-range ARM64 evidence | Not met / conditional | No physical ARM64 device measurement exists. Do not claim verified low-end ARM support. |
 | ABI, exception, GC-root/safepoint and debug metadata feasibility | Partial | OGM-31/32 validates mock ABI callbacks, explicit completions, modeled roots/safepoints, cancellation and fallback; production ABI integration, machine-register stack maps, collector transitions, general exception lowering and native debug information remain unverified. These remain connected to OGM-63/64/65/69/70/71/81 ownership boundaries. |
-| Interpreter-only dependency isolation | Verified | Benchmark-only dependencies include compiler/Core IR/interpreter for this evidence harness, but normal `ogma-interpreter` and `ogma-embedding` dependency profiles remain free of compiler/Core IR/native codegen. Fast CI verifies this boundary. |
+| Interpreter-only dependency isolation | Verified | Fast CI checks normal/build dependency edges for ogma-interpreter and ogma-embedding under default, no-default-features and all-features. All profiles exclude compiler/Core IR/native backend crates. |
 | Production backend crate/interface | Intentionally not added | The outcome is an explicit NO-GO. No production backend dependency, codegen crate or backend-specific Core IR contract is introduced. |
 
 
 
-**Target evidence boundary:** this run emitted, linked and executed native objects only for `x86_64-unknown-linux-gnu` on the CI host. This is proof-host evidence, not a production support commitment. AArch64 Linux, Windows MSVC and macOS targets were not object/link/execute verified; no low-/mid-range physical ARM64 device was measured, and no production target is claimed.
+**Target evidence boundary:** run 48740999115 emitted, linked and executed native objects only for `x86_64-unknown-linux-gnu` on the CI host. This is proof-host evidence, not a production support commitment. AArch64 Linux, Windows MSVC and macOS targets were not object/link/execute verified; no low-/mid-range physical ARM64 device was measured, and no production target is claimed.
 
 ## Why this is a hard NO-GO
 
@@ -291,17 +291,17 @@ A codegen crate created now would freeze a production dependency before the only
 
 ## Re-evaluation triggers
 
-Reopen this decision when all of the following are available in one pinned, reproducible run:
+Reopen this decision when a pinned, reproducible evidence run provides:
 
-1. Both candidate adapters accept byte-identical, verified FunctionDocument values emitted by the production frontend/compiler. Direct fixture-only cases remain explicitly labelled.
-2. The compared subset uses identical production Runtime helpers, the same host ABI and the production interpreter as semantic oracle. Observable returns, Throw values, host traces, allocation/GC transitions and fallback decisions are compared.
-3. The pinned Brick Breaker functions are enumerated by source/function identity and classified as native-eligible or portable-fallback, with the same consumer host API.
-4. Both candidates are measured under documented, equivalent throughput- and size-oriented release goals, the same target triple/CPU baseline and paired/interleaved sampling. Raw samples, variance, compile/RSS/object/link/package/runtime costs are retained.
-5. Scalar loop-shaped Core IR is used to compare LLVM auto-vectorization with Cranelift's actual auto-vectorization behaviour and separately measured explicit vector lowering. Machine code, guards, spills, tails, vector width and speedups are inspected without adding SIMD operations to canonical Core IR.
-6. Every target called supported has real object emission, relocation, linking and execution evidence. ARM64 low-end support remains conditional until a physical low-/mid-range device has been measured.
-7. Native roots/safepoints, exception transitions, debug metadata, toolchain/licensing/MSRV and cross-target limitations are documented against the owning production tasks.
+1. General semantics-preserving lowering of representative production-produced Core IR into both candidate backends, with interpreter/Runtime observable values, Throw completions, host effects and fallback as the oracle.
+2. Direct production Runtime native dispatch and a production-managed native frame/root lifecycle; compiler-inserted roots/stack maps/safepoints and exception/debug transitions are validated by their owning tasks.
+3. The pinned Brick Breaker lifecycle executed through a host-backed EngineApi, with per-function eligibility assessed by a real lowerer and unsupported operations kept on portable fallback.
+4. SIMD evidence over identical scalar Core IR/JS semantics, including widths, numerical behavior, machine code, guards, tails, alias/type facts and fallback.
+5. Whole-consumer runtime latency, memory/heap/GC/helper costs and deployed package footprint, beyond current bounded fixtures and isolated RSS process measurements.
+6. Real object emission, relocation, linking and execution for every additional target claimed as supported; low-/mid-range ARM64 support remains conditional until physical device evidence exists.
+7. Toolchain/licensing/MSRV, production exception transitions, debug metadata and maintenance risks are reconciled with the owning M3 tasks.
 
-Only after these gates pass should Ogma choose exactly one production backend and add the minimal build-time codegen crate. The rejected backend should remain a reference adapter, not a second production implementation.
+The current two-goal benchmark and paired compile/link evidence are complete for the bounded corpus; they are no longer open gates. Only after the remaining production hard gates pass should Ogma choose exactly one production backend and add the minimal build-time codegen crate. The rejected backend should remain a reference adapter, not a second production implementation.
 
 ## Scope boundary
 
