@@ -150,6 +150,13 @@ pub enum NativeOperation {
         left: String,
         right: String,
     },
+    /// ECMAScript ToBoolean for an already proven primitive scalar.
+    ToBoolean {
+        /// SSA input value.
+        value: String,
+        /// Proven input representation.
+        input_type: NativeType,
+    },
     /// Representation-preserving copy or proven ToNumber(Number) identity.
     Copy { value: String },
 }
@@ -481,6 +488,29 @@ fn result_fact(
                     },
                 }),
                 _ => None,
+            };
+            Some(ValueFact {
+                value_type: NativeType::I1,
+                constant,
+            })
+        }
+        "js.to_boolean"
+            if instruction.operands.len() == 1
+                && NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::I1) =>
+        {
+            let input = operand_fact(instruction, 0, facts)?;
+            let constant = match input.constant {
+                Some(NativeConstant::F64 { bits }) => {
+                    let value = f64::from_bits(bits);
+                    Some(NativeConstant::I1 {
+                        value: !value.is_nan() && value != 0.0,
+                    })
+                }
+                Some(NativeConstant::I1 { value }) => {
+                    Some(NativeConstant::I1 { value })
+                }
+                None => None,
             };
             Some(ValueFact {
                 value_type: NativeType::I1,
@@ -1034,6 +1064,41 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         proof = Some("both operands are proven Number/F64, so relational comparison does not invoke ToPrimitive or user code and cannot throw".to_owned());
                     }
                 }
+                "js.to_boolean"
+                    if operand_facts.len() == 1
+                        && matches!(
+                            operand_facts[0].value_type,
+                            NativeType::F64 | NativeType::I1
+                        )
+                        && result_fact.value_type == NativeType::I1 =>
+                {
+                    let input = operand_facts[0];
+                    operation = Some(match input.constant {
+                        Some(NativeConstant::I1 { value }) => {
+                            NativeOperation::Constant {
+                                constant: NativeConstant::I1 { value },
+                            }
+                        }
+                        Some(NativeConstant::F64 { bits }) => {
+                            let value = f64::from_bits(bits);
+                            NativeOperation::Constant {
+                                constant: NativeConstant::I1 {
+                                    value: !value.is_nan() && value != 0.0,
+                                },
+                            }
+                        }
+                        None => NativeOperation::ToBoolean {
+                            value: instruction.operands[0].clone(),
+                            input_type: input.value_type,
+                        },
+                    });
+                    if instruction.effects.is_effectful() || instruction.exception.is_some() {
+                        proof = Some(
+                            "ToBoolean on a proven Number/F64 or Boolean/I1 primitive is a pure scalar operation; it cannot allocate, call user/host code, re-enter or throw"
+                                .to_owned(),
+                        );
+                    }
+                }
                 "js.to_number"
                     if operand_facts.len() == 1
                         && operand_facts[0].value_type == NativeType::F64
@@ -1079,6 +1144,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     if !matches!(
                         instruction.op.as_str(),
                         "js.to_number"
+                            | "js.to_boolean"
                             | "js.less_than"
                             | "js.greater_than"
                             | "js.subtract"
@@ -1097,7 +1163,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 
             let elided_effects = if matches!(
                 instruction.op.as_str(),
-                "js.to_number" | "js.less_than" | "js.greater_than" | "js.subtract" | "js.multiply"
+                "js.to_number" | "js.to_boolean" | "js.less_than" | "js.greater_than" | "js.subtract" | "js.multiply"
             ) && proof.is_some()
             {
                 elided_effect_names(instruction.effects)
@@ -1380,7 +1446,7 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         NativeOperation::Constant { .. } => Vec::new(),
         NativeOperation::Compare { left, right, .. }
         | NativeOperation::Arithmetic { left, right, .. } => vec![left, right],
-        NativeOperation::Copy { value } => vec![value],
+        NativeOperation::ToBoolean { value, .. } | NativeOperation::Copy { value } => vec![value],
     }
 }
 
@@ -1735,6 +1801,18 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::ToBoolean { value, input_type } => {
+                    if instruction.core_ir_operation != "js.to_boolean"
+                        || definitions.get(value) != Some(input_type)
+                        || !matches!(input_type, NativeType::F64 | NativeType::I1)
+                        || instruction.result_type != NativeType::I1
+                    {
+                        bail!(
+                            "native verifier: ToBoolean {} has an invalid operation or representation",
+                            instruction.id
+                        );
+                    }
+                }
                 NativeOperation::Copy { value } => {
                     if definitions.get(value) != Some(&instruction.result_type) {
                         bail!(
@@ -1849,6 +1927,13 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         &instruction.operation,
                     ),
                     ("js.to_number", NativeOperation::Copy { .. })
+                        | ("js.to_boolean", NativeOperation::ToBoolean { .. })
+                        | (
+                            "js.to_boolean",
+                            NativeOperation::Constant {
+                                constant: NativeConstant::I1 { .. },
+                            },
+                        )
                         | (
                             "js.less_than",
                             NativeOperation::Compare {
@@ -2267,6 +2352,25 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                             }
                         }
                     }
+                    NativeOperation::ToBoolean { value, input_type } => {
+                        let input = *values.get(value).with_context(|| {
+                            format!("Cranelift ToBoolean operand missing in {}", instruction.id)
+                        })?;
+                        match input_type {
+                            NativeType::I1 => input,
+                            NativeType::F64 => {
+                                let zero = builder.ins().f64const(0.0);
+                                let non_zero = builder.ins().fcmp(FloatCC::NotEqual, input, zero);
+                                // NaN != 0 is true in IEEE comparisons, but JS Number truthiness
+                                // treats NaN as false. The self-equality guard excludes it.
+                                let not_nan = builder.ins().fcmp(FloatCC::Equal, input, input);
+                                let truthy = builder.ins().band(non_zero, not_nan);
+                                let yes = builder.ins().iconst(types::I8, 1);
+                                let no = builder.ins().iconst(types::I8, 0);
+                                builder.ins().select(truthy, yes, no)
+                            }
+                        }
+                    }
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
@@ -2515,6 +2619,23 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                             .into(),
                         NativeArithmetic::Multiply => builder
                             .build_float_mul(left_value, right_value, &instruction.result)?
+                            .into(),
+                    }
+                }
+                NativeOperation::ToBoolean { value, input_type } => {
+                    let input = values
+                        .get(value)
+                        .copied()
+                        .context("LLVM ToBoolean operand missing")?;
+                    match input_type {
+                        NativeType::I1 => input,
+                        NativeType::F64 => builder
+                            .build_float_compare(
+                                FloatPredicate::ONE,
+                                input.into_float_value(),
+                                context.f64_type().const_float(0.0),
+                                &instruction.result,
+                            )?
                             .into(),
                     }
                 }
