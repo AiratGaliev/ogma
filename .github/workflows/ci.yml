@@ -1556,7 +1556,7 @@ jobs:
           for crate in rust-abi host-execution-scope typed-host-dispatch native-runtime-boundary backend-codegen; do
             manifest="benchmarks/$crate/Cargo.toml"
             lockfile="benchmarks/$crate/Cargo.lock"
-            if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" && "$crate" == "backend-codegen" ]]; then
+            if [[ "$crate" == "backend-codegen" && ( "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" || "${GITHUB_HEAD_REF:-}" == "feat/ogm-63-semantics-preserving-native-lowering" ) ]]; then
               cp Cargo.lock "$lockfile"
               cargo metadata --manifest-path "$manifest" --format-version 1 > /dev/null
             elif [ ! -f "$lockfile" ]; then

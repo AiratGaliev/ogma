@@ -505,11 +505,11 @@ fn main() -> Result<()> {
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "This first general lowering profile covers scalar Number/F64 arithmetic, strict equality, numeric relational comparisons, explicit CFG edges, loop-carried SSA and return paths.",
+            "This initial lowering profile covers primitive constants, strict equality, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic addition without a numeric proof, property/element operations, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
-            "The measured primitive native subset has zero generated Runtime helper calls and no GC-capable operation after proof; allocation counts for the interpreter are not instrumented by this harness."
+            "The measured native branch contains no Runtime helper calls or managed allocations; interpreter allocation events are not instrumented by this harness."
         ]
     });
 
