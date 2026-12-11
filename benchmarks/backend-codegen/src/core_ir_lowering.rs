@@ -813,8 +813,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             None,
         ));
     }
-    if !reasons.is_empty() {
-        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
             if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply")
                 && !numeric_arithmetic_has_proven_f64_operands(instruction, &facts)
             {
@@ -923,6 +922,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ));
             }
         }
+    }
+    if !reasons.is_empty() {
         return Ok(LoweringDecision::PortableFallback { reasons });
     }
 
