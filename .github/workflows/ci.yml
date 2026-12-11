@@ -1306,7 +1306,7 @@ jobs:
 
   ogm30-native-backend-comparison:
     name: OGM-30 Cranelift ObjectModule vs LLVM benchmark
-    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
+    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1685,6 +1685,49 @@ jobs:
           assert len(report["portable_bytecode"]["register_artifacts"]) == 5
           print("Validated OGM-31 portable/native differential, OGM-19 ABI completions, OGM-27 roots/safepoints/budget and OGM-32 versioned AOT host dispatch.")
           PY
+
+      - name: Run OGM-63 Core IR native lowering and fallback proof
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release --bin ogma-ogm63-core-ir-lowering -- "$RUNNER_TEMP/ogm63-native-lowering-report.json"
+          python3 - "$RUNNER_TEMP/ogm63-native-lowering-report.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as report_file:
+              report = json.load(report_file)
+
+          assert report["task"] == "OGM-63"
+          assert report["decision"]["production_backend"] is None
+          assert report["decision"]["production_codegen_crate_added"] is False
+          assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
+          assert len(report["native_functions"]) == 3
+          for function in report["native_functions"]:
+              assert function["same_backend_neutral_plan_used_by_both_candidates"]
+              assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
+              for candidate in function["candidates"]:
+                  assert candidate["object_bytes"] > 0
+                  assert candidate["linked_shared_library_bytes"] > 0
+                  assert all(result["matches_interpreter"] for result in candidate["verified_case_results"])
+          assert len(report["explicit_portable_fallbacks"]) == 8
+          assert any(
+              item["function"] == "ogm62_native_dispatch"
+              and item["decision"] == "portable_ogmb_interpreter"
+              for item in report["source_compiler_fallbacks"]
+          )
+          print("Validated OGM-63 shared native SSA lowering, Cranelift/LLVM execution, interpreter equivalence and fail-closed portable fallbacks.")
+          PY
+
+      - name: Upload OGM-63 native lowering evidence
+        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm63-native-lowering-evidence
+          path: ${{ runner.temp }}/ogm63-native-lowering-report.json
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Upload OGM-31 proof report and compiled evidence
         if: always()

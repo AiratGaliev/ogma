@@ -204,3 +204,7 @@ The M0 decision record records historical candidate-screening evidence. OGM-62 n
 The latest PIC-corrected measured source revision is 866bfb74fb2f112830a0b10b45ef00cc40402253, verified by workflow 48757105392. Both optimizer goals, paired compile/link measurements and per-process RSS probes passed. Compile p50 is approximately 8.6× lower for Cranelift on this bounded adapter corpus; link confidence intervals include zero. Runtime fixture results are mixed, and the size goal did not change object/shared-library sizes. The separate C SIMD microkernel uses different vector widths and is not production Core IR or TypedArray evidence.
 
 The outcome remains NO-GO. General source/Core IR lowering, direct native Runtime dispatch, native GC roots/stack maps, full consumer execution, production SIMD semantics and non-x86 target evidence remain open. No production backend crate or dependency has been added.
+
+---
+
+The OGM-63 general Core IR lowering implementation, both candidate adapters, interpreter-oracle verification and explicit fallback boundary are documented in [ogm63-native-lowering.md](ogm63-native-lowering.md).

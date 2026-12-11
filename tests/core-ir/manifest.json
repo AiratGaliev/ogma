@@ -192,6 +192,10 @@
       "diagnostics": [
         "operation.operand_count"
       ]
+    },
+    {
+      "path": "tests/core-ir/fixtures/positive-number-loop-carried.json",
+      "expect": "accepted"
     }
   ]
 }

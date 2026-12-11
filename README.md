@@ -108,3 +108,5 @@ The promotion infrastructure is implemented, but a configured gate is not a pass
 - [LICENSE](LICENSE) — project license.
 
 Update this README when project direction, milestone boundaries or repository workflow changes. Describe implemented behaviour only when supported by source code and tests; keep planned capabilities clearly labelled as planned.
+
+The OGM-63 native lowering evidence path and its Cranelift/LLVM candidate adapters are documented in [the semantics-preserving Core IR lowering proof](benchmarks/backend-codegen/ogm63-native-lowering.md). This remains isolated evidence and does not select or add a production backend.

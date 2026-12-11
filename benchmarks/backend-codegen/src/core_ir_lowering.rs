@@ -1,0 +1,1642 @@
+//! General Core IR to native lowering proof for OGM-63.
+//!
+//! The implementation lives in the isolated evidence crate while OGM-62
+//! remains NO-GO for production backend selection. Both candidate backends
+//! consume this same verified, backend-neutral lowering plan. Unsupported
+//! operations are explicitly assigned to the portable interpreter.
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use cranelift_codegen::{
+    ir::{AbiParam, Block, InstBuilder, UserFuncName, Value as ClifValue,
+        instructions::BlockArg, types, condcodes::{FloatCC, IntCC}},
+    settings::{self, Configurable},
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{Linkage, Module, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use inkwell::{
+    types::BasicType,
+    FloatPredicate, IntPredicate, OptimizationLevel,
+    context::Context,
+    targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
+    values::{BasicValueEnum, PhiValue},
+};
+use ogma_core_ir::{
+    BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation,
+    SemanticType, Source, Terminator, UnreachableReason, verify_document,
+};
+use serde::Serialize;
+use serde_json::Value as JsonValue;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    time::Instant,
+};
+
+/// Physical type emitted by this deliberately narrow first native profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeType {
+    /// IEEE-754 binary64 Number.
+    F64,
+    /// Boolean stored as a one-byte value in the Cranelift ABI.
+    I1,
+}
+
+impl NativeType {
+    fn from_declaration(semantic: SemanticType, representation: Representation) -> Option<Self> {
+        match (semantic, representation) {
+            (SemanticType::Number, Representation::F64) => Some(Self::F64),
+            (SemanticType::Boolean, Representation::I1) => Some(Self::I1),
+            _ => None,
+        }
+    }
+
+    fn from_block_value(value: &ogma_core_ir::ValueDefinition) -> Option<Self> {
+        Self::from_declaration(value.semantic_type, value.representation)
+    }
+
+    fn clif(self) -> types::Type {
+        match self {
+            Self::F64 => types::F64,
+            Self::I1 => types::I8,
+        }
+    }
+
+    fn llvm<'ctx>(self, context: &'ctx Context) -> inkwell::types::BasicTypeEnum<'ctx> {
+        match self {
+            Self::F64 => context.f64_type().into(),
+            Self::I1 => context.bool_type().into(),
+        }
+    }
+}
+
+/// Constant represented without losing NaN, infinities or signed zero in JSON.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeConstant {
+    /// IEEE-754 binary64 bits.
+    F64 { bits: u64 },
+    /// Boolean bit.
+    I1 { value: bool },
+}
+
+impl NativeConstant {
+    fn f64(value: f64) -> Self {
+        Self::F64 { bits: value.to_bits() }
+    }
+
+    fn as_f64(self) -> Option<f64> {
+        match self {
+            Self::F64 { bits } => Some(f64::from_bits(bits)),
+            Self::I1 { .. } => None,
+        }
+    }
+
+    fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::I1 { value } => Some(value),
+            Self::F64 { .. } => None,
+        }
+    }
+}
+
+/// Primitive comparison that has a proven numeric or Boolean operand type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeComparison {
+    /// Strict equality over two proven Number values.
+    NumberEqual,
+    /// Strict equality over two proven Boolean values.
+    BooleanEqual,
+    /// Abstract relational comparison with two proven Number values.
+    NumberLessThan,
+    /// Abstract relational comparison with two proven Number values.
+    NumberGreaterThan,
+}
+
+/// One operation in the backend-neutral native SSA plan.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum NativeOperation {
+    /// Materialize an ECMAScript primitive constant.
+    Constant { constant: NativeConstant },
+    /// Number subtraction after both operands have been proven Number/F64.
+    F64Subtract { left: String, right: String },
+    /// Number multiplication after both operands have been proven Number/F64.
+    F64Multiply { left: String, right: String },
+    /// Comparison after the operand representations have been proven.
+    Compare { comparison: NativeComparison, left: String, right: String },
+    /// Representation-preserving copy or proven ToNumber(Number) identity.
+    Copy { value: String },
+}
+
+/// One native SSA instruction preserving the Core IR instruction identity.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeInstruction {
+    /// Stable source instruction identity.
+    pub id: String,
+    /// SSA destination identity.
+    pub result: String,
+    /// Physical result representation.
+    pub result_type: NativeType,
+    /// Input SSA identities in evaluation order.
+    pub operands: Vec<String>,
+    /// Lowered operation.
+    pub operation: NativeOperation,
+    /// Source provenance from the original Core IR instruction.
+    pub source: Source,
+    /// Conservative effect flags proven unreachable for this specialized path.
+    pub elided_effects: Vec<String>,
+}
+
+/// One physical native block parameter.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeParameter {
+    /// Stable SSA identity.
+    pub id: String,
+    /// Physical representation.
+    pub value_type: NativeType,
+}
+
+/// Native control-flow terminator.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeTerminator {
+    /// Unconditional edge with value arguments only; effect tokens are erased
+    /// only after all effectful instructions in the function have been proven safe.
+    Jump { target: String, arguments: Vec<String>, source: Source },
+    /// Conditional edge with value arguments only.
+    Branch {
+        condition: String,
+        then_target: String,
+        then_arguments: Vec<String>,
+        else_target: String,
+        else_arguments: Vec<String>,
+        source: Source,
+    },
+    /// Function return.
+    Return { value: String, source: Source },
+    /// Proven-unreachable block.
+    Unreachable { source: Source },
+}
+
+/// One native basic block.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeBlock {
+    /// Stable Core IR block identity.
+    pub id: String,
+    /// Value parameters, excluding erased effect-token parameters.
+    pub parameters: Vec<NativeParameter>,
+    /// Native operations in source order.
+    pub instructions: Vec<NativeInstruction>,
+    /// Lowered terminator.
+    pub terminator: NativeTerminator,
+}
+
+/// Original source provenance retained for a source instruction or terminator.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SourceMapEntry {
+    /// Original instruction identity or block terminator identity.
+    pub id: String,
+    /// Original Core IR source record.
+    pub source: Source,
+}
+
+/// A verified optimization and the proof that permits it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OptimizationRecord {
+    /// Original instruction or terminator identity.
+    pub instruction_id: String,
+    /// Original Core IR operation name.
+    pub operation: String,
+    /// Reason the transformation preserves ECMAScript behaviour.
+    pub proof: String,
+    /// Original source provenance.
+    pub source: Source,
+}
+
+/// A fail-closed reason for retaining a function on portable OGMB/interpreter.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FallbackDiagnostic {
+    /// Stable diagnostic identifier.
+    pub code: String,
+    /// Human-readable explanation.
+    pub message: String,
+    /// Original instruction identity, when applicable.
+    pub instruction_id: Option<String>,
+    /// Original operation name, when applicable.
+    pub operation: Option<String>,
+    /// Source provenance, when applicable.
+    pub source: Option<Source>,
+}
+
+/// Verified native function plan shared by both code-generation candidates.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeFunction {
+    /// Stable Core IR function identity.
+    pub id: String,
+    /// Source-level function name.
+    pub name: String,
+    /// Backend object symbol.
+    pub symbol: String,
+    /// Stable entry block identity from the canonical Core IR.
+    pub entry_block: String,
+    /// Specialized native function parameters.
+    pub parameters: Vec<NativeParameter>,
+    /// Specialized native return type.
+    pub return_type: NativeType,
+    /// Complete lowered control-flow graph.
+    pub blocks: Vec<NativeBlock>,
+    /// Source/debug provenance retained from the complete input function.
+    pub source_map: Vec<SourceMapEntry>,
+    /// Applied optimization records.
+    pub optimizations: Vec<OptimizationRecord>,
+    /// Number of Core IR operations emitted as inline native instructions.
+    pub inline_operation_count: usize,
+    /// Number of conservative Core IR effects removed only after a proof.
+    pub elided_effect_operation_count: usize,
+    /// Required call-site contract for the specialized native entry.
+    pub entry_contract: String,
+}
+
+/// Outcome of the native lowering eligibility decision.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum LoweringDecision {
+    /// Native lowering succeeded and passed the native-plan verifier.
+    Native { function: NativeFunction },
+    /// The function must remain on verified portable OGMB/interpreter.
+    PortableFallback { reasons: Vec<FallbackDiagnostic> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ValueFact {
+    value_type: NativeType,
+    constant: Option<NativeConstant>,
+}
+
+fn fallback(
+    code: impl Into<String>,
+    message: impl Into<String>,
+    instruction: Option<(&ogma_core_ir::Instruction, &str)>,
+) -> FallbackDiagnostic {
+    match instruction {
+        Some((item, operation)) => FallbackDiagnostic {
+            code: code.into(),
+            message: message.into(),
+            instruction_id: Some(item.id.clone()),
+            operation: Some(operation.to_owned()),
+            source: Some(item.source.clone()),
+        },
+        None => FallbackDiagnostic {
+            code: code.into(),
+            message: message.into(),
+            instruction_id: None,
+            operation: None,
+            source: None,
+        },
+    }
+}
+
+fn constant_from_instruction(instruction: &ogma_core_ir::Instruction) -> Option<ValueFact> {
+    if instruction.op != "js.constant" || !instruction.operands.is_empty() {
+        return None;
+    }
+    match instruction.attributes.get("literal")?.as_str()? {
+        "number" => {
+            let value = match instruction.attributes.get("value")? {
+                JsonValue::Number(number) => number.as_f64()?,
+                JsonValue::String(special) => match special.as_str() {
+                    "NaN" => f64::NAN,
+                    "Infinity" => f64::INFINITY,
+                    "-Infinity" => f64::NEG_INFINITY,
+                    "-0" => -0.0,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some(ValueFact { value_type: NativeType::F64, constant: Some(NativeConstant::f64(value)) })
+        }
+        "boolean" => {
+            let value = instruction.attributes.get("value")?.as_bool()?;
+            Some(ValueFact { value_type: NativeType::I1, constant: Some(NativeConstant::I1 { value }) })
+        }
+        _ => None,
+    }
+}
+
+fn operand_fact<'a>(
+    instruction: &'a ogma_core_ir::Instruction,
+    index: usize,
+    facts: &'a HashMap<String, ValueFact>,
+) -> Option<ValueFact> {
+    facts.get(instruction.operands.get(index)?).copied()
+}
+
+fn result_fact(
+    instruction: &ogma_core_ir::Instruction,
+    facts: &HashMap<String, ValueFact>,
+) -> Option<ValueFact> {
+    let result = instruction.result.as_ref()?;
+    if let Some(constant) = constant_from_instruction(instruction) {
+        return Some(constant);
+    }
+    match instruction.op.as_str() {
+        "js.subtract" | "js.multiply" if instruction.operands.len() == 2 => {
+            if NativeType::from_declaration(result.semantic_type, result.representation) != Some(NativeType::F64) {
+                return None;
+            }
+            let left = operand_fact(instruction, 0, facts)?;
+            let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type != NativeType::F64 || right.value_type != NativeType::F64 {
+                return None;
+            }
+            let constant = match (left.constant.and_then(NativeConstant::as_f64), right.constant.and_then(NativeConstant::as_f64)) {
+                (Some(a), Some(b)) => Some(NativeConstant::f64(if instruction.op == "js.subtract" { a - b } else { a * b })),
+                _ => None,
+            };
+            Some(ValueFact { value_type: NativeType::F64, constant })
+        }
+        "js.strict_equal" if instruction.operands.len() == 2
+            && NativeType::from_declaration(result.semantic_type, result.representation) == Some(NativeType::I1) => {
+            let left = operand_fact(instruction, 0, facts)?;
+            let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type != right.value_type {
+                return None;
+            }
+            let constant = match (left.constant, right.constant) {
+                (Some(NativeConstant::F64 { bits: a }), Some(NativeConstant::F64 { bits: b })) => {
+                    Some(NativeConstant::I1 { value: f64::from_bits(a) == f64::from_bits(b) })
+                }
+                (Some(NativeConstant::I1 { value: a }), Some(NativeConstant::I1 { value: b })) => {
+                    Some(NativeConstant::I1 { value: a == b })
+                }
+                _ => None,
+            };
+            Some(ValueFact { value_type: NativeType::I1, constant })
+        }
+        "js.less_than" | "js.greater_than" if instruction.operands.len() == 2
+            && NativeType::from_declaration(result.semantic_type, result.representation) == Some(NativeType::I1) => {
+            let left = operand_fact(instruction, 0, facts)?;
+            let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type != NativeType::F64 || right.value_type != NativeType::F64 {
+                return None;
+            }
+            let constant = match (left.constant.and_then(NativeConstant::as_f64), right.constant.and_then(NativeConstant::as_f64)) {
+                (Some(a), Some(b)) => Some(NativeConstant::I1 {
+                    value: if instruction.op == "js.less_than" { a < b } else { a > b },
+                }),
+                _ => None,
+            };
+            Some(ValueFact { value_type: NativeType::I1, constant })
+        }
+        "js.to_number" if instruction.operands.len() == 1
+            && NativeType::from_declaration(result.semantic_type, result.representation) == Some(NativeType::F64) => {
+            let input = operand_fact(instruction, 0, facts)?;
+            if input.value_type != NativeType::F64 {
+                return None;
+            }
+            Some(input)
+        }
+        "js.copy" if instruction.operands.len() == 1 => {
+            let input = operand_fact(instruction, 0, facts)?;
+            if NativeType::from_declaration(result.semantic_type, result.representation) == Some(input.value_type) {
+                Some(input)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Derive physical SSA facts from verified value definitions and proven
+/// primitive operations. The canonical Core IR document is never rewritten.
+fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact> {
+    let function = &document.function;
+    let mut facts = HashMap::new();
+
+    for parameter in &function.parameters {
+        if let Some(value_type) = NativeType::from_declaration(parameter.semantic_type, parameter.representation) {
+            facts.insert(parameter.id.clone(), ValueFact { value_type, constant: None });
+        }
+    }
+    for block in &function.blocks {
+        for parameter in &block.parameters {
+            if let BlockParameter::Value(value) = parameter {
+                if let Some(value_type) = NativeType::from_block_value(value) {
+                    facts.insert(value.id.clone(), ValueFact { value_type, constant: None });
+                }
+            }
+        }
+    }
+
+    for _ in 0..function.blocks.len().saturating_mul(4).max(8) {
+        let mut changed = false;
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                let Some(result) = instruction.result.as_ref() else { continue; };
+                if let Some(fact) = result_fact(instruction, &facts) {
+                    if facts.get(&result.id).copied() != Some(fact) {
+                        facts.insert(result.id.clone(), fact);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    facts
+}
+
+fn edge_values(
+    target: &BasicBlock,
+    arguments: &[String],
+    facts: &HashMap<String, ValueFact>,
+) -> Result<Vec<String>> {
+    if target.parameters.len() != arguments.len() {
+        bail!("native lowering edge argument count does not match target block {}", target.id);
+    }
+    let mut values = Vec::new();
+    for (parameter, argument) in target.parameters.iter().zip(arguments) {
+        if let BlockParameter::Value(expected) = parameter {
+            let actual = facts.get(argument).ok_or_else(|| anyhow!("no proven native representation for edge value {argument}"))?;
+            if let Some(declared) = NativeType::from_block_value(expected) {
+                if actual.value_type != declared {
+                    bail!("edge value {argument} violates native representation of block parameter {}", expected.id);
+                }
+            }
+            values.push(argument.clone());
+        }
+    }
+    Ok(values)
+}
+
+fn block_successors(block: &BasicBlock) -> Vec<&str> {
+    match &block.terminator {
+        Terminator::Jump { target, .. } => vec![target.as_str()],
+        Terminator::Branch { then_edge, else_edge, .. } => {
+            vec![then_edge.target.as_str(), else_edge.target.as_str()]
+        }
+        Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+    }
+}
+
+fn reverse_postorder(function: &ogma_core_ir::Function) -> Result<Vec<&BasicBlock>> {
+    fn visit(
+        id: &str,
+        blocks: &HashMap<&str, &BasicBlock>,
+        visited: &mut HashSet<String>,
+        postorder: &mut Vec<String>,
+    ) -> Result<()> {
+        if !visited.insert(id.to_owned()) {
+            return Ok(());
+        }
+        let block = blocks.get(id)
+            .with_context(|| format!("Core IR successor block {id} is missing"))?;
+        for successor in block_successors(block) {
+            visit(successor, blocks, visited, postorder)?;
+        }
+        postorder.push(id.to_owned());
+        Ok(())
+    }
+
+    let blocks = function.blocks.iter()
+        .map(|block| (block.id.as_str(), block))
+        .collect::<HashMap<_, _>>();
+    let mut visited = HashSet::new();
+    let mut ordered = Vec::with_capacity(function.blocks.len());
+    let mut entry_postorder = Vec::new();
+    visit(&function.entry_block, &blocks, &mut visited, &mut entry_postorder)?;
+    entry_postorder.reverse();
+    ordered.extend(entry_postorder);
+    for block in &function.blocks {
+        if visited.contains(&block.id) {
+            continue;
+        }
+        let mut component_postorder = Vec::new();
+        visit(&block.id, &blocks, &mut visited, &mut component_postorder)?;
+        component_postorder.reverse();
+        ordered.extend(component_postorder);
+    }
+    ordered.into_iter()
+        .map(|id| blocks.get(id.as_str()).copied()
+            .with_context(|| format!("Core IR block {id} disappeared during RPO ordering")))
+        .collect()
+}
+
+fn elided_effect_names(effects: ogma_core_ir::Effects) -> Vec<String> {
+    let mut result = Vec::new();
+    if effects.may_allocate { result.push("may_allocate".to_owned()); }
+    if effects.may_gc { result.push("may_gc".to_owned()); }
+    if effects.may_throw { result.push("may_throw".to_owned()); }
+    if effects.may_suspend { result.push("may_suspend".to_owned()); }
+    if effects.may_call_host { result.push("may_call_host".to_owned()); }
+    if effects.may_reenter { result.push("may_reenter".to_owned()); }
+    if effects.may_mutate_shape { result.push("may_mutate_shape".to_owned()); }
+    result
+}
+
+/// Lower one verified function into the common native SSA form or return an
+/// explicit portable fallback decision. Entry parameters are specialized:
+/// only callers that have proven the declared Number/F64 signature may call
+/// this native symbol; dynamic callers must retain the portable path.
+pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
+    let diagnostics = verify_document(document);
+    if !diagnostics.is_empty() {
+        let detail = diagnostics.iter()
+            .map(|item| format!("{} at {}: {}", item.code, item.path, item.message))
+            .collect::<Vec<_>>().join("; ");
+        bail!("Core IR verifier rejected function before native lowering: {detail}");
+    }
+
+    let function = &document.function;
+    let mut reasons = Vec::new();
+
+    if !function.captures.is_empty() {
+        reasons.push(fallback(
+            "native.closure_capture_fallback",
+            "Captured lexical environments require the Runtime closure/cell lifecycle; retain this function on portable OGMB.",
+            None,
+        ));
+    }
+    if function.parameters.iter().any(|parameter| {
+        NativeType::from_declaration(parameter.semantic_type, parameter.representation) != Some(NativeType::F64)
+    }) {
+        reasons.push(fallback(
+            "native.entry_signature_fallback",
+            "The initial native entry ABI accepts only proven Number/F64 arguments. Dynamic, boxed and Boolean entry values must use the portable dispatcher.",
+            None,
+        ));
+    }
+    if function.return_signature.as_ref().and_then(|signature| {
+        NativeType::from_declaration(signature.semantic_type, signature.representation)
+    }) != Some(NativeType::F64) {
+        reasons.push(fallback(
+            "native.return_signature_fallback",
+            "The initial native entry ABI returns Number/F64 only.",
+            None,
+        ));
+    }
+    if function.blocks.iter().any(|block| block.exception_parameter.is_some()) {
+        reasons.push(fallback(
+            "native.local_exception_handler_fallback",
+            "Local exception handlers require Runtime completion routing and remain on the portable interpreter.",
+            None,
+        ));
+    }
+    if !reasons.is_empty() {
+        return Ok(LoweringDecision::PortableFallback { reasons });
+    }
+
+    let facts = analyse_value_facts(document);
+    let parameters = function.parameters.iter().map(|parameter| NativeParameter {
+        id: parameter.id.clone(),
+        value_type: NativeType::F64,
+    }).collect::<Vec<_>>();
+    let return_type = NativeType::F64;
+    let mut blocks = Vec::with_capacity(function.blocks.len());
+    let mut source_map = Vec::new();
+    let mut optimizations = Vec::new();
+    let mut inline_operation_count = 0usize;
+    let mut elided_effect_operation_count = 0usize;
+    let ordered_blocks = reverse_postorder(function)?;
+    for block in ordered_blocks {
+        let mut native_parameters = Vec::new();
+        if block.id == function.entry_block && block.parameters.iter().any(|parameter| matches!(parameter, BlockParameter::Value(_))) {
+            reasons.push(fallback(
+                "native.entry_block_value_parameters",
+                "The canonical entry block cannot add value parameters beyond the function ABI.",
+                None,
+            ));
+        }
+        for parameter in &block.parameters {
+            if let BlockParameter::Value(value) = parameter {
+                match facts.get(&value.id) {
+                    Some(fact) => native_parameters.push(NativeParameter { id: value.id.clone(), value_type: fact.value_type }),
+                    None => reasons.push(fallback(
+                        "native.block_parameter_representation",
+                        format!("Block parameter {} has no proven scalar representation.", value.id),
+                        None,
+                    )),
+                }
+            }
+        }
+
+        let mut instructions = Vec::with_capacity(block.instructions.len());
+        for instruction in &block.instructions {
+            source_map.push(SourceMapEntry { id: instruction.id.clone(), source: instruction.source.clone() });
+            let Some(result) = instruction.result.as_ref() else {
+                reasons.push(fallback(
+                    "native.instruction_without_value_result",
+                    "Effect-only and terminating operations require the Runtime helper/completion path.",
+                    Some((instruction, instruction.op.as_str())),
+                ));
+                continue;
+            };
+            if instruction.effects.may_suspend {
+                reasons.push(fallback(
+                    "native.suspension_fallback",
+                    "Suspending operations cannot be lowered into this synchronous native profile.",
+                    Some((instruction, instruction.op.as_str())),
+                ));
+                continue;
+            }
+
+            let operand_facts = instruction.operands.iter()
+                .map(|operand| facts.get(operand).copied())
+                .collect::<Option<Vec<_>>>();
+            let Some(operand_facts) = operand_facts else {
+                reasons.push(fallback(
+                    "native.operand_representation",
+                    "At least one operand has no proven Number/F64 or Boolean/I1 representation.",
+                    Some((instruction, instruction.op.as_str())),
+                ));
+                continue;
+            };
+            let result_fact = facts.get(&result.id).copied();
+            let Some(result_fact) = result_fact else {
+                reasons.push(fallback(
+                    "native.result_representation",
+                    "The operation result has no proven native representation.",
+                    Some((instruction, instruction.op.as_str())),
+                ));
+                continue;
+            };
+
+            let mut operation = None;
+            let mut proof = None;
+            match instruction.op.as_str() {
+                "js.constant" if instruction.operands.is_empty() => {
+                    operation = constant_from_instruction(instruction).and_then(|fact| fact.constant)
+                        .map(|constant| NativeOperation::Constant { constant });
+                }
+                "js.subtract" | "js.multiply" if operand_facts.len() == 2
+                    && operand_facts[0].value_type == NativeType::F64
+                    && operand_facts[1].value_type == NativeType::F64
+                    && result_fact.value_type == NativeType::F64 => {
+                    let subtract = instruction.op == "js.subtract";
+                    match (operand_facts[0].constant.and_then(NativeConstant::as_f64),
+                           operand_facts[1].constant.and_then(NativeConstant::as_f64)) {
+                        (Some(left), Some(right)) => {
+                            let value = if subtract { left - right } else { left * right };
+                            operation = Some(NativeOperation::Constant { constant: NativeConstant::f64(value) });
+                            proof = Some(format!("constant-folded ECMAScript Number {} after both SSA operands were proven Number/F64", instruction.op));
+                        }
+                        _ => {
+                            operation = Some(if subtract {
+                                NativeOperation::F64Subtract {
+                                    left: instruction.operands[0].clone(),
+                                    right: instruction.operands[1].clone(),
+                                }
+                            } else {
+                                NativeOperation::F64Multiply {
+                                    left: instruction.operands[0].clone(),
+                                    right: instruction.operands[1].clone(),
+                                }
+                            });
+                        }
+                    }
+                    if instruction.effects.is_effectful() || instruction.exception.is_some() {
+                        proof.get_or_insert_with(|| format!("both operands are proven Number/F64, so ECMAScript {} does not invoke ToPrimitive, call user code, allocate or throw", instruction.op));
+                    }
+                }
+                "js.strict_equal" if operand_facts.len() == 2
+                    && operand_facts[0].value_type == operand_facts[1].value_type
+                    && result_fact.value_type == NativeType::I1 => {
+                    let comparison = match operand_facts[0].value_type {
+                        NativeType::F64 => NativeComparison::NumberEqual,
+                        NativeType::I1 => NativeComparison::BooleanEqual,
+                    };
+                    let constant = match (operand_facts[0].constant, operand_facts[1].constant) {
+                        (Some(NativeConstant::F64 { bits: left }), Some(NativeConstant::F64 { bits: right })) => Some(NativeConstant::I1 { value: f64::from_bits(left) == f64::from_bits(right) }),
+                        (Some(NativeConstant::I1 { value: left }), Some(NativeConstant::I1 { value: right })) => Some(NativeConstant::I1 { value: left == right }),
+                        _ => None,
+                    };
+                    operation = Some(match constant {
+                        Some(constant) => NativeOperation::Constant { constant },
+                        None => NativeOperation::Compare {
+                            comparison,
+                            left: instruction.operands[0].clone(),
+                            right: instruction.operands[1].clone(),
+                        },
+                    });
+                    if instruction.effects.is_effectful() {
+                        reasons.push(fallback(
+                            "native.strict_equal_effect",
+                            "Strict equality is required to be effect-free by Core IR v1.",
+                            Some((instruction, instruction.op.as_str())),
+                        ));
+                    }
+                }
+                "js.less_than" | "js.greater_than" if operand_facts.len() == 2
+                    && operand_facts[0].value_type == NativeType::F64
+                    && operand_facts[1].value_type == NativeType::F64
+                    && result_fact.value_type == NativeType::I1 => {
+                    let comparison = if instruction.op == "js.less_than" {
+                        NativeComparison::NumberLessThan
+                    } else {
+                        NativeComparison::NumberGreaterThan
+                    };
+                    let constant = match (operand_facts[0].constant.and_then(NativeConstant::as_f64),
+                                          operand_facts[1].constant.and_then(NativeConstant::as_f64)) {
+                        (Some(left), Some(right)) => Some(NativeConstant::I1 {
+                            value: if comparison == NativeComparison::NumberLessThan { left < right } else { left > right },
+                        }),
+                        _ => None,
+                    };
+                    operation = Some(match constant {
+                        Some(constant) => NativeOperation::Constant { constant },
+                        None => NativeOperation::Compare {
+                            comparison,
+                            left: instruction.operands[0].clone(),
+                            right: instruction.operands[1].clone(),
+                        },
+                    });
+                    if instruction.effects.is_effectful() || instruction.exception.is_some() {
+                        proof = Some("both operands are proven Number/F64, so relational comparison does not invoke ToPrimitive or user code and cannot throw".to_owned());
+                    }
+                }
+                "js.to_number" if operand_facts.len() == 1
+                    && operand_facts[0].value_type == NativeType::F64
+                    && result_fact.value_type == NativeType::F64 => {
+                    operation = Some(NativeOperation::Copy { value: instruction.operands[0].clone() });
+                    if instruction.effects.is_effectful() || instruction.exception.is_some() {
+                        proof = Some("ToNumber(Number) is an identity operation and cannot allocate, call host code or throw".to_owned());
+                    }
+                }
+                "js.copy" if operand_facts.len() == 1
+                    && operand_facts[0].value_type == result_fact.value_type => {
+                    operation = Some(NativeOperation::Copy { value: instruction.operands[0].clone() });
+                }
+                _ => {}
+            }
+
+            let Some(operation) = operation else {
+                reasons.push(fallback(
+                    "native.operation_requires_portable_runtime",
+                    format!("Operation {} has no proven primitive lowering for its current operand representations; preserve its exact semantics through the portable interpreter.", instruction.op),
+                    Some((instruction, instruction.op.as_str())),
+                ));
+                continue;
+            };
+
+            match &instruction.exception {
+                Some(ExceptionFlow::Edge { .. }) => {
+                    reasons.push(fallback(
+                        "native.local_exception_edge",
+                        "A local exception edge requires a Runtime completion/handler path and remains portable.",
+                        Some((instruction, instruction.op.as_str())),
+                    ));
+                    continue;
+                }
+                Some(ExceptionFlow::Propagate) if !matches!(instruction.op.as_str(), "js.subtract" | "js.multiply" | "js.to_number" | "js.less_than" | "js.greater_than") => {
+                    reasons.push(fallback(
+                        "native.throwing_operation_requires_runtime",
+                        "This operation may throw and has no verified native completion helper in this profile.",
+                        Some((instruction, instruction.op.as_str())),
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+
+            let elided_effects = if matches!(instruction.op.as_str(), "js.subtract" | "js.multiply" | "js.to_number" | "js.less_than" | "js.greater_than")
+                && proof.is_some() {
+                elided_effect_names(instruction.effects)
+            } else {
+                if instruction.effects.is_effectful() {
+                    reasons.push(fallback(
+                        "native.effect_requires_runtime_helper",
+                        "An effectful operation without a semantics-preserving primitive proof requires the shared Runtime helper path.",
+                        Some((instruction, instruction.op.as_str())),
+                    ));
+                    continue;
+                }
+                Vec::new()
+            };
+
+            if let Some(proof) = proof {
+                optimizations.push(OptimizationRecord {
+                    instruction_id: instruction.id.clone(),
+                    operation: instruction.op.clone(),
+                    proof,
+                    source: instruction.source.clone(),
+                });
+            }
+            if !elided_effects.is_empty() {
+                elided_effect_operation_count += 1;
+            }
+            instructions.push(NativeInstruction {
+                id: instruction.id.clone(),
+                result: result.id.clone(),
+                result_type: result_fact.value_type,
+                operands: instruction.operands.clone(),
+                operation,
+                source: instruction.source.clone(),
+                elided_effects,
+            });
+            inline_operation_count += 1;
+        }
+
+        let terminator_source = match &block.terminator {
+            Terminator::Jump { source, .. } | Terminator::Branch { source, .. } |
+            Terminator::Return { source, .. } | Terminator::Unreachable { source, .. } => source.clone(),
+        };
+        source_map.push(SourceMapEntry { id: format!("{}:terminator", block.id), source: terminator_source.clone() });
+
+        let terminator = match &block.terminator {
+            Terminator::Jump { target, arguments, source } => {
+                let target_block = function.blocks.iter().find(|candidate| candidate.id == *target)
+                    .ok_or_else(|| anyhow!("verified Core IR jump target {target} disappeared"))?;
+                let arguments = match edge_values(target_block, arguments, &facts) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        reasons.push(fallback("native.edge_argument_representation", error.to_string(), None));
+                        Vec::new()
+                    }
+                };
+                NativeTerminator::Jump { target: target.clone(), arguments, source: source.clone() }
+            }
+            Terminator::Branch { condition, then_edge, else_edge, source } => {
+                if facts.get(condition).map(|fact| fact.value_type) != Some(NativeType::I1) {
+                    reasons.push(fallback("native.branch_condition_not_boolean", "A native branch condition must be proven Boolean/I1.", None));
+                }
+                let then_block = function.blocks.iter().find(|candidate| candidate.id == then_edge.target)
+                    .ok_or_else(|| anyhow!("verified Core IR then target disappeared"))?;
+                let else_block = function.blocks.iter().find(|candidate| candidate.id == else_edge.target)
+                    .ok_or_else(|| anyhow!("verified Core IR else target disappeared"))?;
+                let then_arguments = match edge_values(then_block, &then_edge.arguments, &facts) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        reasons.push(fallback("native.then_edge_representation", error.to_string(), None));
+                        Vec::new()
+                    }
+                };
+                let else_arguments = match edge_values(else_block, &else_edge.arguments, &facts) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        reasons.push(fallback("native.else_edge_representation", error.to_string(), None));
+                        Vec::new()
+                    }
+                };
+                match facts.get(condition).and_then(|fact| fact.constant).and_then(NativeConstant::as_bool) {
+                    Some(true) => {
+                        optimizations.push(OptimizationRecord {
+                            instruction_id: format!("{}:terminator", block.id),
+                            operation: "branch".to_owned(),
+                            proof: "constant Boolean branch condition selects the true successor".to_owned(),
+                            source: source.clone(),
+                        });
+                        NativeTerminator::Jump { target: then_edge.target.clone(), arguments: then_arguments, source: source.clone() }
+                    }
+                    Some(false) => {
+                        optimizations.push(OptimizationRecord {
+                            instruction_id: format!("{}:terminator", block.id),
+                            operation: "branch".to_owned(),
+                            proof: "constant Boolean branch condition selects the false successor".to_owned(),
+                            source: source.clone(),
+                        });
+                        NativeTerminator::Jump { target: else_edge.target.clone(), arguments: else_arguments, source: source.clone() }
+                    }
+                    None => NativeTerminator::Branch {
+                        condition: condition.clone(),
+                        then_target: then_edge.target.clone(),
+                        then_arguments,
+                        else_target: else_edge.target.clone(),
+                        else_arguments,
+                        source: source.clone(),
+                    },
+                }
+            }
+            Terminator::Return { value: Some(value), source } => {
+                if facts.get(value).map(|fact| fact.value_type) != Some(return_type) {
+                    reasons.push(fallback("native.return_representation", "Return value does not match the specialized Number/F64 entry ABI.", None));
+                }
+                NativeTerminator::Return { value: value.clone(), source: source.clone() }
+            }
+            Terminator::Return { value: None, .. } => {
+                reasons.push(fallback("native.void_return", "The current native profile requires an explicit Number/F64 return.", None));
+                NativeTerminator::Unreachable { source: terminator_source }
+            }
+            Terminator::Unreachable { reason: UnreachableReason::AfterThrow, source } => {
+                reasons.push(fallback("native.throw_terminator", "A function with a throwing completion remains on the portable Runtime path.", None));
+                NativeTerminator::Unreachable { source: source.clone() }
+            }
+            Terminator::Unreachable { reason: UnreachableReason::ProvenUnreachable, source } => {
+                NativeTerminator::Unreachable { source: source.clone() }
+            }
+        };
+        blocks.push(NativeBlock {
+            id: block.id.clone(),
+            parameters: native_parameters,
+            instructions,
+            terminator,
+        });
+    }
+
+    if !reasons.is_empty() {
+        return Ok(LoweringDecision::PortableFallback { reasons });
+    }
+
+    let symbol = format!("ogma_ogm63_{}", function.id.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' })
+        .collect::<String>());
+    let native = NativeFunction {
+        id: function.id.clone(),
+        name: function.name.clone(),
+        symbol,
+        entry_block: function.entry_block.clone(),
+        parameters,
+        return_type,
+        blocks,
+        source_map,
+        optimizations,
+        inline_operation_count,
+        elided_effect_operation_count,
+        entry_contract: "Specialized internal Number/F64 ABI. A dynamic caller must prove or guard every argument as Number before calling; otherwise dispatch the canonical function through portable OGMB/interpreter. This object is not a public JavaScript entry point.".to_owned(),
+    };
+    verify_native_function(&native, &facts)?;
+    Ok(LoweringDecision::Native { function: native })
+}
+
+fn native_operands(operation: &NativeOperation) -> Vec<&str> {
+    match operation {
+        NativeOperation::Constant { .. } => Vec::new(),
+        NativeOperation::F64Subtract { left, right } |
+        NativeOperation::F64Multiply { left, right } |
+        NativeOperation::Compare { left, right, .. } => vec![left, right],
+        NativeOperation::Copy { value } => vec![value],
+    }
+}
+
+fn value_dominates(
+    value: &str,
+    use_block: &str,
+    use_index: isize,
+    locations: &HashMap<String, (Option<String>, isize)>,
+    dominators: &HashMap<String, HashSet<String>>,
+) -> bool {
+    let Some((definition_block, definition_index)) = locations.get(value) else {
+        return false;
+    };
+    let Some(definition_block) = definition_block else {
+        return true;
+    };
+    if definition_block == use_block {
+        return *definition_index < use_index;
+    }
+    dominators.get(use_block)
+        .is_some_and(|set| set.contains(definition_block))
+}
+
+/// Verify native SSA definitions, dominance, operand types, CFG edges,
+/// return values, source provenance and effect-elision proofs.
+pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
+    if function.blocks.is_empty() {
+        bail!("native verifier: function has no basic blocks");
+    }
+    if function.parameters.iter().any(|parameter| parameter.value_type != NativeType::F64) {
+        bail!("native verifier: specialized public entry parameters must remain Number/F64");
+    }
+    if function.return_type != NativeType::F64 {
+        bail!("native verifier: specialized entry return must remain Number/F64");
+    }
+
+    let mut block_by_id = HashMap::<String, &NativeBlock>::new();
+    for block in &function.blocks {
+        if block_by_id.insert(block.id.clone(), block).is_some() {
+            bail!("native verifier: duplicate basic block {}", block.id);
+        }
+    }
+    if !block_by_id.contains_key(&function.entry_block) {
+        bail!("native verifier: entry block {} does not exist", function.entry_block);
+    }
+    if !block_by_id[&function.entry_block].parameters.is_empty() {
+        bail!("native verifier: entry block parameters cannot extend the native function ABI");
+    }
+
+    let mut definitions = HashMap::<String, NativeType>::new();
+    let mut locations = HashMap::<String, (Option<String>, isize)>::new();
+    for parameter in &function.parameters {
+        if definitions.insert(parameter.id.clone(), parameter.value_type).is_some() {
+            bail!("native verifier: duplicate function parameter {}", parameter.id);
+        }
+        locations.insert(parameter.id.clone(), (None, -1));
+    }
+    for block in &function.blocks {
+        for parameter in &block.parameters {
+            if definitions.insert(parameter.id.clone(), parameter.value_type).is_some() {
+                bail!("native verifier: duplicate block parameter {}", parameter.id);
+            }
+            locations.insert(parameter.id.clone(), (Some(block.id.clone()), -1));
+        }
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            if definitions.insert(instruction.result.clone(), instruction.result_type).is_some() {
+                bail!("native verifier: duplicate SSA definition {}", instruction.result);
+            }
+            locations.insert(instruction.result.clone(), (Some(block.id.clone()), index as isize));
+        }
+    }
+
+    let mut predecessors = function.blocks.iter()
+        .map(|block| (block.id.clone(), Vec::<String>::new()))
+        .collect::<HashMap<_, _>>();
+    for block in &function.blocks {
+        let (targets, _) = native_edges(&block.terminator);
+        for target in targets {
+            let entry = predecessors.get_mut(target)
+                .ok_or_else(|| anyhow!("native verifier: unknown successor block {target}"))?;
+            entry.push(block.id.clone());
+        }
+    }
+
+    let all_blocks = block_by_id.keys().cloned().collect::<HashSet<_>>();
+    let mut dominators = HashMap::<String, HashSet<String>>::new();
+    for block in &function.blocks {
+        dominators.insert(
+            block.id.clone(),
+            if block.id == function.entry_block {
+                HashSet::from([block.id.clone()])
+            } else {
+                all_blocks.clone()
+            },
+        );
+    }
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            if block.id == function.entry_block {
+                continue;
+            }
+            let incoming = predecessors.get(&block.id).context("predecessor set missing")?;
+            let mut next = if let Some(first) = incoming.first() {
+                dominators.get(first).cloned().context("predecessor dominator set missing")?
+            } else {
+                HashSet::new()
+            };
+            for predecessor in incoming.iter().skip(1) {
+                let pred_dominators = dominators.get(predecessor).context("predecessor dominator set missing")?;
+                next.retain(|candidate| pred_dominators.contains(candidate));
+            }
+            next.insert(block.id.clone());
+            let current = dominators.get_mut(&block.id).context("block dominator set missing")?;
+            if *current != next {
+                *current = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut expected_source_ids = HashSet::<String>::new();
+    for block in &function.blocks {
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            if !expected_source_ids.insert(instruction.id.clone()) {
+                bail!("native verifier: duplicate source instruction identity {}", instruction.id);
+            }
+            if !function.source_map.iter().any(|item| item.id == instruction.id && item.source == instruction.source) {
+                bail!("native verifier: source provenance missing or changed for instruction {}", instruction.id);
+            }
+            let operation_operands = native_operands(&instruction.operation);
+            let recorded_operands = instruction.operands.iter().map(String::as_str).collect::<Vec<_>>();
+            if !matches!(&instruction.operation, NativeOperation::Constant { .. })
+                && operation_operands != recorded_operands
+            {
+                bail!("native verifier: operation and recorded operand lists differ for {}", instruction.id);
+            }
+            for operand in recorded_operands {
+                if !definitions.contains_key(operand) {
+                    bail!("native verifier: instruction {} references undefined value {operand}", instruction.id);
+                }
+                if !value_dominates(operand, &block.id, index as isize, &locations, &dominators) {
+                    bail!("native verifier: operand {operand} does not dominate instruction {}", instruction.id);
+                }
+            }
+            match &instruction.operation {
+                NativeOperation::F64Subtract { left, right }
+                | NativeOperation::F64Multiply { left, right } => {
+                    if definitions.get(left) != Some(&NativeType::F64)
+                        || definitions.get(right) != Some(&NativeType::F64)
+                        || instruction.result_type != NativeType::F64
+                    {
+                        bail!("native verifier: Number arithmetic {} has an invalid representation", instruction.id);
+                    }
+                }
+                NativeOperation::Compare { comparison, left, right } => {
+                    let expected = match comparison {
+                        NativeComparison::NumberEqual
+                        | NativeComparison::NumberLessThan
+                        | NativeComparison::NumberGreaterThan => NativeType::F64,
+                        NativeComparison::BooleanEqual => NativeType::I1,
+                    };
+                    if definitions.get(left) != Some(&expected)
+                        || definitions.get(right) != Some(&expected)
+                        || instruction.result_type != NativeType::I1
+                    {
+                        bail!("native verifier: comparison {} has an invalid representation", instruction.id);
+                    }
+                }
+                NativeOperation::Copy { value } => {
+                    if definitions.get(value) != Some(&instruction.result_type) {
+                        bail!("native verifier: copy {} changes representation", instruction.id);
+                    }
+                }
+                NativeOperation::Constant { constant } => {
+                    let expected = match constant {
+                        NativeConstant::F64 { .. } => NativeType::F64,
+                        NativeConstant::I1 { .. } => NativeType::I1,
+                    };
+                    if instruction.result_type != expected {
+                        bail!("native verifier: constant {} has an invalid representation", instruction.id);
+                    }
+                }
+            }
+            if !instruction.elided_effects.is_empty() {
+                let has_proof = function.optimizations.iter().any(|optimization| {
+                    optimization.instruction_id == instruction.id && !optimization.proof.trim().is_empty()
+                });
+                if !has_proof {
+                    bail!("native verifier: effect elision in {} has no recorded optimization proof", instruction.id);
+                }
+            }
+        }
+
+        let terminator_index = block.instructions.len() as isize;
+        let terminator_source = match &block.terminator {
+            NativeTerminator::Jump { source, .. }
+            | NativeTerminator::Branch { source, .. }
+            | NativeTerminator::Return { source, .. }
+            | NativeTerminator::Unreachable { source, .. } => source,
+        };
+        let terminator_id = format!("{}:terminator", block.id);
+        if !expected_source_ids.insert(terminator_id) {
+            bail!("native verifier: duplicate source terminator identity for block {}", block.id);
+        }
+        if !function.source_map.iter().any(|item| item.id == format!("{}:terminator", block.id) && item.source == *terminator_source) {
+            bail!("native verifier: source provenance missing for terminator of {}", block.id);
+        }
+
+        match &block.terminator {
+            NativeTerminator::Jump { target, arguments, .. } => {
+                let target_block = block_by_id.get(target)
+                    .ok_or_else(|| anyhow!("native verifier: unknown jump target {target}"))?;
+                verify_native_edge(
+                    target_block,
+                    arguments,
+                    &definitions,
+                    &locations,
+                    &dominators,
+                    &block.id,
+                    terminator_index,
+                )?;
+            }
+            NativeTerminator::Branch {
+                condition,
+                then_target,
+                then_arguments,
+                else_target,
+                else_arguments,
+                ..
+            } => {
+                if definitions.get(condition) != Some(&NativeType::I1)
+                    || !value_dominates(condition, &block.id, terminator_index, &locations, &dominators)
+                {
+                    bail!("native verifier: branch condition {condition} is not a dominating Boolean/I1 value");
+                }
+                let then_block = block_by_id.get(then_target)
+                    .ok_or_else(|| anyhow!("native verifier: unknown then target {then_target}"))?;
+                let else_block = block_by_id.get(else_target)
+                    .ok_or_else(|| anyhow!("native verifier: unknown else target {else_target}"))?;
+                verify_native_edge(then_block, then_arguments, &definitions, &locations, &dominators, &block.id, terminator_index)?;
+                verify_native_edge(else_block, else_arguments, &definitions, &locations, &dominators, &block.id, terminator_index)?;
+            }
+            NativeTerminator::Return { value, .. } => {
+                if definitions.get(value) != Some(&function.return_type)
+                    || !value_dominates(value, &block.id, terminator_index, &locations, &dominators)
+                {
+                    bail!("native verifier: return value {value} is undefined, non-dominating or has an invalid representation");
+                }
+            }
+            NativeTerminator::Unreachable { .. } => {}
+        }
+    }
+
+    for item in &function.source_map {
+        if !expected_source_ids.remove(&item.id) {
+            bail!("native verifier: unexpected or duplicate source-map entry {}", item.id);
+        }
+    }
+    if !expected_source_ids.is_empty() {
+        bail!("native verifier: source-map coverage is incomplete: {expected_source_ids:?}");
+    }
+    for optimization in &function.optimizations {
+        if optimization.proof.trim().is_empty() {
+            bail!("native verifier: optimization {} has no proof", optimization.instruction_id);
+        }
+    }
+    Ok(())
+}
+
+fn native_edges(terminator: &NativeTerminator) -> (Vec<&str>, Vec<&[String]>) {
+    match terminator {
+        NativeTerminator::Jump { target, arguments, .. } => (vec![target], vec![arguments]),
+        NativeTerminator::Branch { then_target, then_arguments, else_target, else_arguments, .. } => (
+            vec![then_target, else_target],
+            vec![then_arguments, else_arguments],
+        ),
+        NativeTerminator::Return { .. } | NativeTerminator::Unreachable { .. } => (Vec::new(), Vec::new()),
+    }
+}
+
+fn verify_native_edge(
+    target: &NativeBlock,
+    arguments: &[String],
+    definitions: &HashMap<String, NativeType>,
+    locations: &HashMap<String, (Option<String>, isize)>,
+    dominators: &HashMap<String, HashSet<String>>,
+    source_block: &str,
+    use_index: isize,
+) -> Result<()> {
+    if target.parameters.len() != arguments.len() {
+        bail!(
+            "native verifier: edge to {} has {} arguments for {} parameters",
+            target.id,
+            arguments.len(),
+            target.parameters.len()
+        );
+    }
+    for (parameter, argument) in target.parameters.iter().zip(arguments) {
+        if definitions.get(argument) != Some(&parameter.value_type) {
+            bail!("native verifier: edge argument {argument} does not match parameter {}", parameter.id);
+        }
+        if !value_dominates(argument, source_block, use_index, locations, dominators) {
+            bail!("native verifier: edge argument {argument} does not dominate edge from {source_block} to {}", target.id);
+        }
+    }
+    Ok(())
+}
+
+/// Compile one shared native plan into a Cranelift PIC object.
+pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
+    verify_native_function(function)?;
+    let started = Instant::now();
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed")?;
+    flag_builder.set("is_pic", "true")?;
+    let flags = settings::Flags::new(flag_builder);
+    let isa = cranelift_native::builder().map_err(|error| anyhow!(error))?.finish(flags)?;
+    let mut module = ObjectModule::new(ObjectBuilder::new(isa, "ogma-63", default_libcall_names())?);
+    let mut signature = module.make_signature();
+    for parameter in &function.parameters {
+        signature.params.push(AbiParam::new(parameter.value_type.clif()));
+    }
+    signature.returns.push(AbiParam::new(function.return_type.clif()));
+    let function_id = module.declare_function(&function.symbol, Linkage::Export, &signature)?;
+    let entry_signature = signature.clone();
+    let mut context = module.make_context();
+    context.func.name = UserFuncName::user(0, function_id.as_u32());
+    context.func.signature = entry_signature;
+    let mut builder_context = FunctionBuilderContext::new();
+
+    {
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let mut clif_blocks = HashMap::<String, Block>::new();
+        for block in &function.blocks {
+            clif_blocks.insert(block.id.clone(), builder.create_block());
+        }
+        let entry = *clif_blocks.get(&function.entry_block).context("Cranelift entry block missing")?;
+        builder.append_block_params_for_function_params(entry);
+        for block in &function.blocks {
+            if block.id == function.entry_block { continue; }
+            let target = *clif_blocks.get(&block.id).context("Cranelift block missing")?;
+            for parameter in &block.parameters {
+                builder.append_block_param(target, parameter.value_type.clif());
+            }
+        }
+        let mut values = HashMap::<String, ClifValue>::new();
+        for (parameter, value) in function.parameters.iter().zip(builder.block_params(entry).to_vec()) {
+            values.insert(parameter.id.clone(), value);
+        }
+        for block in &function.blocks {
+            let target = *clif_blocks.get(&block.id).unwrap();
+            if block.id == function.entry_block { continue; }
+            let params = builder.block_params(target).to_vec();
+            for (parameter, value) in block.parameters.iter().zip(params) {
+                values.insert(parameter.id.clone(), value);
+            }
+        }
+
+        for block in &function.blocks {
+            let target = *clif_blocks.get(&block.id).unwrap();
+            builder.switch_to_block(target);
+            for instruction in &block.instructions {
+                let value = match &instruction.operation {
+                    NativeOperation::Constant { constant: NativeConstant::F64 { bits } } => {
+                        builder.ins().f64const(f64::from_bits(*bits))
+                    }
+                    NativeOperation::Constant { constant: NativeConstant::I1 { value } } => {
+                        builder.ins().iconst(types::I8, if *value { 1 } else { 0 })
+                    }
+                    NativeOperation::F64Subtract { left, right } => {
+                        let left = *values.get(left).with_context(|| format!("Cranelift subtract operand missing in {}", instruction.id))?;
+                        let right = *values.get(right).with_context(|| format!("Cranelift subtract operand missing in {}", instruction.id))?;
+                        builder.ins().fsub(left, right)
+                    }
+                    NativeOperation::F64Multiply { left, right } => {
+                        let left = *values.get(left).with_context(|| format!("Cranelift multiply operand missing in {}", instruction.id))?;
+                        let right = *values.get(right).with_context(|| format!("Cranelift multiply operand missing in {}", instruction.id))?;
+                        builder.ins().fmul(left, right)
+                    }
+                    NativeOperation::Compare { comparison, left, right } => {
+                        let left_value = *values.get(left).with_context(|| format!("Cranelift comparison operand missing in {}", instruction.id))?;
+                        let right_value = *values.get(right).with_context(|| format!("Cranelift comparison operand missing in {}", instruction.id))?;
+                        let predicate = match comparison {
+                            NativeComparison::NumberEqual => builder.ins().fcmp(FloatCC::Equal, left_value, right_value),
+                            NativeComparison::NumberLessThan => builder.ins().fcmp(FloatCC::LessThan, left_value, right_value),
+                            NativeComparison::NumberGreaterThan => builder.ins().fcmp(FloatCC::GreaterThan, left_value, right_value),
+                            NativeComparison::BooleanEqual => builder.ins().icmp(IntCC::Equal, left_value, right_value),
+                        };
+                        let true_value = builder.ins().iconst(types::I8, 1);
+                        let false_value = builder.ins().iconst(types::I8, 0);
+                        builder.ins().select(predicate, true_value, false_value)
+                    }
+                    NativeOperation::Copy { value } => {
+                        *values.get(value).with_context(|| format!("Cranelift copy operand missing in {}", instruction.id))?
+                    }
+                };
+                values.insert(instruction.result.clone(), value);
+            }
+
+            match &block.terminator {
+                NativeTerminator::Jump { target, arguments, .. } => {
+                    let target_block = *clif_blocks.get(target).context("Cranelift jump target missing")?;
+                    let args = arguments.iter().map(|argument| values.get(argument).copied()
+                        .map(BlockArg::Value).ok_or_else(|| anyhow!("Cranelift jump argument {argument} missing")))
+                        .collect::<Result<Vec<_>>>()?;
+                    builder.ins().jump(target_block, &args);
+                }
+                NativeTerminator::Branch { condition, then_target, then_arguments, else_target, else_arguments, .. } => {
+                    let condition = *values.get(condition).context("Cranelift branch condition missing")?;
+                    let condition = builder.ins().icmp_imm(IntCC::NotEqual, condition, 0);
+                    let then_block = *clif_blocks.get(then_target).context("Cranelift then block missing")?;
+                    let else_block = *clif_blocks.get(else_target).context("Cranelift else block missing")?;
+                    let then_args = then_arguments.iter().map(|argument| values.get(argument).copied()
+                        .map(BlockArg::Value).ok_or_else(|| anyhow!("Cranelift then argument {argument} missing")))
+                        .collect::<Result<Vec<_>>>()?;
+                    let else_args = else_arguments.iter().map(|argument| values.get(argument).copied()
+                        .map(BlockArg::Value).ok_or_else(|| anyhow!("Cranelift else argument {argument} missing")))
+                        .collect::<Result<Vec<_>>>()?;
+                    builder.ins().brif(condition, then_block, &then_args, else_block, &else_args);
+                }
+                NativeTerminator::Return { value, .. } => {
+                    let value = *values.get(value).context("Cranelift return value missing")?;
+                    builder.ins().return_(&[value]);
+                }
+                NativeTerminator::Unreachable { .. } => {
+                    builder.ins().trap(cranelift_codegen::ir::TrapCode::UnreachableCodeReached);
+                }
+            }
+        }
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+    module.define_function(function_id, &mut context)?;
+    module.clear_context(&mut context);
+    fs::write(path, module.finish().emit()?)?;
+    Ok(started.elapsed().as_nanos() as u64)
+}
+
+/// Compile one shared native plan into an LLVM PIC object.
+pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
+    verify_native_function(function)?;
+    let started = Instant::now();
+    Target::initialize_all(&InitializationConfig::default());
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
+    let cpu = TargetMachine::get_host_cpu_name();
+    let features = TargetMachine::get_host_cpu_features();
+    let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
+    let features = features.to_str().context("LLVM CPU features are not UTF-8")?;
+    let machine = target.create_target_machine(
+        &triple, cpu, features, OptimizationLevel::Default, RelocMode::PIC, CodeModel::Default,
+    ).context("create LLVM target machine")?;
+
+    let context = Context::create();
+    let module = context.create_module("ogma_ogm63");
+    module.set_triple(&triple);
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    let parameter_types = function.parameters.iter()
+        .map(|parameter| parameter.value_type.llvm(&context).into())
+        .collect::<Vec<inkwell::types::BasicMetadataTypeEnum>>();
+    let function_type = function.return_type.llvm(&context).fn_type(&parameter_types, false);
+    let native_function = module.add_function(&function.symbol, function_type, None);
+
+    let mut llvm_blocks = HashMap::new();
+    for block in &function.blocks {
+        llvm_blocks.insert(block.id.clone(), context.append_basic_block(native_function, &block.id));
+    }
+    let builder = context.create_builder();
+    let mut values = HashMap::<String, BasicValueEnum>::new();
+    for (index, parameter) in function.parameters.iter().enumerate() {
+        let value = native_function.get_nth_param(index as u32).context("LLVM native function parameter missing")?;
+        values.insert(parameter.id.clone(), value);
+    }
+
+    let mut phis = HashMap::<String, PhiValue>::new();
+    for block in &function.blocks {
+        if block.id == function.entry_block { continue; }
+        let target = *llvm_blocks.get(&block.id).context("LLVM block missing")?;
+        builder.position_at_end(target);
+        for parameter in &block.parameters {
+            let phi = builder.build_phi(parameter.value_type.llvm(&context), &parameter.id)?;
+            values.insert(parameter.id.clone(), phi.as_basic_value());
+            phis.insert(parameter.id.clone(), phi);
+        }
+    }
+
+    for block in &function.blocks {
+        let current = *llvm_blocks.get(&block.id).context("LLVM block missing")?;
+        builder.position_at_end(current);
+        for instruction in &block.instructions {
+            let value: BasicValueEnum = match &instruction.operation {
+                NativeOperation::Constant { constant: NativeConstant::F64 { bits } } => {
+                    context.f64_type().const_float(f64::from_bits(*bits)).into()
+                }
+                NativeOperation::Constant { constant: NativeConstant::I1 { value } } => {
+                    context.bool_type().const_int(if *value { 1 } else { 0 }, false).into()
+                }
+                NativeOperation::F64Subtract { left, right } => {
+                    let left = values.get(left).copied().context("LLVM subtract left operand missing")?.into_float_value();
+                    let right = values.get(right).copied().context("LLVM subtract right operand missing")?.into_float_value();
+                    builder.build_float_sub(left, right, &instruction.result)?.into()
+                }
+                NativeOperation::F64Multiply { left, right } => {
+                    let left = values.get(left).copied().context("LLVM multiply left operand missing")?.into_float_value();
+                    let right = values.get(right).copied().context("LLVM multiply right operand missing")?.into_float_value();
+                    builder.build_float_mul(left, right, &instruction.result)?.into()
+                }
+                NativeOperation::Compare { comparison, left, right } => {
+                    let left_value = values.get(left).copied().context("LLVM comparison left operand missing")?;
+                    let right_value = values.get(right).copied().context("LLVM comparison right operand missing")?;
+                    match comparison {
+                        NativeComparison::NumberEqual => builder.build_float_compare(FloatPredicate::OEQ, left_value.into_float_value(), right_value.into_float_value(), &instruction.result)?.into(),
+                        NativeComparison::NumberLessThan => builder.build_float_compare(FloatPredicate::OLT, left_value.into_float_value(), right_value.into_float_value(), &instruction.result)?.into(),
+                        NativeComparison::NumberGreaterThan => builder.build_float_compare(FloatPredicate::OGT, left_value.into_float_value(), right_value.into_float_value(), &instruction.result)?.into(),
+                        NativeComparison::BooleanEqual => builder.build_int_compare(IntPredicate::EQ, left_value.into_int_value(), right_value.into_int_value(), &instruction.result)?.into(),
+                    }
+                }
+                NativeOperation::Copy { value } => values.get(value).copied()
+                    .with_context(|| format!("LLVM copy source {value} missing"))?,
+            };
+            values.insert(instruction.result.clone(), value);
+        }
+
+        match &block.terminator {
+            NativeTerminator::Jump { target, arguments, .. } => {
+                let target_plan = function.blocks.iter().find(|candidate| candidate.id == *target)
+                    .context("LLVM jump target plan missing")?;
+                add_llvm_phi_inputs(target_plan, arguments, current, &values, &phis)?;
+                builder.build_unconditional_branch(*llvm_blocks.get(target).context("LLVM jump block missing")?)?;
+            }
+            NativeTerminator::Branch { condition, then_target, then_arguments, else_target, else_arguments, .. } => {
+                let condition = values.get(condition).copied().context("LLVM branch condition missing")?.into_int_value();
+                let then_plan = function.blocks.iter().find(|candidate| candidate.id == *then_target)
+                    .context("LLVM then target plan missing")?;
+                let else_plan = function.blocks.iter().find(|candidate| candidate.id == *else_target)
+                    .context("LLVM else target plan missing")?;
+                add_llvm_phi_inputs(then_plan, then_arguments, current, &values, &phis)?;
+                add_llvm_phi_inputs(else_plan, else_arguments, current, &values, &phis)?;
+                builder.build_conditional_branch(
+                    condition,
+                    *llvm_blocks.get(then_target).context("LLVM then block missing")?,
+                    *llvm_blocks.get(else_target).context("LLVM else block missing")?,
+                )?;
+            }
+            NativeTerminator::Return { value, .. } => {
+                let value = values.get(value).copied().context("LLVM return value missing")?;
+                builder.build_return(Some(&value))?;
+            }
+            NativeTerminator::Unreachable { .. } => builder.build_unreachable()?,
+        }
+    }
+    module.verify().map_err(|error| anyhow!("LLVM verification failed: {error}"))?;
+    machine.write_to_file(&module, FileType::Object, path)
+        .map_err(|error| anyhow!("LLVM object emission failed: {error}"))?;
+    Ok(started.elapsed().as_nanos() as u64)
+}
+
+fn add_llvm_phi_inputs(
+    target: &NativeBlock,
+    arguments: &[String],
+    predecessor: inkwell::basic_block::BasicBlock,
+    values: &HashMap<String, BasicValueEnum>,
+    phis: &HashMap<String, PhiValue>,
+) -> Result<()> {
+    if arguments.len() != target.parameters.len() {
+        bail!("LLVM PHI argument count mismatch for {}", target.id);
+    }
+    for (parameter, argument) in target.parameters.iter().zip(arguments) {
+        let value = values.get(argument).copied()
+            .with_context(|| format!("LLVM PHI input {argument} missing"))?;
+        let phi = phis.get(&parameter.id).context("LLVM PHI node missing")?;
+        phi.add_incoming(&[(&value, predecessor)]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_fixture(path: &str) -> FunctionDocument {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw = fs::read_to_string(manifest.join("../../").join(path)).unwrap();
+        ogma_core_ir::parse_and_verify(&raw).unwrap()
+    }
+
+    #[test]
+    fn branch_and_loop_documents_lower_to_native_ssa() {
+        for path in [
+            "tests/core-ir/fixtures/positive-ssa-branch.json",
+            "tests/core-ir/fixtures/positive-number-loop-carried.json",
+        ] {
+            let document = load_fixture(path);
+            let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+                panic!("expected native lowering for {path}");
+            };
+            verify_native_function(&function).unwrap();
+            assert!(!function.source_map.is_empty());
+            assert!(function.inline_operation_count > 0);
+        }
+    }
+
+    #[test]
+    fn dynamic_calls_closures_host_and_exceptions_fail_closed_to_portable() {
+        for path in [
+            "tests/core-ir/fixtures/positive-loop-carried-values.json",
+            "tests/core-ir/fixtures/positive-dynamic-exception.json",
+            "tests/core-ir/fixtures/positive-call-boundary.json",
+            "tests/core-ir/fixtures/positive-host-call.json",
+            "tests/core-ir/fixtures/positive-closure-source.json",
+            "tests/core-ir/fixtures/positive-dynamic-environment-store.json",
+            "tests/core-ir/fixtures/positive-promise-operations.json",
+            "tests/core-ir/fixtures/positive-async-suspension.json",
+        ] {
+            let document = load_fixture(path);
+            let decision = lower_function(&document).unwrap();
+            assert!(
+                matches!(decision, LoweringDecision::PortableFallback { .. }),
+                "{path} must remain on portable OGMB"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_subtract_and_to_number_lower_with_effect_proofs_without_mutating_core_ir() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-number-loop-carried.json");
+        let original = document.clone();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("expected native lowering");
+        };
+        assert_eq!(document, original);
+        assert!(function.optimizations.iter().any(|item| item.operation == "js.subtract"));
+        assert!(function.optimizations.iter().any(|item| item.operation == "js.to_number"));
+        assert!(function.elided_effect_operation_count >= 2);
+    }
+
+    #[test]
+    fn native_verifier_rejects_undefined_ssa_values() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected native lowering");
+        };
+        if let Some(instruction) = function.blocks.iter_mut().find_map(|block| block.instructions.first_mut()) {
+            instruction.operands.push("missing_value".to_owned());
+        }
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_non_dominating_ssa_values() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected native lowering");
+        };
+        let entry = function.blocks.iter_mut().find(|block| block.id == "entry").unwrap();
+        let instruction = entry.instructions.first_mut().unwrap();
+        instruction.operands[0] = "left_value".to_owned();
+        if let NativeOperation::Compare { left, .. } = &mut instruction.operation {
+            *left = "left_value".to_owned();
+        } else {
+            panic!("expected comparison operation");
+        }
+        assert!(verify_native_function(&function).is_err());
+    }
+}
