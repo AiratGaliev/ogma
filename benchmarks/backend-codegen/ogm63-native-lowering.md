@@ -17,13 +17,13 @@ This implementation is an isolated engineering/evidence path in the existing `be
 The first executable profile is intentionally narrow:
 
 - Number/F64 function parameters and return values;
-- Number/F64 constants, subtraction and multiplication, numeric strict equality and numeric relational comparisons;
+- Number/F64 constants, numeric strict equality and numeric relational comparisons;
 - `ToNumber(Number)` identity;
-- explicit CFG branches, block parameters, loop-carried SSA values and returns;
+- explicit CFG branches, block parameters and returns;
 - constant folding and constant-Boolean branch simplification after a proof;
 - preservation of original instruction and terminator source metadata.
 
-Generic `js.add` deliberately remains outside this profile: Core IR v1 declares its result as `dynamic/boxed`. The backend must not silently reinterpret that result as Number/F64. Adding a numeric fast path for generic addition requires an explicit runtime type guard and a semantics-preserving generic fallback. This implementation keeps the whole function on portable OGMB/interpreter when that proof/guard boundary is unavailable.
+Core IR v1 currently declares generic `js.add` as `dynamic/boxed`, and the current operation contract does not expose a typed numeric arithmetic instruction. The backend must not silently reinterpret generic addition as Number/F64. A numeric `+` fast path requires an explicit runtime type guard and a semantics-preserving generic fallback at the Runtime ABI boundary; until then the complete function remains on portable OGMB/interpreter.
 
 Native entry points are specialized internal functions, not public JavaScript entry points. A dynamic caller must prove or guard every Number/F64 argument before invoking the specialized symbol. When that proof is unavailable, the canonical function stays on portable OGMB/interpreter.
 
@@ -31,19 +31,19 @@ Native entry points are specialized internal functions, not public JavaScript en
 
 This profile does not approximate generic ECMAScript behaviour. Dynamic addition/coercion, property and element access, calls and construction, host capabilities, closures/environments, local exception handlers, Promise operations, suspension and unsupported representations yield an explicit `PortableFallback` decision with the operation identity and source provenance where available.
 
-Conservative Core IR effects are removed only where the representation proof makes the dynamic path impossible. For example, Number/F64 operands prove that subtraction and multiplication do not invoke user-defined `ToPrimitive`, allocate a string, re-enter the host or throw. Each transformation records its proof and retains the original source metadata. Other effectful operations are not silently converted into native instructions.
+Conservative Core IR effects are removed only where the representation proof makes the dynamic path impossible. Representation proofs are used only for operations whose Core IR semantics are currently declared and whose observable effects are proven unreachable. The current native fixture is limited to constants, equality, CFG and returns; dynamic and effectful operations are kept on the portable path. Each transformation records its proof and retains original source metadata.
 
 ## Verification and measurement
 
 The evidence binary exercises:
 
-- the canonical numeric branch and loop-carried Number subtraction fixtures;
+- the canonical numeric branch fixture;
 - a source-generated Number/F64 branch through the production frontend/compiler;
 - interpreter/native exact-result comparison for both candidate backends;
-- positive dynamic-add, call, host, closure, environment, exception, Promise and async fixtures that must remain on the portable path;
+- the generic-add loop, call, host, closure, environment, exception, Promise and async fixtures that must remain on the portable path;
 - compile time, object/shared-library size, native/interpreter call time and the absence of helper calls for the proven scalar-only path.
 
-Allocation counts are not yet instrumented by this proof harness. The current native subset has no managed allocations after proof; that does not establish interpreter allocation cost or general AOT allocation behaviour.
+Allocation counts are not yet instrumented by this proof harness. The current proof does not establish general AOT arithmetic or allocation performance.
 
 This task's first lowering slice does not implement production Runtime helper dispatch, native GC root maps/stack maps, safepoint and frame lifecycle, mixed native/interpreter transitions, target linker orchestration or application packaging. Those remain separate M3 ownership boundaries. Neither candidate is selected for production by this evidence.
 

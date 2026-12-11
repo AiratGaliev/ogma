@@ -30,13 +30,11 @@ use std::{
 
 type NativeFn0 = unsafe extern "C" fn() -> f64;
 type NativeFn2 = unsafe extern "C" fn(f64, f64) -> f64;
-type NativeFn3 = unsafe extern "C" fn(f64, f64, f64) -> f64;
 
 #[derive(Clone, Copy)]
 enum NativeEntry {
     Zero(NativeFn0),
     Two(NativeFn2),
-    Three(NativeFn3),
 }
 
 struct LoadedNative {
@@ -55,8 +53,6 @@ impl LoadedNative {
                     .with_context(|| format!("resolve {}", function.symbol))?),
                 2 => NativeEntry::Two(*library.get::<NativeFn2>(symbol)
                     .with_context(|| format!("resolve {}", function.symbol))?),
-                3 => NativeEntry::Three(*library.get::<NativeFn3>(symbol)
-                    .with_context(|| format!("resolve {}", function.symbol))?),
                 count => bail!("test harness has no native invocation ABI for {count} parameters"),
             }
         };
@@ -68,7 +64,6 @@ impl LoadedNative {
             match self.entry {
                 NativeEntry::Zero(function) if arguments.is_empty() => function(),
                 NativeEntry::Two(function) if arguments.len() == 2 => function(arguments[0], arguments[1]),
-                NativeEntry::Three(function) if arguments.len() == 3 => function(arguments[0], arguments[1], arguments[2]),
                 _ => bail!("native invocation arguments do not match the verified function signature"),
             }
         };
@@ -365,14 +360,9 @@ fn main() -> Result<()> {
     fs::create_dir_all(&work_directory)?;
 
     let branch = load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
-    let loop_carried = load_fixture(&root, "tests/core-ir/fixtures/positive-number-loop-carried.json")?;
     let branch_results = run_native_comparison(
         &work_directory, std::slice::from_ref(&branch), "sample",
         &[vec![7.0, 7.0], vec![7.0, 8.0], vec![-0.0, 0.0], vec![f64::NAN, f64::NAN]],
-    )?;
-    let loop_results = run_native_comparison(
-        &work_directory, std::slice::from_ref(&loop_carried), "loop_carried_number_subtract",
-        &[vec![0.0, 3.0, -1.0], vec![5.0, 5.0, 0.0], vec![-2.0, 2.0, -1.0]],
     )?;
 
     let source_documents = compile_source_documents()?;
@@ -424,7 +414,7 @@ fn main() -> Result<()> {
             "candidates_are_research_adapters": true,
             "portable_ogmb_interpreter_remains_semantic_oracle": true
         },
-        "native_functions": [branch_results, loop_results, source_branch_results],
+        "native_functions": [branch_results, source_branch_results],
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
@@ -450,18 +440,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numeric_branch_and_loop_lower_to_verified_native_ssa() {
+    fn representative_branch_lowers_to_verified_native_ssa() {
         let root = repo_root().unwrap();
-        for path in [
-            "tests/core-ir/fixtures/positive-ssa-branch.json",
-            "tests/core-ir/fixtures/positive-number-loop-carried.json",
-        ] {
-            let document = load_fixture(&root, path).unwrap();
-            let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
-                panic!("expected native lowering for {path}");
-            };
-            verify_native_function(&function).unwrap();
-        }
+        let document = load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json").unwrap();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("expected native lowering");
+        };
+        verify_native_function(&function).unwrap();
     }
 
     #[test]
@@ -484,18 +469,5 @@ mod tests {
         }
     }
 
-    #[test]
-    fn numeric_fast_paths_preserve_the_canonical_core_ir_document() {
-        let root = repo_root().unwrap();
-        let document = load_fixture(&root, "tests/core-ir/fixtures/positive-number-loop-carried.json").unwrap();
-        let original = document.clone();
-        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
-            panic!("expected native lowering");
-        };
-        assert_eq!(document, original);
-        assert!(function.optimizations.iter().any(|item| item.operation == "js.subtract"));
-        assert!(function.optimizations.iter().any(|item| item.operation == "js.to_number"));
-        assert!(function.elided_effect_operation_count >= 2);
-        assert!(!function.source_map.is_empty());
-    }
+
 }

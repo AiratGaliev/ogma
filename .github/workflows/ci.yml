@@ -1306,7 +1306,7 @@ jobs:
 
   ogm30-native-backend-comparison:
     name: OGM-30 Cranelift ObjectModule vs LLVM benchmark
-    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
+    if: (github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-30-benchmark-cranelift-llvm') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))) || (github.event_name == 'push' && github.ref == 'refs/heads/feat/ogm-30-benchmark-cranelift-llvm')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1512,7 +1512,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1703,7 +1703,7 @@ jobs:
           assert report["decision"]["production_backend"] is None
           assert report["decision"]["production_codegen_crate_added"] is False
           assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
-          assert len(report["native_functions"]) == 3
+          assert len(report["native_functions"]) == 2
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
               assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
