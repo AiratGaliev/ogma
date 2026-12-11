@@ -157,6 +157,8 @@ pub enum NativeOperation {
         /// Proven input representation.
         input_type: NativeType,
     },
+    /// ECMAScript ToNumber for a proven Boolean/I1 primitive.
+    ToNumberBoolean { value: String },
     /// Representation-preserving copy or proven ToNumber(Number) identity.
     Copy { value: String },
 }
@@ -433,7 +435,10 @@ fn result_fact(
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
             if left.value_type != right.value_type {
-                return None;
+                return Some(ValueFact {
+                    value_type: NativeType::I1,
+                    constant: Some(NativeConstant::I1 { value: false }),
+                });
             }
             let constant = match (left.constant, right.constant) {
                 (Some(NativeConstant::F64 { bits: a }), Some(NativeConstant::F64 { bits: b })) => {
@@ -521,10 +526,16 @@ fn result_fact(
                     == Some(NativeType::F64) =>
         {
             let input = operand_fact(instruction, 0, facts)?;
-            if input.value_type != NativeType::F64 {
-                return None;
+            match input.value_type {
+                NativeType::F64 => Some(input),
+                NativeType::I1 => Some(ValueFact {
+                    value_type: NativeType::F64,
+                    constant: input.constant.map(|constant| match constant {
+                        NativeConstant::I1 { value } => NativeConstant::f64(u8::from(value) as f64),
+                        NativeConstant::F64 { .. } => unreachable!("I1 input cannot contain F64 constant"),
+                    }),
+                }),
             }
-            Some(input)
         }
         "js.copy" if instruction.operands.len() == 1 => {
             let input = operand_fact(instruction, 0, facts)?;
@@ -881,7 +892,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             }
             "js.to_number"
                 if instruction.operands.iter().any(|value| {
-                    facts.get(value).map(|fact| fact.value_type) != Some(NativeType::F64)
+                    !matches!(
+                        facts.get(value).map(|fact| fact.value_type),
+                        Some(NativeType::F64 | NativeType::I1)
+                    )
                 }) =>
             {
                 Some((
@@ -1060,38 +1074,42 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         .map(|constant| NativeOperation::Constant { constant });
                 }
                 "js.strict_equal"
-                    if operand_facts.len() == 2
-                        && operand_facts[0].value_type == operand_facts[1].value_type
-                        && result_fact.value_type == NativeType::I1 =>
+                    if operand_facts.len() == 2 && result_fact.value_type == NativeType::I1 =>
                 {
-                    let comparison = match operand_facts[0].value_type {
-                        NativeType::F64 => NativeComparison::NumberEqual,
-                        NativeType::I1 => NativeComparison::BooleanEqual,
-                    };
-                    let constant = match (operand_facts[0].constant, operand_facts[1].constant) {
-                        (
-                            Some(NativeConstant::F64 { bits: left }),
-                            Some(NativeConstant::F64 { bits: right }),
-                        ) => Some(NativeConstant::I1 {
-                            value: f64::from_bits(left) == f64::from_bits(right),
-                        }),
-                        (
-                            Some(NativeConstant::I1 { value: left }),
-                            Some(NativeConstant::I1 { value: right }),
-                        ) => Some(NativeConstant::I1 {
-                            value: left == right,
-                        }),
-                        _ => None,
+                    let constant = if operand_facts[0].value_type != operand_facts[1].value_type {
+                        Some(NativeConstant::I1 { value: false })
+                    } else {
+                        match (operand_facts[0].constant, operand_facts[1].constant) {
+                            (
+                                Some(NativeConstant::F64 { bits: left }),
+                                Some(NativeConstant::F64 { bits: right }),
+                            ) => Some(NativeConstant::I1 {
+                                value: f64::from_bits(left) == f64::from_bits(right),
+                            }),
+                            (
+                                Some(NativeConstant::I1 { value: left }),
+                                Some(NativeConstant::I1 { value: right }),
+                            ) => Some(NativeConstant::I1 {
+                                value: left == right,
+                            }),
+                            _ => None,
+                        }
                     };
                     operation = Some(match constant {
                         Some(constant) => NativeOperation::Constant { constant },
-                        None => NativeOperation::Compare {
-                            comparison,
-                            left: instruction.operands[0].clone(),
-                            right: instruction.operands[1].clone(),
-                        },
+                        None => {
+                            let comparison = match operand_facts[0].value_type {
+                                NativeType::F64 => NativeComparison::NumberEqual,
+                                NativeType::I1 => NativeComparison::BooleanEqual,
+                            };
+                            NativeOperation::Compare {
+                                comparison,
+                                left: instruction.operands[0].clone(),
+                                right: instruction.operands[1].clone(),
+                            }
+                        }
                     });
-                    if instruction.effects.is_effectful() {
+                    if instruction.effects.is_effectful() || instruction.exception.is_some() {
                         reasons.push(fallback(
                             "native.strict_equal_effect",
                             "Strict equality is required to be effect-free by Core IR v1.",
@@ -1192,15 +1210,30 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     }
                 }
                 "js.to_number"
-                    if operand_facts.len() == 1
-                        && operand_facts[0].value_type == NativeType::F64
-                        && result_fact.value_type == NativeType::F64 =>
+                    if operand_facts.len() == 1 && result_fact.value_type == NativeType::F64 =>
                 {
-                    operation = Some(NativeOperation::Copy {
-                        value: instruction.operands[0].clone(),
+                    let input = operand_facts[0];
+                    operation = Some(match (input.value_type, input.constant) {
+                        (NativeType::F64, _) => NativeOperation::Copy {
+                            value: instruction.operands[0].clone(),
+                        },
+                        (NativeType::I1, Some(NativeConstant::I1 { value })) => {
+                            NativeOperation::Constant {
+                                constant: NativeConstant::f64(u8::from(value) as f64),
+                            }
+                        }
+                        (NativeType::I1, None) => NativeOperation::ToNumberBoolean {
+                            value: instruction.operands[0].clone(),
+                        },
+                        (NativeType::I1, Some(NativeConstant::F64 { .. })) => {
+                            bail!("Boolean/I1 fact unexpectedly contains an F64 constant")
+                        }
                     });
                     if instruction.effects.is_effectful() || instruction.exception.is_some() {
-                        proof = Some("ToNumber(Number) is an identity operation and cannot allocate, call host code or throw".to_owned());
+                        proof = Some(
+                            "ToNumber of a proven Number/F64 is identity; ToNumber of a proven Boolean/I1 is exactly 0 or 1. Neither path can coerce an object, call user/host code, allocate or throw"
+                                .to_owned(),
+                        );
                     }
                 }
                 "js.copy"
@@ -1543,7 +1576,9 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         NativeOperation::Constant { .. } => Vec::new(),
         NativeOperation::Compare { left, right, .. }
         | NativeOperation::Arithmetic { left, right, .. } => vec![left, right],
-        NativeOperation::ToBoolean { value, .. } | NativeOperation::Copy { value } => vec![value],
+        NativeOperation::ToBoolean { value, .. }
+        | NativeOperation::ToNumberBoolean { value }
+        | NativeOperation::Copy { value } => vec![value],
     }
 }
 
@@ -1910,6 +1945,17 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::ToNumberBoolean { value } => {
+                    if instruction.core_ir_operation != "js.to_number"
+                        || definitions.get(value) != Some(&NativeType::I1)
+                        || instruction.result_type != NativeType::F64
+                    {
+                        bail!(
+                            "native verifier: ToNumber(Boolean) {} has an invalid operation or representation",
+                            instruction.id
+                        );
+                    }
+                }
                 NativeOperation::Copy { value } => {
                     if definitions.get(value) != Some(&instruction.result_type) {
                         bail!(
@@ -2024,6 +2070,13 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         &instruction.operation,
                     ),
                     ("js.to_number", NativeOperation::Copy { .. })
+                        | ("js.to_number", NativeOperation::ToNumberBoolean { .. })
+                        | (
+                            "js.to_number",
+                            NativeOperation::Constant {
+                                constant: NativeConstant::F64 { .. },
+                            },
+                        )
                         | ("js.to_boolean", NativeOperation::ToBoolean { .. })
                         | (
                             "js.to_boolean",
@@ -2468,6 +2521,12 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                             }
                         }
                     }
+                    NativeOperation::ToNumberBoolean { value } => {
+                        let input = *values.get(value).with_context(|| {
+                            format!("Cranelift ToNumber(Boolean) operand missing in {}", instruction.id)
+                        })?;
+                        builder.ins().fcvt_from_uint(types::F64, input)
+                    }
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
@@ -2735,6 +2794,19 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                             )?
                             .into(),
                     }
+                }
+                NativeOperation::ToNumberBoolean { value } => {
+                    let input = values
+                        .get(value)
+                        .copied()
+                        .context("LLVM ToNumber(Boolean) operand missing")?;
+                    builder
+                        .build_unsigned_int_to_float(
+                            input.into_int_value(),
+                            context.f64_type(),
+                            &instruction.result,
+                        )?
+                        .into()
                 }
                 NativeOperation::Copy { value } => values
                     .get(value)
