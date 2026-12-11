@@ -1703,7 +1703,7 @@ jobs:
           assert report["decision"]["production_backend"] is None
           assert report["decision"]["production_codegen_crate_added"] is False
           assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
-          assert len(report["native_functions"]) == 7
+          assert len(report["native_functions"]) == 8
           branch_native = next(
               function for function in report["native_functions"]
               if function["function"] == "sample"
@@ -1842,7 +1842,7 @@ jobs:
 
           arithmetic = next(
               function for function in report["native_functions"]
-              if function["function"] == "sample_effectful_subtract_multiply"
+              if function["function"] == "sample_effectful_subtract_multiply_add"
           )
           arithmetic_plan = arithmetic["native_plan"]
           arithmetic_entry = next(
@@ -1858,9 +1858,14 @@ jobs:
               item for item in arithmetic_entry["instructions"]
               if item["id"] == "multiply"
           )
+          addition = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "add"
+          )
           for item, operation, effect_in, effect_out in (
               (subtract, "subtract", "e0", "e1"),
               (multiply, "multiply", "e1", "e2"),
+              (addition, "add", "e2", "e3"),
           ):
               assert item["operation"]["op"] == "arithmetic"
               assert item["operation"]["arithmetic"] == operation
@@ -1882,9 +1887,9 @@ jobs:
               ]
           arithmetic_return_edge = arithmetic_entry["terminator"]
           assert arithmetic_return_edge["kind"] == "jump"
-          assert arithmetic_return_edge["effect_arguments"] == ["e2"]
+          assert arithmetic_return_edge["effect_arguments"] == ["e3"]
 
-          assert len(report["explicit_portable_fallbacks"]) == 12
+          assert len(report["explicit_portable_fallbacks"]) == 13
           generic_add = next(
               item for item in report["explicit_portable_fallbacks"]
               if item["function"] == "loop_carried_number"
@@ -1894,6 +1899,19 @@ jobs:
           assert add_reason["effect_in"] is not None
           assert add_reason["effect_out"] is not None
           assert add_reason["exception"] == {"kind": "propagate"}
+          dynamic_add = next(
+              item for item in report["explicit_portable_fallbacks"]
+              if item["function"] == "sample_dynamic_add"
+          )
+          dynamic_add_reason = next(
+              reason for reason in dynamic_add["reasons"]
+              if reason["operation"] == "js.add"
+          )
+          assert dynamic_add_reason["code"] == "native.dynamic_add_fallback"
+          assert dynamic_add_reason["effects"]["may_allocate"]
+          assert dynamic_add_reason["effect_in"] is not None
+          assert dynamic_add_reason["effect_out"] is not None
+          assert dynamic_add_reason["exception"] is not None
 
           for operation in ("js.get_property", "js.get_element"):
               property_fallback = next(
