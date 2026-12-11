@@ -1757,6 +1757,19 @@ jobs:
           assert conversion_plan["core_ir_operation"] == "js.to_number"
           assert conversion_plan["operation"]["op"] == "to_number_boolean"
           assert conversion_plan["operation"]["value"] == "truthy"
+          assert conversion_plan["effects"]["may_allocate"]
+          assert conversion_plan["effects"]["may_gc"]
+          assert conversion_plan["effects"]["may_throw"]
+          assert conversion_plan["effects"]["may_call_host"]
+          assert conversion_plan["effects"]["may_reenter"]
+          assert conversion_plan["effects"]["may_mutate_shape"]
+          assert conversion_plan["effect_in"] == "e0"
+          assert conversion_plan["effect_out"] == "e1"
+          assert conversion_plan["exception_flow_elided"] is True
+          assert conversion_plan["elided_effects"] == [
+              "may_allocate", "may_gc", "may_throw",
+              "may_call_host", "may_reenter", "may_mutate_shape",
+          ]
           mixed_equality = next(
               item for block in boolean_to_number["native_plan"]["blocks"]
               for item in block["instructions"]
