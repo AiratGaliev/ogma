@@ -492,7 +492,9 @@ fn run_native_comparison(
 
 fn main() -> Result<()> {
     let root = repo_root()?;
-    let output = env::args_os().nth(1).map(PathBuf::from)
+    let output = env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
         .unwrap_or_else(|| root.join("artifacts/ogm63-native-lowering-report.json"));
     let work_directory =
         env::temp_dir().join(format!("ogm63-native-lowering-{}", std::process::id()));
