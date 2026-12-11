@@ -26,8 +26,8 @@ use inkwell::{
     values::{BasicValueEnum, PhiValue},
 };
 use ogma_core_ir::{
-    BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation, SemanticType,
-    Source, Terminator, UnreachableReason, verify_document,
+    BasicBlock, BlockParameter, Effects, ExceptionFlow, FunctionDocument, Representation,
+    SemanticType, Source, Terminator, UnreachableReason, verify_document,
 };
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -153,8 +153,19 @@ pub struct NativeInstruction {
     pub operation: NativeOperation,
     /// Source provenance from the original Core IR instruction.
     pub source: Source,
-    /// Conservative effect flags proven unreachable for this specialized path.
+    /// Original Core IR operation name.
+    pub core_ir_operation: String,
+    /// Conservative effect summary from the canonical Core IR instruction.
+    pub effects: Effects,
+    /// Original effect-token input/output identities.
+    pub effect_in: Option<String>,
+    pub effect_out: Option<String>,
+    /// Original exceptional continuation. It is retained even when a proof removes it.
+    pub exception: Option<ExceptionFlow>,
+    /// Effect flags proven unreachable for this specialized operation.
     pub elided_effects: Vec<String>,
+    /// Whether the original propagating exception flow was proven unreachable.
+    pub exception_flow_elided: bool,
 }
 
 /// One physical native block parameter.
@@ -175,6 +186,8 @@ pub enum NativeTerminator {
     Jump {
         target: String,
         arguments: Vec<String>,
+        /// Original effect-token arguments, retained as proof metadata.
+        effect_arguments: Vec<String>,
         source: Source,
     },
     /// Conditional edge with value arguments only.
@@ -182,8 +195,12 @@ pub enum NativeTerminator {
         condition: String,
         then_target: String,
         then_arguments: Vec<String>,
+        /// Original then-edge effect-token arguments.
+        then_effect_arguments: Vec<String>,
         else_target: String,
         else_arguments: Vec<String>,
+        /// Original else-edge effect-token arguments.
+        else_effect_arguments: Vec<String>,
         source: Source,
     },
     /// Function return.
@@ -199,6 +216,8 @@ pub struct NativeBlock {
     pub id: String,
     /// Value parameters, excluding erased effect-token parameters.
     pub parameters: Vec<NativeParameter>,
+    /// Original effect-token block parameters, retained as proof metadata.
+    pub effect_parameters: Vec<String>,
     /// Native operations in source order.
     pub instructions: Vec<NativeInstruction>,
     /// Lowered terminator.
@@ -240,6 +259,13 @@ pub struct FallbackDiagnostic {
     pub operation: Option<String>,
     /// Source provenance, when applicable.
     pub source: Option<Source>,
+    /// Original conservative effect summary, when instruction-scoped.
+    pub effects: Option<Effects>,
+    /// Original effect-token input/output identities.
+    pub effect_in: Option<String>,
+    pub effect_out: Option<String>,
+    /// Original exceptional continuation.
+    pub exception: Option<ExceptionFlow>,
 }
 
 /// Verified native function plan shared by both code-generation candidates.
@@ -253,6 +279,8 @@ pub struct NativeFunction {
     pub symbol: String,
     /// Stable entry block identity from the canonical Core IR.
     pub entry_block: String,
+    /// Original Core IR effect-token entry, if any.
+    pub effect_entry: Option<String>,
     /// Specialized native function parameters.
     pub parameters: Vec<NativeParameter>,
     /// Specialized native return type.
@@ -299,6 +327,10 @@ fn fallback(
             instruction_id: Some(item.id.clone()),
             operation: Some(operation.to_owned()),
             source: Some(item.source.clone()),
+            effects: Some(item.effects),
+            effect_in: item.effect_in.clone(),
+            effect_out: item.effect_out.clone(),
+            exception: item.exception.clone(),
         },
         None => FallbackDiagnostic {
             code: code.into(),
@@ -306,6 +338,10 @@ fn fallback(
             instruction_id: None,
             operation: None,
             source: None,
+            effects: None,
+            effect_in: None,
+            effect_out: None,
+            exception: None,
         },
     }
 }
@@ -527,6 +563,17 @@ fn edge_values(
     Ok(values)
 }
 
+fn edge_effect_arguments(target: &BasicBlock, arguments: &[String]) -> Vec<String> {
+    target
+        .parameters
+        .iter()
+        .zip(arguments)
+        .filter_map(|(parameter, argument)| {
+            matches!(parameter, BlockParameter::Effect(_)).then(|| argument.clone())
+        })
+        .collect()
+}
+
 fn block_successors(block: &BasicBlock) -> Vec<&str> {
     match &block.terminator {
         Terminator::Jump { target, .. } => vec![target.as_str()],
@@ -713,6 +760,14 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 None,
             ));
         }
+        let effect_parameters = block
+            .parameters
+            .iter()
+            .filter_map(|parameter| match parameter {
+                BlockParameter::Effect(effect) => Some(effect.id.clone()),
+                BlockParameter::Value(_) => None,
+            })
+            .collect::<Vec<_>>();
         for parameter in &block.parameters {
             if let BlockParameter::Value(value) = parameter {
                 match facts.get(&value.id) {
@@ -937,6 +992,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 Vec::new()
             };
 
+            let exception_flow_elided = matches!(
+                instruction.exception.as_ref(),
+                Some(ExceptionFlow::Propagate)
+            ) && proof.is_some();
+
             if let Some(proof) = proof {
                 optimizations.push(OptimizationRecord {
                     instruction_id: instruction.id.clone(),
@@ -945,7 +1005,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     source: instruction.source.clone(),
                 });
             }
-            if !elided_effects.is_empty() {
+            if !elided_effects.is_empty() || exception_flow_elided {
                 elided_effect_operation_count += 1;
             }
             instructions.push(NativeInstruction {
@@ -955,7 +1015,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 operands: instruction.operands.clone(),
                 operation,
                 source: instruction.source.clone(),
+                core_ir_operation: instruction.op.clone(),
+                effects: instruction.effects,
+                effect_in: instruction.effect_in.clone(),
+                effect_out: instruction.effect_out.clone(),
+                exception: instruction.exception.clone(),
                 elided_effects,
+                exception_flow_elided,
             });
             inline_operation_count += 1;
         }
@@ -982,6 +1048,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     .iter()
                     .find(|candidate| candidate.id == *target)
                     .ok_or_else(|| anyhow!("verified Core IR jump target {target} disappeared"))?;
+                let effect_arguments = edge_effect_arguments(target_block, arguments);
                 let arguments = match edge_values(target_block, arguments, &facts) {
                     Ok(arguments) => arguments,
                     Err(error) => {
@@ -996,6 +1063,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 NativeTerminator::Jump {
                     target: target.clone(),
                     arguments,
+                    effect_arguments,
                     source: source.clone(),
                 }
             }
@@ -1022,6 +1090,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     .iter()
                     .find(|candidate| candidate.id == else_edge.target)
                     .ok_or_else(|| anyhow!("verified Core IR else target disappeared"))?;
+                let then_effect_arguments =
+                    edge_effect_arguments(then_block, &then_edge.arguments);
+                let else_effect_arguments =
+                    edge_effect_arguments(else_block, &else_edge.arguments);
                 let then_arguments = match edge_values(then_block, &then_edge.arguments, &facts) {
                     Ok(arguments) => arguments,
                     Err(error) => {
@@ -1060,6 +1132,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         NativeTerminator::Jump {
                             target: then_edge.target.clone(),
                             arguments: then_arguments,
+                            effect_arguments: then_effect_arguments,
                             source: source.clone(),
                         }
                     }
@@ -1074,6 +1147,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         NativeTerminator::Jump {
                             target: else_edge.target.clone(),
                             arguments: else_arguments,
+                            effect_arguments: else_effect_arguments,
                             source: source.clone(),
                         }
                     }
@@ -1081,8 +1155,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         condition: condition.clone(),
                         then_target: then_edge.target.clone(),
                         then_arguments,
+                        then_effect_arguments,
                         else_target: else_edge.target.clone(),
                         else_arguments,
+                        else_effect_arguments,
                         source: source.clone(),
                     },
                 }
@@ -1136,6 +1212,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         blocks.push(NativeBlock {
             id: block.id.clone(),
             parameters: native_parameters,
+            effect_parameters,
             instructions,
             terminator,
         });
@@ -1162,6 +1239,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         name: function.name.clone(),
         symbol,
         entry_block: function.entry_block.clone(),
+        effect_entry: function.effect_entry.clone(),
         parameters,
         return_type,
         blocks,
@@ -1183,6 +1261,54 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         NativeOperation::Compare { left, right, .. } => vec![left, right],
         NativeOperation::Copy { value } => vec![value],
     }
+}
+
+fn native_effect_edges(terminator: &NativeTerminator) -> Vec<(&str, &[String])> {
+    match terminator {
+        NativeTerminator::Jump {
+            target,
+            effect_arguments,
+            ..
+        } => vec![(target, effect_arguments)],
+        NativeTerminator::Branch {
+            then_target,
+            then_effect_arguments,
+            else_target,
+            else_effect_arguments,
+            ..
+        } => vec![
+            (then_target, then_effect_arguments),
+            (else_target, else_effect_arguments),
+        ],
+        NativeTerminator::Return { .. } | NativeTerminator::Unreachable { .. } => Vec::new(),
+    }
+}
+
+fn verify_native_effect_edge(
+    target: &NativeBlock,
+    arguments: &[String],
+    locations: &HashMap<String, (Option<String>, isize)>,
+    dominators: &HashMap<String, HashSet<String>>,
+    source_block: &str,
+    use_index: isize,
+) -> Result<()> {
+    if target.effect_parameters.len() != arguments.len() {
+        bail!(
+            "native verifier: edge to {} carries {} effect tokens for {} effect parameters",
+            target.id,
+            arguments.len(),
+            target.effect_parameters.len()
+        );
+    }
+    for argument in arguments {
+        if !value_dominates(argument, source_block, use_index, locations, dominators) {
+            bail!(
+                "native verifier: effect token {argument} does not dominate edge from {source_block} to {}",
+                target.id
+            );
+        }
+    }
+    Ok(())
 }
 
 fn value_dominates(
@@ -1237,6 +1363,36 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     }
     if !block_by_id[&function.entry_block].parameters.is_empty() {
         bail!("native verifier: entry block parameters cannot extend the native function ABI");
+    }
+
+    let mut effect_tokens = HashSet::<String>::new();
+    let mut effect_locations = HashMap::<String, (Option<String>, isize)>::new();
+    for block in &function.blocks {
+        for token in &block.effect_parameters {
+            if !effect_tokens.insert(token.clone()) {
+                bail!("native verifier: duplicate effect-token definition {token}");
+            }
+            effect_locations.insert(token.clone(), (Some(block.id.clone()), -1));
+        }
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            if let Some(token) = &instruction.effect_out {
+                if !effect_tokens.insert(token.clone()) {
+                    bail!("native verifier: duplicate effect-token definition {token}");
+                }
+                effect_locations.insert(
+                    token.clone(),
+                    (Some(block.id.clone()), index as isize),
+                );
+            }
+        }
+    }
+    if let Some(effect_entry) = &function.effect_entry
+        && !block_by_id[&function.entry_block]
+            .effect_parameters
+            .iter()
+            .any(|token| token == effect_entry)
+    {
+        bail!("native verifier: function effect entry is not an entry-block effect parameter");
     }
 
     let mut definitions = HashMap::<String, NativeType>::new();
@@ -1437,17 +1593,114 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     }
                 }
             }
-            if !instruction.elided_effects.is_empty() {
+            if let Some(effect_in) = &instruction.effect_in {
+                if !effect_tokens.contains(effect_in) {
+                    bail!(
+                        "native verifier: instruction {} reads undefined effect token {effect_in}",
+                        instruction.id
+                    );
+                }
+                if !value_dominates(
+                    effect_in,
+                    &block.id,
+                    index as isize,
+                    &effect_locations,
+                    &dominators,
+                ) {
+                    bail!(
+                        "native verifier: effect token {effect_in} does not dominate instruction {}",
+                        instruction.id
+                    );
+                }
+            }
+            if instruction.effects.is_effectful()
+                && (instruction.effect_in.is_none() || instruction.effect_out.is_none())
+            {
+                bail!(
+                    "native verifier: effectful instruction {} lost its effect-token chain",
+                    instruction.id
+                );
+            }
+
+            let expected_elided_effects = elided_effect_names(instruction.effects);
+            if instruction.elided_effects != expected_elided_effects {
+                bail!(
+                    "native verifier: effect-elision summary for {} does not match its original Core IR effects",
+                    instruction.id
+                );
+            }
+            let exception_can_be_elided = matches!(
+                instruction.exception.as_ref(),
+                Some(ExceptionFlow::Propagate)
+            );
+            if instruction.exception_flow_elided != exception_can_be_elided {
+                bail!(
+                    "native verifier: exception-flow elision for {} does not match the original Core IR continuation",
+                    instruction.id
+                );
+            }
+            if matches!(instruction.exception.as_ref(), Some(ExceptionFlow::Edge { .. })) {
+                bail!(
+                    "native verifier: local exception edge in {} cannot be erased from a native plan",
+                    instruction.id
+                );
+            }
+
+            let has_observable_effect_metadata =
+                instruction.effects.is_effectful() || instruction.exception.is_some();
+            if has_observable_effect_metadata {
+                let proof_allowed = match (
+                    instruction.core_ir_operation.as_str(),
+                    &instruction.operation,
+                ) {
+                    (
+                        "js.to_number",
+                        NativeOperation::Copy { .. },
+                    )
+                    | (
+                        "js.less_than",
+                        NativeOperation::Compare {
+                            comparison: NativeComparison::NumberLessThan,
+                            ..
+                        }
+                        | NativeOperation::Constant {
+                            constant: NativeConstant::I1 { .. },
+                        },
+                    )
+                    | (
+                        "js.greater_than",
+                        NativeOperation::Compare {
+                            comparison: NativeComparison::NumberGreaterThan,
+                            ..
+                        }
+                        | NativeOperation::Constant {
+                            constant: NativeConstant::I1 { .. },
+                        },
+                    )
+                    _ => false,
+                };
+                if !proof_allowed {
+                    bail!(
+                        "native verifier: {} has effects/exception metadata without a proven primitive operation",
+                        instruction.id
+                    );
+                }
                 let has_proof = function.optimizations.iter().any(|optimization| {
                     optimization.instruction_id == instruction.id
+                        && optimization.operation == instruction.core_ir_operation
                         && !optimization.proof.trim().is_empty()
                 });
                 if !has_proof {
                     bail!(
-                        "native verifier: effect elision in {} has no recorded optimization proof",
+                        "native verifier: effect/exception elision in {} has no matching optimization proof",
                         instruction.id
                     );
                 }
+            } else if instruction.exception_flow_elided || !instruction.elided_effects.is_empty() {
+                bail!(
+                    "native verifier: instruction {} claims elision without original effect metadata",
+                    instruction.id
+                );
             }
         }
 
@@ -1472,6 +1725,29 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                 "native verifier: source provenance missing for terminator of {}",
                 block.id
             );
+        }
+
+        for (target, effect_arguments) in native_effect_edges(&block.terminator) {
+            let target_block = block_by_id
+                .get(target)
+                .ok_or_else(|| anyhow!("native verifier: unknown effect-edge target {target}"))?;
+            if effect_arguments
+                .iter()
+                .any(|argument| !effect_tokens.contains(argument))
+            {
+                bail!(
+                    "native verifier: edge from {} carries an undefined effect token",
+                    block.id
+                );
+            }
+            verify_native_effect_edge(
+                target_block,
+                effect_arguments,
+                &effect_locations,
+                &dominators,
+                &block.id,
+                terminator_index,
+            )?;
         }
 
         match &block.terminator {
@@ -2162,6 +2438,35 @@ mod tests {
 
         assert_eq!(document, original);
         assert_eq!(function.elided_effect_operation_count, 1);
+        assert_eq!(function.effect_entry.as_deref(), Some("e0"));
+        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        assert_eq!(entry.effect_parameters, vec!["e0"]);
+        let comparison = entry.instructions.iter().find(|item| item.id == "cmp").unwrap();
+        assert_eq!(comparison.core_ir_operation, "js.less_than");
+        assert_eq!(comparison.effect_in.as_deref(), Some("e0"));
+        assert_eq!(comparison.effect_out.as_deref(), Some("e1"));
+        assert_eq!(comparison.exception, Some(ExceptionFlow::Propagate));
+        assert!(comparison.exception_flow_elided);
+        assert_eq!(
+            comparison.elided_effects,
+            vec![
+                "may_allocate",
+                "may_gc",
+                "may_throw",
+                "may_call_host",
+                "may_reenter",
+                "may_mutate_shape",
+            ]
+        );
+        let NativeTerminator::Branch {
+            then_effect_arguments,
+            else_effect_arguments,
+            ..
+        } = &entry.terminator else {
+            panic!("effect-token comparison should preserve its branch");
+        };
+        assert_eq!(then_effect_arguments, &vec!["e1".to_owned()]);
+        assert_eq!(else_effect_arguments, &vec!["e1".to_owned()]);
         let optimization = function
             .optimizations
             .iter()
@@ -2171,6 +2476,55 @@ mod tests {
         assert!(!function.source_map.is_empty());
         assert!(function.source_map.iter().any(|item| item.id == "cmp"));
         verify_native_function(&function).unwrap();
+    }
+
+    #[test]
+    fn native_verifier_rejects_non_dominating_effect_tokens() {
+        let document = effectful_numeric_less_than_document();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected effect-proven numeric comparison to lower natively");
+        };
+        let instruction = function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|item| item.id == "cmp")
+            .unwrap();
+        instruction.effect_in = Some("e_left".to_owned());
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_effect_elision_without_exact_original_summary() {
+        let document = effectful_numeric_less_than_document();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected effect-proven numeric comparison to lower natively");
+        };
+        let instruction = function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|item| item.id == "cmp")
+            .unwrap();
+        instruction.elided_effects.pop();
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn portable_fallback_diagnostics_preserve_original_effects_and_exception_flow() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-loop-carried-values.json");
+        let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
+        else {
+            panic!("generic addition must remain on portable OGMB");
+        };
+        let addition = reasons
+            .iter()
+            .find(|item| item.operation.as_deref() == Some("js.add"))
+            .expect("generic addition fallback diagnostic is missing");
+        assert!(addition.effects.is_some_and(Effects::is_effectful));
+        assert!(addition.effect_in.is_some());
+        assert!(addition.effect_out.is_some());
+        assert_eq!(addition.exception, Some(ExceptionFlow::Propagate));
     }
 
     #[test]

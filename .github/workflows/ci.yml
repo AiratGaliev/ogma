@@ -1707,13 +1707,58 @@ jobs:
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
               assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
+              plan = function["native_plan"]
+              assert plan["blocks"]
+              assert len(plan["source_map"]) >= len(plan["blocks"])
               for candidate in function["candidates"]:
                   assert candidate["object_bytes"] > 0
                   assert candidate["linked_shared_library_bytes"] > 0
                   assert all(result["matches_interpreter"] for result in candidate["verified_case_results"])
+                  for benchmark in (candidate["native_benchmark"], candidate["interpreter_benchmark"]):
+                      assert benchmark["iterations"] == 20000
+                      assert benchmark["sample_count"] == 5
+                      assert len(benchmark["samples"]) == 5
+                      assert benchmark["median_elapsed_ns"] > 0
+                      assert benchmark["p95_elapsed_ns"] >= benchmark["median_elapsed_ns"]
+                      assert benchmark["elapsed_ns"] == benchmark["median_elapsed_ns"]
+                  assert candidate["native_benchmark"]["checksum"] == candidate["interpreter_benchmark"]["checksum"]
+
+          effectful = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_effectful_less_than"
+          )
+          effect_plan = effectful["native_plan"]
+          assert effect_plan["effect_entry"] == "e0"
+          entry_block = next(block for block in effect_plan["blocks"] if block["id"] == "entry")
+          assert entry_block["effect_parameters"] == ["e0"]
+          comparison = next(item for item in entry_block["instructions"] if item["id"] == "cmp")
+          assert comparison["core_ir_operation"] == "js.less_than"
+          assert comparison["effects"]["may_allocate"]
+          assert comparison["effects"]["may_gc"]
+          assert comparison["effects"]["may_throw"]
+          assert comparison["effects"]["may_call_host"]
+          assert comparison["effects"]["may_reenter"]
+          assert comparison["effects"]["may_mutate_shape"]
+          assert comparison["effect_in"] == "e0"
+          assert comparison["effect_out"] == "e1"
+          assert comparison["exception_flow_elided"] is True
+          assert comparison["elided_effects"] == [
+              "may_allocate", "may_gc", "may_throw",
+              "may_call_host", "may_reenter", "may_mutate_shape",
+          ]
+          branch = entry_block["terminator"]
+          assert branch["then_effect_arguments"] == ["e1"]
+          assert branch["else_effect_arguments"] == ["e1"]
+
           assert len(report["explicit_portable_fallbacks"]) == 8
+          generic_add = report["explicit_portable_fallbacks"][0]
+          add_reason = next(reason for reason in generic_add["reasons"] if reason["operation"] == "js.add")
+          assert add_reason["effects"]["may_allocate"]
+          assert add_reason["effect_in"] is not None
+          assert add_reason["effect_out"] is not None
+          assert add_reason["exception"] == {"kind": "propagate"}
           assert any(
-              item["function"] == "ogm62_native_dispatch"
+              item["function"] == "ogm63_native_dispatch"
               and item["decision"] == "portable_ogmb_interpreter"
               for item in report["source_compiler_fallbacks"]
           )

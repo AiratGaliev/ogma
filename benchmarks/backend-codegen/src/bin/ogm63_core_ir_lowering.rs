@@ -103,8 +103,8 @@ fn load_fixture(root: &Path, relative: &str) -> Result<FunctionDocument> {
 }
 
 fn compile_source_documents() -> Result<Vec<FunctionDocument>> {
-    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-source-branch.js";
-    let source_text = include_str!("../../sources/ogm62-source-branch.js");
+    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm63-source-branch.js";
+    let source_text = include_str!("../../sources/ogm63-source-branch.js");
     let allocator = Allocator::default();
     let source = SourceFile::new("ogm63-source-branch", SOURCE_PATH, None, source_text)
         .context("construct OGM-63 source workload")?;
@@ -463,15 +463,49 @@ fn run_native_comparison(
             }));
         }
         let iterations = 20_000_u64;
-        let (native_elapsed_ns, native_checksum) = benchmark_native(&entry, cases, iterations)?;
-        let oracle_iterations = iterations;
-        let (interpreter_elapsed_ns, interpreter_checksum) =
-            benchmark_interpreter(documents, function_name, cases, oracle_iterations)?;
-        if native_checksum != interpreter_checksum {
-            bail!(
-                "{backend}/{function_name} benchmark input schedule diverged from interpreter oracle: native checksum 0x{native_checksum:016x}, interpreter checksum 0x{interpreter_checksum:016x}"
-            );
+        let sample_count = 5_usize;
+        let mut native_samples = Vec::with_capacity(sample_count);
+        let mut interpreter_samples = Vec::with_capacity(sample_count);
+        for sample in 0..sample_count {
+            let (native_elapsed_ns, native_checksum) =
+                benchmark_native(&entry, cases, iterations)?;
+            let (interpreter_elapsed_ns, interpreter_checksum) =
+                benchmark_interpreter(documents, function_name, cases, iterations)?;
+            if native_checksum != interpreter_checksum {
+                bail!(
+                    "{backend}/{function_name} sample {sample} input schedule diverged from interpreter oracle: native checksum 0x{native_checksum:016x}, interpreter checksum 0x{interpreter_checksum:016x}"
+                );
+            }
+            native_samples.push(json!({
+                "sample": sample,
+                "elapsed_ns": native_elapsed_ns,
+                "nanoseconds_per_call": native_elapsed_ns as f64 / iterations as f64,
+                "checksum": native_checksum
+            }));
+            interpreter_samples.push(json!({
+                "sample": sample,
+                "elapsed_ns": interpreter_elapsed_ns,
+                "nanoseconds_per_call": interpreter_elapsed_ns as f64 / iterations as f64,
+                "checksum": interpreter_checksum
+            }));
         }
+        let mut native_elapsed = native_samples
+            .iter()
+            .map(|sample| sample["elapsed_ns"].as_u64().unwrap_or_default())
+            .collect::<Vec<_>>();
+        let mut interpreter_elapsed = interpreter_samples
+            .iter()
+            .map(|sample| sample["elapsed_ns"].as_u64().unwrap_or_default())
+            .collect::<Vec<_>>();
+        native_elapsed.sort_unstable();
+        interpreter_elapsed.sort_unstable();
+        let native_median_ns = native_elapsed[native_elapsed.len() / 2];
+        let interpreter_median_ns = interpreter_elapsed[interpreter_elapsed.len() / 2];
+        let native_p95_ns = native_elapsed[((native_elapsed.len() * 95).div_ceil(100)).saturating_sub(1)];
+        let interpreter_p95_ns =
+            interpreter_elapsed[((interpreter_elapsed.len() * 95).div_ceil(100)).saturating_sub(1)];
+        let native_checksum = native_samples[0]["checksum"].as_u64().unwrap_or_default();
+        let interpreter_checksum = interpreter_samples[0]["checksum"].as_u64().unwrap_or_default();
         candidates.push(json!({
             "backend": backend,
             "optimization_profile": if backend == "cranelift" { "Cranelift speed; PIC" } else { "LLVM Default; PIC" },
@@ -481,20 +515,32 @@ fn run_native_comparison(
             "verified_case_results": checked_results,
             "native_benchmark": {
                 "iterations": iterations,
+                "elapsed_ns": native_median_ns,
+                "nanoseconds_per_call": native_median_ns as f64 / iterations as f64,
+                "iterations_per_sample": iterations,
+                "sample_count": sample_count,
                 "input_case_count": cases.len(),
                 "input_schedule": "round_robin_verified_cases",
                 "checksum_mode": "rotate_xor_result_bits_and_iteration",
-                "elapsed_ns": native_elapsed_ns,
-                "nanoseconds_per_call": native_elapsed_ns as f64 / iterations as f64,
+                "samples": native_samples,
+                "median_elapsed_ns": native_median_ns,
+                "p95_elapsed_ns": native_p95_ns,
+                "median_nanoseconds_per_call": native_median_ns as f64 / iterations as f64,
                 "checksum": native_checksum
             },
             "interpreter_benchmark": {
-                "iterations": oracle_iterations,
+                "iterations": iterations,
+                "elapsed_ns": interpreter_median_ns,
+                "nanoseconds_per_call": interpreter_median_ns as f64 / iterations as f64,
+                "iterations_per_sample": iterations,
+                "sample_count": sample_count,
                 "input_case_count": cases.len(),
                 "input_schedule": "round_robin_verified_cases",
                 "checksum_mode": "rotate_xor_result_bits_and_iteration",
-                "elapsed_ns": interpreter_elapsed_ns,
-                "nanoseconds_per_call": interpreter_elapsed_ns as f64 / oracle_iterations as f64,
+                "samples": interpreter_samples,
+                "median_elapsed_ns": interpreter_median_ns,
+                "p95_elapsed_ns": interpreter_p95_ns,
+                "median_nanoseconds_per_call": interpreter_median_ns as f64 / iterations as f64,
                 "checksum": interpreter_checksum
             },
             "helper_calls_in_native_function": 0,
@@ -513,6 +559,7 @@ fn run_native_comparison(
         "elided_effect_operation_count": function.elided_effect_operation_count,
         "source_map_entries": function.source_map.len(),
         "optimizations": function.optimizations,
+        "native_plan": &function,
         "same_backend_neutral_plan_used_by_both_candidates": true,
         "interpreter_observations": results,
         "candidates": candidates,
@@ -561,11 +608,11 @@ fn main() -> Result<()> {
     let source_branch_results = run_native_comparison(
         &work_directory,
         &source_documents,
-        "ogm62_source_branch",
+        "ogm63_source_branch",
         &[Vec::new()],
     )?;
     if !source_fallbacks.iter().any(|item| {
-        item["function"] == "ogm62_native_dispatch"
+        item["function"] == "ogm63_native_dispatch"
             && item["decision"] == "portable_ogmb_interpreter"
     }) {
         bail!("source-derived callback dispatcher was not kept on portable fallback");
@@ -622,7 +669,7 @@ fn main() -> Result<()> {
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic addition without a numeric proof, property/element operations, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
-            "The measured native branch contains no Runtime helper calls or managed allocations; interpreter allocation events are not instrumented by this harness."
+            "The measured native subset contains no Runtime helper calls or managed allocations; interpreter allocation events are not instrumented by this harness. Throughput uses five samples over round-robin verified inputs and reports median and p95 latency."
         ]
     });
 

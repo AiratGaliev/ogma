@@ -23,7 +23,7 @@ The first executable profile is intentionally narrow:
 - constant folding and constant-Boolean branch simplification after a proof;
 - preservation of original instruction and terminator source metadata.
 
-Core IR v1 currently declares generic `js.add` as `dynamic/boxed`, and the current operation contract does not expose a typed numeric arithmetic instruction. The backend must not silently reinterpret generic addition as Number/F64. A numeric `+` fast path requires an explicit runtime type guard and a semantics-preserving generic fallback at the Runtime ABI boundary; until then the complete function remains on portable OGMB/interpreter.
+Core IR v1 currently declares generic `js.add` as `dynamic/boxed`, and the current operation contract does not expose a typed numeric arithmetic instruction. The backend must not silently reinterpret generic addition as Number/F64. A numeric `+` fast path requires an explicit runtime type guard and a semantics-preserving generic fallback at the Runtime ABI boundary; until then the complete function remains on portable OGMB/interpreter. The backend-neutral native plan and fallback diagnostics retain the original Core IR effect summary, effect-token identities, CFG edge tokens and exception continuation. The verifier checks effect-token definition uniqueness and dominance, exact preservation of effect flags, edge arity and dominance, and only accepts an operation-specific proof for Number/F64 `ToNumber` and relational comparison. The machine-code emitters consume the value-only executable view only after that source-level effect contract has been verified.
 
 Native entry points are specialized internal functions, not public JavaScript entry points. A dynamic caller must prove or guard every Number/F64 argument before invoking the specialized symbol. When that proof is unavailable, the canonical function stays on portable OGMB/interpreter.
 
@@ -41,9 +41,11 @@ The evidence binary exercises:
 - a source-generated Number/F64 branch through the production frontend/compiler;
 - interpreter/native exact-result comparison for both candidate backends;
 - the generic-add loop, call, host, closure, environment, exception, Promise and async fixtures that must remain on the portable path;
-- compile time, object/shared-library size, native/interpreter call time and the absence of helper calls for the proven scalar-only path.
+- compile time, object/shared-library size, native/interpreter call time, helper-call boundaries and the absence of managed allocations in the proven scalar-only path;
+- five timed samples per candidate, each using 20,000 round-robin calls over the verified case set, with median and p95 latency;
+- a per-sample checksum that incorporates each result and iteration index, compared between native and interpreter to verify that both benchmark the same input schedule.
 
-Allocation counts are not yet instrumented by this proof harness. The current proof does not establish general AOT arithmetic or allocation performance.
+Allocation counts are not yet instrumented for the interpreter, so the report does not claim interpreter allocation totals. The current proof does not establish general AOT arithmetic, dynamic-helper fast paths or allocation performance.
 
 This task's first lowering slice does not implement production Runtime helper dispatch, native GC root maps/stack maps, safepoint and frame lifecycle, mixed native/interpreter transitions, target linker orchestration or application packaging. Those remain separate M3 ownership boundaries. Neither candidate is selected for production by this evidence.
 
