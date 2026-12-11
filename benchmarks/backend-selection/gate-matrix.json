@@ -27,7 +27,7 @@
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
-      "build_configuration": "Release throughput and size goals; Cranelift is PIC via is_pic=true; LLVM uses RelocMode::PIC. Cranelift uses native host-feature autodetection; LLVM reports CPU name generic with the host feature list. Exact microarchitecture scheduler-tuning parity is not claimed.",
+      "build_configuration": "Release throughput and size goals; Cranelift speed / speed_and_size with is_pic=true; LLVM Default / Less with RelocMode::PIC. Same x86-64 host/target triple; Cranelift uses native host ISA autodetection, LLVM reports CPU name generic with detected host feature flags. Exact model-specific scheduler tuning parity is not claimed.",
       "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16505975377",
       "raw_artifact_id": 16505975377,
       "raw_artifact_retention_days": 90,
@@ -555,12 +555,13 @@
       "compiler_target_configuration": {
         "target_triple": "x86_64-unknown-linux-gnu",
         "host_cpu_model": "AMD EPYC 9V45 96-Core Processor",
-        "cranelift": "cranelift_native::builder() performs runtime host ISA feature detection",
+        "cranelift": "cranelift_native::builder() performs runtime host ISA feature detection; Cranelift flags explicitly set is_pic=true.",
         "llvm": {
           "host_cpu_name": "generic",
-          "host_cpu_features": "TargetMachine::get_host_cpu_features() returned host features including AVX512F/BW/DQ/VL"
+          "host_cpu_features": "TargetMachine::get_host_cpu_features() returned host feature flags including AVX512F/BW/DQ/VL",
+          "relocation_mode": "RelocMode::PIC"
         },
-        "comparability_limit": "Both compile and run on the same host and target triple; exact CPU-model-specific scheduler tuning parity is not claimed."
+        "comparability_limit": "Both compile and run on the same x86-64 host and target triple, but exact CPU-model-specific scheduler tuning parity is not claimed."
       }
     },
     "ogm31": {
