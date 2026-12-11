@@ -3413,6 +3413,90 @@ mod tests {
     }
 
     #[test]
+    fn fallback_preflight_reports_each_unsupported_operation_with_original_contract_metadata() {
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            (
+                "tests/core-ir/fixtures/positive-loop-carried-values.json",
+                &[("js.add", "native.dynamic_add_fallback")],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-dynamic-exception.json",
+                &[
+                    ("js.add", "native.dynamic_add_fallback"),
+                    ("js.throw", "native.throw_completion_fallback"),
+                ],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-call-boundary.json",
+                &[
+                    ("js.add", "native.dynamic_add_fallback"),
+                    ("js.call", "native.call_boundary_fallback"),
+                ],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-host-call.json",
+                &[("host.call", "native.host_call_fallback")],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-closure-source.json",
+                &[
+                    ("closure.create", "native.closure_create_fallback"),
+                    ("env.load", "native.lexical_environment_fallback"),
+                    ("env.store", "native.lexical_environment_fallback"),
+                ],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-dynamic-environment-store.json",
+                &[("env.store", "native.lexical_environment_fallback")],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-promise-operations.json",
+                &[
+                    ("js.promise_resolve", "native.promise_fallback"),
+                    ("js.promise_reject", "native.promise_fallback"),
+                    ("js.promise_then", "native.promise_fallback"),
+                ],
+            ),
+            (
+                "tests/core-ir/fixtures/positive-async-suspension.json",
+                &[("async.await", "native.suspension_fallback")],
+            ),
+        ];
+
+        for (path, expected_diagnostics) in cases {
+            let document = load_fixture(path);
+            let LoweringDecision::PortableFallback { reasons } =
+                lower_function(&document).unwrap()
+            else {
+                panic!("{path} must remain on the portable interpreter");
+            };
+
+            for (operation, expected_code) in *expected_diagnostics {
+                let instruction = document
+                    .function
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.instructions)
+                    .find(|instruction| instruction.op == *operation)
+                    .unwrap_or_else(|| panic!("{path} is missing {operation}"));
+                let diagnostic = reasons
+                    .iter()
+                    .find(|reason| reason.instruction_id.as_deref() == Some(&instruction.id))
+                    .unwrap_or_else(|| panic!("{path} has no operation-scoped {operation} diagnostic"));
+
+                assert_eq!(diagnostic.code, *expected_code, "{path}/{operation}");
+                assert_eq!(diagnostic.operation.as_deref(), Some(*operation));
+                assert_eq!(diagnostic.attributes.as_ref(), Some(&instruction.attributes));
+                assert_eq!(diagnostic.source.as_ref(), Some(&instruction.source));
+                assert_eq!(diagnostic.effects, Some(instruction.effects));
+                assert_eq!(diagnostic.effect_in, instruction.effect_in);
+                assert_eq!(diagnostic.effect_out, instruction.effect_out);
+                assert_eq!(diagnostic.exception, instruction.exception);
+            }
+        }
+    }
+
+    #[test]
     fn native_verifier_rejects_undefined_ssa_values() {
         let document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
