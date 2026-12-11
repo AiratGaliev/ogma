@@ -1171,7 +1171,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         elided_effect_operation_count,
         entry_contract: "Specialized internal Number/F64 ABI. A dynamic caller must prove or guard every argument as Number before calling; otherwise dispatch the canonical function through portable OGMB/interpreter. This object is not a public JavaScript entry point.".to_owned(),
     };
-    verify_native_function(&native)?
+    verify_native_function(&native)?;
     Ok(LoweringDecision::Native { function: native })
 }
 
@@ -2088,6 +2088,8 @@ mod tests {
     fn effectful_numeric_less_than_document() -> FunctionDocument {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let function = &mut document.function;
+        function.id = "fn_effectful_less_than".to_owned();
+        function.name = "sample_effectful_less_than".to_owned();
         function.effect_entry = Some("e0".to_owned());
 
         let entry = function

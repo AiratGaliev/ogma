@@ -115,6 +115,8 @@ fn compile_source_documents() -> Result<Vec<FunctionDocument>> {
 fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument> {
     let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     let function = &mut document.function;
+    function.id = "fn_effectful_less_than".to_owned();
+    function.name = "sample_effectful_less_than".to_owned();
     function.effect_entry = Some("e0".to_owned());
 
     let entry = function
@@ -511,7 +513,7 @@ fn main() -> Result<()> {
     let effectful_less_than_results = run_native_comparison(
         &work_directory,
         std::slice::from_ref(&effectful_less_than),
-        "sample",
+        "sample_effectful_less_than",
         &[
             vec![7.0, 8.0],
             vec![8.0, 7.0],
