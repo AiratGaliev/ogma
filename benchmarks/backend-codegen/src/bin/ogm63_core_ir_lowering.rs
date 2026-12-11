@@ -202,10 +202,7 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
     })
 }
 
-fn dynamic_property_access_document(
-    root: &Path,
-    operation: &str,
-) -> Result<FunctionDocument> {
+fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
     if !matches!(operation, "js.get_property" | "js.get_element") {
         bail!("unsupported synthetic dynamic property operation {operation}");
     }
@@ -778,8 +775,7 @@ mod tests {
         let root = repo_root().unwrap();
         for operation in ["js.get_property", "js.get_element"] {
             let document = dynamic_property_access_document(&root, operation).unwrap();
-            let LoweringDecision::PortableFallback { reasons } =
-                lower_function(&document).unwrap()
+            let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
             else {
                 panic!("{operation} must remain portable without shape/prototype guards");
             };

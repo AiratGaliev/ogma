@@ -734,11 +734,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         ));
     }
     if !reasons.is_empty() {
-        for instruction in function
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-        {
+        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
             let (code, message) = match instruction.op.as_str() {
                 "js.get_property" => (
                     "native.object_shape_guard_fallback",
@@ -2379,10 +2375,12 @@ mod tests {
     #[test]
     fn representative_branch_document_lowers_to_native_ssa_and_preserves_attributes() {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
-        document.function.blocks[0].instructions[0].attributes.insert(
-            "ogm63_diagnostic_tag".to_owned(),
-            JsonValue::String("native-ssa-source-attributes".to_owned()),
-        );
+        document.function.blocks[0].instructions[0]
+            .attributes
+            .insert(
+                "ogm63_diagnostic_tag".to_owned(),
+                JsonValue::String("native-ssa-source-attributes".to_owned()),
+            );
         let serialized = serde_json::to_string(&document).unwrap();
         let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
         let original_attributes = document.function.blocks[0].instructions[0]
@@ -2412,7 +2410,10 @@ mod tests {
         let suffix = operation.strip_prefix("js.").unwrap_or(operation);
         document.function.id = format!("fn_{suffix}");
         document.function.name = format!("sample_{suffix}");
-        let instruction = document.function.blocks[0].instructions.first_mut().unwrap();
+        let instruction = document.function.blocks[0]
+            .instructions
+            .first_mut()
+            .unwrap();
         instruction.op = operation.to_owned();
         instruction.operands = if operation == "js.get_property" {
             vec!["lhs".to_owned()]
@@ -2586,8 +2587,7 @@ mod tests {
     fn dynamic_property_and_element_reads_fail_closed_with_original_metadata() {
         for operation in ["js.get_property", "js.get_element"] {
             let document = dynamic_property_access_document(operation);
-            let LoweringDecision::PortableFallback { reasons } =
-                lower_function(&document).unwrap()
+            let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
             else {
                 panic!("{operation} must remain on the portable Runtime path without shape guards");
             };
@@ -2602,7 +2602,10 @@ mod tests {
             assert!(diagnostic.effects.is_some_and(Effects::is_effectful));
             assert!(diagnostic.effect_in.is_some());
             assert!(diagnostic.effect_out.is_some());
-            assert!(matches!(diagnostic.exception, Some(ExceptionFlow::Edge { .. })));
+            assert!(matches!(
+                diagnostic.exception,
+                Some(ExceptionFlow::Edge { .. })
+            ));
         }
     }
 
