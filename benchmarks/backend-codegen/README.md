@@ -205,7 +205,7 @@ The committed gzip raw-sample archive is historical; the latest complete OGM-62 
 - `../backend-selection/results/ogm62-raw-samples.json.gz` — all raw measurement arrays.
 - `../backend-selection/results/ogm30-Cargo.lock.gz` — exact standalone lock used by OGM-30/31.
 
-The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The committed gzip archive is historical from source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; current arrays are in OGM-30 artifact [16444300987](https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16444300987) and OGM-31 artifact [16445340257](https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16445340257).
+The SHA-256 digests and verification commands are in `../backend-selection/results/ogm62-evidence-manifest.json`. The committed gzip archive is historical from source revision `3f9c58e490b4858642439232e5624cd5c5de9a4a`; current throughput/size arrays and resource reports are in OGM-30 artifact [16498688962](https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498688962) and the OGM-31 proof is in [16498364386](https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498364386).
 
 ## Decision policy
 
