@@ -416,7 +416,7 @@ jobs:
       - name: Install LLVM, binutils and native linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev clang-18 build-essential binutils
+          sudo apt-get install -y llvm-18-dev clang-18 build-essential time binutils
 
       - name: Set up pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
@@ -1362,18 +1362,133 @@ jobs:
       - name: Run backend contract and manifest tests
         run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
-      - name: Build isolated production Runtime probe
-        run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
+      - name: Build isolated benchmark and production Runtime probe
+        run: |
+          cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --bin ogma-production-runtime-probe --locked --release
 
-      - name: Run reproducible dual-backend benchmark
+      - name: Measure isolated compiler peak RSS for both optimization goals
+        shell: bash
+        env:
+          OGM30_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          benchmark="$GITHUB_WORKSPACE/target-ogm30/release/ogma-backend-codegen-benchmark"
+          for goal in throughput size; do
+            for backend in cranelift llvm; do
+              /usr/bin/time -v -o "$RUNNER_TEMP/ogm30-rss-$goal-$backend.txt" \
+                "$benchmark" \
+                --compile-only-backend "$backend" \
+                --optimization-goal "$goal" \
+                --revision "$OGM30_REVISION" \
+                --output "$RUNNER_TEMP/ogm30-compiler-$goal-$backend.o" \
+                > "$RUNNER_TEMP/ogm30-compiler-$goal-$backend.json"
+            done
+          done
+          python3 - "$RUNNER_TEMP" "$OGM30_REVISION" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          revision = sys.argv[2]
+          measurements = {}
+          for goal in ("throughput", "size"):
+              measurements[goal] = {}
+              for backend in ("cranelift", "llvm"):
+                  log = (root / f"ogm30-rss-{goal}-{backend}.txt").read_text()
+                  report = json.loads((root / f"ogm30-compiler-{goal}-{backend}.json").read_text())
+                  match = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", log)
+                  if not match:
+                      raise SystemExit(f"peak RSS missing for {goal}/{backend}")
+                  rss_kib = int(match.group(1))
+                  if rss_kib <= 0:
+                      raise SystemExit(f"invalid peak RSS for {goal}/{backend}: {rss_kib}")
+                  measurements[goal][backend] = {
+                      "compile_time_ns": report["compile_time_ns"],
+                      "object_bytes": report["object_bytes"],
+                      "peak_rss_kib": rss_kib,
+                      "peak_rss_bytes": rss_kib * 1024,
+                      "measurement_scope": "isolated compiler benchmark process; includes process startup, production Core IR corpus loading and one backend compile",
+                      "time_v_user": re.search(r"User time \(seconds\):\s*([0-9.]+)", log).group(1),
+                      "time_v_system": re.search(r"System time \(seconds\):\s*([0-9.]+)", log).group(1),
+                      "wall_clock": re.search(r"Elapsed \(wall clock\) time .*?:\s*([0-9:.]+)", log).group(1),
+                  }
+          output = {
+              "schema": "ogma.native-compiler-resource-report",
+              "version": 1,
+              "task": "OGM-62",
+              "source_revision": revision,
+              "host_scope": "one Linux x86-64 CI host; peak RSS results are host-specific",
+              "measurement_method": "/usr/bin/time -v around an isolated one-backend compile-only process",
+              "throughput_and_size_goals": {
+                  "throughput": "Cranelift speed; LLVM OptimizationLevel::Default",
+                  "size": "Cranelift speed_and_size; LLVM OptimizationLevel::Less",
+              },
+              "measurements": measurements,
+              "limitations": [
+                  "These isolated compile-process RSS values include process startup and Core IR corpus loading.",
+                  "They do not measure per-backend runtime RSS, whole-consumer/game memory, or shipped package footprint.",
+                  "LLVM's installed toolchain package footprint is reported separately by each benchmark report.",
+              ],
+          }
+          (root / "ogm30-compiler-resource-report.json").write_text(json.dumps(output, indent=2) + "\\n")
+          PY
+
+      - name: Run throughput-oriented Cranelift/LLVM comparison
+        shell: bash
+        env:
+          OGM30_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
             --iterations 50000 --warmups 3 --samples 101 \
-            --revision "${{ github.event.pull_request.head.sha }}" \
+            --optimization-goal throughput \
+            --revision "$OGM30_REVISION" \
             --simd-probe \
-            --artifact-dir "$RUNNER_TEMP/ogm30-native-artifacts" \
-            --output "$RUNNER_TEMP/ogm30-backend-report.json"
+            --artifact-dir "$RUNNER_TEMP/ogm30-native-artifacts/throughput" \
+            --output "$RUNNER_TEMP/ogm30-throughput-report.json"
+
+      - name: Run size-oriented Cranelift/LLVM comparison
+        shell: bash
+        env:
+          OGM30_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
+            --iterations 50000 --warmups 3 --samples 101 \
+            --optimization-goal size \
+            --revision "$OGM30_REVISION" \
+            --artifact-dir "$RUNNER_TEMP/ogm30-native-artifacts/size" \
+            --output "$RUNNER_TEMP/ogm30-size-report.json"
+
+      - name: Validate OGM-62 throughput, size and compiler RSS reports
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          throughput = json.loads((root / "ogm30-throughput-report.json").read_text())
+          size = json.loads((root / "ogm30-size-report.json").read_text())
+          resources = json.loads((root / "ogm30-compiler-resource-report.json").read_text())
+          assert throughput["optimization_goal"] == "throughput"
+          assert size["optimization_goal"] == "size"
+          assert throughput["measurement_samples"] == 101
+          assert size["measurement_samples"] == 101
+          assert throughput["simd_vectorization_probe"]["status"] == "passed"
+          assert size["simd_vectorization_probe"]["status"] == "not_requested"
+          for report in (throughput, size):
+              assert report["cranelift"]["compile_time_ns"]["p50_ns"] > 0
+              assert report["llvm_backend"]["compile_time_ns"]["p50_ns"] > 0
+              assert report["cranelift"]["link_time_ns"]["p50_ns"] > 0
+              assert report["llvm_backend"]["link_time_ns"]["p50_ns"] > 0
+          for goal in ("throughput", "size"):
+              for backend in ("cranelift", "llvm"):
+                  assert resources["measurements"][goal][backend]["peak_rss_bytes"] > 0
+          print("Validated paired throughput/size reports, SIMD isolation and per-backend isolated compiler peak RSS.")
+          PY
 
       - name: Upload OGM-30 raw measurements and dependency lock
         if: always()
@@ -1381,7 +1496,11 @@ jobs:
         with:
           name: ogm30-backend-comparison-evidence
           path: |
-            ${{ runner.temp }}/ogm30-backend-report.json
+            ${{ runner.temp }}/ogm30-throughput-report.json
+            ${{ runner.temp }}/ogm30-size-report.json
+            ${{ runner.temp }}/ogm30-compiler-resource-report.json
+            ${{ runner.temp }}/ogm30-rss-*.txt
+            ${{ runner.temp }}/ogm30-compiler-*.json
             ${{ runner.temp }}/ogm30-Cargo.lock
             ${{ runner.temp }}/ogm30-native-artifacts/**
           if-no-files-found: warn
