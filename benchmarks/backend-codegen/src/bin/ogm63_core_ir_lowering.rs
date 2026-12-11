@@ -349,7 +349,7 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
     let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     let function = &mut document.function;
     function.id = "fn_effectful_arithmetic".to_owned();
-    function.name = "sample_effectful_subtract_multiply".to_owned();
+    function.name = "sample_effectful_subtract_multiply_add".to_owned();
     function.effect_entry = Some("e0".to_owned());
 
     let mut entry = function.blocks[0].clone();
@@ -407,10 +407,21 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
     multiply.effect_in = Some("e1".to_owned());
     multiply.effect_out = Some("e2".to_owned());
 
-    entry.instructions = vec![subtract, multiply];
+    let mut add = multiply.clone();
+    add.id = "add".to_owned();
+    add.op = "js.add".to_owned();
+    add.operands = vec!["product".to_owned(), "arg_left".to_owned()];
+    add.result
+        .as_mut()
+        .context("numeric addition result missing")?
+        .id = "sum".to_owned();
+    add.effect_in = Some("e2".to_owned());
+    add.effect_out = Some("e3".to_owned());
+
+    entry.instructions = vec![subtract, multiply, add];
     entry.terminator = Terminator::Jump {
         target: "return_block".to_owned(),
-        arguments: vec!["product".to_owned(), "e2".to_owned()],
+        arguments: vec!["sum".to_owned(), "e3".to_owned()],
         source: source.clone(),
     };
     let return_block = ogma_core_ir::BasicBlock {
@@ -443,7 +454,7 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
 }
 
 fn dynamic_numeric_arithmetic_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
-    if !matches!(operation, "js.subtract" | "js.multiply") {
+    if !matches!(operation, "js.add" | "js.subtract" | "js.multiply") {
         bail!("unsupported synthetic numeric arithmetic operation {operation}");
     }
     let mut document = load_fixture(
@@ -1040,7 +1051,7 @@ fn main() -> Result<()> {
     let numeric_arithmetic_results = run_native_comparison(
         &work_directory,
         std::slice::from_ref(&numeric_arithmetic),
-        "sample_effectful_subtract_multiply",
+        "sample_effectful_subtract_multiply_add",
         &[
             vec![7.0, 8.0],
             vec![8.0, 7.0],
@@ -1111,7 +1122,7 @@ fn main() -> Result<()> {
         }
     }
 
-    for operation in ["js.subtract", "js.multiply"] {
+    for operation in ["js.add", "js.subtract", "js.multiply"] {
         let document = dynamic_numeric_arithmetic_document(&root, operation)?;
         match lower_function(&document)? {
             LoweringDecision::PortableFallback { reasons } => {
@@ -1157,9 +1168,9 @@ fn main() -> Result<()> {
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
+            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 addition/subtraction/multiplication, numeric relational comparisons, explicit CFG branches and returns; dynamic/boxed js.add still falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
-            "Dynamic addition without a numeric proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
+            "Dynamic/boxed addition without a Number/F64 proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
             "The measured native scalar subset contains no Runtime helper calls or managed allocations. Interpreter Runtime-managed cell allocations, collections and charged heap-byte counters are sampled through Heap::stats() after warm-up; these counters do not represent Rust allocator metadata, host-owned allocations or process RSS. Throughput uses five samples over round-robin verified inputs and reports median and p95 latency."
         ]
