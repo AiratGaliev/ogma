@@ -1290,7 +1290,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 Some(ExceptionFlow::Propagate)
                     if !matches!(
                         instruction.op.as_str(),
-                        "js.to_number"
+                        "js.add"
+                            | "js.to_number"
                             | "js.to_boolean"
                             | "js.less_than"
                             | "js.greater_than"
@@ -1941,6 +1942,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     right,
                 } => {
                     let expected_operation = match arithmetic {
+                        NativeArithmetic::Add => "js.add",
                         NativeArithmetic::Subtract => "js.subtract",
                         NativeArithmetic::Multiply => "js.multiply",
                     };
