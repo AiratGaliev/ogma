@@ -3208,7 +3208,7 @@ mod tests {
     }
 
     fn dynamic_numeric_arithmetic_document(operation: &str) -> FunctionDocument {
-        assert!(matches!(operation, "js.subtract" | "js.multiply"));
+        assert!(matches!(operation, "js.add" | "js.subtract" | "js.multiply"));
         let mut document = load_fixture("tests/core-ir/fixtures/positive-dynamic-exception.json");
         let suffix = operation.strip_prefix("js.").unwrap_or(operation);
         document.function.id = format!("fn_dynamic_{suffix}");
@@ -3239,7 +3239,7 @@ mod tests {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let function = &mut document.function;
         function.id = "fn_effectful_arithmetic".to_owned();
-        function.name = "sample_effectful_subtract_multiply".to_owned();
+        function.name = "sample_effectful_subtract_multiply_add".to_owned();
         function.effect_entry = Some("e0".to_owned());
 
         let mut entry = function.blocks[0].clone();
@@ -3282,10 +3282,18 @@ mod tests {
         multiply.effect_in = Some("e1".to_owned());
         multiply.effect_out = Some("e2".to_owned());
 
-        entry.instructions = vec![subtract, multiply];
+        let mut add = multiply.clone();
+        add.id = "add".to_owned();
+        add.op = "js.add".to_owned();
+        add.operands = vec!["product".to_owned(), "arg_left".to_owned()];
+        add.result.as_mut().unwrap().id = "sum".to_owned();
+        add.effect_in = Some("e2".to_owned());
+        add.effect_out = Some("e3".to_owned());
+
+        entry.instructions = vec![subtract, multiply, add];
         entry.terminator = Terminator::Jump {
             target: "return_block".to_owned(),
-            arguments: vec!["product".to_owned(), "e2".to_owned()],
+            arguments: vec!["sum".to_owned(), "e3".to_owned()],
             source: source.clone(),
         };
 
@@ -3382,7 +3390,7 @@ mod tests {
 
     #[test]
     fn dynamic_or_boxed_numeric_arithmetic_remains_on_portable_runtime() {
-        for operation in ["js.subtract", "js.multiply"] {
+        for operation in ["js.add", "js.subtract", "js.multiply"] {
             let document = dynamic_numeric_arithmetic_document(operation);
             let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
             else {
@@ -3392,7 +3400,12 @@ mod tests {
                 .iter()
                 .find(|item| {
                     item.operation.as_deref() == Some(operation)
-                        && item.code == "native.numeric_arithmetic_guard_fallback"
+                        && item.code
+                            == if operation == "js.add" {
+                                "native.dynamic_add_fallback"
+                            } else {
+                                "native.numeric_arithmetic_guard_fallback"
+                            }
                 })
                 .expect("numeric arithmetic guard fallback diagnostic is missing");
             assert!(diagnostic.effects.is_some_and(Effects::is_effectful));
@@ -3407,15 +3420,15 @@ mod tests {
     }
 
     #[test]
-    fn proven_numeric_subtract_and_multiply_lower_with_effect_and_exception_proofs() {
+    fn proven_numeric_add_subtract_and_multiply_lower_with_effect_and_exception_proofs() {
         let document = effectful_numeric_arithmetic_document();
         let original = document.clone();
         let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
-            panic!("proven Number/F64 subtract and multiply should lower natively");
+            panic!("proven Number/F64 add, subtract and multiply should lower natively");
         };
 
         assert_eq!(document, original);
-        assert_eq!(function.elided_effect_operation_count, 2);
+        assert_eq!(function.elided_effect_operation_count, 3);
         assert_eq!(function.effect_entry.as_deref(), Some("e0"));
         let entry = function
             .blocks
@@ -3432,6 +3445,11 @@ mod tests {
             .instructions
             .iter()
             .find(|item| item.id == "multiply")
+            .unwrap();
+        let add = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "add")
             .unwrap();
 
         assert_eq!(subtract.core_ir_operation, "js.subtract");
@@ -3464,13 +3482,33 @@ mod tests {
         assert_eq!(multiply.exception, Some(ExceptionFlow::Propagate));
         assert!(multiply.exception_flow_elided);
 
+        assert_eq!(add.core_ir_operation, "js.add");
+        assert_eq!(
+            add.operation,
+            NativeOperation::Arithmetic {
+                arithmetic: NativeArithmetic::Add,
+                left: "product".to_owned(),
+                right: "arg_left".to_owned(),
+            }
+        );
+        assert_eq!(add.result_type, NativeType::F64);
+        assert_eq!(add.effect_in.as_deref(), Some("e2"));
+        assert_eq!(add.effect_out.as_deref(), Some("e3"));
+        assert_eq!(add.exception, Some(ExceptionFlow::Propagate));
+        assert!(add.exception_flow_elided);
+
         let NativeTerminator::Jump {
             effect_arguments, ..
         } = &entry.terminator
         else {
             panic!("numeric arithmetic result must forward its effect token to the return block");
         };
-        assert_eq!(effect_arguments, &vec!["e2".to_owned()]);
+        assert_eq!(effect_arguments, &vec!["e3".to_owned()]);
+        assert!(function.optimizations.iter().any(|item| {
+            item.instruction_id == "add"
+                && item.operation == "js.add"
+                && item.proof.contains("Number/F64")
+        }));
         assert!(function.optimizations.iter().any(|item| {
             item.instruction_id == "subtract"
                 && item.operation == "js.subtract"
