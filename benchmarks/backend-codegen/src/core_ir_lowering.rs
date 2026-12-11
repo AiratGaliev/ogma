@@ -2525,7 +2525,10 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                     }
                     NativeOperation::ToNumberBoolean { value } => {
                         let input = *values.get(value).with_context(|| {
-                            format!("Cranelift ToNumber(Boolean) operand missing in {}", instruction.id)
+                            format!(
+                                "Cranelift ToNumber(Boolean) operand missing in {}",
+                                instruction.id
+                            )
                         })?;
                         builder.ins().fcvt_from_uint(types::F64, input)
                     }
@@ -3043,10 +3046,12 @@ mod tests {
         let mut entry = document.function.blocks[0].clone();
         let source = entry.instructions[0].source.clone();
         document.function.effect_entry = Some("e0".to_owned());
-        entry.parameters.push(BlockParameter::Effect(EffectDefinition {
-            id: "e0".to_owned(),
-            kind: "effect".to_owned(),
-        }));
+        entry
+            .parameters
+            .push(BlockParameter::Effect(EffectDefinition {
+                id: "e0".to_owned(),
+                kind: "effect".to_owned(),
+            }));
 
         let mut to_boolean = entry.instructions[0].clone();
         to_boolean.id = "to_boolean".to_owned();
@@ -3091,7 +3096,9 @@ mod tests {
         let serialized = serde_json::to_string(&document).unwrap();
         let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
         let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
-            panic!("proven Boolean ToNumber and mixed primitive strict equality must lower natively");
+            panic!(
+                "proven Boolean ToNumber and mixed primitive strict equality must lower natively"
+            );
         };
         verify_native_function(&function).unwrap();
 
