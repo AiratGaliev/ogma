@@ -1,8 +1,8 @@
 {
-  "schema_version": 4,
+  "schema_version": 6,
   "task": "OGM-62",
-  "measured_source_revision": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130",
+  "measured_source_revision": "866bfb74fb2f112830a0b10b45ef00cc40402253",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392",
   "files": {
     "raw_samples": {
       "path": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
@@ -26,7 +26,7 @@
       "compressed_bytes": 9851,
       "uncompressed_bytes": 40368,
       "format": "gzip Cargo.lock (historical archive; latest run-specific lock is in current OGM-30 artifact)",
-      "generated_by": "Current run 48753605130; Cargo.lock SHA-256 7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f is included in OGM-30 artifact 16505975377."
+      "generated_by": "Latest full-head run 48757105392; Cargo.lock SHA-256 7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f is included in OGM-30 artifact 16507504360."
     },
     "compact_summary": {
       "path": "benchmarks/backend-selection/results/ogm62-evidence-summary.json",
@@ -38,9 +38,9 @@
     }
   },
   "full_reports_and_native_artifacts": {
-    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130",
-    "ogm30_artifact_id": 16505975377,
-    "ogm31_artifact_id": 16503679478,
+    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392",
+    "ogm30_artifact_id": 16507504360,
+    "ogm31_artifact_id": 16506158599,
     "retention_days": 90
   },
   "verification": [
@@ -51,15 +51,15 @@
     "gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum",
     "sha256sum of latest standalone OGM-30 Cargo.lock (from workflow artifact): 7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f"
   ],
-  "final_verified_head": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
+  "final_verified_head": "866bfb74fb2f112830a0b10b45ef00cc40402253",
   "final_fast_ci_status": "success",
   "latest_run_raw_measurements": {
-    "measured_revision": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02",
-    "workflow_run_id": 48753605130,
-    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130",
-    "artifact_id": 16505975377,
-    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16505975377",
-    "format": "101-sample throughput and size compile/link/runtime reports; paired compile/link raw arrays; compiler and production Runtime RSS; SIMD throughput proof; PIC native objects and libraries",
+    "measured_revision": "866bfb74fb2f112830a0b10b45ef00cc40402253",
+    "workflow_run_id": 48757105392,
+    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392",
+    "artifact_id": 16507504360,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392/artifacts/16507504360",
+    "format": "101-sample PIC throughput and size compile/link/runtime reports; paired compile/link arrays; compiler and production Runtime RSS; SIMD proof; PIC native objects and libraries",
     "retention_days": 90
   },
   "production_runtime_probe": {
@@ -70,8 +70,8 @@
         "forced_collections": 104001,
         "return_value": 11,
         "peak_rss_kib": {
-          "throughput": 4972,
-          "size": 4840
+          "throughput": 4916,
+          "size": 4848
         }
       },
       "llvm": {
@@ -79,44 +79,44 @@
         "forced_collections": 104001,
         "return_value": 11,
         "peak_rss_kib": {
-          "throughput": 4984,
-          "size": 4984
+          "throughput": 4856,
+          "size": 4856
         }
       }
     },
     "limitation": "one no-argument Number/F64 profile through JavaScript wrapper and production host callback; not general Core IR lowering/direct Runtime native dispatch or machine stack-map integration"
   },
   "final_verification": {
-    "run_id": 48753605130,
+    "run_id": 48757105392,
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
     "ogm31": "success",
-    "head_sha": "4c4c80e570bf557c372aeb4dbf115c78c3fb6a02"
+    "head_sha": "866bfb74fb2f112830a0b10b45ef00cc40402253"
   },
-  "raw_samples_committed_archive_note": "Committed gzip raw samples are historical (run 48498285503 / revision 3f9c58e). Current PIC-corrected throughput/size arrays and resource reports are in OGM-30 artifact 16505975377; same-Core-IR proof is in OGM-31 artifact 16503679478.",
+  "raw_samples_committed_archive_note": "Committed gzip raw samples are historical (run 48498285503 / revision 3f9c58e). Latest full-head PIC raw arrays and resource reports are in OGM-30 artifact 16507504360; same-Core-IR proof is in OGM-31 artifact 16506158599.",
   "latest_dependency_lock": {
-    "workflow_run_id": 48753605130,
-    "artifact_id": 16505975377,
-    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48753605130/artifacts/16505975377",
+    "workflow_run_id": 48757105392,
+    "artifact_id": 16507504360,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392/artifacts/16507504360",
     "sha256": "7fcb24faa27f23c5ae357ae02a27038c5410cb773c1c0ba49a341ee05954df3f",
     "retention_days": 90
   },
   "compiler_peak_rss": {
     "measurement_method": "/usr/bin/time -v around isolated one-backend compile-only processes",
     "throughput_kib": {
-      "cranelift": 78496,
-      "llvm": 78432
+      "cranelift": 78304,
+      "llvm": 78312
     },
     "size_kib": {
-      "cranelift": 78364,
-      "llvm": 78312
+      "cranelift": 78324,
+      "llvm": 78368
     },
     "limitations": [
       "One Linux x86-64 CI host",
-      "Includes benchmark executable startup and production Core IR corpus loading",
+      "Includes benchmark executable startup and Core IR corpus loading",
       "Not whole application/package or runtime heap RSS"
     ]
   },
-  "cpu_tuning_comparability": "Cranelift uses cranelift_native host feature autodetection; LLVM reports host CPU name generic with detected host feature flags. Same x86-64 runner/target, but exact model-specific scheduler tuning parity is not claimed."
+  "cpu_tuning_comparability": "Cranelift uses cranelift_native host feature autodetection; LLVM target CPU is graniterapids on the Intel Xeon 6975P-C runner. Both use the same host CPU baseline and PIC relocation."
 }
