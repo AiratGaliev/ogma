@@ -27,27 +27,27 @@
   "benchmark": {
     "compile_ns": {
       "cranelift": {
-        "p50": 411127,
-        "p95": 431746,
-        "p99": 440418
+        "p50": 755561,
+        "p95": 826366,
+        "p99": 859338
       },
       "llvm": {
-        "p50": 5165252,
-        "p95": 5253672,
-        "p99": 5296278
+        "p50": 6193388,
+        "p95": 6371676,
+        "p99": 6459565
       },
-      "p50_ratio_llvm_over_cranelift": 12.56364091874287
+      "p50_ratio_llvm_over_cranelift": 8.19707210933333
     },
     "link_ns": {
       "cranelift": {
-        "p50": 46654700,
-        "p95": 47646526,
-        "p99": 47940988
+        "p50": 59590354,
+        "p95": 60637684,
+        "p99": 62012757
       },
       "llvm": {
-        "p50": 46530943,
-        "p95": 47745789,
-        "p99": 47842518
+        "p50": 59826775,
+        "p95": 61092691,
+        "p99": 63302578
       }
     },
     "object_bytes": {
@@ -59,55 +59,68 @@
       "llvm": 26624
     },
     "cold_first_invocation_ns": {
-      "cranelift": {
-        "compile": 887788,
-        "link": 354118483
+      "throughput": {
+        "cranelift": {
+          "compile": 1089247,
+          "link": 82037730
+        },
+        "llvm": {
+          "compile": 8645113,
+          "link": 59692793
+        }
       },
-      "llvm": {
-        "compile": 453284478,
-        "link": 48594575
-      }
+      "size": {
+        "cranelift": {
+          "compile": 1098021,
+          "link": 59812970
+        },
+        "llvm": {
+          "compile": 8550270,
+          "link": 61091215
+        }
+      },
+      "limitation": "Single first invocation diagnostic samples; do not compare as steady-state distributions."
     },
     "workload_p50_ns_per_call": {
       "core_ir_dynamic_add_normal_completion": {
-        "cranelift": 1379.7993,
-        "llvm": 1368.3137
+        "cranelift": 1811.37432,
+        "llvm": 1819.035
       },
       "core_ir_dynamic_add_throw_completion": {
-        "cranelift": 1497.05766,
-        "llvm": 1484.336
+        "cranelift": 1975.49258,
+        "llvm": 2000.514
       },
       "core_ir_host_call": {
-        "cranelift": 1254.15332,
-        "llvm": 1241.7637
+        "cranelift": 1681.194,
+        "llvm": 1685.992
       },
       "core_ir_js_add_js_call_boundary": {
-        "cranelift": 401.0601,
-        "llvm": 398.43392
+        "cranelift": 532.197,
+        "llvm": 537.399
       },
       "core_ir_loop_js_add_to_number": {
-        "cranelift": 595.63578,
-        "llvm": 598.47162
+        "cranelift": 794.529,
+        "llvm": 817.572
       },
       "core_ir_ssa_branch": {
-        "cranelift": 94.1588,
-        "llvm": 94.91106
+        "cranelift": 126.466,
+        "llvm": 123.547
       },
       "direct_dynamic_completion_helper": {
-        "cranelift": 1192.51022,
-        "llvm": 1186.82728
+        "cranelift": 1580.905,
+        "llvm": 1573.886
       },
       "direct_host_helper": {
-        "cranelift": 1060.50322,
-        "llvm": 1051.49472
+        "cranelift": 1404.931,
+        "llvm": 1413.243
       },
       "direct_js_add_number_helper": {
-        "cranelift": 3.10844,
-        "llvm": 3.17644
+        "cranelift": 5.173,
+        "llvm": 5.82
       },
       "source_core_ir_numeric_branch": {
-        "cranelift": 1.57868,
-        "llvm": 1.0526
+        "cranelift": 2.587,
+        "llvm": 1.946
       }
     },
     "interpretation": "On one Linux x86-64 Intel Xeon Platinum 8573C runner, throughput compile p50 is 0.756 ms for Cranelift and 6.193 ms for LLVM; size-goal compile p50 is 0.739 ms and 6.189 ms respectively. Paired compile deltas strongly favour Cranelift on these bounded adapters, but paired link confidence intervals include zero. Both goals emit the same object/shared-library sizes for each backend (CRL 3,104/30,632 B; LLVM 3,368/26,624 B). Runtime fixture p50s are mixed. Production Runtime probe is one callback/wrapper profile, not a direct AOT performance comparison.",
@@ -328,7 +341,7 @@
         "cranelift": 78464,
         "llvm": 78504
       },
-      "scope": "Isolated one-backend compile-only benchmark process including process startup and production Core IR corpus loading."
+      "scope": "Isolated one-backend compiler benchmark process including startup and production Core IR corpus loading."
     },
     "production_runtime_peak_rss_kib": {
       "throughput": {
@@ -339,7 +352,7 @@
         "cranelift": 4860,
         "llvm": 4860
       },
-      "scope": "Isolated production ogma-embedding Runtime/Context child process per backend."
+      "scope": "Isolated production Runtime probe child process per backend."
     },
     "workload_p50_ns_per_call_by_goal": {
       "throughput": {
@@ -426,7 +439,19 @@
           "llvm": 1.947
         }
       }
-    }
+    },
+    "optimization_goals": {
+      "throughput": {
+        "cranelift": "speed",
+        "llvm": "Default"
+      },
+      "size": {
+        "cranelift": "speed_and_size",
+        "llvm": "Less"
+      },
+      "equivalence_note": "Representative optimization-goal mappings, not identical backend flags."
+    },
+    "measurement_design": "Compile/link warmups and 101 steady-state samples are AB/BA interleaved. Fixture runtime workload distributions remain serial backend-by-backend inside each candidate's initialized OGM-19 proof Runtime. The production Runtime probe interleaves interpreter/native calls per candidate."
   },
   "source_derived_profile": {
     "source": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
