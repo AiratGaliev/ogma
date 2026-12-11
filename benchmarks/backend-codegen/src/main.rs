@@ -2936,6 +2936,23 @@ fn latency_distribution(samples: Vec<f64>) -> LatencyDistribution {
         raw_samples_ns: samples,
     }
 }
+fn bench<F: FnMut(u64)>(o: &Options, mut f: F) -> Distribution {
+    for _ in 0..o.warmups {
+        for n in 0..o.iterations {
+            f(black_box(n));
+        }
+    }
+    let mut samples = Vec::with_capacity(o.samples);
+    for _ in 0..o.samples {
+        let start = Instant::now();
+        for n in 0..o.iterations {
+            f(black_box(n));
+        }
+        samples.push(start.elapsed().as_nanos() as f64 / o.iterations as f64);
+    }
+    distribution(samples)
+}
+
 fn bench_pair<F, G>(o: &Options, mut left: F, mut right: G) -> (Distribution, Distribution)
 where
     F: FnMut(u64),
@@ -2995,11 +3012,9 @@ struct WorkloadFunctions {
     call: CallBoundary,
     callee: i64,
     text_handle: i64,
-    host: UnaryI64,
     add_number: AddNumber,
     to_number: ToNumber,
     add_completion: BinaryI64,
-    host_direct: UnaryI64,
     _text: CString,
     _library: Library,
 }
@@ -3018,7 +3033,6 @@ fn load_workload_functions(shared: &Path, corpus: &CoreCorpus) -> Result<Workloa
     let callee = call_target as usize as i64;
     let text = CString::new("item=")?;
     let text_handle = text.as_ptr() as usize as i64;
-    let host: UnaryI64 = unsafe { *library.get(sym(&corpus.symbol("host_call")?).as_slice())? };
     let add_number: AddNumber = unsafe { *library.get(b"ogma_js_add_number\0")? };
     let to_number: ToNumber = unsafe { *library.get(b"ogma_js_to_number\0")? };
     let add_completion: BinaryI64 = unsafe { *library.get(b"ogma_js_add_completion\0")? };
@@ -3032,11 +3046,9 @@ fn load_workload_functions(shared: &Path, corpus: &CoreCorpus) -> Result<Workloa
         call,
         callee,
         text_handle,
-        host,
         add_number,
         to_number,
         add_completion,
-        host_direct,
         _text: text,
         _library: library,
     })
@@ -3117,15 +3129,6 @@ fn measure_paired_runtime_workloads(
         }
     );
     measure_pair!(
-        "core_ir_host_call",
-        |n| {
-            black_box(unsafe { (cranelift.host)(n as i64) });
-        },
-        |n| {
-            black_box(unsafe { (llvm.host)(n as i64) });
-        }
-    );
-    measure_pair!(
         "direct_js_add_number_helper",
         |n| {
             black_box(unsafe { (cranelift.to_number)((cranelift.add_number)(n as f64, 1.0)) });
@@ -3141,15 +3144,6 @@ fn measure_paired_runtime_workloads(
         },
         |n| {
             black_box(unsafe { (llvm.add_completion)(n as i64, 7) });
-        }
-    );
-    measure_pair!(
-        "direct_host_helper",
-        |n| {
-            black_box(unsafe { (cranelift.host_direct)(n as i64) });
-        },
-        |n| {
-            black_box(unsafe { (llvm.host_direct)(n as i64) });
         }
     );
 
@@ -4575,7 +4569,19 @@ fn run_backend(
         }
     }
 
-    let workloads = JsonValue::Null;
+    let sequential_host_workloads = serde_json::json!({
+        "core_ir_host_call": bench(o, |n| {
+            black_box(unsafe { host(n as i64) });
+        }),
+        "direct_host_helper": bench(o, |n| {
+            black_box(unsafe { host_direct(n as i64) });
+        })
+    });
+    let workloads = serde_json::json!({
+        "sequential_host_workloads": sequential_host_workloads,
+        "paired_runtime_workloads": {},
+        "runtime_pairing_design": "non-host native kernels are paired AB/BA; host callback kernels are measured sequentially because each backend has an independent, registered OGM-19 proof Runtime and callback state"
+    });
 
     // Cancellation is deliberately the final generated native call. The AOT
     // generic callback shares the OGM-27 BudgetMeter token; the native completion
@@ -5047,8 +5053,10 @@ fn main() -> Result<()> {
     let mut llvm_backend = run_backend("llvm", &o, &root, &c, llvm_build)?;
     let (cranelift_workloads, llvm_workloads) =
         measure_paired_runtime_workloads(&o, &root, &c)?;
-    cranelift.workloads = cranelift_workloads;
-    llvm_backend.workloads = llvm_workloads;
+    cranelift.workloads["paired_runtime_workloads"] = cranelift_workloads["workloads"].clone();
+    cranelift.workloads["runtime_pairing_design"] = cranelift_workloads["pairing_design"].clone();
+    llvm_backend.workloads["paired_runtime_workloads"] = llvm_workloads["workloads"].clone();
+    llvm_backend.workloads["runtime_pairing_design"] = llvm_workloads["pairing_design"].clone();
     let llvm_package_sizes_kib = Command::new("dpkg-query")
         .args([
             "-W",
@@ -5105,7 +5113,7 @@ fn main() -> Result<()> {
         cpu_model: cpu_model(),
         optimization_goal: o.optimization_goal.as_str(),
         build_configuration: o.optimization_goal.build_configuration().to_owned(),
-        measurement_design: "Cranelift and LLVM compile/link and runtime workload warmups/101 steady-state samples use identical inputs and alternate AB/BA order by sample index. Compiler peak RSS is collected from isolated backend processes; production Runtime probe RSS is measured per backend child process.",
+        measurement_design: "Cranelift and LLVM compile/link and non-host runtime-kernel warmups/101 steady-state samples use identical inputs and alternate AB/BA order by sample index. Host callback kernels are measured serially inside each candidate's independently registered OGM-19 proof Runtime. Compiler and production Runtime peak RSS are collected from isolated backend processes.",
         iterations_per_sample: o.iterations,
         warmup_rounds: o.warmups,
         measurement_samples: o.samples,
