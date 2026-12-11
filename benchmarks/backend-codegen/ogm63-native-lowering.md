@@ -31,13 +31,13 @@ Native entry points are specialized internal functions, not public JavaScript en
 
 This profile does not approximate generic ECMAScript behaviour. Dynamic addition/coercion, property and element access, calls and construction, host capabilities, closures/environments, local exception handlers, Promise operations, suspension and unsupported representations yield an explicit `PortableFallback` decision with the operation identity and source provenance where available.
 
-Conservative Core IR effects are removed only where the representation proof makes the dynamic path impossible. Representation proofs are used only for operations whose Core IR semantics are currently declared and whose observable effects are proven unreachable. The current native fixture is limited to constants, equality, CFG and returns; dynamic and effectful operations are kept on the portable path. Each transformation records its proof and retains original source metadata.
+Conservative Core IR effects are removed only where the representation proof makes the dynamic path impossible. Representation proofs are used only for operations whose Core IR semantics are currently declared and whose observable effects are proven unreachable. The current native profile includes constants, equality, numeric relational comparisons, CFG and returns. For relational comparisons, the verifier retains the conservative Core IR effect chain; only after both operands are proven Number/F64 does native lowering elide the unreachable allocation/GC/throw/host/reentrancy/shape effects, with a verifier-tested proof record and unchanged source metadata. Each transformation records its proof and retains original source metadata.
 
 ## Verification and measurement
 
 The evidence binary exercises:
 
-- the canonical numeric branch fixture;
+- the canonical numeric branch fixture and a synthetic Core IR v1 Number/F64 relational comparison with a fully populated conservative effect-token chain;
 - a source-generated Number/F64 branch through the production frontend/compiler;
 - interpreter/native exact-result comparison for both candidate backends;
 - the generic-add loop, call, host, closure, environment, exception, Promise and async fixtures that must remain on the portable path;

@@ -26,8 +26,8 @@ use inkwell::{
     values::{BasicValueEnum, PhiValue},
 };
 use ogma_core_ir::{
-    BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation, SemanticType,
-    Source, Terminator, UnreachableReason, verify_document,
+    BasicBlock, BlockParameter, EffectDefinition, Effects, ExceptionFlow, FunctionDocument,
+    Representation, SemanticType, Source, Terminator, UnreachableReason, verify_document,
 };
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -1171,7 +1171,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         elided_effect_operation_count,
         entry_contract: "Specialized internal Number/F64 ABI. A dynamic caller must prove or guard every argument as Number before calling; otherwise dispatch the canonical function through portable OGMB/interpreter. This object is not a public JavaScript entry point.".to_owned(),
     };
-    verify_native_function(&native, &facts)?;
+    verify_native_function(&native)?
     Ok(LoweringDecision::Native { function: native })
 }
 
@@ -1777,7 +1777,7 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                     let condition = *values
                         .get(condition)
                         .context("Cranelift branch condition missing")?;
-                    let condition = builder.ins().icmp_imm(IntCC::NotEqual, condition, 0);
+                    let condition = builder.ins().icmp_imm_u(IntCC::NotEqual, condition, 0);
                     let then_block = *clif_blocks
                         .get(then_target)
                         .context("Cranelift then block missing")?;
@@ -1821,7 +1821,7 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                 NativeTerminator::Unreachable { .. } => {
                     builder
                         .ins()
-                        .trap(cranelift_codegen::ir::TrapCode::UnreachableCodeReached);
+                        .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
                 }
             }
         }
@@ -2029,7 +2029,9 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                     .context("LLVM return value missing")?;
                 builder.build_return(Some(&value))?;
             }
-            NativeTerminator::Unreachable { .. } => builder.build_unreachable()?,
+            NativeTerminator::Unreachable { .. } => {
+                builder.build_unreachable()?;
+            }
         }
     }
     module
@@ -2081,6 +2083,85 @@ mod tests {
         verify_native_function(&function).unwrap();
         assert!(!function.source_map.is_empty());
         assert!(function.inline_operation_count > 0);
+    }
+
+    fn effectful_numeric_less_than_document() -> FunctionDocument {
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let function = &mut document.function;
+        function.effect_entry = Some("e0".to_owned());
+
+        let entry = function
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == "entry")
+            .unwrap();
+        entry.parameters.push(BlockParameter::Effect(EffectDefinition {
+            id: "e0".to_owned(),
+            kind: "effect".to_owned(),
+        }));
+
+        let comparison = entry.instructions.first_mut().unwrap();
+        comparison.op = "js.less_than".to_owned();
+        comparison.effects = Effects {
+            may_allocate: true,
+            may_gc: true,
+            may_throw: true,
+            may_suspend: false,
+            may_call_host: true,
+            may_reenter: true,
+            may_mutate_shape: true,
+        };
+        comparison.effect_in = Some("e0".to_owned());
+        comparison.effect_out = Some("e1".to_owned());
+        comparison.exception = Some(ExceptionFlow::Propagate);
+
+        if let Terminator::Branch {
+            then_edge,
+            else_edge,
+            ..
+        } = &mut entry.terminator
+        {
+            then_edge.arguments.push("e1".to_owned());
+            else_edge.arguments.push("e1".to_owned());
+        } else {
+            panic!("expected canonical branch terminator");
+        }
+
+        for (block_id, effect_id) in [("left_block", "e_left"), ("right_block", "e_right")] {
+            let block = function
+                .blocks
+                .iter_mut()
+                .find(|block| block.id == block_id)
+                .unwrap();
+            block.parameters.push(BlockParameter::Effect(EffectDefinition {
+                id: effect_id.to_owned(),
+                kind: "effect".to_owned(),
+            }));
+        }
+
+        let serialized = serde_json::to_string(&document).unwrap();
+        ogma_core_ir::parse_and_verify(&serialized).unwrap()
+    }
+
+    #[test]
+    fn proven_numeric_relational_operation_elides_only_unreachable_effects() {
+        let document = effectful_numeric_less_than_document();
+        let original = document.clone();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("proven Number/F64 relational operation should lower natively");
+        };
+
+        assert_eq!(document, original);
+        assert_eq!(function.elided_effect_operation_count, 1);
+        let optimization = function
+            .optimizations
+            .iter()
+            .find(|item| item.operation == "js.less_than")
+            .expect("effect-elision optimization proof is missing");
+        assert!(optimization.proof.contains("Number/F64"));
+        assert!(!function.source_map.is_empty());
+        assert!(function.source_map.iter().any(|item| item.id == "cmp"));
+        verify_native_function(&function).unwrap();
     }
 
     #[test]

@@ -12,10 +12,12 @@ mod core_ir_lowering;
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_ir_lowering::{
     LoweringDecision, NativeFunction, compile_cranelift, compile_llvm, lower_function,
-    verify_native_function,
 };
 use libloading::Library;
-use ogma_core_ir::{FunctionDocument, parse_and_verify};
+use ogma_core_ir::{
+    BlockParameter, EffectDefinition, Effects, ExceptionFlow, FunctionDocument, Terminator,
+    parse_and_verify,
+};
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
 use ogma_runtime::{Heap, HeapConfig, Value};
@@ -108,6 +110,68 @@ fn compile_source_documents() -> Result<Vec<FunctionDocument>> {
     let compiled = ogma_compiler::compile(&parsed)
         .map_err(|error| anyhow!("production compiler failed to lower OGM-63 source: {error:?}"))?;
     Ok(compiled.functions)
+}
+
+fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    let function = &mut document.function;
+    function.effect_entry = Some("e0".to_owned());
+
+    let entry = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == "entry")
+        .context("effectful numeric comparison entry block missing")?;
+    entry.parameters.push(BlockParameter::Effect(EffectDefinition {
+        id: "e0".to_owned(),
+        kind: "effect".to_owned(),
+    }));
+
+    let comparison = entry
+        .instructions
+        .first_mut()
+        .context("effectful numeric comparison instruction missing")?;
+    comparison.op = "js.less_than".to_owned();
+    comparison.effects = Effects {
+        may_allocate: true,
+        may_gc: true,
+        may_throw: true,
+        may_suspend: false,
+        may_call_host: true,
+        may_reenter: true,
+        may_mutate_shape: true,
+    };
+    comparison.effect_in = Some("e0".to_owned());
+    comparison.effect_out = Some("e1".to_owned());
+    comparison.exception = Some(ExceptionFlow::Propagate);
+
+    match &mut entry.terminator {
+        Terminator::Branch {
+            then_edge,
+            else_edge,
+            ..
+        } => {
+            then_edge.arguments.push("e1".to_owned());
+            else_edge.arguments.push("e1".to_owned());
+        }
+        _ => bail!("effectful numeric comparison requires a branch terminator"),
+    }
+
+    for (block_id, effect_id) in [("left_block", "e_left"), ("right_block", "e_right")] {
+        let block = function
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+            .with_context(|| format!("effectful comparison successor {block_id} missing"))?;
+        block.parameters.push(BlockParameter::Effect(EffectDefinition {
+            id: effect_id.to_owned(),
+            kind: "effect".to_owned(),
+        }));
+    }
+
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized)
+        .map_err(|diagnostics| anyhow!("effectful Number/F64 less-than fixture is invalid: {diagnostics:?}"))
 }
 
 fn compile_portable_module(documents: &[FunctionDocument]) -> Result<ExecutableModule> {
@@ -443,6 +507,19 @@ fn main() -> Result<()> {
         ],
     )?;
 
+    let effectful_less_than = effectful_numeric_less_than_document(&root)?;
+    let effectful_less_than_results = run_native_comparison(
+        &work_directory,
+        std::slice::from_ref(&effectful_less_than),
+        "sample",
+        &[
+            vec![7.0, 8.0],
+            vec![8.0, 7.0],
+            vec![-0.0, 0.0],
+            vec![f64::NAN, 1.0],
+        ],
+    )?;
+
     let source_documents = compile_source_documents()?;
     let source_fallbacks = fallback_summary(&source_documents)?;
     let source_branch_results = run_native_comparison(
@@ -501,7 +578,7 @@ fn main() -> Result<()> {
             "candidates_are_research_adapters": true,
             "portable_ogmb_interpreter_remains_semantic_oracle": true
         },
-        "native_functions": [branch_results, source_branch_results],
+        "native_functions": [branch_results, effectful_less_than_results, source_branch_results],
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
@@ -534,7 +611,7 @@ mod tests {
         let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
             panic!("expected native lowering");
         };
-        verify_native_function(&function).unwrap();
+        core_ir_lowering::verify_native_function(&function).unwrap();
     }
 
     #[test]
