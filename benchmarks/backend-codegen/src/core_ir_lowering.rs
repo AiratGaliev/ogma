@@ -568,8 +568,9 @@ fn edge_effect_arguments(target: &BasicBlock, arguments: &[String]) -> Vec<Strin
         .parameters
         .iter()
         .zip(arguments)
-        .filter_map(|(parameter, argument)| {
-            matches!(parameter, BlockParameter::Effect(_)).then(|| argument.clone())
+        .filter_map(|(parameter, argument)| match parameter {
+            BlockParameter::Effect(_) => Some(argument.clone()),
+            BlockParameter::Value(_) => None,
         })
         .collect()
 }
@@ -1647,33 +1648,31 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             let has_observable_effect_metadata =
                 instruction.effects.is_effectful() || instruction.exception.is_some();
             if has_observable_effect_metadata {
-                let proof_allowed = match (
-                    instruction.core_ir_operation.as_str(),
-                    &instruction.operation,
-                ) {
+                let proof_allowed = matches!(
+                    (
+                        instruction.core_ir_operation.as_str(),
+                        &instruction.operation,
+                    ),
                     ("js.to_number", NativeOperation::Copy { .. })
-                    | (
-                        "js.less_than",
-                        NativeOperation::Compare {
-                            comparison: NativeComparison::NumberLessThan,
-                            ..
-                        }
-                        | NativeOperation::Constant {
-                            constant: NativeConstant::I1 { .. },
-                        },
-                    )
-                    | (
-                        "js.greater_than",
-                        NativeOperation::Compare {
-                            comparison: NativeComparison::NumberGreaterThan,
-                            ..
-                        }
-                        | NativeOperation::Constant {
-                            constant: NativeConstant::I1 { .. },
-                        },
-                    ) => true,
-                    _ => false,
-                };
+                        | (
+                            "js.less_than",
+                            NativeOperation::Compare {
+                                comparison: NativeComparison::NumberLessThan,
+                                ..
+                            } | NativeOperation::Constant {
+                                constant: NativeConstant::I1 { .. },
+                            }
+                        )
+                        | (
+                            "js.greater_than",
+                            NativeOperation::Compare {
+                                comparison: NativeComparison::NumberGreaterThan,
+                                ..
+                            } | NativeOperation::Constant {
+                                constant: NativeConstant::I1 { .. },
+                            }
+                        )
+                );
                 if !proof_allowed {
                     bail!(
                         "native verifier: {} has effects/exception metadata without a proven primitive operation",
