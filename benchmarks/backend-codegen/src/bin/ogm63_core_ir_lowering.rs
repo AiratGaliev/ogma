@@ -50,22 +50,35 @@ impl LoadedNative {
         symbol.push(0);
         let entry = unsafe {
             match function.parameters.len() {
-                0 => NativeEntry::Zero(*library.get::<NativeFn0>(symbol.as_slice())
-                    .with_context(|| format!("resolve {}", function.symbol))?),
-                2 => NativeEntry::Two(*library.get::<NativeFn2>(symbol.as_slice())
-                    .with_context(|| format!("resolve {}", function.symbol))?),
+                0 => NativeEntry::Zero(
+                    *library
+                        .get::<NativeFn0>(symbol.as_slice())
+                        .with_context(|| format!("resolve {}", function.symbol))?,
+                ),
+                2 => NativeEntry::Two(
+                    *library
+                        .get::<NativeFn2>(symbol.as_slice())
+                        .with_context(|| format!("resolve {}", function.symbol))?,
+                ),
                 count => bail!("test harness has no native invocation ABI for {count} parameters"),
             }
         };
-        Ok(Self { _library: library, entry })
+        Ok(Self {
+            _library: library,
+            entry,
+        })
     }
 
     fn invoke(&self, arguments: &[f64]) -> Result<f64> {
         let result = unsafe {
             match self.entry {
                 NativeEntry::Zero(function) if arguments.is_empty() => function(),
-                NativeEntry::Two(function) if arguments.len() == 2 => function(arguments[0], arguments[1]),
-                _ => bail!("native invocation arguments do not match the verified function signature"),
+                NativeEntry::Two(function) if arguments.len() == 2 => {
+                    function(arguments[0], arguments[1])
+                }
+                _ => bail!(
+                    "native invocation arguments do not match the verified function signature"
+                ),
             }
         };
         Ok(result)
@@ -79,8 +92,9 @@ fn repo_root() -> Result<PathBuf> {
 fn load_fixture(root: &Path, relative: &str) -> Result<FunctionDocument> {
     let content = fs::read_to_string(root.join(relative))
         .with_context(|| format!("read Core IR fixture {relative}"))?;
-    parse_and_verify(&content)
-        .map_err(|diagnostics| anyhow!("Core IR fixture {relative} failed verification: {diagnostics:?}"))
+    parse_and_verify(&content).map_err(|diagnostics| {
+        anyhow!("Core IR fixture {relative} failed verification: {diagnostics:?}")
+    })
 }
 
 fn compile_source_documents() -> Result<Vec<FunctionDocument>> {
@@ -99,7 +113,8 @@ fn compile_source_documents() -> Result<Vec<FunctionDocument>> {
 fn compile_portable_module(documents: &[FunctionDocument]) -> Result<ExecutableModule> {
     let compiled = ogma_compiler::bytecode::compile_functions(documents)
         .map_err(|errors| anyhow!("Core IR to portable OGMB compilation failed: {errors:?}"))?;
-    let artifacts = compiled.iter()
+    let artifacts = compiled
+        .iter()
         .map(|function| function.artifact.bytes.as_slice())
         .collect::<Vec<_>>();
     ExecutableModule::load(artifacts)
@@ -112,24 +127,37 @@ fn interpreter_result(
     arguments: &[f64],
 ) -> Result<f64> {
     let module = compile_portable_module(documents)?;
-    let function_id = module.functions().into_iter()
+    let function_id = module
+        .functions()
+        .into_iter()
         .find(|function| function.name == function_name)
         .map(|function| function.id)
         .with_context(|| format!("portable module has no function named {function_name}"))?;
     let mut heap = Heap::new(HeapConfig::default())
         .context("create production Runtime heap for interpreter oracle")?;
-    let values = arguments.iter().copied().map(Value::number).collect::<Vec<_>>();
-    let report = module.execute_without_host(
-        &mut heap,
-        &function_id,
-        &values,
-        ExecutionOptions::default(),
-    ).map_err(|error| anyhow!("production interpreter failed for {function_name}: {error:?}"))?;
+    let values = arguments
+        .iter()
+        .copied()
+        .map(Value::number)
+        .collect::<Vec<_>>();
+    let report = module
+        .execute_without_host(
+            &mut heap,
+            &function_id,
+            &values,
+            ExecutionOptions::default(),
+        )
+        .map_err(|error| anyhow!("production interpreter failed for {function_name}: {error:?}"))?;
     match report.completion {
-        ExecutionCompletion::Return(value) => value.as_number()
-            .with_context(|| format!("production interpreter returned a non-Number from {function_name}")),
-        ExecutionCompletion::Throw(value) => bail!("production interpreter threw from {function_name}: {value:?}"),
-        ExecutionCompletion::Interrupted(reason) => bail!("production interpreter interrupted {function_name}: {reason:?}"),
+        ExecutionCompletion::Return(value) => value.as_number().with_context(|| {
+            format!("production interpreter returned a non-Number from {function_name}")
+        }),
+        ExecutionCompletion::Throw(value) => {
+            bail!("production interpreter threw from {function_name}: {value:?}")
+        }
+        ExecutionCompletion::Interrupted(reason) => {
+            bail!("production interpreter interrupted {function_name}: {reason:?}")
+        }
     }
 }
 
@@ -182,7 +210,11 @@ fn assert_same_number(expected: f64, actual: f64, context: &str) -> Result<()> {
     Ok(())
 }
 
-fn benchmark_native(entry: &LoadedNative, arguments: &[f64], iterations: u64) -> Result<(u128, u64)> {
+fn benchmark_native(
+    entry: &LoadedNative,
+    arguments: &[f64],
+    iterations: u64,
+) -> Result<(u128, u64)> {
     for _ in 0..100 {
         std::hint::black_box(entry.invoke(arguments)?);
     }
@@ -201,20 +233,28 @@ fn benchmark_interpreter(
     iterations: u64,
 ) -> Result<(u128, u64)> {
     let module = compile_portable_module(documents)?;
-    let function_id = module.functions().into_iter()
+    let function_id = module
+        .functions()
+        .into_iter()
         .find(|function| function.name == function_name)
         .map(|function| function.id)
         .with_context(|| format!("portable module has no function named {function_name}"))?;
     let mut heap = Heap::new(HeapConfig::default())
         .context("create production Runtime heap for interpreter benchmark")?;
-    let values = arguments.iter().copied().map(Value::number).collect::<Vec<_>>();
+    let values = arguments
+        .iter()
+        .copied()
+        .map(Value::number)
+        .collect::<Vec<_>>();
     for _ in 0..100 {
-        let warmup = module.execute_without_host(
-            &mut heap,
-            &function_id,
-            &values,
-            ExecutionOptions::default(),
-        ).map_err(|error| anyhow!("production interpreter warmup failed: {error:?}"))?;
+        let warmup = module
+            .execute_without_host(
+                &mut heap,
+                &function_id,
+                &values,
+                ExecutionOptions::default(),
+            )
+            .map_err(|error| anyhow!("production interpreter warmup failed: {error:?}"))?;
         if !matches!(warmup.completion, ExecutionCompletion::Return(_)) {
             bail!("production interpreter warmup did not return normally");
         }
@@ -222,16 +262,27 @@ fn benchmark_interpreter(
     let started = Instant::now();
     let mut checksum = 0_u64;
     for _ in 0..iterations {
-        let report = module.execute_without_host(
-            &mut heap,
-            &function_id,
-            &values,
-            ExecutionOptions::default(),
-        ).map_err(|error| anyhow!("production interpreter benchmark failed: {error:?}"))?;
+        let report = module
+            .execute_without_host(
+                &mut heap,
+                &function_id,
+                &values,
+                ExecutionOptions::default(),
+            )
+            .map_err(|error| anyhow!("production interpreter benchmark failed: {error:?}"))?;
         match report.completion {
-            ExecutionCompletion::Return(value) => checksum ^= value.as_number().context("production interpreter benchmark returned a non-Number")?.to_bits(),
-            ExecutionCompletion::Throw(value) => bail!("production interpreter benchmark threw: {value:?}"),
-            ExecutionCompletion::Interrupted(reason) => bail!("production interpreter benchmark interrupted: {reason:?}"),
+            ExecutionCompletion::Return(value) => {
+                checksum ^= value
+                    .as_number()
+                    .context("production interpreter benchmark returned a non-Number")?
+                    .to_bits()
+            }
+            ExecutionCompletion::Throw(value) => {
+                bail!("production interpreter benchmark threw: {value:?}")
+            }
+            ExecutionCompletion::Interrupted(reason) => {
+                bail!("production interpreter benchmark interrupted: {reason:?}")
+            }
         }
     }
     Ok((started.elapsed().as_nanos(), checksum))
@@ -241,7 +292,10 @@ fn native_plan(document: &FunctionDocument) -> Result<NativeFunction> {
     match lower_function(document)? {
         LoweringDecision::Native { function } => Ok(function),
         LoweringDecision::PortableFallback { reasons } => {
-            bail!("expected native eligibility for {} but got portable fallback: {reasons:?}", document.function.name)
+            bail!(
+                "expected native eligibility for {} but got portable fallback: {reasons:?}",
+                document.function.name
+            )
         }
     }
 }
@@ -276,7 +330,9 @@ fn run_native_comparison(
     function_name: &str,
     cases: &[Vec<f64>],
 ) -> Result<serde_json::Value> {
-    let document = documents.iter().find(|item| item.function.name == function_name)
+    let document = documents
+        .iter()
+        .find(|item| item.function.name == function_name)
         .with_context(|| format!("Core IR function {function_name} is missing"))?;
     let function = native_plan(document)?;
 
@@ -297,19 +353,30 @@ fn run_native_comparison(
         for (index, arguments) in cases.iter().enumerate() {
             let actual = entry.invoke(arguments)?;
             let expected = interpreter_result(documents, function_name, arguments)?;
-            assert_same_number(expected, actual, &format!("{backend}/{function_name}/case-{index}"))?;
+            assert_same_number(
+                expected,
+                actual,
+                &format!("{backend}/{function_name}/case-{index}"),
+            )?;
             checked_results.push(json!({
                 "case": index,
                 "result_bits": format!("0x{:016x}", actual.to_bits()),
                 "matches_interpreter": true
             }));
         }
-        let benchmark_arguments = cases.first().context("at least one native case is required")?;
+        let benchmark_arguments = cases
+            .first()
+            .context("at least one native case is required")?;
         let iterations = 20_000_u64;
-        let (native_elapsed_ns, native_checksum) = benchmark_native(&entry, benchmark_arguments, iterations)?;
+        let (native_elapsed_ns, native_checksum) =
+            benchmark_native(&entry, benchmark_arguments, iterations)?;
         let oracle_iterations = iterations;
-        let (interpreter_elapsed_ns, interpreter_checksum) =
-            benchmark_interpreter(documents, function_name, benchmark_arguments, oracle_iterations)?;
+        let (interpreter_elapsed_ns, interpreter_checksum) = benchmark_interpreter(
+            documents,
+            function_name,
+            benchmark_arguments,
+            oracle_iterations,
+        )?;
         candidates.push(json!({
             "backend": backend,
             "optimization_profile": if backend == "cranelift" { "Cranelift speed; PIC" } else { "LLVM Default; PIC" },
@@ -354,24 +421,40 @@ fn run_native_comparison(
 
 fn main() -> Result<()> {
     let root = repo_root()?;
-    let output = env::args_os().skip(1).next()
+    let output = env::args_os()
+        .skip(1)
+        .next()
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("artifacts/ogm63-native-lowering-report.json"));
-    let work_directory = env::temp_dir().join(format!("ogm63-native-lowering-{}", std::process::id()));
+    let work_directory =
+        env::temp_dir().join(format!("ogm63-native-lowering-{}", std::process::id()));
     fs::create_dir_all(&work_directory)?;
 
     let branch = load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     let branch_results = run_native_comparison(
-        &work_directory, std::slice::from_ref(&branch), "sample",
-        &[vec![7.0, 7.0], vec![7.0, 8.0], vec![-0.0, 0.0], vec![f64::NAN, f64::NAN]],
+        &work_directory,
+        std::slice::from_ref(&branch),
+        "sample",
+        &[
+            vec![7.0, 7.0],
+            vec![7.0, 8.0],
+            vec![-0.0, 0.0],
+            vec![f64::NAN, f64::NAN],
+        ],
     )?;
 
     let source_documents = compile_source_documents()?;
     let source_fallbacks = fallback_summary(&source_documents)?;
     let source_branch_results = run_native_comparison(
-        &work_directory, &source_documents, "ogm62_source_branch", &[Vec::new()],
+        &work_directory,
+        &source_documents,
+        "ogm62_source_branch",
+        &[Vec::new()],
     )?;
-    if !source_fallbacks.iter().any(|item| item["function"] == "ogm62_native_dispatch" && item["decision"] == "portable_ogmb_interpreter") {
+    if !source_fallbacks.iter().any(|item| {
+        item["function"] == "ogm62_native_dispatch"
+            && item["decision"] == "portable_ogmb_interpreter"
+    }) {
         bail!("source-derived callback dispatcher was not kept on portable fallback");
     }
 
@@ -395,7 +478,10 @@ fn main() -> Result<()> {
                 "decision": "portable_ogmb_interpreter",
                 "reasons": reasons
             })),
-            LoweringDecision::Native { function } => bail!("unsupported fixture {path} was incorrectly lowered as {}", function.name),
+            LoweringDecision::Native { function } => bail!(
+                "unsupported fixture {path} was incorrectly lowered as {}",
+                function.name
+            ),
         }
     }
 
@@ -443,7 +529,8 @@ mod tests {
     #[test]
     fn representative_branch_lowers_to_verified_native_ssa() {
         let root = repo_root().unwrap();
-        let document = load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json").unwrap();
+        let document =
+            load_fixture(&root, "tests/core-ir/fixtures/positive-ssa-branch.json").unwrap();
         let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
             panic!("expected native lowering");
         };
@@ -464,11 +551,12 @@ mod tests {
         ] {
             let document = load_fixture(&root, path).unwrap();
             assert!(
-                matches!(lower_function(&document).unwrap(), LoweringDecision::PortableFallback { .. }),
+                matches!(
+                    lower_function(&document).unwrap(),
+                    LoweringDecision::PortableFallback { .. }
+                ),
                 "{path} must remain on portable OGMB"
             );
         }
     }
-
-
 }
