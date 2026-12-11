@@ -1,63 +1,104 @@
 # OGM-62 — production native backend selection gate
 
-This directory records the production decision gate for M3. It is deliberately separate from the M0 prototype decision in ../backend-codegen/decision-record.md.
+This directory records the production backend decision for M3. It is separate from the historical M0 prototype decision in ../backend-codegen/decision-record.md.
 
 ## Outcome
 
-**NO-GO for selecting a production backend at the current evidence revision.** No production AOT backend dependency or codegen crate is introduced. Cranelift remains the leading M0 candidate for a later re-evaluation; LLVM remains the comparative reference. Neither is declared the production backend.
+**NO-GO for production backend selection.** Neither Cranelift nor LLVM is selected as Ogma's production AOT backend. No production backend dependency or codegen crate is introduced. Cranelift remains a promising bounded compile-time candidate; LLVM remains a comparative reference. The available evidence does not pass the production Core IR, Runtime/GC, consumer and target hard gates.
 
-This is not a claim that the candidates are equivalent or unusable. A bounded production embedding Runtime/ABI/GC feasibility path now passes for one exact Number/F64 source profile, but general AOT correctness, native frame/root integration and target gates remain unproven.
+This is a deliberate NO-GO, not a claim that the candidates are unusable or equivalent. OGM-62 explicitly permits NO-GO when neither candidate has sufficient correctness and platform evidence.
 
-## Evidence sources
+## Latest evidence
 
-- OGM-30 M0: historical five-fixture screening run; its original raw report and caveats remain in ../backend-codegen/results/ogm30-report.json.gz and ../backend-codegen/decision-record.md.
-- OGM-30/31 decision evidence: revision `adbc258e8b6e5ca443182102b8bf424bd6801ef8`, workflow [48624869459](https://github.com/AiratGaliev/ogma/actions/runs/48624869459); Fast CI, OGM-30 and OGM-31 passed. Runner: Linux 7.0.0-1018-aws / Intel(R) Xeon(R) 6975P-C; LLVM target CPU `graniterapids`; Rust 1.100.0, LLVM/Clang 18.1.3; 101 samples and 3 warmups. OGM-30 report/raw arrays: [16444617947](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947); OGM-31 proof: [16442559530](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16442559530); both retained for 90 days from the workflow run. Committed gzip raw archive remains historical (run 48498285503 / revision `3f9c58e`).
-- OGM-30 SIMD microkernel: LLVM auto-vectorizes four f64 lanes / 256 bit (p50 0.23415 ns/element), LLVM scalar 0.38041, Cranelift explicit F64X2 0.28303 and Cranelift scalar 0.53669. Exact f64-bit checks pass over 11 lengths. Widths differ (4 vs 2), this is not production Core IR/JS TypedArray semantics and the production SIMD gate remains unmet.
-- OGM-31/32: portable/native fixture execution and a versioned mock AOT host-call table. `all_equal=true` for eight observable cases across portable register, portable stack, Cranelift and LLVM; all ten OGM-31 acceptance flags are true. This remains a bounded M0 mock-ABI proof, not the production Ogma embedding Runtime or a general Core IR lowerer.
-- Production source pipeline: `ogma-frontend::parse` and `ogma-compiler::compile` now feed one narrow source-derived Number/F64 branch into both profile adapters. The same Core IR is also compiled to OGMB and executed by the production `ogma-interpreter`; the native result and portable result both equal `11.0`. This is explicitly one shape-checked profile, not general native lowering.
-- Pinned OGM-100 consumer audit: `cge-experiments/rust-brick-breaker/scripts/game.ts` at `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` passes the TypeScript frontend and Core IR compiler; 16 Core IR function documents compile into and load as 16 OGMB artifacts. The consumer was not run through its EngineApi host lifecycle and no per-function native eligibility is claimed; all 16 functions remain on portable fallback in this decision.
-- Production execution boundary: Engine -> Runtime -> Context::load_module -> Context::execute runs verified OGMB through the register interpreter and shared Runtime.
-- Bounded production-native feasibility probe: both candidates return 11.0 through production embedding ABI/GC with 104,001 callbacks/forced collections each. Latest wrapper/host path p50: 8.934 µs Cranelift, 8.913 µs LLVM; direct interpreter p50: 1.757 / 1.738 µs. Different call boundaries; not an AOT comparison or direct Runtime native dispatch.
-- OGM-100: cge-experiments Brick Breaker is pinned at commit 91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c. Its OGM-100 acceptance explicitly scoped the consumer to interpreter-only execution and excluded Native AOT.
+The measured implementation revision is 4458bd6c62901420bc1481b111d468860516a4d4. Fast CI, OGM-30 and OGM-31 passed in [workflow 48740999115](https://github.com/AiratGaliev/ogma/actions/runs/48740999115).
 
-The gate-by-gate audit, including the distinction between bounded evidence and missing production gates, is in decision-record.md and gate-matrix.json. The decision remains **NO-GO**: the current evidence is not sufficient to choose a production backend.
+- OGM-30 throughput and size reports, raw arrays, compiler peak RSS, production Runtime peak RSS, SIMD machine-code artifacts and resolved Cargo.lock: [artifact 16498688962](https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498688962).
+- OGM-31 same-Core-IR portable/native proof and native objects: [artifact 16498364386](https://github.com/AiratGaliev/ogma/actions/runs/48740999115/artifacts/16498364386).
+- Both workflow artifacts have 90-day retention. The committed gzip raw-sample archive remains historical; the workflow artifacts hold the current measurement arrays.
 
-## Reproduction of existing prototype evidence
+Environment: Linux 7.0.0-1020-azure, Intel Xeon Platinum 8573C, LLVM target CPU sapphirerapids, x86_64-unknown-linux-gnu; Rust 1.100.0, LLVM/Clang 18.1.3; 3 warmups, 101 samples and 50,000 iterations/sample.
 
-From the repository root, on the pinned Rust toolchain and an Ubuntu 24.04 x86-64 runner with LLVM 18 and Clang 18 installed:
+## Comparative profiles
 
-    # Recreate the isolated benchmark lock from the workspace-pinned graph (same as CI):
-    cp Cargo.lock benchmarks/backend-codegen/Cargo.lock
-    cargo metadata --manifest-path benchmarks/backend-codegen/Cargo.toml --format-version 1 > /dev/null
-    cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
-    cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
-    cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
-    cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
-    cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- --iterations 50000 --warmups 3 --samples 101 --simd-probe --revision "$(git rev-parse HEAD)" --output /tmp/ogm30-report.json
+Two Release optimization goals were run against the same bounded corpus:
 
-The OGM-31 portable/native fixture proof is reproduced using the commands in ../dual-backend/README.md. The exact generated Cargo lock and complete raw measurement arrays are included in the OGM-30/31 Actions artifacts for the measured revision. The repository commits the compact evidence summary and a historical raw archive from the previous verified run; the latest complete raw arrays remain available for 90 days in the OGM-30 artifact linked above. The source-derived profile and pinned Brick Breaker audit run as part of `ogma-backend-codegen-benchmark`; both are bounded evidence only and do not close the production Runtime, SIMD, target-matrix or matched-optimization gates.
+| Goal | Cranelift | LLVM |
+|---|---|---|
+| Throughput | opt_level=speed | OptimizationLevel::Default |
+| Size | opt_level=speed_and_size | OptimizationLevel::Less |
+
+These are representative mappings of equivalent goals, not identical backend flags. Compile/link warmups and 101 steady-state samples use alternating AB/BA order.
+
+| Goal / metric | Cranelift | LLVM |
+|---|---:|---:|
+| Throughput compile p50 | 755,561 ns | 6,193,388 ns |
+| Throughput link p50 | 59,590,354 ns | 59,826,775 ns |
+| Size compile p50 | 738,548 ns | 6,188,714 ns |
+| Size link p50 | 58,631,497 ns | 58,656,971 ns |
+| Object size (both goals) | 3,104 B | 3,368 B |
+| Shared library size (both goals) | 30,632 B | 26,624 B |
+
+Paired compile/link raw arrays and 95% confidence intervals are in the machine-readable evidence summary. Compile intervals strongly favour Cranelift on these profile adapters; link intervals include zero. The size goal does not reduce the emitted object or shared-library size for this exact-profile corpus. Runtime fixture p50 values are mixed; fixture runtime timings are serial inside each candidate's independently initialized OGM-19 proof Runtime and are not paired cross-backend statistics.
+
+## Cost and Runtime evidence
+
+Isolated peak RSS per process:
+
+| Process | Throughput CRL | Throughput LLVM | Size CRL | Size LLVM |
+|---|---:|---:|---:|---:|
+| Compiler benchmark | 78,500 KiB | 78,464 KiB | 78,464 KiB | 78,504 KiB |
+| Production Runtime probe | 4,968 KiB | 4,860 KiB | 4,860 KiB | 4,860 KiB |
+
+Production Runtime feasibility: both backends return 11.0, matching the production interpreter, and each performs 104,001 production host-callback invocations and forced collections. The probe enters native code through a JavaScript wrapper and registered C host callback; it is not direct native Runtime dispatch or an AOT speed comparison. It covers one no-argument Number/F64 branch only.
+
+The installed LLVM/Clang build-toolchain packages total 446,670 KiB on the measured runner. This is build-machine footprint, not an end-user deployment package measurement.
+
+## Remaining production gates
+
+- General semantics-preserving lowering for representative production-produced Core IR and direct Runtime-native dispatch (OGM-63/64).
+- Production native frame/root lifecycle, collector-integrated stack maps and safepoints (OGM-65).
+- Whole Brick Breaker EngineApi lifecycle and meaningful per-function AOT eligibility. All 16 functions currently have explicit records and remain on portable OGMB/interpreter fallback; eligibility is not assessed, not asserted ineligible.
+- Production SIMD over canonical Core IR/JavaScript or TypedArray semantics, matching widths, numerical constraints and alias/type guards. The current C microkernel is separately labelled feasibility evidence only.
+- Whole-consumer heap/GC/runtime costs and shipped deployment footprint.
+- Real object emission, relocation, linking and execution beyond x86-64 Linux. AArch64 Linux, Windows MSVC x86-64 and Apple Silicon are target-lookup-only; no physical low-/mid-range ARM64 evidence exists.
+- Production exception transitions and debug metadata (OGM-64/69/70/71).
+
+The gate-by-gate state and reopening criteria are in decision-record.md and gate-matrix.json. Interpreter-only dependency isolation is verified by Fast CI for default, no-default-features and all-features profiles of ogma-interpreter and ogma-embedding.
+
+## Reproduction
+
+From a clean repository checkout on the pinned Rust toolchain and an Ubuntu 24.04 x86-64 runner with LLVM 18, Clang 18, build-essential and GNU time installed:
+
+~~~sh
+cp Cargo.lock benchmarks/backend-codegen/Cargo.lock
+cargo metadata --manifest-path benchmarks/backend-codegen/Cargo.toml --format-version 1 > /dev/null
+cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+
+cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
+  --iterations 50000 --warmups 3 --samples 101 --optimization-goal throughput --simd-probe \
+  --revision "$(git rev-parse HEAD)" --output /tmp/ogm30-throughput.json
+
+cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-backend-codegen-benchmark --locked --release -- \
+  --iterations 50000 --warmups 3 --samples 101 --optimization-goal size \
+  --revision "$(git rev-parse HEAD)" --output /tmp/ogm30-size.json
+
+/usr/bin/time -v -o /tmp/ogm30-rss-cranelift.txt \
+  target-ogm30/release/ogma-backend-codegen-benchmark \
+  --compile-only-backend cranelift --optimization-goal throughput \
+  --revision "$(git rev-parse HEAD)" --output /tmp/cranelift-throughput.o
+~~~
+
+The CI workflow runs the four isolated compiler RSS combinations (both backends × both goals), validates all resource/report JSON and uploads raw arrays, time-v logs, objects and libraries. The production Runtime probe measures its own child-process peak RSS. Runtime fixture distributions remain isolated in each backend's initialized proof Runtime; the production interpreter/native probe interleaves the two routes within each candidate process.
 
 ## Committed evidence archive
 
-| File | Content | SHA-256 |
-|---|---|---|
-| `results/ogm62-evidence-summary.json` | Compact medians, target/environment, consumer and gate summary | JSON |
-| `results/ogm62-raw-samples.json.gz` | Historical 101-sample arrays from run 48498285503 / revision `3f9c58e490b4858642439232e5624cd5c5de9a4a` | `746379dd06b07014cf780b5bd3cf28f9128aa26200e55217faada7306779fb2c` |
-| `results/ogm30-Cargo.lock.gz` | Exact standalone benchmark dependency lock from the measured OGM-30/31 run | `82398dbc42b7dbfe8dd2dec026dccad36be031492d4fc7cad4753bdb09a9a700` |
-
-The uncompressed lockfile SHA-256 is `a03b4ab1a33f5991182a5337f0d26552d19fdb45e736177dfeac9c1e2340669c`. Verify the archive with:
-
-```sh
-gzip -t benchmarks/backend-selection/results/ogm62-raw-samples.json.gz
-gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz
-gzip -dc benchmarks/backend-selection/results/ogm62-raw-samples.json.gz | python -m json.tool > /dev/null
-gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum
-```
-
-The current full report and raw arrays are in OGM-30 artifact [16444617947](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947); OGM-31 proof artifacts are in [16442559530](https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16442559530). The committed gzip remains historical.
+- results/ogm62-evidence-summary.json — current bounded profile statistics, process RSS, consumer and gate summary.
+- results/ogm62-evidence-manifest.json — source revision, workflow/artifact IDs, lockfile and verification metadata.
+- results/ogm62-raw-samples.json.gz — historical raw samples; latest full arrays are in the workflow artifact.
+- results/ogm30-Cargo.lock.gz — historical lock archive; the exact latest run lock SHA-256 is recorded in the manifest and the raw Cargo.lock is in artifact 16498688962.
 
 ## Reopening the decision
 
-Re-evaluate the decision only when one benchmark run can feed byte-identical production-produced Core IR into both candidate adapters and compare them against the production interpreter/Runtime and host ABI; include a bounded real-consumer AOT-eligibility/fallback report; run matched throughput- and size-oriented configurations; inspect scalar-loop vectorization; and perform real object emission, relocation, linking and execution for every claimed target. ARM64 low-end support remains conditional until physical-device measurements exist.
-
-Until those gates pass, keep the frontend, canonical Core IR, Runtime and portable interpreter independent of either native backend.
+Choose a production backend only after the remaining production Core IR, Runtime/GC, consumer and target hard gates are met in one reproducible evidence run. If one candidate then satisfies the constraints, add only that candidate's minimal build-time codegen crate. Keep the rejected backend as a reference adapter. Until then, retain the canonical backend-neutral Core IR, OGMB and portable interpreter as the production path.
