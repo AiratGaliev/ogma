@@ -5097,7 +5097,7 @@ fn main() -> Result<()> {
         })
     };
     let report = Report {
-        schema_version: 1,
+        schema_version: 2,
         task: "OGM-30",
         source_revision: o.revision.clone(),
         tested_revision: o.revision.clone(),
@@ -5281,6 +5281,36 @@ mod tests {
             OptimizationGoal::Size.llvm_optimization_level(),
             OptimizationLevel::Less
         );
+    }
+
+    #[test]
+    fn runtime_benchmarks_alternate_candidate_order_and_keep_paired_samples() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let options = Options {
+            iterations: 1,
+            warmups: 2,
+            samples: 101,
+            revision: "test".into(),
+            output: PathBuf::new(),
+            artifact_dir: None,
+            startup_probe: false,
+            simd_probe: false,
+            optimization_goal: OptimizationGoal::Throughput,
+            compile_only_backend: None,
+        };
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let left_order = Rc::clone(&order);
+        let right_order = Rc::clone(&order);
+        let (left, right) = bench_pair(
+            &options,
+            move |_| left_order.borrow_mut().push('L'),
+            move |_| right_order.borrow_mut().push('R'),
+        );
+
+        assert_eq!(&order.borrow()[..6], &['L', 'R', 'R', 'L', 'L', 'R']);
+        assert_eq!(left.raw_ns_per_call_samples.len(), 101);
+        assert_eq!(right.raw_ns_per_call_samples.len(), 101);
     }
 
     #[test]
