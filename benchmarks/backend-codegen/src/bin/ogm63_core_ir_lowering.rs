@@ -242,10 +242,9 @@ fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<Func
     };
     instruction.attributes.clear();
     if operation == "js.get_property" {
-        instruction.attributes.insert(
-            "key".to_owned(),
-            JsonValue::String("label".to_owned()),
-        );
+        instruction
+            .attributes
+            .insert("key".to_owned(), JsonValue::String("label".to_owned()));
     }
     let serialized = serde_json::to_string(&document)?;
     parse_and_verify(&serialized)

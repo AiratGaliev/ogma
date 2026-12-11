@@ -2441,10 +2441,9 @@ mod tests {
         };
         instruction.attributes.clear();
         if operation == "js.get_property" {
-            instruction.attributes.insert(
-                "key".to_owned(),
-                JsonValue::String("label".to_owned()),
-            );
+            instruction
+                .attributes
+                .insert("key".to_owned(), JsonValue::String("label".to_owned()));
         }
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
