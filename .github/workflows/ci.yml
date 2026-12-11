@@ -1432,7 +1432,7 @@ jobs:
                   "LLVM's installed toolchain package footprint is reported separately by each benchmark report.",
               ],
           }
-          (root / "ogm30-compiler-resource-report.json").write_text(json.dumps(output, indent=2) + "\\n")
+          (root / "ogm30-compiler-resource-report.json").write_text(json.dumps(output, indent=2) + "\n")
           PY
 
       - name: Run throughput-oriented Cranelift/LLVM comparison
