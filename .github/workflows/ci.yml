@@ -1703,7 +1703,7 @@ jobs:
           assert report["decision"]["production_backend"] is None
           assert report["decision"]["production_codegen_crate_added"] is False
           assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
-          assert len(report["native_functions"]) == 3
+          assert len(report["native_functions"]) == 4
           branch_native = next(
               function for function in report["native_functions"]
               if function["function"] == "sample"
@@ -1764,6 +1764,50 @@ jobs:
           branch = entry_block["terminator"]
           assert branch["then_effect_arguments"] == ["e1"]
           assert branch["else_effect_arguments"] == ["e1"]
+
+          arithmetic = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_effectful_subtract_multiply"
+          )
+          arithmetic_plan = arithmetic["native_plan"]
+          arithmetic_entry = next(
+              block for block in arithmetic_plan["blocks"]
+              if block["id"] == "entry"
+          )
+          assert arithmetic_plan["effect_entry"] == "e0"
+          subtract = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "subtract"
+          )
+          multiply = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "multiply"
+          )
+          for item, operation, effect_in, effect_out in (
+              (subtract, "subtract", "e0", "e1"),
+              (multiply, "multiply", "e1", "e2"),
+          ):
+              assert item["operation"]["op"] == "arithmetic"
+              assert item["operation"]["arithmetic"] == operation
+              assert item["core_ir_operation"] == f"js.{operation}"
+              assert item["result_type"] == "f64"
+              assert item["effects"]["may_allocate"]
+              assert item["effects"]["may_gc"]
+              assert item["effects"]["may_throw"]
+              assert item["effects"]["may_call_host"]
+              assert item["effects"]["may_reenter"]
+              assert item["effects"]["may_mutate_shape"]
+              assert item["effect_in"] == effect_in
+              assert item["effect_out"] == effect_out
+              assert item["exception"] == {"kind": "propagate"}
+              assert item["exception_flow_elided"] is True
+              assert item["elided_effects"] == [
+                  "may_allocate", "may_gc", "may_throw",
+                  "may_call_host", "may_reenter", "may_mutate_shape",
+              ]
+          arithmetic_return_edge = arithmetic_entry["terminator"]
+          assert arithmetic_return_edge["kind"] == "jump"
+          assert arithmetic_return_edge["effect_arguments"] == ["e2"]
 
           assert len(report["explicit_portable_fallbacks"]) == 10
           generic_add = next(

@@ -122,6 +122,16 @@ pub enum NativeComparison {
     NumberGreaterThan,
 }
 
+/// Numeric arithmetic with proven Number/F64 inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeArithmetic {
+    /// ECMAScript Number subtraction.
+    Subtract,
+    /// ECMAScript Number multiplication.
+    Multiply,
+}
+
 /// One operation in the backend-neutral native SSA plan.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -131,6 +141,12 @@ pub enum NativeOperation {
     /// Comparison after the operand representations have been proven.
     Compare {
         comparison: NativeComparison,
+        left: String,
+        right: String,
+    },
+    /// Number arithmetic after both operands have been proven Number/F64.
+    Arithmetic {
+        arithmetic: NativeArithmetic,
         left: String,
         right: String,
     },
@@ -426,6 +442,21 @@ fn result_fact(
             Some(ValueFact {
                 value_type: NativeType::I1,
                 constant,
+            })
+        }
+        "js.subtract" | "js.multiply"
+            if instruction.operands.len() == 2
+                && NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::F64) =>
+        {
+            let left = operand_fact(instruction, 0, facts)?;
+            let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type != NativeType::F64 || right.value_type != NativeType::F64 {
+                return None;
+            }
+            Some(ValueFact {
+                value_type: NativeType::F64,
+                constant: None,
             })
         }
         "js.less_than" | "js.greater_than"
@@ -906,6 +937,29 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         ));
                     }
                 }
+                "js.subtract" | "js.multiply"
+                    if operand_facts.len() == 2
+                        && operand_facts[0].value_type == NativeType::F64
+                        && operand_facts[1].value_type == NativeType::F64
+                        && result_fact.value_type == NativeType::F64 =>
+                {
+                    let arithmetic = if instruction.op == "js.subtract" {
+                        NativeArithmetic::Subtract
+                    } else {
+                        NativeArithmetic::Multiply
+                    };
+                    operation = Some(NativeOperation::Arithmetic {
+                        arithmetic,
+                        left: instruction.operands[0].clone(),
+                        right: instruction.operands[1].clone(),
+                    });
+                    if instruction.effects.is_effectful() || instruction.exception.is_some() {
+                        proof = Some(format!(
+                            "both operands are proven Number/F64; {} cannot invoke coercion or user code, allocate, or throw",
+                            instruction.op
+                        ));
+                    }
+                }
                 "js.less_than" | "js.greater_than"
                     if operand_facts.len() == 2
                         && operand_facts[0].value_type == NativeType::F64
@@ -986,7 +1040,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 Some(ExceptionFlow::Propagate)
                     if !matches!(
                         instruction.op.as_str(),
-                        "js.to_number" | "js.less_than" | "js.greater_than"
+                        "js.to_number"
+                            | "js.less_than"
+                            | "js.greater_than"
+                            | "js.subtract"
+                            | "js.multiply"
                     ) =>
                 {
                     reasons.push(fallback(
@@ -1001,7 +1059,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 
             let elided_effects = if matches!(
                 instruction.op.as_str(),
-                "js.to_number" | "js.less_than" | "js.greater_than"
+                "js.to_number"
+                    | "js.less_than"
+                    | "js.greater_than"
+                    | "js.subtract"
+                    | "js.multiply"
             ) && proof.is_some()
             {
                 elided_effect_names(instruction.effects)
@@ -1282,7 +1344,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 fn native_operands(operation: &NativeOperation) -> Vec<&str> {
     match operation {
         NativeOperation::Constant { .. } => Vec::new(),
-        NativeOperation::Compare { left, right, .. } => vec![left, right],
+        NativeOperation::Compare { left, right, .. }
+        | NativeOperation::Arithmetic { left, right, .. } => vec![left, right],
         NativeOperation::Copy { value } => vec![value],
     }
 }
@@ -1593,6 +1656,26 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::Arithmetic {
+                    arithmetic,
+                    left,
+                    right,
+                } => {
+                    let expected_operation = match arithmetic {
+                        NativeArithmetic::Subtract => "js.subtract",
+                        NativeArithmetic::Multiply => "js.multiply",
+                    };
+                    if instruction.core_ir_operation != expected_operation
+                        || definitions.get(left) != Some(&NativeType::F64)
+                        || definitions.get(right) != Some(&NativeType::F64)
+                        || instruction.result_type != NativeType::F64
+                    {
+                        bail!(
+                            "native verifier: arithmetic {} has an invalid operation or representation",
+                            instruction.id
+                        );
+                    }
+                }
                 NativeOperation::Copy { value } => {
                     if definitions.get(value) != Some(&instruction.result_type) {
                         bail!(
@@ -1695,6 +1778,20 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                                 ..
                             } | NativeOperation::Constant {
                                 constant: NativeConstant::I1 { .. },
+                            }
+                        )
+                        | (
+                            "js.subtract",
+                            NativeOperation::Arithmetic {
+                                arithmetic: NativeArithmetic::Subtract,
+                                ..
+                            }
+                        )
+                        | (
+                            "js.multiply",
+                            NativeOperation::Arithmetic {
+                                arithmetic: NativeArithmetic::Multiply,
+                                ..
                             }
                         )
                 );
@@ -2035,6 +2132,22 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                         let false_value = builder.ins().iconst(types::I8, 0);
                         builder.ins().select(predicate, true_value, false_value)
                     }
+                    NativeOperation::Arithmetic {
+                        arithmetic,
+                        left,
+                        right,
+                    } => {
+                        let left_value = *values.get(left).with_context(|| {
+                            format!("Cranelift arithmetic left operand missing in {}", instruction.id)
+                        })?;
+                        let right_value = *values.get(right).with_context(|| {
+                            format!("Cranelift arithmetic right operand missing in {}", instruction.id)
+                        })?;
+                        match arithmetic {
+                            NativeArithmetic::Subtract => builder.ins().fsub(left_value, right_value),
+                            NativeArithmetic::Multiply => builder.ins().fmul(left_value, right_value),
+                        }
+                    }
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
@@ -2262,6 +2375,30 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                             .into(),
                     }
                 }
+                NativeOperation::Arithmetic {
+                    arithmetic,
+                    left,
+                    right,
+                } => {
+                    let left_value = values
+                        .get(left)
+                        .copied()
+                        .with_context(|| format!("LLVM arithmetic left operand {left} missing"))?
+                        .into_float_value();
+                    let right_value = values
+                        .get(right)
+                        .copied()
+                        .with_context(|| format!("LLVM arithmetic right operand {right} missing"))?
+                        .into_float_value();
+                    match arithmetic {
+                        NativeArithmetic::Subtract => builder
+                            .build_float_sub(left_value, right_value, &instruction.result)?
+                            .into(),
+                        NativeArithmetic::Multiply => builder
+                            .build_float_mul(left_value, right_value, &instruction.result)?
+                            .into(),
+                    }
+                }
                 NativeOperation::Copy { value } => values
                     .get(value)
                     .copied()
@@ -2449,6 +2586,87 @@ mod tests {
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
     }
 
+    fn effectful_numeric_arithmetic_document() -> FunctionDocument {
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let function = &mut document.function;
+        function.id = "fn_effectful_arithmetic".to_owned();
+        function.name = "sample_effectful_subtract_multiply".to_owned();
+        function.effect_entry = Some("e0".to_owned());
+
+        let mut entry = function.blocks[0].clone();
+        let source = entry.instructions[0].source.clone();
+        entry
+            .parameters
+            .push(BlockParameter::Effect(EffectDefinition {
+                id: "e0".to_owned(),
+                kind: "effect".to_owned(),
+            }));
+
+        let mut subtract = entry.instructions[0].clone();
+        subtract.id = "subtract".to_owned();
+        subtract.op = "js.subtract".to_owned();
+        subtract.operands = vec!["arg_left".to_owned(), "arg_right".to_owned()];
+        let subtract_result = subtract.result.as_mut().unwrap();
+        subtract_result.id = "difference".to_owned();
+        subtract_result.semantic_type = SemanticType::Number;
+        subtract_result.representation = Representation::F64;
+        subtract.attributes.clear();
+        subtract.effects = Effects {
+            may_allocate: true,
+            may_gc: true,
+            may_throw: true,
+            may_suspend: false,
+            may_call_host: true,
+            may_reenter: true,
+            may_mutate_shape: true,
+        };
+        subtract.effect_in = Some("e0".to_owned());
+        subtract.effect_out = Some("e1".to_owned());
+        subtract.exception = Some(ExceptionFlow::Propagate);
+
+        let mut multiply = subtract.clone();
+        multiply.id = "multiply".to_owned();
+        multiply.op = "js.multiply".to_owned();
+        multiply.operands = vec!["difference".to_owned(), "arg_right".to_owned()];
+        let multiply_result = multiply.result.as_mut().unwrap();
+        multiply_result.id = "product".to_owned();
+        multiply.effect_in = Some("e1".to_owned());
+        multiply.effect_out = Some("e2".to_owned());
+
+        entry.instructions = vec![subtract, multiply];
+        entry.terminator = Terminator::Jump {
+            target: "return_block".to_owned(),
+            arguments: vec!["product".to_owned(), "e2".to_owned()],
+            source: source.clone(),
+        };
+
+        let return_block = BasicBlock {
+            id: "return_block".to_owned(),
+            parameters: vec![
+                BlockParameter::Value(ogma_core_ir::ValueDefinition {
+                    id: "return_value".to_owned(),
+                    kind: "value".to_owned(),
+                    semantic_type: SemanticType::Number,
+                    representation: Representation::F64,
+                }),
+                BlockParameter::Effect(EffectDefinition {
+                    id: "e_return".to_owned(),
+                    kind: "effect".to_owned(),
+                }),
+            ],
+            exception_parameter: None,
+            instructions: Vec::new(),
+            terminator: Terminator::Return {
+                value: Some("return_value".to_owned()),
+                source,
+            },
+        };
+
+        function.blocks = vec![entry, return_block];
+        let serialized = serde_json::to_string(&document).unwrap();
+        ogma_core_ir::parse_and_verify(&serialized).unwrap()
+    }
+
     fn effectful_numeric_less_than_document() -> FunctionDocument {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let function = &mut document.function;
@@ -2511,6 +2729,83 @@ mod tests {
 
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
+    }
+
+    #[test]
+    fn proven_numeric_subtract_and_multiply_lower_with_effect_and_exception_proofs() {
+        let document = effectful_numeric_arithmetic_document();
+        let original = document.clone();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("proven Number/F64 subtract and multiply should lower natively");
+        };
+
+        assert_eq!(document, original);
+        assert_eq!(function.elided_effect_operation_count, 2);
+        assert_eq!(function.effect_entry.as_deref(), Some("e0"));
+        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        assert_eq!(entry.effect_parameters, vec!["e0".to_owned()]);
+        let subtract = entry.instructions.iter().find(|item| item.id == "subtract").unwrap();
+        let multiply = entry.instructions.iter().find(|item| item.id == "multiply").unwrap();
+
+        assert_eq!(subtract.core_ir_operation, "js.subtract");
+        assert_eq!(
+            subtract.operation,
+            NativeOperation::Arithmetic {
+                arithmetic: NativeArithmetic::Subtract,
+                left: "arg_left".to_owned(),
+                right: "arg_right".to_owned(),
+            }
+        );
+        assert_eq!(subtract.result_type, NativeType::F64);
+        assert_eq!(subtract.effect_in.as_deref(), Some("e0"));
+        assert_eq!(subtract.effect_out.as_deref(), Some("e1"));
+        assert_eq!(subtract.exception, Some(ExceptionFlow::Propagate));
+        assert!(subtract.exception_flow_elided);
+
+        assert_eq!(multiply.core_ir_operation, "js.multiply");
+        assert_eq!(
+            multiply.operation,
+            NativeOperation::Arithmetic {
+                arithmetic: NativeArithmetic::Multiply,
+                left: "difference".to_owned(),
+                right: "arg_right".to_owned(),
+            }
+        );
+        assert_eq!(multiply.result_type, NativeType::F64);
+        assert_eq!(multiply.effect_in.as_deref(), Some("e1"));
+        assert_eq!(multiply.effect_out.as_deref(), Some("e2"));
+        assert_eq!(multiply.exception, Some(ExceptionFlow::Propagate));
+        assert!(multiply.exception_flow_elided);
+
+        let NativeTerminator::Jump {
+            effect_arguments, ..
+        } = &entry.terminator else {
+            panic!("numeric arithmetic result must forward its effect token to the return block");
+        };
+        assert_eq!(effect_arguments, &vec!["e2".to_owned()]);
+        assert!(function.optimizations.iter().any(|item| {
+            item.instruction_id == "subtract"
+                && item.operation == "js.subtract"
+                && item.proof.contains("Number/F64")
+        }));
+        assert!(function.optimizations.iter().any(|item| {
+            item.instruction_id == "multiply"
+                && item.operation == "js.multiply"
+                && item.proof.contains("Number/F64")
+        }));
+        verify_native_function(&function).unwrap();
+    }
+
+    #[test]
+    fn native_verifier_rejects_arithmetic_effect_elision_without_operation_specific_proof() {
+        let document = effectful_numeric_arithmetic_document();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected proven numeric arithmetic to lower natively");
+        };
+        function
+            .optimizations
+            .retain(|item| item.instruction_id != "multiply");
+        assert!(verify_native_function(&function).is_err());
     }
 
     #[test]

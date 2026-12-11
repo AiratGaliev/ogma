@@ -218,6 +218,102 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
     })
 }
 
+fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
+    let function = &mut document.function;
+    function.id = "fn_effectful_arithmetic".to_owned();
+    function.name = "sample_effectful_subtract_multiply".to_owned();
+    function.effect_entry = Some("e0".to_owned());
+
+    let mut entry = function.blocks[0].clone();
+    let source = entry
+        .instructions
+        .first()
+        .context("numeric arithmetic source instruction missing")?
+        .source
+        .clone();
+    entry
+        .parameters
+        .push(BlockParameter::Effect(EffectDefinition {
+            id: "e0".to_owned(),
+            kind: "effect".to_owned(),
+        }));
+
+    let mut subtract = entry
+        .instructions
+        .first()
+        .context("numeric arithmetic subtraction template missing")?
+        .clone();
+    subtract.id = "subtract".to_owned();
+    subtract.op = "js.subtract".to_owned();
+    subtract.operands = vec!["arg_left".to_owned(), "arg_right".to_owned()];
+    let subtract_result = subtract
+        .result
+        .as_mut()
+        .context("numeric subtraction result missing")?;
+    subtract_result.id = "difference".to_owned();
+    subtract_result.semantic_type = ogma_core_ir::SemanticType::Number;
+    subtract_result.representation = ogma_core_ir::Representation::F64;
+    subtract.attributes.clear();
+    subtract.effects = Effects {
+        may_allocate: true,
+        may_gc: true,
+        may_throw: true,
+        may_suspend: false,
+        may_call_host: true,
+        may_reenter: true,
+        may_mutate_shape: true,
+    };
+    subtract.effect_in = Some("e0".to_owned());
+    subtract.effect_out = Some("e1".to_owned());
+    subtract.exception = Some(ExceptionFlow::Propagate);
+
+    let mut multiply = subtract.clone();
+    multiply.id = "multiply".to_owned();
+    multiply.op = "js.multiply".to_owned();
+    multiply.operands = vec!["difference".to_owned(), "arg_right".to_owned()];
+    multiply
+        .result
+        .as_mut()
+        .context("numeric multiplication result missing")?
+        .id = "product".to_owned();
+    multiply.effect_in = Some("e1".to_owned());
+    multiply.effect_out = Some("e2".to_owned());
+
+    entry.instructions = vec![subtract, multiply];
+    entry.terminator = Terminator::Jump {
+        target: "return_block".to_owned(),
+        arguments: vec!["product".to_owned(), "e2".to_owned()],
+        source: source.clone(),
+    };
+    let return_block = ogma_core_ir::BasicBlock {
+        id: "return_block".to_owned(),
+        parameters: vec![
+            BlockParameter::Value(ogma_core_ir::ValueDefinition {
+                id: "return_value".to_owned(),
+                kind: "value".to_owned(),
+                semantic_type: ogma_core_ir::SemanticType::Number,
+                representation: ogma_core_ir::Representation::F64,
+            }),
+            BlockParameter::Effect(EffectDefinition {
+                id: "e_return".to_owned(),
+                kind: "effect".to_owned(),
+            }),
+        ],
+        exception_parameter: None,
+        instructions: Vec::new(),
+        terminator: Terminator::Return {
+            value: Some("return_value".to_owned()),
+            source,
+        },
+    };
+
+    function.blocks = vec![entry, return_block];
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized)
+        .map_err(|diagnostics| anyhow!("effectful Number/F64 arithmetic fixture is invalid: {diagnostics:?}"))
+}
+
 fn dynamic_property_access_document(root: &Path, operation: &str) -> Result<FunctionDocument> {
     if !matches!(operation, "js.get_property" | "js.get_element") {
         bail!("unsupported synthetic dynamic property operation {operation}");
@@ -673,6 +769,21 @@ fn main() -> Result<()> {
         ],
     )?;
 
+    let numeric_arithmetic = effectful_numeric_arithmetic_document(&root)?;
+    let numeric_arithmetic_results = run_native_comparison(
+        &work_directory,
+        std::slice::from_ref(&numeric_arithmetic),
+        "sample_effectful_subtract_multiply",
+        &[
+            vec![7.0, 8.0],
+            vec![8.0, 7.0],
+            vec![-0.0, 0.0],
+            vec![f64::INFINITY, 2.0],
+            vec![1.0, f64::INFINITY],
+            vec![f64::MAX, 2.0],
+        ],
+    )?;
+
     let source_documents = compile_source_documents()?;
     let source_fallbacks = fallback_summary(&source_documents)?;
     let source_branch_results = run_native_comparison(
@@ -749,11 +860,16 @@ fn main() -> Result<()> {
             "candidates_are_research_adapters": true,
             "portable_ogmb_interpreter_remains_semantic_oracle": true
         },
-        "native_functions": [branch_results, effectful_less_than_results, source_branch_results],
+        "native_functions": [
+            branch_results,
+            effectful_less_than_results,
+            numeric_arithmetic_results,
+            source_branch_results
+        ],
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "This initial lowering profile covers primitive constants, strict equality, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
+            "The current lowering profile covers primitive constants, strict equality, Number/F64 subtraction and multiplication, numeric relational comparisons, explicit CFG branches and returns; generic js.add remains dynamic/boxed and falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic addition without a numeric proof, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
@@ -792,6 +908,39 @@ mod tests {
             JsonValue::String("number".to_owned())
         );
         assert_eq!(constant.attributes["value"], JsonValue::Number(42.into()));
+    }
+
+    #[test]
+    fn proven_numeric_subtract_and_multiply_have_one_verified_native_plan() {
+        let root = repo_root().unwrap();
+        let document = effectful_numeric_arithmetic_document(&root).unwrap();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("proven Number/F64 arithmetic must lower natively");
+        };
+        core_ir_lowering::verify_native_function(&function).unwrap();
+        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        let subtract = entry.instructions.iter().find(|item| item.id == "subtract").unwrap();
+        let multiply = entry.instructions.iter().find(|item| item.id == "multiply").unwrap();
+        assert!(matches!(
+            subtract.operation,
+            core_ir_lowering::NativeOperation::Arithmetic {
+                arithmetic: core_ir_lowering::NativeArithmetic::Subtract,
+                ..
+            }
+        ));
+        assert!(matches!(
+            multiply.operation,
+            core_ir_lowering::NativeOperation::Arithmetic {
+                arithmetic: core_ir_lowering::NativeArithmetic::Multiply,
+                ..
+            }
+        ));
+        assert_eq!(subtract.effect_in.as_deref(), Some("e0"));
+        assert_eq!(subtract.effect_out.as_deref(), Some("e1"));
+        assert_eq!(multiply.effect_in.as_deref(), Some("e1"));
+        assert_eq!(multiply.effect_out.as_deref(), Some("e2"));
+        assert!(subtract.exception_flow_elided);
+        assert!(multiply.exception_flow_elided);
     }
 
     #[test]

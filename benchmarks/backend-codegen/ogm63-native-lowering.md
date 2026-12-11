@@ -18,6 +18,7 @@ The first executable profile is intentionally narrow:
 
 - Number/F64 function parameters and return values;
 - Number/F64 constants, numeric strict equality and numeric relational comparisons;
+- Number/F64 `js.subtract` and `js.multiply` when both operands have proven numeric representations;
 - `ToNumber(Number)` identity;
 - explicit CFG branches, block parameters and returns;
 - constant folding and constant-Boolean branch simplification after a proof;
@@ -31,13 +32,13 @@ Native entry points are specialized internal functions, not public JavaScript en
 
 This profile does not approximate generic ECMAScript behaviour. Dynamic addition/coercion, property and element access, calls and construction, host capabilities, closures/environments, local exception handlers, Promise operations, suspension and unsupported representations yield an explicit `PortableFallback` decision with the operation identity, contract-valid attributes and source provenance where available. Even when an unsupported function signature causes an early fallback, property/element operations receive operation-scoped shape-guard diagnostics. Property/element reads remain portable until a verified object-shape/prototype guard and generic Runtime miss path can preserve getters, proxies, mutation and re-entrancy semantics.
 
-Conservative Core IR effects are removed only where the representation proof makes the dynamic path impossible. Representation proofs are used only for operations whose Core IR semantics are currently declared and whose observable effects are proven unreachable. The current native profile includes constants, equality, numeric relational comparisons, CFG and returns. For relational comparisons, the verifier retains the conservative Core IR effect chain; only after both operands are proven Number/F64 does native lowering elide the unreachable allocation/GC/throw/host/reentrancy/shape effects, with a verifier-tested proof record and unchanged source metadata. Each transformation records its proof and retains original source metadata.
+Conservative Core IR effects are removed only where the representation proof makes the dynamic path impossible. Representation proofs are used only for operations whose Core IR semantics are currently declared and whose observable effects are proven unreachable. The current native profile includes constants, equality, Number/F64 subtraction and multiplication, numeric relational comparisons, CFG and returns. For relational comparisons and subtraction/multiplication, the verifier retains the conservative Core IR effect chain; only after the operands are proven Number/F64 does native lowering elide the unreachable coercion/allocation/GC/throw/host/re-entrancy/shape effects, with an operation-specific verifier-tested proof record and unchanged source metadata. Each transformation records its proof and retains original source metadata.
 
 ## Verification and measurement
 
 The evidence binary exercises:
 
-- the canonical numeric branch fixture and a synthetic Core IR v1 Number/F64 relational comparison with a fully populated conservative effect-token chain;
+- the canonical numeric branch fixture, a synthetic Core IR v1 Number/F64 relational comparison, and a synthetic Number/F64 subtraction→multiplication chain with conservative effect-token inputs/outputs and propagated exception metadata;
 - a source-generated Number/F64 branch through the production frontend/compiler;
 - interpreter/native exact-result comparison for both candidate backends;
 - the generic-add loop, call, host, closure, environment, exception, Promise and async fixtures that must remain on the portable path;
@@ -46,7 +47,7 @@ The evidence binary exercises:
 - five timed samples per candidate, each using 20,000 round-robin calls over the verified case set, with median and p95 latency;
 - a per-sample checksum that incorporates each result and iteration index, compared between native and interpreter to verify that both benchmark the same input schedule.
 
-Allocation counts are not yet instrumented for the interpreter, so the report does not claim interpreter allocation totals. The current proof does not establish general AOT arithmetic, dynamic-helper fast paths or allocation performance.
+Allocation counts are not yet instrumented for the interpreter, so the report does not claim interpreter allocation totals. The current proof now covers only typed Number/F64 subtraction and multiplication; it still does not establish generic addition/string-concatenation, division/remainder, dynamic-helper fast paths or allocation performance.
 
 This task's first lowering slice does not implement production Runtime helper dispatch, native GC root maps/stack maps, safepoint and frame lifecycle, mixed native/interpreter transitions, target linker orchestration or application packaging. Those remain separate M3 ownership boundaries. Neither candidate is selected for production by this evidence.
 
