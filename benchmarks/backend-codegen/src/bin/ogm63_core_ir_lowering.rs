@@ -361,7 +361,7 @@ fn benchmark_interpreter(
 
 fn native_plan(document: &FunctionDocument) -> Result<NativeFunction> {
     match lower_function(document)? {
-        LoweringDecision::Native { function } => Ok(function),
+        LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
             bail!(
                 "expected native eligibility for {} but got portable fallback: {reasons:?}",

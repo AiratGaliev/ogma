@@ -26,8 +26,8 @@ use inkwell::{
     values::{BasicValueEnum, PhiValue},
 };
 use ogma_core_ir::{
-    BasicBlock, BlockParameter, EffectDefinition, Effects, ExceptionFlow, FunctionDocument,
-    Representation, SemanticType, Source, Terminator, UnreachableReason, verify_document,
+    BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation, SemanticType,
+    Source, Terminator, UnreachableReason, verify_document,
 };
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -276,7 +276,7 @@ pub struct NativeFunction {
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum LoweringDecision {
     /// Native lowering succeeded and passed the native-plan verifier.
-    Native { function: NativeFunction },
+    Native { function: Box<NativeFunction> },
     /// The function must remain on verified portable OGMB/interpreter.
     PortableFallback { reasons: Vec<FallbackDiagnostic> },
 }
@@ -460,16 +460,16 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
     }
     for block in &function.blocks {
         for parameter in &block.parameters {
-            if let BlockParameter::Value(value) = parameter {
-                if let Some(value_type) = NativeType::from_block_value(value) {
-                    facts.insert(
-                        value.id.clone(),
-                        ValueFact {
-                            value_type,
-                            constant: None,
-                        },
-                    );
-                }
+            if let BlockParameter::Value(value) = parameter
+                && let Some(value_type) = NativeType::from_block_value(value)
+            {
+                facts.insert(
+                    value.id.clone(),
+                    ValueFact {
+                        value_type,
+                        constant: None,
+                    },
+                );
             }
         }
     }
@@ -481,11 +481,11 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
                 let Some(result) = instruction.result.as_ref() else {
                     continue;
                 };
-                if let Some(fact) = result_fact(instruction, &facts) {
-                    if facts.get(&result.id).copied() != Some(fact) {
-                        facts.insert(result.id.clone(), fact);
-                        changed = true;
-                    }
+                if let Some(fact) = result_fact(instruction, &facts)
+                    && facts.get(&result.id).copied() != Some(fact)
+                {
+                    facts.insert(result.id.clone(), fact);
+                    changed = true;
                 }
             }
         }
@@ -513,13 +513,13 @@ fn edge_values(
             let actual = facts.get(argument).ok_or_else(|| {
                 anyhow!("no proven native representation for edge value {argument}")
             })?;
-            if let Some(declared) = NativeType::from_block_value(expected) {
-                if actual.value_type != declared {
-                    bail!(
-                        "edge value {argument} violates native representation of block parameter {}",
-                        expected.id
-                    );
-                }
+            if let Some(declared) = NativeType::from_block_value(expected)
+                && actual.value_type != declared
+            {
+                bail!(
+                    "edge value {argument} violates native representation of block parameter {}",
+                    expected.id
+                );
             }
             values.push(argument.clone());
         }
@@ -1172,7 +1172,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         entry_contract: "Specialized internal Number/F64 ABI. A dynamic caller must prove or guard every argument as Number before calling; otherwise dispatch the canonical function through portable OGMB/interpreter. This object is not a public JavaScript entry point.".to_owned(),
     };
     verify_native_function(&native)?;
-    Ok(LoweringDecision::Native { function: native })
+    Ok(LoweringDecision::Native {
+        function: Box::new(native),
+    })
 }
 
 fn native_operands(operation: &NativeOperation) -> Vec<&str> {
@@ -2067,6 +2069,7 @@ fn add_llvm_phi_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ogma_core_ir::{EffectDefinition, Effects};
 
     fn load_fixture(path: &str) -> FunctionDocument {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
