@@ -507,9 +507,7 @@ fn result_fact(
                         value: !value.is_nan() && value != 0.0,
                     })
                 }
-                Some(NativeConstant::I1 { value }) => {
-                    Some(NativeConstant::I1 { value })
-                }
+                Some(NativeConstant::I1 { value }) => Some(NativeConstant::I1 { value }),
                 None => None,
             };
             Some(ValueFact {
@@ -824,95 +822,109 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             ));
         }
         let unsupported = match instruction.op.as_str() {
-                "js.get_property" => Some((
-                    "native.object_shape_guard_fallback",
-                    "Named property reads require a verified object-shape/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
-                )),
-                "js.get_element" => Some((
-                    "native.element_shape_guard_fallback",
-                    "Computed element reads require a verified element-kind/bounds/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
-                )),
-                "js.set_property" | "js.set_element" => Some((
-                    "native.dynamic_property_write_fallback",
-                    "Property writes require descriptor/prototype semantics, mutation tracking and a generic Runtime helper path; retain the operation on portable OGMB.",
-                )),
-                "js.add" => Some((
-                    "native.dynamic_add_fallback",
-                    "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; it requires a guarded numeric path and a semantics-preserving generic Runtime fallback.",
-                )),
-                "js.call" | "js.construct" => Some((
-                    "native.call_boundary_fallback",
-                    "Calls and construction require the shared Runtime call convention, receiver/newTarget semantics, reentrancy and explicit completion propagation.",
-                )),
-                "host.call" => Some((
-                    "native.host_call_fallback",
-                    "Host calls require the versioned host ABI, capability validation, callback lifetime and reentrant completion path.",
-                )),
-                "closure.create" => Some((
-                    "native.closure_create_fallback",
-                    "Closure allocation requires the Runtime function table, captured environment materialization and GC root lifecycle.",
-                )),
-                "env.load" | "env.store" => Some((
-                    "native.lexical_environment_fallback",
-                    "Lexical environment operations require the shared Runtime binding-cell, TDZ and capture-alias semantics.",
-                )),
-                "js.throw" => Some((
-                    "native.throw_completion_fallback",
-                    "Throw requires an explicit native completion convention and handler/activation propagation; retain the operation on portable OGMB.",
-                )),
-                "js.promise_resolve" | "js.promise_reject" | "js.promise_then" => Some((
-                    "native.promise_fallback",
-                    "Promise operations require Runtime-owned Promise state and the host-driven PromiseJobs queue.",
-                )),
-                "async.await" => Some((
-                    "native.suspension_fallback",
-                    "Suspension requires a resumable continuation and cannot be represented by this synchronous native entry profile.",
-                )),
-                "js.to_boolean"
-                    if instruction.operands.iter().any(|value| !matches!(
+            "js.get_property" => Some((
+                "native.object_shape_guard_fallback",
+                "Named property reads require a verified object-shape/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
+            )),
+            "js.get_element" => Some((
+                "native.element_shape_guard_fallback",
+                "Computed element reads require a verified element-kind/bounds/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
+            )),
+            "js.set_property" | "js.set_element" => Some((
+                "native.dynamic_property_write_fallback",
+                "Property writes require descriptor/prototype semantics, mutation tracking and a generic Runtime helper path; retain the operation on portable OGMB.",
+            )),
+            "js.add" => Some((
+                "native.dynamic_add_fallback",
+                "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; it requires a guarded numeric path and a semantics-preserving generic Runtime fallback.",
+            )),
+            "js.call" | "js.construct" => Some((
+                "native.call_boundary_fallback",
+                "Calls and construction require the shared Runtime call convention, receiver/newTarget semantics, reentrancy and explicit completion propagation.",
+            )),
+            "host.call" => Some((
+                "native.host_call_fallback",
+                "Host calls require the versioned host ABI, capability validation, callback lifetime and reentrant completion path.",
+            )),
+            "closure.create" => Some((
+                "native.closure_create_fallback",
+                "Closure allocation requires the Runtime function table, captured environment materialization and GC root lifecycle.",
+            )),
+            "env.load" | "env.store" => Some((
+                "native.lexical_environment_fallback",
+                "Lexical environment operations require the shared Runtime binding-cell, TDZ and capture-alias semantics.",
+            )),
+            "js.throw" => Some((
+                "native.throw_completion_fallback",
+                "Throw requires an explicit native completion convention and handler/activation propagation; retain the operation on portable OGMB.",
+            )),
+            "js.promise_resolve" | "js.promise_reject" | "js.promise_then" => Some((
+                "native.promise_fallback",
+                "Promise operations require Runtime-owned Promise state and the host-driven PromiseJobs queue.",
+            )),
+            "async.await" => Some((
+                "native.suspension_fallback",
+                "Suspension requires a resumable continuation and cannot be represented by this synchronous native entry profile.",
+            )),
+            "js.to_boolean"
+                if instruction.operands.iter().any(|value| {
+                    !matches!(
                         facts.get(value).map(|fact| fact.value_type),
                         Some(NativeType::F64 | NativeType::I1)
-                    )) => Some((
-                        "native.dynamic_truthiness_fallback",
-                        "ToBoolean is specialized only for proven Number/F64 or Boolean/I1 inputs; dynamic values retain the portable Runtime path.",
-                    )),
-                "js.to_number"
-                    if instruction.operands.iter().any(|value| {
-                        facts.get(value).map(|fact| fact.value_type) != Some(NativeType::F64)
-                    }) => Some((
-                        "native.dynamic_numeric_conversion_fallback",
-                        "ToNumber is specialized only for proven Number/F64 identity inputs; other values require Runtime coercion semantics.",
-                    )),
-                "js.to_string" | "js.typeof" => Some((
-                    "native.dynamic_conversion_fallback",
-                    "This conversion has no proven native lowering for its current semantic representation.",
-                )),
-                "js.less_than" | "js.greater_than"
-                    if instruction.operands.iter().any(|value| {
-                        facts.get(value).map(|fact| fact.value_type) != Some(NativeType::F64)
-                    }) => Some((
-                        "native.dynamic_relational_fallback",
-                        "Relational comparison is specialized only for proven Number/F64 operands; dynamic coercion remains on the portable Runtime path.",
-                    )),
-                "js.strict_equal" if result_fact(instruction, &facts).is_none() => Some((
-                    "native.dynamic_equality_fallback",
-                    "Strict equality requires two matching proven scalar representations in this native profile.",
-                )),
-                "js.constant" | "js.copy"
-                    if instruction
-                        .result
-                        .as_ref()
-                        .is_some_and(|result| !facts.contains_key(&result.id)) => Some((
+                    )
+                }) =>
+            {
+                Some((
+                    "native.dynamic_truthiness_fallback",
+                    "ToBoolean is specialized only for proven Number/F64 or Boolean/I1 inputs; dynamic values retain the portable Runtime path.",
+                ))
+            }
+            "js.to_number"
+                if instruction.operands.iter().any(|value| {
+                    facts.get(value).map(|fact| fact.value_type) != Some(NativeType::F64)
+                }) =>
+            {
+                Some((
+                    "native.dynamic_numeric_conversion_fallback",
+                    "ToNumber is specialized only for proven Number/F64 identity inputs; other values require Runtime coercion semantics.",
+                ))
+            }
+            "js.to_string" | "js.typeof" => Some((
+                "native.dynamic_conversion_fallback",
+                "This conversion has no proven native lowering for its current semantic representation.",
+            )),
+            "js.less_than" | "js.greater_than"
+                if instruction.operands.iter().any(|value| {
+                    facts.get(value).map(|fact| fact.value_type) != Some(NativeType::F64)
+                }) =>
+            {
+                Some((
+                    "native.dynamic_relational_fallback",
+                    "Relational comparison is specialized only for proven Number/F64 operands; dynamic coercion remains on the portable Runtime path.",
+                ))
+            }
+            "js.strict_equal" if result_fact(instruction, &facts).is_none() => Some((
+                "native.dynamic_equality_fallback",
+                "Strict equality requires two matching proven scalar representations in this native profile.",
+            )),
+            "js.constant" | "js.copy"
+                if instruction
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| !facts.contains_key(&result.id)) =>
+            {
+                Some((
                     "native.unsupported_scalar_representation",
                     "This constant or copy uses a representation outside the initial native scalar profile.",
-                )),
-                "js.subtract" | "js.multiply" => None, // The guarded-arithmetic diagnostic above is authoritative.
-                "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than"
-                | "js.greater_than" | "js.to_number" => None,
-                _ => Some((
-                    "native.operation_requires_portable_runtime",
-                    "The operation has no verified native lowering or Runtime helper adapter in this candidate profile.",
-                )),
+                ))
+            }
+            "js.subtract" | "js.multiply" => None, // The guarded-arithmetic diagnostic above is authoritative.
+            "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than"
+            | "js.greater_than" | "js.to_number" => None,
+            _ => Some((
+                "native.operation_requires_portable_runtime",
+                "The operation has no verified native lowering or Runtime helper adapter in this candidate profile.",
+            )),
         };
         if let Some((code, message)) = unsupported {
             reasons.push(fallback(
@@ -1156,11 +1168,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 {
                     let input = operand_facts[0];
                     operation = Some(match input.constant {
-                        Some(NativeConstant::I1 { value }) => {
-                            NativeOperation::Constant {
-                                constant: NativeConstant::I1 { value },
-                            }
-                        }
+                        Some(NativeConstant::I1 { value }) => NativeOperation::Constant {
+                            constant: NativeConstant::I1 { value },
+                        },
                         Some(NativeConstant::F64 { bits }) => {
                             let value = f64::from_bits(bits);
                             NativeOperation::Constant {
@@ -1245,7 +1255,12 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 
             let elided_effects = if matches!(
                 instruction.op.as_str(),
-                "js.to_number" | "js.to_boolean" | "js.less_than" | "js.greater_than" | "js.subtract" | "js.multiply"
+                "js.to_number"
+                    | "js.to_boolean"
+                    | "js.less_than"
+                    | "js.greater_than"
+                    | "js.subtract"
+                    | "js.multiply"
             ) && proof.is_some()
             {
                 elided_effect_names(instruction.effects)
@@ -3464,8 +3479,7 @@ mod tests {
 
         for (path, expected_diagnostics) in cases {
             let document = load_fixture(path);
-            let LoweringDecision::PortableFallback { reasons } =
-                lower_function(&document).unwrap()
+            let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
             else {
                 panic!("{path} must remain on the portable interpreter");
             };
@@ -3480,12 +3494,19 @@ mod tests {
                     .unwrap_or_else(|| panic!("{path} is missing {operation}"));
                 let diagnostic = reasons
                     .iter()
-                    .find(|reason| reason.instruction_id.as_deref() == Some(instruction.id.as_str()))
-                    .unwrap_or_else(|| panic!("{path} has no operation-scoped {operation} diagnostic"));
+                    .find(|reason| {
+                        reason.instruction_id.as_deref() == Some(instruction.id.as_str())
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("{path} has no operation-scoped {operation} diagnostic")
+                    });
 
                 assert_eq!(diagnostic.code, *expected_code, "{path}/{operation}");
                 assert_eq!(diagnostic.operation.as_deref(), Some(*operation));
-                assert_eq!(diagnostic.attributes.as_ref(), Some(&instruction.attributes));
+                assert_eq!(
+                    diagnostic.attributes.as_ref(),
+                    Some(&instruction.attributes)
+                );
                 assert_eq!(diagnostic.source.as_ref(), Some(&instruction.source));
                 assert_eq!(diagnostic.effects, Some(instruction.effects));
                 assert_eq!(diagnostic.effect_in, instruction.effect_in);
