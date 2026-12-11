@@ -2,10 +2,10 @@
   "schema_version": 3,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
-  "final_verified_head": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
+  "audited_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
+  "final_verified_head": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -15,47 +15,47 @@
   },
   "evidence": {
     "ogm30": {
-      "tested_revision": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
-      "workflow_run_id": 48621884089,
-      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
-      "runner": "Linux 7.0.0-1020-azure, INTEL(R) XEON(R) PLATINUM 8573C",
+      "tested_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
+      "workflow_run_id": 48624869459,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
+      "runner": "Linux 7.0.0-1018-aws, Intel(R) Xeon(R) 6975P-C",
       "rust": "1.100.0",
       "llvm": "18.1.3",
       "clang": "18.1.3",
-      "llvm_target_cpu": "sapphirerapids",
+      "llvm_target_cpu": "graniterapids",
       "target": "x86_64-unknown-linux-gnu",
       "iterations_per_sample": 50000,
       "warmups": 3,
       "samples": 101,
       "build_configuration": "release; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC",
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16444300987",
-      "raw_artifact_id": 16444300987,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947",
+      "raw_artifact_id": 16444617947,
       "raw_artifact_retention_days": 90,
       "generated_lock_sha256": "11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094",
       "compile_time_ns_p50": {
-        "cranelift": 558008,
-        "llvm": 6192850,
-        "llvm_over_cranelift_ratio": 11.098138377944402
+        "cranelift": 411127,
+        "llvm": 5165252,
+        "llvm_over_cranelift_ratio": 12.56364091874287
       },
       "compile_time_ns_p95": {
-        "cranelift": 594163,
-        "llvm": 6301353
+        "cranelift": 431746,
+        "llvm": 5253672
       },
       "compile_time_ns_p99": {
-        "cranelift": 607333,
-        "llvm": 6429586
+        "cranelift": 440418,
+        "llvm": 5296278
       },
       "link_time_ns_p50": {
-        "cranelift": 56792597,
-        "llvm": 56254816
+        "cranelift": 46654700,
+        "llvm": 46530943
       },
       "link_time_ns_p95": {
-        "cranelift": 57732794,
-        "llvm": 58376789
+        "cranelift": 47646526,
+        "llvm": 47745789
       },
       "link_time_ns_p99": {
-        "cranelift": 59410853,
-        "llvm": 59299437
+        "cranelift": 47940988,
+        "llvm": 47842518
       },
       "object_bytes": {
         "cranelift": 3104,
@@ -77,30 +77,30 @@
         "measurement_calls_per_backend": 104000,
         "forced_collections_per_backend": 104001,
         "interpreter_ns_per_call_p50": {
-          "cranelift": 2242.498,
-          "llvm": 2154.629
+          "cranelift": 1756.994,
+          "llvm": 1737.621
         },
         "interpreter_ns_per_call_p95": {
-          "cranelift": 2313.322,
-          "llvm": 2262.337
+          "cranelift": 1843.311,
+          "llvm": 1819.237
         },
         "interpreter_ns_per_call_p99": {
-          "cranelift": 2334.392,
-          "llvm": 2285.977
+          "cranelift": 1872.469,
+          "llvm": 1848.109
         },
         "native_via_production_abi_ns_per_call_p50": {
-          "cranelift": 13507.755,
-          "llvm": 13414.19
+          "cranelift": 8934.228,
+          "llvm": 8912.809
         },
         "native_via_production_abi_ns_per_call_p95": {
-          "cranelift": 13918.382,
-          "llvm": 13812.177
+          "cranelift": 10411.742,
+          "llvm": 11648.437
         },
         "native_via_production_abi_ns_per_call_p99": {
-          "cranelift": 15716.338,
-          "llvm": 13842.968
+          "cranelift": 10750.757,
+          "llvm": 11777.839
         },
-        "interpretation": "Native route includes a JavaScript wrapper and production C host-call dispatch; the direct interpreter route does not. This is bridge feasibility evidence, not a direct AOT performance comparison."
+        "interpretation": "Native route includes a JavaScript wrapper and production C host-call dispatch; the direct interpreter route does not. This is a bridge feasibility measurement, not an AOT speed comparison."
       },
       "source_derived_profile": {
         "source_path": "benchmarks/backend-codegen/sources/ogm62-source-branch.js",
@@ -133,31 +133,31 @@
           "vectorized": true,
           "width_lanes": 4,
           "width_bits": 256,
-          "p50_ns_per_element": 0.31737470626831055,
-          "p95": 0.3235321044921875,
-          "p99": 0.32712388038635254,
-          "effective_gb_per_second": 75.62039294873817
+          "p50_ns_per_element": 0.23415160179138184,
+          "p95": 0.2374706268310547,
+          "p99": 0.23832058906555176,
+          "effective_gb_per_second": 102.49769728836995
         },
         "llvm_scalar": {
-          "p50_ns_per_element": 0.4715118408203125,
-          "p95": 0.4779331684112549,
-          "p99": 0.48111724853515625,
-          "effective_gb_per_second": 50.90010032037797
+          "p50_ns_per_element": 0.3804137706756592,
+          "p95": 0.3869938850402832,
+          "p99": 0.39202141761779785,
+          "effective_gb_per_second": 63.08919878839613
         },
         "cranelift_explicit_f64x2": {
           "vectorized": true,
           "width_lanes": 2,
           "width_bits": 128,
-          "p50_ns_per_element": 0.35892295837402344,
-          "p95": 0.40769219398498535,
-          "p99": 0.4135439395904541,
-          "effective_gb_per_second": 66.86671732765079
+          "p50_ns_per_element": 0.28302526473999023,
+          "p95": 0.28815531730651855,
+          "p99": 0.3203458786010742,
+          "effective_gb_per_second": 84.79808338682531
         },
         "cranelift_scalar": {
-          "p50_ns_per_element": 0.6682839393615723,
-          "p95": 0.6878237724304199,
-          "p99": 0.6983656883239746,
-          "effective_gb_per_second": 35.91287862301132
+          "p50_ns_per_element": 0.5366904735565186,
+          "p95": 0.5464432239532471,
+          "p99": 0.5522973537445068,
+          "effective_gb_per_second": 44.71851315145912
         },
         "cranelift_automatic_vectorization": false,
         "correctness_lengths": [
@@ -215,23 +215,25 @@
       ]
     },
     "ogm31": {
-      "tested_revision": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
-      "workflow_run_id": 48621884089,
-      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
+      "tested_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
+      "workflow_run_id": 48624869459,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
       "target": "x86_64-unknown-linux-gnu",
       "all_equal": true,
       "observation_cases": 8,
       "acceptance_checks_passed": 10,
       "acceptance_checks_total": 10,
-      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16445340257",
-      "raw_artifact_id": 16445340257,
+      "raw_artifact": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16442559530",
+      "raw_artifact_id": 16442559530,
       "raw_artifact_retention_days": 90,
       "native_objects": {
         "cranelift_bytes": 3104,
         "llvm_bytes": 3368
       },
-      "production_runtime_probe_binary_built_and_used": true,
-      "limitations": "OGM-19/27/32 equivalence, host callbacks, root maps and safepoints remain mock ABI/value-store and modeled shadow-frame proofs; not production collector/native stack-map integration."
+      "production_runtime_probe_binary_built_and_used": false,
+      "limitations": "OGM-19/27/32 equivalence, host callbacks, root maps and safepoints remain mock ABI/value-store and modeled shadow-frame proofs; not production collector/native stack-map integration.",
+      "production_runtime_probe_binary_built": true,
+      "production_runtime_probe_execution": "The OGM-31 job builds the isolated probe binary; the separate production Engine/Runtime/Context probe is executed by the OGM-30 job."
     },
     "source_branch": {
       "function": "ogm62_source_branch",
@@ -301,7 +303,7 @@
       "id": "m0-evidence-review",
       "status": "verified",
       "required_for_go": true,
-      "reason": "Current decision evidence is tied to 0d38adc5a3a36b5007f6651e502472678fb6d52d; Fast CI, OGM-30 and OGM-31 passed in run 48621884089. Full artifacts retained 90 days."
+      "reason": "Decision evidence is tied to adbc258e8b6e5ca443182102b8bf424bd6801ef8; Fast CI, OGM-30 and OGM-31 passed in run 48624869459. Full OGM-30/31 artifacts are retained for 90 days."
     },
     {
       "id": "production-source-core-ir",
@@ -331,7 +333,7 @@
       "id": "simd-vectorization",
       "status": "partial",
       "required_for_go": true,
-      "reason": "Separate C microkernel: LLVM auto width 4 (256 bit; p50 0.31737 ns/element), Cranelift explicit F64X2 (2 lanes; p50 0.35892), scalar baselines 0.47151 / 0.66828. Exact f64-bit checks pass 11 lengths. Not Core IR/JS TypedArray semantics, widths differ, no alias guards, no physical ARM64."
+      "reason": "Separate C microkernel: LLVM auto-vectorizes to four f64 lanes / 256 bit (p50 0.23415 ns/element); Cranelift uses explicit F64X2 / 128 bit (p50 0.28303); scalar baselines 0.38041 / 0.53669. Exact f64-bit checks pass 11 lengths. This is not Core IR/JS TypedArray semantics, widths differ, disjoint buffers are a caller precondition, no alias guards or physical ARM64."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -343,7 +345,7 @@
       "id": "paired-cost-model-and-rss",
       "status": "partial",
       "required_for_go": true,
-      "reason": "101 compile/link/runtime plus SIMD samples on one Intel Xeon Platinum 8573C host. Installed LLVM toolchain footprint is 446,670 KiB (~436.2 MiB); not a production runtime package measurement. Native runtime includes wrapper/host dispatch. Peak RSS, size profile, whole-consumer execution and full deployment cost remain absent."
+      "reason": "101 compile/link/runtime and SIMD samples on one Intel Xeon 6975P-C x86-64 host. LLVM toolchain footprint is measured, but it is not a production runtime package size. Native runtime includes wrapper/host dispatch. Peak compiler RSS, size-oriented profile, interleaved candidate compile/link samples, whole-consumer execution and full deployment cost remain absent."
     },
     {
       "id": "target-object-link-execution",
