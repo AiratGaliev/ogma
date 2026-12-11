@@ -919,8 +919,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ))
             }
             "js.subtract" | "js.multiply" => None, // The guarded-arithmetic diagnostic above is authoritative.
-            "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than"
-            | "js.greater_than" | "js.to_number" => None,
+            "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
+            | "js.to_number" => None,
             _ => Some((
                 "native.operation_requires_portable_runtime",
                 "The operation has no verified native lowering or Runtime helper adapter in this candidate profile.",
