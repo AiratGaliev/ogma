@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "task": "OGM-62",
-  "measured_source_revision": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
+  "measured_source_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
   "files": {
     "raw_samples": {
       "path": "benchmarks/backend-selection/results/ogm62-raw-samples.json.gz",
@@ -38,9 +38,9 @@
     }
   },
   "full_reports_and_native_artifacts": {
-    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
-    "ogm30_artifact_id": 16444300987,
-    "ogm31_artifact_id": 16445340257,
+    "actions_run": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
+    "ogm30_artifact_id": 16444617947,
+    "ogm31_artifact_id": 16442559530,
     "retention_days": 90
   },
   "verification": [
@@ -50,14 +50,14 @@
     "gzip -t benchmarks/backend-selection/results/ogm30-Cargo.lock.gz",
     "gzip -dc benchmarks/backend-selection/results/ogm30-Cargo.lock.gz | sha256sum"
   ],
-  "final_verified_head": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
+  "final_verified_head": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
   "final_fast_ci_status": "success",
   "latest_run_raw_measurements": {
-    "measured_revision": "0d38adc5a3a36b5007f6651e502472678fb6d52d",
-    "workflow_run_id": 48621884089,
-    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089",
-    "artifact_id": 16444300987,
-    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16444300987",
+    "measured_revision": "adbc258e8b6e5ca443182102b8bf424bd6801ef8",
+    "workflow_run_id": 48624869459,
+    "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459",
+    "artifact_id": 16444617947,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947",
     "format": "Full OGM-30 report with 101-sample compile/link/runtime/SIMD arrays, production Runtime probe and native artifacts",
     "retention_days": 90
   },
@@ -84,18 +84,18 @@
     "limitation": "one source-derived no-argument Number/F64 profile through a JavaScript wrapper and production host callback; not general Core IR lowering, direct native Runtime dispatch or native frame/stack-map integration"
   },
   "final_verification": {
-    "run_id": 48621884089,
+    "run_id": 48624869459,
     "conclusion": "success",
     "fast_checks": "success",
     "ogm30": "success",
     "ogm31": "success",
-    "head_sha": "0d38adc5a3a36b5007f6651e502472678fb6d52d"
+    "head_sha": "adbc258e8b6e5ca443182102b8bf424bd6801ef8"
   },
   "raw_samples_committed_archive_note": "Committed gzip raw samples are historical (run 48498285503, revision 3f9c58e). Current arrays are retained in OGM-30 artifact 16444300987.",
   "latest_dependency_lock": {
-    "workflow_run_id": 48621884089,
-    "artifact_id": 16444300987,
-    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48621884089/artifacts/16444300987",
+    "workflow_run_id": 48624869459,
+    "artifact_id": 16444617947,
+    "artifact_url": "https://github.com/AiratGaliev/ogma/actions/runs/48624869459/artifacts/16444617947",
     "sha256": "11ff95d81d86292a44932ded8f937094d197e844591c9f71d3465a7283e98094",
     "retention_days": 90
   }
