@@ -3805,14 +3805,7 @@ fn operation_needs_interrupt(operation: &RegisterOperation) -> bool {
 }
 
 fn js_add(heap: &mut Heap, left: Value, right: Value) -> Result<Value, InterpreterError> {
-    if left.value_type() == ValueType::String || right.value_type() == ValueType::String {
-        let mut units = to_string_units(heap, left)?;
-        units.extend(to_string_units(heap, right)?);
-        return Ok(heap.allocate_string_utf16(&units)?);
-    }
-    Ok(Value::number(
-        heap.to_number(left)? + heap.to_number(right)?,
-    ))
+    Ok(heap.js_add(left, right)?)
 }
 
 fn abstract_relational_compare(

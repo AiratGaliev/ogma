@@ -33,6 +33,10 @@ ogma-embedding = { path = "../../crates/ogma-embedding" }
 oxc_allocator = "=0.158.0"
 
 [[bin]]
+name = "ogma-ogm63-core-ir-lowering"
+path = "src/bin/ogm63_core_ir_lowering.rs"
+
+[[bin]]
 name = "ogma-production-runtime-probe"
 path = "src/production_runtime_probe.rs"
 

@@ -1512,7 +1512,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1556,7 +1556,7 @@ jobs:
           for crate in rust-abi host-execution-scope typed-host-dispatch native-runtime-boundary backend-codegen; do
             manifest="benchmarks/$crate/Cargo.toml"
             lockfile="benchmarks/$crate/Cargo.lock"
-            if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" && "$crate" == "backend-codegen" ]]; then
+            if [[ "$crate" == "backend-codegen" && ( "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" || "${GITHUB_HEAD_REF:-}" == "feat/ogm-63-semantics-preserving-native-lowering" ) ]]; then
               cp Cargo.lock "$lockfile"
               cargo metadata --manifest-path "$manifest" --format-version 1 > /dev/null
             elif [ ! -f "$lockfile" ]; then
@@ -1569,7 +1569,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" ]]; then
+          if [[ "${GITHUB_HEAD_REF:-}" == "feat/ogm-62-select-production-native-backend" || "${GITHUB_HEAD_REF:-}" == "feat/ogm-63-semantics-preserving-native-lowering" ]]; then
             cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
           else
             cargo fmt --manifest-path benchmarks/rust-abi/Cargo.toml --all -- --check
@@ -1607,8 +1607,8 @@ jobs:
       - name: Run OGM-31 portable differential and negative-case tests
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 
-      - name: Build isolated production Runtime probe for OGM-62
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend')
+      - name: Build isolated production Runtime probe for OGM-62/63
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))
         run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
 
       - name: Run same-Core-IR dual-backend proof
@@ -1685,6 +1685,390 @@ jobs:
           assert len(report["portable_bytecode"]["register_artifacts"]) == 5
           print("Validated OGM-31 portable/native differential, OGM-19 ABI completions, OGM-27 roots/safepoints/budget and OGM-32 versioned AOT host dispatch.")
           PY
+
+      - name: Run OGM-63 Core IR native lowering and fallback proof
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release --bin ogma-ogm63-core-ir-lowering -- "$RUNNER_TEMP/ogm63-native-lowering-report.json"
+          python3 - "$RUNNER_TEMP/ogm63-native-lowering-report.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as report_file:
+              report = json.load(report_file)
+
+          assert report["task"] == "OGM-63"
+          assert report["decision"]["production_backend"] is None
+          assert report["decision"]["production_codegen_crate_added"] is False
+          assert report["decision"]["portable_ogmb_interpreter_remains_semantic_oracle"]
+          assert len(report["native_functions"]) == 8
+          branch_native = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample"
+          )
+          native_entry = next(
+              block for block in branch_native["native_plan"]["blocks"]
+              if block["id"] == "entry"
+          )
+          native_constant = next(
+              item for item in native_entry["instructions"]
+              if item["id"] == "source_attr_constant"
+          )
+          assert native_constant["attributes"]["literal"] == "number"
+          assert native_constant["attributes"]["value"] == 42
+
+          number_truthiness = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_number_truthiness"
+          )
+          number_truthiness_operation = next(
+              item for block in number_truthiness["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "number_truthiness"
+          )
+          assert number_truthiness_operation["core_ir_operation"] == "js.to_boolean"
+          assert number_truthiness_operation["operation"]["op"] == "to_boolean"
+          assert number_truthiness_operation["operation"]["input_type"] == "f64"
+
+          boolean_truthiness = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_boolean_truthiness"
+          )
+          boolean_truthiness_operation = next(
+              item for block in boolean_truthiness["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "boolean_truthiness"
+          )
+          assert boolean_truthiness_operation["core_ir_operation"] == "js.to_boolean"
+          assert boolean_truthiness_operation["operation"]["op"] == "to_boolean"
+          assert boolean_truthiness_operation["operation"]["input_type"] == "i1"
+
+          boolean_to_number = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_boolean_to_number"
+          )
+          conversion_plan = next(
+              item for block in boolean_to_number["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "to_number"
+          )
+          assert conversion_plan["core_ir_operation"] == "js.to_number"
+          assert conversion_plan["operation"]["op"] == "to_number_boolean"
+          assert conversion_plan["operation"]["value"] == "truthy"
+          assert conversion_plan["effects"]["may_allocate"]
+          assert conversion_plan["effects"]["may_gc"]
+          assert conversion_plan["effects"]["may_throw"]
+          assert conversion_plan["effects"]["may_call_host"]
+          assert conversion_plan["effects"]["may_reenter"]
+          assert conversion_plan["effects"]["may_mutate_shape"]
+          assert conversion_plan["effect_in"] == "e0"
+          assert conversion_plan["effect_out"] == "e1"
+          assert conversion_plan["exception_flow_elided"] is True
+          assert conversion_plan["elided_effects"] == [
+              "may_allocate", "may_gc", "may_throw",
+              "may_call_host", "may_reenter", "may_mutate_shape",
+          ]
+          mixed_equality = next(
+              item for block in boolean_to_number["native_plan"]["blocks"]
+              for item in block["instructions"]
+              if item["id"] == "mixed_strict_equal"
+          )
+          assert mixed_equality["core_ir_operation"] == "js.strict_equal"
+          assert mixed_equality["operation"]["op"] == "constant"
+          assert mixed_equality["operation"]["constant"]["kind"] == "i1"
+          assert mixed_equality["operation"]["constant"]["value"] is False
+
+          numeric_loop = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_numeric_loop"
+          )
+          loop_plan = numeric_loop["native_plan"]
+          loop_blocks = {block["id"]: block for block in loop_plan["blocks"]}
+          assert {"entry", "loop", "body", "exit"} <= set(loop_blocks)
+          assert loop_blocks["loop"]["terminator"]["kind"] == "branch"
+          increment = next(
+              item for item in loop_blocks["body"]["instructions"]
+              if item["id"] == "increment"
+          )
+          assert increment["core_ir_operation"] == "js.add"
+          assert increment["operation"]["op"] == "arithmetic"
+          assert increment["operation"]["arithmetic"] == "add"
+          assert increment["operation"]["left"] == "body_current"
+          assert increment["operation"]["right"] == "step"
+          assert increment["result_type"] == "f64"
+          assert increment["effect_in"] == "e_body"
+          assert increment["effect_out"] == "e_add"
+          assert increment["exception"] == {"kind": "propagate"}
+          assert increment["exception_flow_elided"] is True
+          convert = next(
+              item for item in loop_blocks["body"]["instructions"]
+              if item["id"] == "convert_increment"
+          )
+          assert convert["core_ir_operation"] == "js.to_number"
+          assert convert["operation"]["op"] == "copy"
+          assert convert["operation"]["value"] == "incremented"
+          assert convert["result_type"] == "f64"
+          assert convert["effect_in"] == "e_add"
+          assert convert["effect_out"] == "e_number"
+          assert convert["exception"] == {"kind": "propagate"}
+          assert convert["exception_flow_elided"] is True
+          loop_back_edge = loop_blocks["body"]["terminator"]
+          assert loop_back_edge["kind"] == "jump"
+          assert loop_back_edge["target"] == "loop"
+          assert loop_back_edge["arguments"] == ["next_current", "body_limit"]
+          assert loop_back_edge["effect_arguments"] == ["e_number"]
+
+          for function in report["native_functions"]:
+              assert function["same_backend_neutral_plan_used_by_both_candidates"]
+              assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
+              plan = function["native_plan"]
+              assert plan["blocks"]
+              assert len(plan["source_map"]) >= len(plan["blocks"])
+              for candidate in function["candidates"]:
+                  assert candidate["object_bytes"] > 0
+                  assert candidate["linked_shared_library_bytes"] > 0
+                  assert all(result["matches_interpreter"] for result in candidate["verified_case_results"])
+                  assert candidate["native_benchmark"]["helper_calls"] == 0
+                  assert candidate["native_benchmark"]["runtime_managed_allocations"] == 0
+                  heap_accounting = candidate["interpreter_benchmark"]["runtime_heap_allocation_metrics"]
+                  assert heap_accounting["source"] == "ogma_runtime::Heap::stats()"
+                  assert len(heap_accounting["per_sample"]) == 5
+                  assert len(heap_accounting["managed_allocations_samples"]) == 5
+                  assert heap_accounting["median_managed_allocations_per_sample"] >= 0
+                  for sample in candidate["interpreter_benchmark"]["samples"]:
+                      heap = sample["runtime_heap"]
+                      assert heap["iterations"] == 20000
+                      assert heap["managed_allocations"] >= 0
+                      assert heap["reclaimed_objects"] >= 0
+                      assert heap["collections"] >= 0
+                      assert heap["used_bytes_after"] >= 0
+                  for benchmark in (candidate["native_benchmark"], candidate["interpreter_benchmark"]):
+                      assert benchmark["iterations"] == 20000
+                      assert benchmark["sample_count"] == 5
+                      assert len(benchmark["samples"]) == 5
+                      assert benchmark["median_elapsed_ns"] > 0
+                      assert benchmark["p95_elapsed_ns"] >= benchmark["median_elapsed_ns"]
+                      assert benchmark["elapsed_ns"] == benchmark["median_elapsed_ns"]
+                  assert candidate["native_benchmark"]["checksum"] == candidate["interpreter_benchmark"]["checksum"]
+
+          effectful = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_effectful_less_than"
+          )
+          effect_plan = effectful["native_plan"]
+          assert effect_plan["effect_entry"] == "e0"
+          entry_block = next(block for block in effect_plan["blocks"] if block["id"] == "entry")
+          assert entry_block["effect_parameters"] == ["e0"]
+          comparison = next(item for item in entry_block["instructions"] if item["id"] == "cmp")
+          assert comparison["core_ir_operation"] == "js.less_than"
+          assert comparison["effects"]["may_allocate"]
+          assert comparison["effects"]["may_gc"]
+          assert comparison["effects"]["may_throw"]
+          assert comparison["effects"]["may_call_host"]
+          assert comparison["effects"]["may_reenter"]
+          assert comparison["effects"]["may_mutate_shape"]
+          assert comparison["effect_in"] == "e0"
+          assert comparison["effect_out"] == "e1"
+          assert comparison["exception_flow_elided"] is True
+          assert comparison["elided_effects"] == [
+              "may_allocate", "may_gc", "may_throw",
+              "may_call_host", "may_reenter", "may_mutate_shape",
+          ]
+          branch = entry_block["terminator"]
+          assert branch["then_effect_arguments"] == ["e1"]
+          assert branch["else_effect_arguments"] == ["e1"]
+
+          arithmetic = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_effectful_subtract_multiply_add"
+          )
+          arithmetic_plan = arithmetic["native_plan"]
+          arithmetic_entry = next(
+              block for block in arithmetic_plan["blocks"]
+              if block["id"] == "entry"
+          )
+          assert arithmetic_plan["effect_entry"] == "e0"
+          subtract = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "subtract"
+          )
+          multiply = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "multiply"
+          )
+          addition = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "add"
+          )
+          for item, operation, effect_in, effect_out in (
+              (subtract, "subtract", "e0", "e1"),
+              (multiply, "multiply", "e1", "e2"),
+              (addition, "add", "e2", "e3"),
+          ):
+              assert item["operation"]["op"] == "arithmetic"
+              assert item["operation"]["arithmetic"] == operation
+              assert item["core_ir_operation"] == f"js.{operation}"
+              assert item["result_type"] == "f64"
+              assert item["effects"]["may_allocate"]
+              assert item["effects"]["may_gc"]
+              assert item["effects"]["may_throw"]
+              assert item["effects"]["may_call_host"]
+              assert item["effects"]["may_reenter"]
+              assert item["effects"]["may_mutate_shape"]
+              assert item["effect_in"] == effect_in
+              assert item["effect_out"] == effect_out
+              assert item["exception"] == {"kind": "propagate"}
+              assert item["exception_flow_elided"] is True
+              assert item["elided_effects"] == [
+                  "may_allocate", "may_gc", "may_throw",
+                  "may_call_host", "may_reenter", "may_mutate_shape",
+              ]
+          arithmetic_return_edge = arithmetic_entry["terminator"]
+          assert arithmetic_return_edge["kind"] == "jump"
+          conversion = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "convert_add"
+          )
+          assert conversion["core_ir_operation"] == "js.to_number"
+          assert conversion["operation"]["op"] == "copy"
+          assert conversion["operation"]["value"] == "sum"
+          assert conversion["result_type"] == "f64"
+          assert conversion["effects"]["may_allocate"]
+          assert conversion["effects"]["may_gc"]
+          assert conversion["effects"]["may_throw"]
+          assert conversion["effects"]["may_call_host"]
+          assert conversion["effects"]["may_reenter"]
+          assert conversion["effects"]["may_mutate_shape"]
+          assert conversion["effect_in"] == "e3"
+          assert conversion["effect_out"] == "e4"
+          assert conversion["exception"] == {"kind": "propagate"}
+          assert conversion["exception_flow_elided"] is True
+          assert conversion["elided_effects"] == [
+              "may_allocate", "may_gc", "may_throw",
+              "may_call_host", "may_reenter", "may_mutate_shape",
+          ]
+          assert arithmetic_return_edge["effect_arguments"] == ["e4"]
+
+          assert len(report["explicit_portable_fallbacks"]) == 12
+          dynamic_add = next(
+              item for item in report["explicit_portable_fallbacks"]
+              if item["function"] == "sample_dynamic_add"
+          )
+          dynamic_add_reason = next(
+              reason for reason in dynamic_add["reasons"]
+              if reason["operation"] == "js.add"
+          )
+          assert dynamic_add_reason["code"] == "native.dynamic_add_fallback"
+          assert dynamic_add_reason["effects"]["may_allocate"]
+          assert dynamic_add_reason["effect_in"] is not None
+          assert dynamic_add_reason["effect_out"] is not None
+          assert dynamic_add_reason["exception"] is not None
+
+          for operation in ("js.get_property", "js.get_element"):
+              property_fallback = next(
+                  item for item in report["explicit_portable_fallbacks"]
+                  if item["function"] == f"sample_{operation.removeprefix('js.')}"
+              )
+              diagnostic = next(
+                  reason for reason in property_fallback["reasons"]
+                  if reason["operation"] == operation
+              )
+              if operation == "js.get_property":
+                  assert diagnostic["attributes"]["key"] == "label"
+              else:
+                  assert diagnostic["attributes"] == {}
+              assert diagnostic["code"] == (
+                  "native.object_shape_guard_fallback"
+                  if operation == "js.get_property"
+                  else "native.element_shape_guard_fallback"
+              )
+              assert diagnostic["effects"]["may_allocate"]
+              assert diagnostic["effects"]["may_gc"]
+              assert diagnostic["effects"]["may_throw"]
+              assert diagnostic["effects"]["may_call_host"]
+              assert diagnostic["effects"]["may_reenter"]
+              assert diagnostic["effects"]["may_mutate_shape"]
+              assert diagnostic["effect_in"] is not None
+              assert diagnostic["effect_out"] is not None
+              assert diagnostic["exception"]["kind"] == "edge"
+
+          for operation in ("js.subtract", "js.multiply"):
+              numeric_fallback = next(
+                  item for item in report["explicit_portable_fallbacks"]
+                  if item["function"] == f"sample_dynamic_{operation.removeprefix('js.')}"
+              )
+              diagnostic = next(
+                  reason for reason in numeric_fallback["reasons"]
+                  if reason["operation"] == operation
+              )
+              assert diagnostic["code"] == "native.numeric_arithmetic_guard_fallback"
+              assert diagnostic["effects"]["may_allocate"]
+              assert diagnostic["effects"]["may_gc"]
+              assert diagnostic["effects"]["may_throw"]
+              assert diagnostic["effects"]["may_call_host"]
+              assert diagnostic["effects"]["may_reenter"]
+              assert diagnostic["effects"]["may_mutate_shape"]
+              assert diagnostic["effect_in"] == "e0"
+              assert diagnostic["effect_out"] == "e1"
+              assert diagnostic["exception"]["kind"] == "edge"
+
+          helper_baseline = report["generic_runtime_helper_baselines"]
+          assert helper_baseline["baseline"] == "generic_runtime_helper"
+          assert helper_baseline["measurement_kind"] == "direct_runtime_method_invocation"
+          assert helper_baseline["native_ffi_dispatch_measured"] is False
+          assert helper_baseline["iterations_per_sample"] == 20000
+          assert helper_baseline["sample_count"] == 5
+          assert helper_baseline["helper_calls_per_sample"] == 20000
+          assert set(helper_baseline["cases"]) == {
+              "js_add_number_number",
+              "js_add_string_number",
+              "js_add_number_string",
+              "js_add_boolean_string",
+              "js_add_string_unicode",
+              "js_get_property_hit",
+              "js_get_property_miss",
+              "js_get_element_hit",
+              "js_get_element_miss",
+          }
+          assert helper_baseline["elapsed_ns_median"] > 0
+          assert helper_baseline["elapsed_ns_p95"] >= helper_baseline["elapsed_ns_median"]
+          assert helper_baseline["managed_allocations_per_sample_median"] >= 0
+          assert helper_baseline["managed_allocations_per_sample_p95"] >= 0
+          assert helper_baseline["collections_per_sample_median"] >= 0
+          assert helper_baseline["collections_per_sample_p95"] >= 0
+          assert len(helper_baseline["samples"]) == 5
+          for sample in helper_baseline["samples"]:
+              assert sample["iterations"] == 20000
+              assert sample["helper_calls"] == 20000
+              assert sample["elapsed_ns"] > 0
+              assert sum(sample["helper_call_counts"].values()) == 20000
+              assert sample["helper_call_counts"]["Heap::js_add"] > 0
+              assert sample["helper_call_counts"]["Heap::get_property"] > 0
+              assert sample["helper_call_counts"]["Heap::get_element"] > 0
+              assert sample["managed_allocations"] >= 0
+              assert sample["reclaimed_objects"] >= 0
+              assert sample["collections"] >= 0
+              assert sample["used_bytes_after"] >= 0
+              assert sample["peak_used_bytes_after"] >= sample["used_bytes_after"]
+
+          assert any(
+              item["function"] == "ogm63_native_dispatch"
+              and item["decision"] == "portable_ogmb_interpreter"
+              for item in report["source_compiler_fallbacks"]
+          )
+          print("Validated OGM-63 shared native SSA lowering, Cranelift/LLVM execution, interpreter equivalence and fail-closed portable fallbacks.")
+          PY
+
+      - name: Upload OGM-63 native lowering evidence
+        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm63-native-lowering-evidence
+          path: ${{ runner.temp }}/ogm63-native-lowering-report.json
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Upload OGM-31 proof report and compiled evidence
         if: always()
