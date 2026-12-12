@@ -820,7 +820,7 @@ fn runtime_helper_value_checksum(heap: &Heap, value: Value) -> Result<u64> {
             .as_number()
             .context("Runtime helper returned an invalid Number value")?
             .to_bits()),
-        ValueType::Boolean => Ok(u64::from(value.as_boolean().unwrap_or(false))),
+        ValueType::Boolean => Ok(u8::from(value.as_boolean().unwrap_or(false)) as u64),
         ValueType::Undefined => Ok(0x756e_6465_6669_6e65),
         ValueType::Null => Ok(0x6e75_6c6c),
         ValueType::String => {
@@ -843,6 +843,20 @@ fn invoke_runtime_helper(heap: &mut Heap, operation: RuntimeHelperOperation) -> 
         RuntimeHelperOperation::Add(left, right) => Ok(heap.js_add(left, right)?),
         RuntimeHelperOperation::GetProperty(object, key) => Ok(heap.get_property(object, key)?),
         RuntimeHelperOperation::GetElement(object, key) => Ok(heap.get_element(object, key)?),
+    }
+}
+
+fn validate_runtime_helper_case(heap: &Heap, name: &str, value: Value) -> Result<()> {
+    match name {
+        "js_add_number_number" if value.as_number() == Some(42.0) => Ok(()),
+        "js_add_string_number" if heap.string_utf16(value)? == "value=42".encode_utf16().collect::<Vec<_>>() => Ok(()),
+        "js_add_number_string" if heap.string_utf16(value)? == "42!".encode_utf16().collect::<Vec<_>>() => Ok(()),
+        "js_add_boolean_string" if heap.string_utf16(value)? == "true!".encode_utf16().collect::<Vec<_>>() => Ok(()),
+        "js_add_string_unicode" if heap.string_utf16(value)? == "value=右".encode_utf16().collect::<Vec<_>>() => Ok(()),
+        "js_get_property_hit" if value.as_number() == Some(1337.0) => Ok(()),
+        "js_get_property_miss" | "js_get_element_miss" if value.is_undefined() => Ok(()),
+        "js_get_element_hit" if value.as_number() == Some(77.0) => Ok(()),
+        _ => bail!("Runtime helper case {name} returned an unexpected value"),
     }
 }
 
@@ -936,6 +950,12 @@ fn benchmark_runtime_helper_baselines(
                 .iter()
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>();
+        }
+
+        for (name, operation) in cases {
+            let value = invoke_runtime_helper(&mut heap, operation)?;
+            validate_runtime_helper_case(&heap, name, value)?;
+            std::hint::black_box(runtime_helper_value_checksum(&heap, value)?);
         }
 
         for index in 0..100_u64 {
