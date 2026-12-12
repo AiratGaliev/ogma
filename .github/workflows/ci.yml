@@ -1780,6 +1780,37 @@ jobs:
           assert mixed_equality["operation"]["constant"]["kind"] == "i1"
           assert mixed_equality["operation"]["constant"]["value"] is False
 
+          numeric_loop = next(
+              function for function in report["native_functions"]
+              if function["function"] == "sample_numeric_loop"
+          )
+          loop_plan = numeric_loop["native_plan"]
+          loop_blocks = {block["id"]: block for block in loop_plan["blocks"]}
+          assert {"entry", "loop", "body", "exit"} <= set(loop_blocks)
+          loop_constant = next(
+              item for item in loop_blocks["entry"]["instructions"]
+              if item["id"] == "one"
+          )
+          assert loop_constant["core_ir_operation"] == "js.constant"
+          assert loop_constant["result_type"] == "f64"
+          assert loop_blocks["loop"]["terminator"]["kind"] == "branch"
+          loop_increment = next(
+              item for item in loop_blocks["body"]["instructions"]
+              if item["id"] == "increment"
+          )
+          assert loop_increment["core_ir_operation"] == "js.add"
+          assert loop_increment["operation"]["op"] == "arithmetic"
+          assert loop_increment["operation"]["arithmetic"] == "add"
+          assert loop_increment["effect_in"] == "e_body"
+          assert loop_increment["effect_out"] == "e_add"
+          assert loop_increment["exception"] == {"kind": "propagate"}
+          assert loop_increment["exception_flow_elided"] is True
+          loop_back_edge = loop_blocks["body"]["terminator"]
+          assert loop_back_edge["kind"] == "jump"
+          assert loop_back_edge["target"] == "loop"
+          assert loop_back_edge["arguments"] == ["incremented", "body_limit"]
+          assert loop_back_edge["effect_arguments"] == ["e_add"]
+
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
               assert {candidate["backend"] for candidate in function["candidates"]} == {"cranelift", "llvm"}
