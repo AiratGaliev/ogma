@@ -3803,7 +3803,11 @@ mod tests {
         assert!(addition.effects.is_some_and(Effects::is_effectful));
         assert!(addition.effect_in.is_some());
         assert!(addition.effect_out.is_some());
-        assert_eq!(addition.exception, Some(ExceptionFlow::Propagate));
+        assert!(matches!(
+            addition.exception.as_ref(),
+            Some(ExceptionFlow::Edge { target, arguments })
+                if target == "handler" && arguments == &vec!["e1".to_owned()]
+        ));
     }
 
     #[test]
