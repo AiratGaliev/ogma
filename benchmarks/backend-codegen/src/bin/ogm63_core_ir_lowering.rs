@@ -1318,19 +1318,19 @@ mod tests {
         assert!(entry.instructions.iter().any(|item| {
             item.id == "one"
                 && matches!(
-                    item.operation,
+                    &item.operation,
                     core_ir_lowering::NativeOperation::Constant {
                         constant: core_ir_lowering::NativeConstant::F64 { .. }
                     }
                 )
         }));
         let loop_block = function.blocks.iter().find(|block| block.id == "loop").unwrap();
-        assert!(matches!(loop_block.terminator, core_ir_lowering::NativeTerminator::Branch { .. }));
+        assert!(matches!(&loop_block.terminator, core_ir_lowering::NativeTerminator::Branch { .. }));
         let body = function.blocks.iter().find(|block| block.id == "body").unwrap();
         let increment = body.instructions.iter().find(|item| item.id == "increment").unwrap();
         assert_eq!(increment.core_ir_operation, "js.add");
         assert!(matches!(
-            increment.operation,
+            &increment.operation,
             core_ir_lowering::NativeOperation::Arithmetic {
                 arithmetic: core_ir_lowering::NativeArithmetic::Add,
                 ..
