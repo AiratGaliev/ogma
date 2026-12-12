@@ -1128,7 +1128,6 @@ fn main() -> Result<()> {
     }
 
     let fallback_paths = [
-        "tests/core-ir/fixtures/positive-loop-carried-values.json",
         "tests/core-ir/fixtures/positive-dynamic-exception.json",
         "tests/core-ir/fixtures/positive-call-boundary.json",
         "tests/core-ir/fixtures/positive-host-call.json",
@@ -1219,7 +1218,7 @@ fn main() -> Result<()> {
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 addition/subtraction/multiplication, numeric relational comparisons, explicit CFG branches, loop-carried F64 block parameters and returns; dynamic/boxed js.add still falls back to portable OGMB.",
+            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 addition/subtraction/multiplication, numeric relational comparisons, explicit CFG branches, canonical loop-carried values, and returns. Generic Core IR js.add remains Dynamic/Boxed; a proven Number/F64 operand pair permits an internal F64 native result, while dynamic/boxed operands retain the portable Runtime fallback.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic/boxed addition without a Number/F64 proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
@@ -1269,20 +1268,26 @@ mod tests {
         };
         core_ir_lowering::verify_native_function(&function).unwrap();
 
-        let entry = function
+        let source_body = document
+            .function
             .blocks
             .iter()
-            .find(|block| block.id == "entry")
+            .find(|block| block.id == "body")
             .unwrap();
-        assert!(entry.instructions.iter().any(|item| {
-            item.id == "one"
-                && matches!(
-                    &item.operation,
-                    core_ir_lowering::NativeOperation::Constant {
-                        constant: core_ir_lowering::NativeConstant::F64 { .. }
-                    }
-                )
-        }));
+        let source_increment = source_body
+            .instructions
+            .iter()
+            .find(|item| item.id == "increment")
+            .unwrap();
+        assert_eq!(
+            source_increment.result.as_ref().unwrap().semantic_type,
+            ogma_core_ir::SemanticType::Dynamic
+        );
+        assert_eq!(
+            source_increment.result.as_ref().unwrap().representation,
+            ogma_core_ir::Representation::Boxed
+        );
+
         let loop_block = function
             .blocks
             .iter()
@@ -1300,7 +1305,7 @@ mod tests {
         let increment = body
             .instructions
             .iter()
-            .find(|item| item.id == "increment")
+            .find(|item| item.id == "increment"
             .unwrap();
         assert_eq!(increment.core_ir_operation, "js.add");
         assert!(matches!(
@@ -1310,9 +1315,29 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(increment.result_type, core_ir_lowering::NativeType::F64);
         assert_eq!(increment.effect_in.as_deref(), Some("e_body"));
         assert_eq!(increment.effect_out.as_deref(), Some("e_add"));
         assert!(increment.exception_flow_elided);
+
+        let convert = body
+            .instructions
+            .iter()
+            .find(|item| item.id == "convert_increment")
+            .unwrap();
+        assert_eq!(convert.core_ir_operation, "js.to_number");
+        assert_eq!(
+            convert.operation,
+            core_ir_lowering::NativeOperation::Copy {
+                value: "incremented".to_owned(),
+            }
+        );
+        assert_eq!(convert.result_type, core_ir_lowering::NativeType::F64);
+        assert_eq!(convert.effect_in.as_deref(), Some("e_add"));
+        assert_eq!(convert.effect_out.as_deref(), Some("e_number"));
+        assert_eq!(convert.exception, Some(ExceptionFlow::Propagate));
+        assert!(convert.exception_flow_elided);
+
         assert!(matches!(
             &body.terminator,
             core_ir_lowering::NativeTerminator::Jump {
@@ -1321,8 +1346,8 @@ mod tests {
                 effect_arguments,
                 ..
             } if target == "loop"
-                && arguments == &vec!["incremented".to_owned(), "body_limit".to_owned()]
-                && effect_arguments == &vec!["e_add".to_owned()]
+                && arguments == &vec!["next_current".to_owned(), "body_limit".to_owned()]
+                && effect_arguments == &vec!["e_number".to_owned()]
         ));
     }
 
