@@ -32,7 +32,7 @@ The Rust embedding ABI must continue to use its opaque `HostHandle` / ABI token 
 - `same_value` models `Object.is`: all NaNs compare equal and signed zeros remain distinct.
 - `same_value_zero` treats NaNs and both zero signs as equal.
 - `to_boolean` and primitive `to_number` cover the currently represented M1 primitive categories.
-- `js_add` implements the M1 primitive subset of ECMAScript `+`: String operands trigger UTF-16 string concatenation after primitive string conversion; otherwise both operands use ToNumber and the result is a Number. Object/function ToPrimitive conversion is rejected rather than guessed; that behavior belongs to the later object semantics layer. The interpreter delegates its addition operation to this shared Runtime method.
+- `js_add` implements the M1 primitive subset of ECMAScript `+`: String operands trigger UTF-16 string concatenation after primitive string conversion; otherwise both operands use ToNumber and the result is a Number. Callers must keep managed operands rooted in an active Runtime frame/scope for the duration because String concatenation allocates and may collect. Object/function ToPrimitive conversion is rejected rather than guessed; that behavior belongs to the later object semantics layer. The interpreter delegates its addition operation to this shared Runtime method.
 
 ECMAScript strings are represented as UTF-16 code units. The heap preserves unpaired surrogates instead of forcing every value through Rust UTF-8 `String` validity.
 
