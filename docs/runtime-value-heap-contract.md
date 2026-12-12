@@ -31,7 +31,8 @@ The Rust embedding ABI must continue to use its opaque `HostHandle` / ABI token 
 - `strict_equal` implements Number `==` semantics (`NaN` unequal, `+0` equal to `-0`), UTF-16 string content equality and managed object/function identity.
 - `same_value` models `Object.is`: all NaNs compare equal and signed zeros remain distinct.
 - `same_value_zero` treats NaNs and both zero signs as equal.
-- `to_boolean` and primitive `to_number` cover the currently represented M1 primitive categories. Object-to-primitive conversion is rejected rather than guessed; that behavior belongs to the later object semantics layer.
+- `to_boolean` and primitive `to_number` cover the currently represented M1 primitive categories.
+- `js_add` implements the M1 primitive subset of ECMAScript `+`: String operands trigger UTF-16 string concatenation after primitive string conversion; otherwise both operands use ToNumber and the result is a Number. Object/function ToPrimitive conversion is rejected rather than guessed; that behavior belongs to the later object semantics layer. The interpreter delegates its addition operation to this shared Runtime method.
 
 ECMAScript strings are represented as UTF-16 code units. The heap preserves unpaired surrogates instead of forcing every value through Rust UTF-8 `String` validity.
 
