@@ -3724,6 +3724,22 @@ mod tests {
     }
 
     #[test]
+    fn native_verifier_rejects_a_copy_mapped_from_an_unrelated_core_ir_operation() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-loop-carried-values.json");
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected the canonical Number/F64 loop fixture to lower natively");
+        };
+        let copy = function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|instruction| matches!(&instruction.operation, NativeOperation::Copy { .. }))
+            .expect("Number/F64 ToNumber identity copy is missing");
+        copy.core_ir_operation = "js.to_boolean".to_owned();
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
     fn proven_numeric_relational_operation_elides_only_unreachable_effects() {
         let document = effectful_numeric_less_than_document();
         let original = document.clone();
