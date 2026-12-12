@@ -3205,56 +3205,31 @@ mod tests {
             operands.push(value_id.to_owned());
         }
 
-        let mut folded = template;
+        entry.parameters.push(BlockParameter::Effect(EffectDefinition {
+            id: "effect_entry".to_owned(),
+            kind: "effect".to_owned(),
+        }));
+        document.function.effect_entry = Some("effect_entry".to_owned());
+
+        let mut folded = template.clone();
         folded.id = "folded_instruction".to_owned();
         folded.op = operation.to_owned();
         folded.operands = operands;
         folded.attributes.clear();
         let result = folded.result.as_mut().unwrap();
         result.id = "folded_result".to_owned();
+        let primary_is_effectful = matches!(
+            operation,
+            "js.to_number" | "js.less_than" | "js.greater_than"
+        );
         if operation == "js.to_number" {
             result.semantic_type = SemanticType::Number;
             result.representation = Representation::F64;
-            document
-                .function
-                .return_signature
-                .as_mut()
-                .unwrap()
-                .semantic_type = SemanticType::Number;
-            document
-                .function
-                .return_signature
-                .as_mut()
-                .unwrap()
-                .representation = Representation::F64;
         } else {
             result.semantic_type = SemanticType::Boolean;
             result.representation = Representation::I1;
-            document
-                .function
-                .return_signature
-                .as_mut()
-                .unwrap()
-                .semantic_type = SemanticType::Boolean;
-            document
-                .function
-                .return_signature
-                .as_mut()
-                .unwrap()
-                .representation = Representation::I1;
         }
-
-        if matches!(
-            operation,
-            "js.to_number" | "js.less_than" | "js.greater_than"
-        ) {
-            entry
-                .parameters
-                .push(BlockParameter::Effect(EffectDefinition {
-                    id: "effect_entry".to_owned(),
-                    kind: "effect".to_owned(),
-                }));
-            document.function.effect_entry = Some("effect_entry".to_owned());
+        if primary_is_effectful {
             folded.effects = Effects {
                 may_allocate: true,
                 may_gc: true,
@@ -3269,19 +3244,48 @@ mod tests {
             folded.exception = Some(ExceptionFlow::Propagate);
         }
         instructions.push(folded);
+
+        let return_value = if operation == "js.to_number" {
+            "folded_result"
+        } else {
+            let mut convert = template;
+            convert.id = "numeric_result_conversion".to_owned();
+            convert.op = "js.to_number".to_owned();
+            convert.operands = vec!["folded_result".to_owned()];
+            convert.attributes.clear();
+            let result = convert.result.as_mut().unwrap();
+            result.id = "return_value".to_owned();
+            result.semantic_type = SemanticType::Number;
+            result.representation = Representation::F64;
+            convert.effects = Effects {
+                may_allocate: true,
+                may_gc: true,
+                may_throw: true,
+                may_suspend: false,
+                may_call_host: true,
+                may_reenter: true,
+                may_mutate_shape: true,
+            };
+            convert.effect_in = Some(
+                if primary_is_effectful {
+                    "effect_after_fold"
+                } else {
+                    "effect_entry"
+                }
+                .to_owned(),
+            );
+            convert.effect_out = Some("effect_after_conversion".to_owned());
+            convert.exception = Some(ExceptionFlow::Propagate);
+            instructions.push(convert);
+            "return_value"
+        };
+
         entry.instructions = instructions;
         entry.terminator = Terminator::Return {
-            value: Some("folded_result".to_owned()),
+            value: Some(return_value.to_owned()),
             source,
         };
         document.function.blocks = vec![entry];
-        document.function.environment.bindings.retain(|binding| {
-            document
-                .function
-                .parameters
-                .iter()
-                .any(|parameter| parameter.binding == binding.id)
-        });
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
     }
