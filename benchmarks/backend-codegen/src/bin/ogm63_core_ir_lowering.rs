@@ -345,6 +345,73 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
     })
 }
 
+fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
+    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-loop-carried-values.json")?;
+    let function = &mut document.function;
+    function.id = "fn_numeric_loop".to_owned();
+    function.name = "sample_numeric_loop".to_owned();
+    function.parameters.retain(|parameter| parameter.id != "step");
+    function
+        .environment
+        .bindings
+        .retain(|binding| binding.id != "bind_step");
+
+    let body = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == "body")
+        .context("numeric loop body block missing")?;
+    let mut one = body
+        .instructions
+        .iter()
+        .find(|instruction| instruction.id == "at_limit")
+        .cloned()
+        .context("numeric loop constant template missing")?;
+    one.id = "one".to_owned();
+    one.op = "js.constant".to_owned();
+    one.operands.clear();
+    let one_result = one
+        .result
+        .as_mut()
+        .context("numeric loop constant result missing")?;
+    one_result.id = "one_value".to_owned();
+    one_result.semantic_type = ogma_core_ir::SemanticType::Number;
+    one_result.representation = ogma_core_ir::Representation::F64;
+    one.attributes = BTreeMap::from([
+        ("literal".to_owned(), JsonValue::String("number".to_owned())),
+        ("value".to_owned(), json!(1)),
+    ]);
+
+    let mut increment = body
+        .instructions
+        .iter()
+        .find(|instruction| instruction.id == "increment")
+        .cloned()
+        .context("numeric loop increment instruction missing")?;
+    increment.op = "js.add".to_owned();
+    increment.operands = vec!["body_current".to_owned(), "one_value".to_owned()];
+    let increment_result = increment
+        .result
+        .as_mut()
+        .context("numeric loop increment result missing")?;
+    increment_result.id = "incremented".to_owned();
+    increment_result.semantic_type = ogma_core_ir::SemanticType::Number;
+    increment_result.representation = ogma_core_ir::Representation::F64;
+    increment.attributes.clear();
+
+    body.instructions = vec![increment];
+    let entry = function
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == "entry")
+        .context("numeric loop entry block missing")?;
+    entry.instructions.push(one);
+
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized)
+        .map_err(|diagnostics| anyhow!("synthetic Number/F64 loop Core IR is invalid: {diagnostics:?}"))
+}
+
 fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument> {
     let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-ssa-branch.json")?;
     let function = &mut document.function;
