@@ -1305,7 +1305,7 @@ mod tests {
         let increment = body
             .instructions
             .iter()
-            .find(|item| item.id == "increment"
+            .find(|item| item.id == "increment")
             .unwrap();
         assert_eq!(increment.core_ir_operation, "js.add");
         assert!(matches!(
