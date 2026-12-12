@@ -350,85 +350,9 @@ fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
         root,
         "tests/core-ir/fixtures/positive-loop-carried-values.json",
     )?;
-    let function = &mut document.function;
-    function.id = "fn_numeric_loop".to_owned();
-    function.name = "sample_numeric_loop".to_owned();
-    function
-        .parameters
-        .retain(|parameter| parameter.id != "step");
-    function
-        .environment
-        .bindings
-        .retain(|binding| binding.id != "bind_step");
-
-    let body = function
-        .blocks
-        .iter_mut()
-        .find(|block| block.id == "body")
-        .context("numeric loop body block missing")?;
-    let mut one = body
-        .instructions
-        .iter()
-        .find(|instruction| instruction.id == "at_limit")
-        .cloned()
-        .context("numeric loop constant template missing")?;
-    one.id = "one".to_owned();
-    one.op = "js.constant".to_owned();
-    one.operands.clear();
-    let one_result = one
-        .result
-        .as_mut()
-        .context("numeric loop constant result missing")?;
-    one_result.id = "one_value".to_owned();
-    one_result.semantic_type = ogma_core_ir::SemanticType::Number;
-    one_result.representation = ogma_core_ir::Representation::F64;
-    one.attributes = BTreeMap::from([
-        ("literal".to_owned(), JsonValue::String("number".to_owned())),
-        ("value".to_owned(), json!(1)),
-    ]);
-
-    let mut increment = body
-        .instructions
-        .iter()
-        .find(|instruction| instruction.id == "increment")
-        .cloned()
-        .context("numeric loop increment instruction missing")?;
-    increment.op = "js.add".to_owned();
-    increment.operands = vec!["body_current".to_owned(), "one_value".to_owned()];
-    let increment_result = increment
-        .result
-        .as_mut()
-        .context("numeric loop increment result missing")?;
-    increment_result.id = "incremented".to_owned();
-    increment_result.semantic_type = ogma_core_ir::SemanticType::Number;
-    increment_result.representation = ogma_core_ir::Representation::F64;
-    increment.attributes.clear();
-
-    body.instructions = vec![increment];
-    match &mut body.terminator {
-        Terminator::Jump {
-            target, arguments, ..
-        } if target == "loop" => {
-            *arguments = vec![
-                "incremented".to_owned(),
-                "body_limit".to_owned(),
-                "e_add".to_owned(),
-            ];
-        }
-        _ => bail!("numeric loop body must preserve its loop back-edge"),
-    }
-
-    let entry = function
-        .blocks
-        .iter_mut()
-        .find(|block| block.id == "entry")
-        .context("numeric loop entry block missing")?;
-    entry.instructions.push(one);
-
-    let serialized = serde_json::to_string(&document)?;
-    parse_and_verify(&serialized).map_err(|diagnostics| {
-        anyhow!("synthetic Number/F64 loop Core IR is invalid: {diagnostics:?}")
-    })
+    document.function.id = "fn_numeric_loop".to_owned();
+    document.function.name = "sample_numeric_loop".to_owned();
+    Ok(document)
 }
 
 fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument> {
@@ -497,17 +421,34 @@ fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument
     add.id = "add".to_owned();
     add.op = "js.add".to_owned();
     add.operands = vec!["product".to_owned(), "arg_left".to_owned()];
-    add.result
+    let add_result = add
+        .result
         .as_mut()
-        .context("numeric addition result missing")?
-        .id = "sum".to_owned();
+        .context("numeric addition result missing")?;
+    add_result.id = "sum".to_owned();
+    add_result.semantic_type = ogma_core_ir::SemanticType::Dynamic;
+    add_result.representation = ogma_core_ir::Representation::Boxed;
     add.effect_in = Some("e2".to_owned());
     add.effect_out = Some("e3".to_owned());
 
-    entry.instructions = vec![subtract, multiply, add];
+    let mut convert_add = add.clone();
+    convert_add.id = "convert_add".to_owned();
+    convert_add.op = "js.to_number".to_owned();
+    convert_add.operands = vec!["sum".to_owned()];
+    let convert_result = convert_add
+        .result
+        .as_mut()
+        .context("numeric addition conversion result missing")?;
+    convert_result.id = "converted_sum".to_owned();
+    convert_result.semantic_type = ogma_core_ir::SemanticType::Number;
+    convert_result.representation = ogma_core_ir::Representation::F64;
+    convert_add.effect_in = Some("e3".to_owned());
+    convert_add.effect_out = Some("e4".to_owned());
+
+    entry.instructions = vec![subtract, multiply, add, convert_add];
     entry.terminator = Terminator::Jump {
         target: "return_block".to_owned(),
-        arguments: vec!["sum".to_owned(), "e3".to_owned()],
+        arguments: vec!["converted_sum".to_owned(), "e4".to_owned()],
         source: source.clone(),
     };
     let return_block = ogma_core_ir::BasicBlock {
