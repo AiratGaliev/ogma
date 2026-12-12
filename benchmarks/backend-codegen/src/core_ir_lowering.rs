@@ -1328,7 +1328,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 
             let elided_effects = if matches!(
                 instruction.op.as_str(),
-                "js.to_number"
+                "js.add"
+                    | "js.to_number"
                     | "js.to_boolean"
                     | "js.less_than"
                     | "js.greater_than"
@@ -3243,7 +3244,11 @@ mod tests {
             .unwrap();
         instruction.op = operation.to_owned();
         instruction.operands = vec!["lhs".to_owned(), "rhs".to_owned()];
-        instruction.result.as_mut().unwrap().semantic_type = SemanticType::Number;
+        instruction.result.as_mut().unwrap().semantic_type = if operation == "js.add" {
+            SemanticType::Dynamic
+        } else {
+            SemanticType::Number
+        };
         instruction.result.as_mut().unwrap().representation = Representation::Boxed;
         instruction.attributes.clear();
         let return_value = match &mut document.function.blocks[1].parameters[0] {
