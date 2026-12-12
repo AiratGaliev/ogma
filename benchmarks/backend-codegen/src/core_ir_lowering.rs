@@ -851,12 +851,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 "native.dynamic_property_write_fallback",
                 "Property writes require descriptor/prototype semantics, mutation tracking and a generic Runtime helper path; retain the operation on portable OGMB.",
             )),
-            "js.add" if !numeric_arithmetic_has_proven_f64_operands(instruction, &facts) => {
-                Some((
-                    "native.dynamic_add_fallback",
-                    "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; only proven Number/F64 operands can use the native numeric path. Dynamic or boxed values must retain the portable Runtime semantics.",
-                ))
-            }
+            "js.add" if !numeric_arithmetic_has_proven_f64_operands(instruction, &facts) => Some((
+                "native.dynamic_add_fallback",
+                "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; only proven Number/F64 operands can use the native numeric path. Dynamic or boxed values must retain the portable Runtime semantics.",
+            )),
             "js.call" | "js.construct" => Some((
                 "native.call_boundary_fallback",
                 "Calls and construction require the shared Runtime call convention, receiver/newTarget semantics, reentrancy and explicit completion propagation.",
@@ -2805,8 +2803,9 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                         .with_context(|| format!("LLVM arithmetic right operand {right} missing"))?
                         .into_float_value();
                     match arithmetic {
-                        NativeArithmetic::Add => builder
-                            .build_float_add(left_value, right_value, &instruction.result)?,
+                        NativeArithmetic::Add => {
+                            builder.build_float_add(left_value, right_value, &instruction.result)?
+                        }
                         NativeArithmetic::Subtract => builder
                             .build_float_sub(left_value, right_value, &instruction.result)?
                             .into(),
@@ -3208,7 +3207,10 @@ mod tests {
     }
 
     fn dynamic_numeric_arithmetic_document(operation: &str) -> FunctionDocument {
-        assert!(matches!(operation, "js.add" | "js.subtract" | "js.multiply"));
+        assert!(matches!(
+            operation,
+            "js.add" | "js.subtract" | "js.multiply"
+        ));
         let mut document = load_fixture("tests/core-ir/fixtures/positive-dynamic-exception.json");
         let suffix = operation.strip_prefix("js.").unwrap_or(operation);
         document.function.id = format!("fn_dynamic_{suffix}");
