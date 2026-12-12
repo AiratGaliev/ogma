@@ -1351,8 +1351,10 @@ impl Heap {
     ///
     /// If either operand is a String, both operands are converted to primitive
     /// strings and concatenated. Otherwise both operands are converted to
-    /// Number. Object-to-primitive conversion remains unsupported until the
-    /// Runtime object model defines those hooks.
+    /// Number. Callers must keep managed operands rooted in an active frame or
+    /// scope for the duration because concatenation allocates and may collect.
+    /// Object-to-primitive conversion remains unsupported until the Runtime
+    /// object model defines those hooks.
     pub fn js_add(&mut self, left: Value, right: Value) -> Result<Value, HeapError> {
         self.validate_value(left)?;
         self.validate_value(right)?;
@@ -2039,53 +2041,67 @@ mod tests {
 
     #[test]
     fn generic_js_add_uses_runtime_primitive_coercions_and_utf16_concatenation() {
-        let mut heap = heap(16 * 1024, 8192);
+        let mut runtime_heap = heap(16 * 1024, 8192);
+        let frame = runtime_heap.enter_frame().unwrap();
         assert_eq!(
-            heap.js_add(Value::number(2.0), Value::number(3.0))
+            runtime_heap
+                .js_add(Value::number(2.0), Value::number(3.0))
                 .unwrap()
                 .as_number(),
             Some(5.0)
         );
         assert_eq!(
-            heap.js_add(Value::boolean(true), Value::number(2.0))
+            runtime_heap
+                .js_add(Value::boolean(true), Value::number(2.0))
                 .unwrap()
                 .as_number(),
             Some(3.0)
         );
 
-        let left = heap.allocate_string("left:").unwrap();
-        let right = heap.allocate_string("右").unwrap();
-        let concatenated = heap.js_add(left, Value::number(42.0)).unwrap();
+        let left = runtime_heap.allocate_string("left:").unwrap();
+        runtime_heap.frame_root(frame, left).unwrap();
+        let right = runtime_heap.allocate_string("右").unwrap();
+        runtime_heap.frame_root(frame, right).unwrap();
+        let concatenated = runtime_heap.js_add(left, Value::number(42.0)).unwrap();
         assert_eq!(
-            heap.string_utf16(concatenated).unwrap(),
+            runtime_heap.string_utf16(concatenated).unwrap(),
             "left:42".encode_utf16().collect::<Vec<_>>()
         );
-        let concatenated = heap.js_add(Value::number(7.0), right).unwrap();
+        let concatenated = runtime_heap.js_add(Value::number(7.0), right).unwrap();
         assert_eq!(
-            heap.string_utf16(concatenated).unwrap(),
+            runtime_heap.string_utf16(concatenated).unwrap(),
             "7右".encode_utf16().collect::<Vec<_>>()
         );
-        let nullish = heap.allocate_string("!").unwrap();
-        let concatenated = heap.js_add(Value::undefined(), nullish).unwrap();
+        let nullish = runtime_heap.allocate_string("!").unwrap();
+        runtime_heap.frame_root(frame, nullish).unwrap();
+        let concatenated = runtime_heap.js_add(Value::undefined(), nullish).unwrap();
         assert_eq!(
-            heap.string_utf16(concatenated).unwrap(),
+            runtime_heap.string_utf16(concatenated).unwrap(),
             "undefined!".encode_utf16().collect::<Vec<_>>()
         );
+        runtime_heap.leave_frame(frame).unwrap();
     }
 
     #[test]
     fn generic_js_add_preserves_heap_limits_and_rejects_object_coercion() {
-        let mut heap = heap(4096, 2048);
-        let object = heap.allocate_object().unwrap();
-        let text = heap.allocate_string("value").unwrap();
+        let mut runtime_heap = heap(4096, 2048);
+        let frame = runtime_heap.enter_frame().unwrap();
+        let object = runtime_heap.allocate_object().unwrap();
+        runtime_heap.frame_root(frame, object).unwrap();
+        let text = runtime_heap.allocate_string("value").unwrap();
+        runtime_heap.frame_root(frame, text).unwrap();
         assert!(matches!(
-            heap.js_add(object, text),
+            runtime_heap.js_add(object, text),
             Err(HeapError::UnsupportedCoercion)
         ));
+        runtime_heap.leave_frame(frame).unwrap();
 
         let mut limited = Heap::new(HeapConfig::new(4096, 512)).unwrap();
+        let frame = limited.enter_frame().unwrap();
         let left = limited.allocate_string(&"a".repeat(200)).unwrap();
+        limited.frame_root(frame, left).unwrap();
         let right = limited.allocate_string(&"b".repeat(200)).unwrap();
+        limited.frame_root(frame, right).unwrap();
         assert!(matches!(
             limited.js_add(left, right),
             Err(HeapError::AllocationTooLarge {
@@ -2093,6 +2109,7 @@ mod tests {
                 maximum_bytes: 512
             })
         ));
+        limited.leave_frame(frame).unwrap();
     }
 
     #[test]
