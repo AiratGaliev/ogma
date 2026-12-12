@@ -3236,7 +3236,11 @@ mod tests {
         document.function.id = format!("fn_dynamic_{suffix}");
         document.function.name = format!("sample_dynamic_{suffix}");
         let return_signature = document.function.return_signature.as_mut().unwrap();
-        return_signature.semantic_type = SemanticType::Number;
+        return_signature.semantic_type = if operation == "js.add" {
+            SemanticType::Dynamic
+        } else {
+            SemanticType::Number
+        };
         return_signature.representation = Representation::Boxed;
         let instruction = document.function.blocks[0]
             .instructions
@@ -3255,7 +3259,11 @@ mod tests {
             BlockParameter::Value(value) => value,
             BlockParameter::Effect(_) => panic!("expected dynamic fixture return value parameter"),
         };
-        return_value.semantic_type = SemanticType::Number;
+        return_value.semantic_type = if operation == "js.add" {
+            SemanticType::Dynamic
+        } else {
+            SemanticType::Number
+        };
         return_value.representation = Representation::Boxed;
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
