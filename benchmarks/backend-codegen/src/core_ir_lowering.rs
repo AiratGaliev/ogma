@@ -458,7 +458,26 @@ fn result_fact(
                 constant,
             })
         }
-        "js.add" | "js.subtract" | "js.multiply"
+        // Core IR v1 intentionally keeps generic js.add dynamic/boxed.
+        // When both operands are proven Number/F64, ECMAScript addition must
+        // produce a Number. Keep the canonical declaration untouched while
+        // carrying that proven physical F64 representation through native SSA.
+        "js.add"
+            if instruction.operands.len() == 2
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed =>
+        {
+            let left = operand_fact(instruction, 0, facts)?;
+            let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type != NativeType::F64 || right.value_type != NativeType::F64 {
+                return None;
+            }
+            Some(ValueFact {
+                value_type: NativeType::F64,
+                constant: None,
+            })
+        }
+        "js.subtract" | "js.multiply"
             if instruction.operands.len() == 2
                 && NativeType::from_declaration(result.semantic_type, result.representation)
                     == Some(NativeType::F64) =>
