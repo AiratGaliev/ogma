@@ -346,11 +346,16 @@ fn effectful_numeric_less_than_document(root: &Path) -> Result<FunctionDocument>
 }
 
 fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
-    let mut document = load_fixture(root, "tests/core-ir/fixtures/positive-loop-carried-values.json")?;
+    let mut document = load_fixture(
+        root,
+        "tests/core-ir/fixtures/positive-loop-carried-values.json",
+    )?;
     let function = &mut document.function;
     function.id = "fn_numeric_loop".to_owned();
     function.name = "sample_numeric_loop".to_owned();
-    function.parameters.retain(|parameter| parameter.id != "step");
+    function
+        .parameters
+        .retain(|parameter| parameter.id != "step");
     function
         .environment
         .bindings
@@ -401,11 +406,7 @@ fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
 
     body.instructions = vec![increment];
     match &mut body.terminator {
-        Terminator::Jump {
-            target,
-            arguments,
-            ..
-        } if target == "loop" => {
+        Terminator::Jump { target, arguments, .. } if target == "loop" => {
             *arguments = vec![
                 "incremented".to_owned(),
                 "body_limit".to_owned(),
@@ -423,8 +424,9 @@ fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
     entry.instructions.push(one);
 
     let serialized = serde_json::to_string(&document)?;
-    parse_and_verify(&serialized)
-        .map_err(|diagnostics| anyhow!("synthetic Number/F64 loop Core IR is invalid: {diagnostics:?}"))
+    parse_and_verify(&serialized).map_err(|diagnostics| {
+        anyhow!("synthetic Number/F64 loop Core IR is invalid: {diagnostics:?}")
+    })
 }
 
 fn effectful_numeric_arithmetic_document(root: &Path) -> Result<FunctionDocument> {
@@ -1314,7 +1316,11 @@ mod tests {
         };
         core_ir_lowering::verify_native_function(&function).unwrap();
 
-        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        let entry = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "entry")
+            .unwrap();
         assert!(entry.instructions.iter().any(|item| {
             item.id == "one"
                 && matches!(
@@ -1324,10 +1330,25 @@ mod tests {
                     }
                 )
         }));
-        let loop_block = function.blocks.iter().find(|block| block.id == "loop").unwrap();
-        assert!(matches!(&loop_block.terminator, core_ir_lowering::NativeTerminator::Branch { .. }));
-        let body = function.blocks.iter().find(|block| block.id == "body").unwrap();
-        let increment = body.instructions.iter().find(|item| item.id == "increment").unwrap();
+        let loop_block = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "loop")
+            .unwrap();
+        assert!(matches!(
+            &loop_block.terminator,
+            core_ir_lowering::NativeTerminator::Branch { .. }
+        ));
+        let body = function
+            .blocks
+            .iter()
+            .find(|block| block.id == "body")
+            .unwrap();
+        let increment = body
+            .instructions
+            .iter()
+            .find(|item| item.id == "increment")
+            .unwrap();
         assert_eq!(increment.core_ir_operation, "js.add");
         assert!(matches!(
             &increment.operation,
