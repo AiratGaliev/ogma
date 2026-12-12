@@ -379,13 +379,12 @@ fn fallback(
     }
 }
 
-fn constant_from_instruction(instruction: &ogma_core_ir::Instruction) -> Option<ValueFact> {
-    if instruction.op != "js.constant" || !instruction.operands.is_empty() {
-        return None;
-    }
-    match instruction.attributes.get("literal")?.as_str()? {
+fn native_constant_from_attributes(
+    attributes: &BTreeMap<String, JsonValue>,
+) -> Option<NativeConstant> {
+    match attributes.get("literal")?.as_str()? {
         "number" => {
-            let value = match instruction.attributes.get("value")? {
+            let value = match attributes.get("value")? {
                 JsonValue::Number(number) => number.as_f64()?,
                 JsonValue::String(special) => match special.as_str() {
                     "NaN" => f64::NAN,
@@ -396,20 +395,142 @@ fn constant_from_instruction(instruction: &ogma_core_ir::Instruction) -> Option<
                 },
                 _ => return None,
             };
-            Some(ValueFact {
-                value_type: NativeType::F64,
-                constant: Some(NativeConstant::f64(value)),
-            })
+            Some(NativeConstant::f64(value))
         }
         "boolean" => {
-            let value = instruction.attributes.get("value")?.as_bool()?;
-            Some(ValueFact {
-                value_type: NativeType::I1,
-                constant: Some(NativeConstant::I1 { value }),
-            })
+            let value = attributes.get("value")?.as_bool()?;
+            Some(NativeConstant::I1 { value })
         }
         _ => None,
     }
+}
+
+fn constant_from_instruction(instruction: &ogma_core_ir::Instruction) -> Option<ValueFact> {
+    if instruction.op != "js.constant" || !instruction.operands.is_empty() {
+        return None;
+    }
+    let constant = native_constant_from_attributes(&instruction.attributes)?;
+    let value_type = match constant {
+        NativeConstant::F64 { .. } => NativeType::F64,
+        NativeConstant::I1 { .. } => NativeType::I1,
+    };
+    Some(ValueFact {
+        value_type,
+        constant: Some(constant),
+    })
+}
+
+fn folded_constant_for_operation(
+    operation: &str,
+    operands: &[String],
+    definitions: &HashMap<String, NativeType>,
+    constants: &HashMap<String, NativeConstant>,
+) -> Option<NativeConstant> {
+    match operation {
+        "js.strict_equal" if operands.len() == 2 => {
+            let left_type = definitions.get(&operands[0])?;
+            let right_type = definitions.get(&operands[1])?;
+            if left_type != right_type {
+                return Some(NativeConstant::I1 { value: false });
+            }
+            match (constants.get(&operands[0])?, constants.get(&operands[1])?) {
+                (NativeConstant::F64 { bits: left }, NativeConstant::F64 { bits: right })
+                    if *left_type == NativeType::F64 =>
+                {
+                    Some(NativeConstant::I1 {
+                        value: f64::from_bits(*left) == f64::from_bits(*right),
+                    })
+                }
+                (NativeConstant::I1 { value: left }, NativeConstant::I1 { value: right })
+                    if *left_type == NativeType::I1 =>
+                {
+                    Some(NativeConstant::I1 { value: left == right })
+                }
+                _ => None,
+            }
+        }
+        "js.less_than" | "js.greater_than" if operands.len() == 2 => {
+            if definitions.get(&operands[0]) != Some(&NativeType::F64)
+                || definitions.get(&operands[1]) != Some(&NativeType::F64)
+            {
+                return None;
+            }
+            let NativeConstant::F64 { bits: left } = constants.get(&operands[0])? else {
+                return None;
+            };
+            let NativeConstant::F64 { bits: right } = constants.get(&operands[1])? else {
+                return None;
+            };
+            let left = f64::from_bits(*left);
+            let right = f64::from_bits(*right);
+            Some(NativeConstant::I1 {
+                value: if operation == "js.less_than" {
+                    left < right
+                } else {
+                    left > right
+                },
+            })
+        }
+        "js.to_boolean" if operands.len() == 1 => match constants.get(&operands[0])? {
+            NativeConstant::F64 { bits } => {
+                let value = f64::from_bits(*bits);
+                Some(NativeConstant::I1 {
+                    value: !value.is_nan() && value != 0.0,
+                })
+            }
+            NativeConstant::I1 { value } => Some(NativeConstant::I1 { value: *value }),
+        },
+        "js.to_number" if operands.len() == 1 => match constants.get(&operands[0])? {
+            NativeConstant::F64 { bits } => Some(NativeConstant::F64 { bits: *bits }),
+            NativeConstant::I1 { value } => {
+                Some(NativeConstant::f64(u8::from(*value) as f64))
+            }
+        },
+        _ => None,
+    }
+}
+
+fn analyse_native_constant_values(
+    function: &NativeFunction,
+    definitions: &HashMap<String, NativeType>,
+) -> HashMap<String, NativeConstant> {
+    let instruction_count = function
+        .blocks
+        .iter()
+        .map(|block| block.instructions.len())
+        .sum::<usize>();
+    let mut constants = HashMap::<String, NativeConstant>::new();
+    for _ in 0..instruction_count.saturating_add(1) {
+        let mut changed = false;
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                let constant = match instruction.core_ir_operation.as_str() {
+                    "js.constant" if instruction.operands.is_empty() => {
+                        native_constant_from_attributes(&instruction.attributes)
+                    }
+                    "js.copy" if instruction.operands.len() == 1 => {
+                        constants.get(&instruction.operands[0]).copied()
+                    }
+                    operation => folded_constant_for_operation(
+                        operation,
+                        &instruction.operands,
+                        definitions,
+                        &constants,
+                    ),
+                };
+                if let Some(constant) = constant
+                    && constants.get(&instruction.result) != Some(&constant)
+                {
+                    constants.insert(instruction.result.clone(), constant);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    constants
 }
 
 fn operand_fact<'a>(
@@ -1796,6 +1917,8 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         }
     }
 
+    let known_constants = analyse_native_constant_values(function, &definitions);
+
     let mut predecessors = function
         .blocks
         .iter()
@@ -2029,48 +2152,23 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         NativeConstant::F64 { .. } => NativeType::F64,
                         NativeConstant::I1 { .. } => NativeType::I1,
                     };
-                    let valid_source_operation = match instruction.core_ir_operation.as_str() {
-                        "js.constant" => instruction.operands.is_empty(),
-                        "js.strict_equal" => {
-                            instruction.operands.len() == 2
-                                && instruction.result_type == NativeType::I1
-                                && instruction.operands.iter().all(|operand| {
-                                    matches!(
-                                        definitions.get(operand).copied(),
-                                        Some(NativeType::F64 | NativeType::I1)
-                                    )
-                                })
+                    let expected_constant = if instruction.core_ir_operation == "js.constant" {
+                        if instruction.operands.is_empty() {
+                            native_constant_from_attributes(&instruction.attributes)
+                        } else {
+                            None
                         }
-                        "js.less_than" | "js.greater_than" => {
-                            instruction.operands.len() == 2
-                                && instruction.result_type == NativeType::I1
-                                && instruction.operands.iter().all(|operand| {
-                                    definitions.get(operand) == Some(&NativeType::F64)
-                                })
-                        }
-                        "js.to_boolean" => {
-                            instruction.operands.len() == 1
-                                && instruction.result_type == NativeType::I1
-                                && instruction.operands.first().is_some_and(|operand| {
-                                    matches!(
-                                        definitions.get(operand).copied(),
-                                        Some(NativeType::F64 | NativeType::I1)
-                                    )
-                                })
-                        }
-                        "js.to_number" => {
-                            instruction.operands.len() == 1
-                                && instruction.result_type == NativeType::F64
-                                && instruction.operands.first().is_some_and(|operand| {
-                                    matches!(
-                                        definitions.get(operand).copied(),
-                                        Some(NativeType::F64 | NativeType::I1)
-                                    )
-                                })
-                        }
-                        _ => false,
+                    } else {
+                        folded_constant_for_operation(
+                            &instruction.core_ir_operation,
+                            &instruction.operands,
+                            &definitions,
+                            &known_constants,
+                        )
                     };
-                    if instruction.result_type != expected || !valid_source_operation {
+                    if instruction.result_type != expected
+                        || expected_constant != Some(*constant)
+                    {
                         bail!(
                             "native verifier: constant {} has an invalid Core IR operation or representation",
                             instruction.id
