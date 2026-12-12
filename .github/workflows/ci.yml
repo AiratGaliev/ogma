@@ -1787,43 +1787,6 @@ jobs:
           loop_plan = numeric_loop["native_plan"]
           loop_blocks = {block["id"]: block for block in loop_plan["blocks"]}
           assert {"entry", "loop", "body", "exit"} <= set(loop_blocks)
-          loop_constant = next(
-              item for item in loop_blocks["entry"]["instructions"]
-              if item["id"] == "one"
-          )
-          assert loop_constant["core_ir_operation"] == "js.constant"
-          assert loop_constant["result_type"] == "f64"
-          assert loop_blocks["loop"]["terminator"]["kind"] == "branch"
-          loop_increment = next(
-              item for item in loop_blocks["body"]["instructions"]
-              if item["id"] == "increment"
-          )
-          assert loop_increment["core_ir_operation"] == "js.add"
-          assert loop_increment["operation"]["op"] == "arithmetic"
-          assert loop_increment["operation"]["arithmetic"] == "add"
-          assert loop_increment["effect_in"] == "e_body"
-          assert loop_increment["effect_out"] == "e_add"
-          assert loop_increment["exception"] == {"kind": "propagate"}
-          assert loop_increment["exception_flow_elided"] is True
-          loop_back_edge = loop_blocks["body"]["terminator"]
-          assert loop_back_edge["kind"] == "jump"
-          assert loop_back_edge["target"] == "loop"
-          assert loop_back_edge["arguments"] == ["incremented", "body_limit"]
-          assert loop_back_edge["effect_arguments"] == ["e_add"]
-
-          numeric_loop = next(
-              function for function in report["native_functions"]
-              if function["function"] == "sample_numeric_loop"
-          )
-          loop_plan = numeric_loop["native_plan"]
-          loop_blocks = {block["id"]: block for block in loop_plan["blocks"]}
-          assert {"entry", "loop", "body", "exit"} <= set(loop_blocks)
-          one = next(
-              item for item in loop_blocks["entry"]["instructions"]
-              if item["id"] == "one"
-          )
-          assert one["core_ir_operation"] == "js.constant"
-          assert one["result_type"] == "f64"
           assert loop_blocks["loop"]["terminator"]["kind"] == "branch"
           increment = next(
               item for item in loop_blocks["body"]["instructions"]
@@ -1832,15 +1795,30 @@ jobs:
           assert increment["core_ir_operation"] == "js.add"
           assert increment["operation"]["op"] == "arithmetic"
           assert increment["operation"]["arithmetic"] == "add"
+          assert increment["operation"]["left"] == "body_current"
+          assert increment["operation"]["right"] == "step"
+          assert increment["result_type"] == "f64"
           assert increment["effect_in"] == "e_body"
           assert increment["effect_out"] == "e_add"
           assert increment["exception"] == {"kind": "propagate"}
           assert increment["exception_flow_elided"] is True
+          convert = next(
+              item for item in loop_blocks["body"]["instructions"]
+              if item["id"] == "convert_increment"
+          )
+          assert convert["core_ir_operation"] == "js.to_number"
+          assert convert["operation"]["op"] == "copy"
+          assert convert["operation"]["value"] == "incremented"
+          assert convert["result_type"] == "f64"
+          assert convert["effect_in"] == "e_add"
+          assert convert["effect_out"] == "e_number"
+          assert convert["exception"] == {"kind": "propagate"}
+          assert convert["exception_flow_elided"] is True
           loop_back_edge = loop_blocks["body"]["terminator"]
           assert loop_back_edge["kind"] == "jump"
           assert loop_back_edge["target"] == "loop"
-          assert loop_back_edge["arguments"] == ["incremented", "body_limit"]
-          assert loop_back_edge["effect_arguments"] == ["e_add"]
+          assert loop_back_edge["arguments"] == ["next_current", "body_limit"]
+          assert loop_back_edge["effect_arguments"] == ["e_number"]
 
           for function in report["native_functions"]:
               assert function["same_backend_neutral_plan_used_by_both_candidates"]
@@ -1949,18 +1927,31 @@ jobs:
               ]
           arithmetic_return_edge = arithmetic_entry["terminator"]
           assert arithmetic_return_edge["kind"] == "jump"
-          assert arithmetic_return_edge["effect_arguments"] == ["e3"]
-
-          assert len(report["explicit_portable_fallbacks"]) == 13
-          generic_add = next(
-              item for item in report["explicit_portable_fallbacks"]
-              if item["function"] == "loop_carried_number"
+          conversion = next(
+              item for item in arithmetic_entry["instructions"]
+              if item["id"] == "convert_add"
           )
-          add_reason = next(reason for reason in generic_add["reasons"] if reason["operation"] == "js.add")
-          assert add_reason["effects"]["may_allocate"]
-          assert add_reason["effect_in"] is not None
-          assert add_reason["effect_out"] is not None
-          assert add_reason["exception"] == {"kind": "propagate"}
+          assert conversion["core_ir_operation"] == "js.to_number"
+          assert conversion["operation"]["op"] == "copy"
+          assert conversion["operation"]["value"] == "sum"
+          assert conversion["result_type"] == "f64"
+          assert conversion["effects"]["may_allocate"]
+          assert conversion["effects"]["may_gc"]
+          assert conversion["effects"]["may_throw"]
+          assert conversion["effects"]["may_call_host"]
+          assert conversion["effects"]["may_reenter"]
+          assert conversion["effects"]["may_mutate_shape"]
+          assert conversion["effect_in"] == "e3"
+          assert conversion["effect_out"] == "e4"
+          assert conversion["exception"] == {"kind": "propagate"}
+          assert conversion["exception_flow_elided"] is True
+          assert conversion["elided_effects"] == [
+              "may_allocate", "may_gc", "may_throw",
+              "may_call_host", "may_reenter", "may_mutate_shape",
+          ]
+          assert arithmetic_return_edge["effect_arguments"] == ["e4"]
+
+          assert len(report["explicit_portable_fallbacks"]) == 12
           dynamic_add = next(
               item for item in report["explicit_portable_fallbacks"]
               if item["function"] == "sample_dynamic_add"
