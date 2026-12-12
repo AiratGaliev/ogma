@@ -506,7 +506,11 @@ fn dynamic_numeric_arithmetic_document(root: &Path, operation: &str) -> Result<F
         .return_signature
         .as_mut()
         .context("dynamic arithmetic return signature missing")?;
-    return_signature.semantic_type = ogma_core_ir::SemanticType::Number;
+    return_signature.semantic_type = if operation == "js.add" {
+        ogma_core_ir::SemanticType::Dynamic
+    } else {
+        ogma_core_ir::SemanticType::Number
+    };
     return_signature.representation = ogma_core_ir::Representation::Boxed;
     let instruction = document
         .function
@@ -520,7 +524,11 @@ fn dynamic_numeric_arithmetic_document(root: &Path, operation: &str) -> Result<F
         .result
         .as_mut()
         .context("dynamic arithmetic result missing")?;
-    result.semantic_type = ogma_core_ir::SemanticType::Number;
+    result.semantic_type = if operation == "js.add" {
+        ogma_core_ir::SemanticType::Dynamic
+    } else {
+        ogma_core_ir::SemanticType::Number
+    };
     result.representation = ogma_core_ir::Representation::Boxed;
     instruction.attributes.clear();
     let return_value = match &mut document
@@ -533,7 +541,11 @@ fn dynamic_numeric_arithmetic_document(root: &Path, operation: &str) -> Result<F
         BlockParameter::Value(value) => value,
         BlockParameter::Effect(_) => bail!("dynamic arithmetic return block starts with an effect"),
     };
-    return_value.semantic_type = ogma_core_ir::SemanticType::Number;
+    return_value.semantic_type = if operation == "js.add" {
+        ogma_core_ir::SemanticType::Dynamic
+    } else {
+        ogma_core_ir::SemanticType::Number
+    };
     return_value.representation = ogma_core_ir::Representation::Boxed;
     let serialized = serde_json::to_string(&document)?;
     parse_and_verify(&serialized).map_err(|diagnostics| {
