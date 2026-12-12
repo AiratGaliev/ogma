@@ -33,11 +33,13 @@ use std::{
 
 type NativeFn0 = unsafe extern "C" fn() -> f64;
 type NativeFn2 = unsafe extern "C" fn(f64, f64) -> f64;
+type NativeFn3 = unsafe extern "C" fn(f64, f64, f64) -> f64;
 
 #[derive(Clone, Copy)]
 enum NativeEntry {
     Zero(NativeFn0),
     Two(NativeFn2),
+    Three(NativeFn3),
 }
 
 struct LoadedNative {
@@ -63,6 +65,11 @@ impl LoadedNative {
                         .get::<NativeFn2>(symbol.as_slice())
                         .with_context(|| format!("resolve {}", function.symbol))?,
                 ),
+                3 => NativeEntry::Three(
+                    *library
+                        .get::<NativeFn3>(symbol.as_slice())
+                        .with_context(|| format!("resolve {}", function.symbol))?,
+                ),
                 count => bail!("test harness has no native invocation ABI for {count} parameters"),
             }
         };
@@ -78,6 +85,9 @@ impl LoadedNative {
                 NativeEntry::Zero(function) if arguments.is_empty() => function(),
                 NativeEntry::Two(function) if arguments.len() == 2 => {
                     function(arguments[0], arguments[1])
+                }
+                NativeEntry::Three(function) if arguments.len() == 3 => {
+                    function(arguments[0], arguments[1], arguments[2])
                 }
                 _ => bail!(
                     "native invocation arguments do not match the verified function signature"
@@ -1080,10 +1090,10 @@ fn main() -> Result<()> {
         std::slice::from_ref(&numeric_loop),
         "sample_numeric_loop",
         &[
-            vec![0.0, 5.0],
-            vec![2.0, 8.0],
-            vec![-3.0, 2.0],
-            vec![6.0, 6.0],
+            vec![0.0, 5.0, 1.0],
+            vec![2.0, 8.0, 1.0],
+            vec![-3.0, 2.0, 1.0],
+            vec![6.0, 6.0, 1.0],
         ],
     )?;
 
