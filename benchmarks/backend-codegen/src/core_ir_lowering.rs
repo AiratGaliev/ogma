@@ -3682,7 +3682,7 @@ mod tests {
             .blocks
             .iter_mut()
             .flat_map(|block| &mut block.instructions)
-            .find(|instruction| matches!(instruction.operation, NativeOperation::Compare { .. }))
+            .find(|instruction| matches!(&instruction.operation, NativeOperation::Compare { .. }))
             .expect("native comparison is missing");
         comparison.core_ir_operation = "js.less_than".to_owned();
         assert!(verify_native_function(&function).is_err());
