@@ -849,10 +849,26 @@ fn invoke_runtime_helper(heap: &mut Heap, operation: RuntimeHelperOperation) -> 
 fn validate_runtime_helper_case(heap: &Heap, name: &str, value: Value) -> Result<()> {
     match name {
         "js_add_number_number" if value.as_number() == Some(42.0) => Ok(()),
-        "js_add_string_number" if heap.string_utf16(value)? == "value=42".encode_utf16().collect::<Vec<_>>() => Ok(()),
-        "js_add_number_string" if heap.string_utf16(value)? == "42!".encode_utf16().collect::<Vec<_>>() => Ok(()),
-        "js_add_boolean_string" if heap.string_utf16(value)? == "true!".encode_utf16().collect::<Vec<_>>() => Ok(()),
-        "js_add_string_unicode" if heap.string_utf16(value)? == "value=右".encode_utf16().collect::<Vec<_>>() => Ok(()),
+        "js_add_string_number"
+            if heap.string_utf16(value)? == "value=42".encode_utf16().collect::<Vec<_>>() =>
+        {
+            Ok(())
+        }
+        "js_add_number_string"
+            if heap.string_utf16(value)? == "42!".encode_utf16().collect::<Vec<_>>() =>
+        {
+            Ok(())
+        }
+        "js_add_boolean_string"
+            if heap.string_utf16(value)? == "true!".encode_utf16().collect::<Vec<_>>() =>
+        {
+            Ok(())
+        }
+        "js_add_string_unicode"
+            if heap.string_utf16(value)? == "value=右".encode_utf16().collect::<Vec<_>>() =>
+        {
+            Ok(())
+        }
         "js_get_property_hit" if value.as_number() == Some(1337.0) => Ok(()),
         "js_get_property_miss" | "js_get_element_miss" if value.is_undefined() => Ok(()),
         "js_get_element_hit" if value.as_number() == Some(77.0) => Ok(()),
@@ -869,10 +885,7 @@ fn percentile_u64(values: &mut [u64], percentile: usize) -> u64 {
 /// Measure the shared Runtime implementations used by portable dynamic
 /// operations. These are direct Rust API calls, not generated native FFI
 /// dispatch; that separate boundary remains outside this evidence slice.
-fn benchmark_runtime_helper_baselines(
-    iterations: u64,
-    sample_count: usize,
-) -> Result<JsonValue> {
+fn benchmark_runtime_helper_baselines(iterations: u64, sample_count: usize) -> Result<JsonValue> {
     if iterations == 0 || sample_count == 0 {
         bail!("Runtime helper benchmark requires non-zero iterations and samples");
     }
@@ -946,10 +959,7 @@ fn benchmark_runtime_helper_baselines(
             ),
         ];
         if sample == 0 {
-            case_names = cases
-                .iter()
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>();
+            case_names = cases.iter().map(|(name, _)| *name).collect::<Vec<_>>();
         }
 
         for (name, operation) in cases {
@@ -1450,8 +1460,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let generic_runtime_helper_baselines =
-        benchmark_runtime_helper_baselines(20_000, 5)?;
+    let generic_runtime_helper_baselines = benchmark_runtime_helper_baselines(20_000, 5)?;
 
     let report = json!({
         "schema": "ogma.ogm63.native-lowering-evidence",
