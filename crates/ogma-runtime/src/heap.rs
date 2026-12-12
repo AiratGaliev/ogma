@@ -2078,19 +2078,19 @@ mod tests {
         let mut heap = heap(4096, 2048);
         let object = heap.allocate_object().unwrap();
         let text = heap.allocate_string("value").unwrap();
-        assert_eq!(
+        assert!(matches!(
             heap.js_add(object, text),
             Err(HeapError::UnsupportedCoercion)
-        );
+        ));
 
-        let mut limited = heap(4096, 128);
-        let left = limited.allocate_string(&"a".repeat(64)).unwrap();
-        let right = limited.allocate_string(&"b".repeat(64)).unwrap();
+        let mut limited = Heap::new(HeapConfig::new(4096, 512)).unwrap();
+        let left = limited.allocate_string(&"a".repeat(200)).unwrap();
+        let right = limited.allocate_string(&"b".repeat(200)).unwrap();
         assert!(matches!(
             limited.js_add(left, right),
             Err(HeapError::AllocationTooLarge {
-                requested_bytes: 256,
-                maximum_bytes: 128
+                requested_bytes: 800,
+                maximum_bytes: 512
             })
         ));
     }
