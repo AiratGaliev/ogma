@@ -3131,6 +3131,134 @@ mod tests {
         ogma_core_ir::parse_and_verify(&raw).unwrap()
     }
 
+    fn folded_constant_document(operation: &str) -> FunctionDocument {
+        assert!(matches!(
+            operation,
+            "js.strict_equal" | "js.less_than" | "js.greater_than" | "js.to_boolean" | "js.to_number"
+        ));
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let mut entry = document.function.blocks[0].clone();
+        let template = entry.instructions[0].clone();
+        let source = template.source.clone();
+        let operand_specs: Vec<(&str, &str, SemanticType, Representation, JsonValue)> =
+            if operation == "js.to_number" {
+                vec![(
+                    "constant_boolean",
+                    "constant_boolean_value",
+                    SemanticType::Boolean,
+                    Representation::I1,
+                    JsonValue::Bool(true),
+                )]
+            } else if operation == "js.to_boolean" {
+                vec![(
+                    "constant_number",
+                    "constant_number_value",
+                    SemanticType::Number,
+                    Representation::F64,
+                    JsonValue::Number(0.into()),
+                )]
+            } else {
+                vec![
+                    (
+                        "constant_left",
+                        "constant_left_value",
+                        SemanticType::Number,
+                        Representation::F64,
+                        JsonValue::Number(2.into()),
+                    ),
+                    (
+                        "constant_right",
+                        "constant_right_value",
+                        SemanticType::Number,
+                        Representation::F64,
+                        JsonValue::Number(3.into()),
+                    ),
+                ]
+            };
+        let mut instructions = Vec::new();
+        let mut operands = Vec::new();
+        for (id, value_id, semantic_type, representation, value) in operand_specs {
+            let literal = match semantic_type {
+                SemanticType::Number => "number",
+                SemanticType::Boolean => "boolean",
+                _ => unreachable!(),
+            };
+            let mut constant = template.clone();
+            constant.id = id.to_owned();
+            constant.op = "js.constant".to_owned();
+            constant.operands.clear();
+            let result = constant.result.as_mut().unwrap();
+            result.id = value_id.to_owned();
+            result.semantic_type = semantic_type;
+            result.representation = representation;
+            constant.attributes = BTreeMap::from([
+                ("literal".to_owned(), JsonValue::String(literal.to_owned())),
+                ("value".to_owned(), value),
+            ]);
+            constant.effects = Effects::default();
+            constant.effect_in = None;
+            constant.effect_out = None;
+            constant.exception = None;
+            instructions.push(constant);
+            operands.push(value_id.to_owned());
+        }
+
+        let mut folded = template;
+        folded.id = "folded_instruction".to_owned();
+        folded.op = operation.to_owned();
+        folded.operands = operands;
+        folded.attributes.clear();
+        let result = folded.result.as_mut().unwrap();
+        result.id = "folded_result".to_owned();
+        if operation == "js.to_number" {
+            result.semantic_type = SemanticType::Number;
+            result.representation = Representation::F64;
+            document.function.return_signature.as_mut().unwrap().semantic_type =
+                SemanticType::Number;
+            document.function.return_signature.as_mut().unwrap().representation =
+                Representation::F64;
+        } else {
+            result.semantic_type = SemanticType::Boolean;
+            result.representation = Representation::I1;
+            document.function.return_signature.as_mut().unwrap().semantic_type =
+                SemanticType::Boolean;
+            document.function.return_signature.as_mut().unwrap().representation =
+                Representation::I1;
+        }
+
+        if matches!(operation, "js.to_number" | "js.less_than" | "js.greater_than") {
+            entry.parameters.push(BlockParameter::Effect(EffectDefinition {
+                id: "effect_entry".to_owned(),
+                kind: "effect".to_owned(),
+            }));
+            document.function.effect_entry = Some("effect_entry".to_owned());
+            folded.effects = Effects {
+                may_allocate: true,
+                may_gc: true,
+                may_throw: true,
+                may_suspend: false,
+                may_call_host: true,
+                may_reenter: true,
+                may_mutate_shape: true,
+            };
+            folded.effect_in = Some("effect_entry".to_owned());
+            folded.effect_out = Some("effect_after_fold".to_owned());
+            folded.exception = Some(ExceptionFlow::Propagate);
+        }
+        instructions.push(folded);
+        entry.instructions = instructions;
+        entry.terminator = Terminator::Return {
+            value: Some("folded_result".to_owned()),
+            source,
+        };
+        document.function.blocks = vec![entry];
+        document.function.environment.bindings.retain(|binding| {
+            document.function.parameters.iter().any(|parameter| parameter.binding == binding.id)
+        });
+        let serialized = serde_json::to_string(&document).unwrap();
+        ogma_core_ir::parse_and_verify(&serialized).unwrap()
+    }
+
     #[test]
     fn representative_branch_document_lowers_to_native_ssa_and_preserves_attributes() {
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
@@ -3767,6 +3895,83 @@ mod tests {
         function
             .optimizations
             .retain(|item| item.instruction_id != "multiply");
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_folded_constants_that_do_not_match_source_values() {
+        let cases = [
+            ("js.strict_equal", NativeConstant::I1 { value: true }),
+            ("js.less_than", NativeConstant::I1 { value: false }),
+            ("js.greater_than", NativeConstant::I1 { value: true }),
+            ("js.to_boolean", NativeConstant::I1 { value: true }),
+            ("js.to_number", NativeConstant::f64(0.0)),
+        ];
+        for (operation, forged_constant) in cases {
+            let document = folded_constant_document(operation);
+            let LoweringDecision::Native { mut function } = lower_function(&document).unwrap()
+            else {
+                panic!("{operation} over source constants should lower natively");
+            };
+            verify_native_function(&function).unwrap();
+            let folded = function
+                .blocks
+                .iter_mut()
+                .flat_map(|block| &mut block.instructions)
+                .find(|instruction| instruction.id == "folded_instruction")
+                .expect("folded instruction is missing");
+            assert!(matches!(&folded.operation, NativeOperation::Constant { .. }));
+            folded.operation = NativeOperation::Constant {
+                constant: forged_constant,
+            };
+            assert!(
+                verify_native_function(&function).is_err(),
+                "native verifier accepted a forged folded result for {operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_verifier_rejects_a_constant_that_disagrees_with_source_attributes() {
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let mut entry = document.function.blocks[0].clone();
+        let mut constant = entry.instructions[0].clone();
+        let source = constant.source.clone();
+        constant.id = "source_constant".to_owned();
+        constant.op = "js.constant".to_owned();
+        constant.operands.clear();
+        let result = constant.result.as_mut().unwrap();
+        result.id = "source_constant_value".to_owned();
+        result.semantic_type = SemanticType::Number;
+        result.representation = Representation::F64;
+        constant.attributes = BTreeMap::from([
+            ("literal".to_owned(), JsonValue::String("number".to_owned())),
+            ("value".to_owned(), JsonValue::Number(42.into())),
+        ]);
+        constant.effects = Effects::default();
+        constant.effect_in = None;
+        constant.effect_out = None;
+        constant.exception = None;
+        entry.instructions = vec![constant];
+        entry.terminator = Terminator::Return {
+            value: Some("source_constant_value".to_owned()),
+            source,
+        };
+        document.function.blocks = vec![entry];
+        document.function.environment.bindings.retain(|binding| {
+            document.function.parameters.iter().any(|parameter| parameter.binding == binding.id)
+        });
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("source numeric constant should lower natively");
+        };
+        verify_native_function(&function).unwrap();
+        let native_constant = &mut function.blocks[0].instructions[0];
+        native_constant.attributes.insert(
+            "value".to_owned(),
+            JsonValue::Number(43.into()),
+        );
         assert!(verify_native_function(&function).is_err());
     }
 
