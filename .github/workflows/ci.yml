@@ -2014,6 +2014,45 @@ jobs:
               assert diagnostic["effect_out"] == "e1"
               assert diagnostic["exception"]["kind"] == "edge"
 
+          helper_baseline = report["generic_runtime_helper_baselines"]
+          assert helper_baseline["baseline"] == "generic_runtime_helper"
+          assert helper_baseline["measurement_kind"] == "direct_runtime_method_invocation"
+          assert helper_baseline["native_ffi_dispatch_measured"] is False
+          assert helper_baseline["iterations_per_sample"] == 20000
+          assert helper_baseline["sample_count"] == 5
+          assert helper_baseline["helper_calls_per_sample"] == 20000
+          assert set(helper_baseline["cases"]) == {
+              "js_add_number_number",
+              "js_add_string_number",
+              "js_add_number_string",
+              "js_add_boolean_string",
+              "js_add_string_unicode",
+              "js_get_property_hit",
+              "js_get_property_miss",
+              "js_get_element_hit",
+              "js_get_element_miss",
+          }
+          assert helper_baseline["elapsed_ns_median"] > 0
+          assert helper_baseline["elapsed_ns_p95"] >= helper_baseline["elapsed_ns_median"]
+          assert helper_baseline["managed_allocations_per_sample_median"] >= 0
+          assert helper_baseline["managed_allocations_per_sample_p95"] >= 0
+          assert helper_baseline["collections_per_sample_median"] >= 0
+          assert helper_baseline["collections_per_sample_p95"] >= 0
+          assert len(helper_baseline["samples"]) == 5
+          for sample in helper_baseline["samples"]:
+              assert sample["iterations"] == 20000
+              assert sample["helper_calls"] == 20000
+              assert sample["elapsed_ns"] > 0
+              assert sum(sample["helper_call_counts"].values()) == 20000
+              assert sample["helper_call_counts"]["Heap::js_add"] > 0
+              assert sample["helper_call_counts"]["Heap::get_property"] > 0
+              assert sample["helper_call_counts"]["Heap::get_element"] > 0
+              assert sample["managed_allocations"] >= 0
+              assert sample["reclaimed_objects"] >= 0
+              assert sample["collections"] >= 0
+              assert sample["used_bytes_after"] >= 0
+              assert sample["peak_used_bytes_after"] >= sample["used_bytes_after"]
+
           assert any(
               item["function"] == "ogm63_native_dispatch"
               and item["decision"] == "portable_ogmb_interpreter"
