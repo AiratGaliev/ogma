@@ -406,7 +406,9 @@ fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
 
     body.instructions = vec![increment];
     match &mut body.terminator {
-        Terminator::Jump { target, arguments, .. } if target == "loop" => {
+        Terminator::Jump {
+            target, arguments, ..
+        } if target == "loop" => {
             *arguments = vec![
                 "incremented".to_owned(),
                 "body_limit".to_owned(),
