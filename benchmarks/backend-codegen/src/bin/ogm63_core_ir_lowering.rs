@@ -1129,6 +1129,19 @@ fn main() -> Result<()> {
         ],
     )?;
 
+    let numeric_loop = numeric_loop_document(&root)?;
+    let numeric_loop_results = run_native_comparison(
+        &work_directory,
+        std::slice::from_ref(&numeric_loop),
+        "sample_numeric_loop",
+        &[
+            vec![0.0, 5.0],
+            vec![2.0, 8.0],
+            vec![-3.0, 2.0],
+            vec![6.0, 6.0],
+        ],
+    )?;
+
     let numeric_arithmetic = effectful_numeric_arithmetic_document(&root)?;
     let numeric_arithmetic_results = run_native_comparison(
         &work_directory,
@@ -1243,6 +1256,7 @@ fn main() -> Result<()> {
             number_truthiness_results,
             boolean_truthiness_results,
             boolean_to_number_results,
+            numeric_loop_results,
             effectful_less_than_results,
             numeric_arithmetic_results,
             source_branch_results
@@ -1250,7 +1264,7 @@ fn main() -> Result<()> {
         "explicit_portable_fallbacks": portable_fallbacks,
         "source_compiler_fallbacks": source_fallbacks,
         "limitations": [
-            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 addition/subtraction/multiplication, numeric relational comparisons, explicit CFG branches and returns; dynamic/boxed js.add still falls back to portable OGMB.",
+            "The current lowering profile covers primitive constants, mixed-representation primitive strict equality, Number/F64 and Boolean/I1 ToBoolean, ToNumber(Boolean), Number/F64 addition/subtraction/multiplication, numeric relational comparisons, explicit CFG branches, loop-carried F64 block parameters and returns; dynamic/boxed js.add still falls back to portable OGMB.",
             "Native entries are specialized internal functions. A dynamic caller must prove or guard Number/F64 arguments; otherwise the canonical function must use portable OGMB/interpreter.",
             "Dynamic/boxed addition without a Number/F64 proof, subtraction/multiplication without Number/F64 input proofs, property/element operations without a proven object-shape and prototype guard, calls, host calls, closures/environments, local exception handlers, Promise/async suspension and other unsupported forms remain on the portable interpreter.",
             "No production Runtime dispatch, native GC root maps/stack maps, safepoint/frame lifecycle, mixed native/interpreter call transitions or production linker/packaging integration is implemented here; those remain in their owning M3 tasks.",
@@ -1289,6 +1303,53 @@ mod tests {
             JsonValue::String("number".to_owned())
         );
         assert_eq!(constant.attributes["value"], JsonValue::Number(42.into()));
+    }
+
+    #[test]
+    fn loop_carried_number_values_lower_to_a_verified_native_back_edge() {
+        let root = repo_root().unwrap();
+        let document = numeric_loop_document(&root).unwrap();
+        let LoweringDecision::Native { function } = lower_function(&document).unwrap() else {
+            panic!("proven Number/F64 loop-carried values must lower natively");
+        };
+        core_ir_lowering::verify_native_function(&function).unwrap();
+
+        let entry = function.blocks.iter().find(|block| block.id == "entry").unwrap();
+        assert!(entry.instructions.iter().any(|item| {
+            item.id == "one"
+                && matches!(
+                    item.operation,
+                    core_ir_lowering::NativeOperation::Constant {
+                        constant: core_ir_lowering::NativeConstant::F64 { .. }
+                    }
+                )
+        }));
+        let loop_block = function.blocks.iter().find(|block| block.id == "loop").unwrap();
+        assert!(matches!(loop_block.terminator, core_ir_lowering::NativeTerminator::Branch { .. }));
+        let body = function.blocks.iter().find(|block| block.id == "body").unwrap();
+        let increment = body.instructions.iter().find(|item| item.id == "increment").unwrap();
+        assert_eq!(increment.core_ir_operation, "js.add");
+        assert!(matches!(
+            increment.operation,
+            core_ir_lowering::NativeOperation::Arithmetic {
+                arithmetic: core_ir_lowering::NativeArithmetic::Add,
+                ..
+            }
+        ));
+        assert_eq!(increment.effect_in.as_deref(), Some("e_body"));
+        assert_eq!(increment.effect_out.as_deref(), Some("e_add"));
+        assert!(increment.exception_flow_elided);
+        assert!(matches!(
+            &body.terminator,
+            core_ir_lowering::NativeTerminator::Jump {
+                target,
+                arguments,
+                effect_arguments,
+                ..
+            } if target == "loop"
+                && arguments == &vec!["incremented".to_owned(), "body_limit".to_owned()]
+                && effect_arguments == &vec!["e_add".to_owned()]
+        ));
     }
 
     #[test]
