@@ -645,6 +645,7 @@ fn interpreter_result(
     }
 }
 
+#[cfg(test)]
 fn execute_portable_values(
     document: &FunctionDocument,
     heap: &mut Heap,
