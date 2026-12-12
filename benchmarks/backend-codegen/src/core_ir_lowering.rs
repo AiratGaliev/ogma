@@ -2804,7 +2804,9 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                         .into_float_value();
                     match arithmetic {
                         NativeArithmetic::Add => {
-                            builder.build_float_add(left_value, right_value, &instruction.result)?
+                            builder
+                                .build_float_add(left_value, right_value, &instruction.result)?
+                                .into()
                         }
                         NativeArithmetic::Subtract => builder
                             .build_float_sub(left_value, right_value, &instruction.result)?
