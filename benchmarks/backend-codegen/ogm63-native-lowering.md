@@ -23,7 +23,7 @@ The first executable profile is intentionally narrow:
 - mixed Number/F64-versus-Boolean/I1 `js.strict_equal` proven false by ECMAScript type semantics;
 - Number/F64 `js.add`, `js.subtract` and `js.multiply` when both operands have proven numeric representations;
 - `ToNumber(Number)` identity;
-- explicit CFG branches, block parameters and returns;
+- explicit CFG branches, loop-carried Number/F64 block parameters and back-edges, and returns;
 - constant folding and constant-Boolean branch simplification after a proof;
 - preservation of original instruction and terminator source metadata.
 
@@ -41,11 +41,11 @@ Conservative Core IR effects are removed only where the representation proof mak
 
 The evidence binary exercises:
 
-- the canonical numeric branch fixture, a synthetic Core IR v1 Number/F64 relational comparison, and a synthetic Number/F64 subtraction→multiplication→addition chain with conservative effect-token inputs/outputs and propagated exception metadata;
+- the canonical numeric branch fixture, the canonical loop-carried fixture specialized as a Number/F64 induction loop, a synthetic Core IR v1 Number/F64 relational comparison, and a synthetic Number/F64 subtraction→multiplication→addition chain with conservative effect-token inputs/outputs and propagated exception metadata;
 - a source-generated Number/F64 branch through the production frontend/compiler;
 - numeric `js.to_boolean` across +0, -0, NaN, finite positives/negatives and both infinities, plus Boolean/I1 identity, executed through both native candidates and checked against the production interpreter;
 - `js.to_number` from a Boolean/I1 produced by `js.to_boolean`, including falsy/truthy Number edge cases, plus a mixed Number-versus-Boolean strict-equality fold to false, both checked through Cranelift, LLVM and the production interpreter;
-- interpreter/native exact-result comparison for both candidate backends;
+- interpreter/native exact-result comparison for both candidate backends, including repeated loop back-edges and the effect-token phi at the loop header;
 - the generic-add loop, call, host, closure, environment, exception, Promise and async fixtures that must remain on the portable path;
 - synthetic `js.get_property` and `js.get_element` operations with dynamic results and conservative effect/exception chains; both remain on portable OGMB until a proven object-shape guard and generic Runtime miss path exist. The named-property case preserves its contract-valid `key` attribute, while the computed-element case preserves its contract-valid empty attribute set;
 - dynamic/boxed `js.add`, `js.subtract` and `js.multiply` cases that fail the Number/F64 proof, verifying that native numeric fast paths are not selected by opcode name alone and that all three operations retain their original effects and exceptional continuation;
