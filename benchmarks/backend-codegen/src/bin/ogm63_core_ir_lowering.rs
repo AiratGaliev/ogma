@@ -20,7 +20,7 @@ use ogma_core_ir::{
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
-use ogma_runtime::{Heap, HeapConfig, Value};
+use ogma_runtime::{Heap, HeapConfig, PropertyDescriptor, PropertyKey, Value, ValueType};
 use oxc_allocator::Allocator;
 use serde_json::{Value as JsonValue, json};
 use std::{
@@ -40,6 +40,13 @@ enum NativeEntry {
     Zero(NativeFn0),
     Two(NativeFn2),
     Three(NativeFn3),
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeHelperOperation {
+    Add(Value, Value),
+    GetProperty(Value, PropertyKey),
+    GetElement(Value, Value),
 }
 
 struct LoadedNative {
@@ -807,6 +814,228 @@ fn benchmark_interpreter(
     Ok((elapsed_ns, checksum, heap_metrics))
 }
 
+fn runtime_helper_value_checksum(heap: &Heap, value: Value) -> Result<u64> {
+    match value.value_type() {
+        ValueType::Number => Ok(value
+            .as_number()
+            .context("Runtime helper returned an invalid Number value")?
+            .to_bits()),
+        ValueType::Boolean => Ok(u64::from(value.as_boolean().unwrap_or(false))),
+        ValueType::Undefined => Ok(0x756e_6465_6669_6e65),
+        ValueType::Null => Ok(0x6e75_6c6c),
+        ValueType::String => {
+            let units = heap.string_utf16(value)?;
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for unit in units {
+                hash ^= u64::from(*unit);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            Ok(hash ^ units.len() as u64)
+        }
+        ValueType::Object | ValueType::Function => {
+            bail!("Runtime helper benchmark returned an unsupported managed reference")
+        }
+    }
+}
+
+fn invoke_runtime_helper(heap: &mut Heap, operation: RuntimeHelperOperation) -> Result<Value> {
+    match operation {
+        RuntimeHelperOperation::Add(left, right) => Ok(heap.js_add(left, right)?),
+        RuntimeHelperOperation::GetProperty(object, key) => Ok(heap.get_property(object, key)?),
+        RuntimeHelperOperation::GetElement(object, key) => Ok(heap.get_element(object, key)?),
+    }
+}
+
+fn percentile_u64(values: &mut [u64], percentile: usize) -> u64 {
+    values.sort_unstable();
+    let index = ((values.len() * percentile).div_ceil(100)).saturating_sub(1);
+    values[index]
+}
+
+/// Measure the shared Runtime implementations used by portable dynamic
+/// operations. These are direct Rust API calls, not generated native FFI
+/// dispatch; that separate boundary remains outside this evidence slice.
+fn benchmark_runtime_helper_baselines(
+    iterations: u64,
+    sample_count: usize,
+) -> Result<JsonValue> {
+    if iterations == 0 || sample_count == 0 {
+        bail!("Runtime helper benchmark requires non-zero iterations and samples");
+    }
+
+    let mut samples = Vec::with_capacity(sample_count);
+    let mut case_names = Vec::new();
+    for sample in 0..sample_count {
+        let mut heap = Heap::new(HeapConfig::default())
+            .context("create Runtime heap for generic-helper baseline")?;
+        let frame = heap.enter_frame()?;
+
+        let object = heap.allocate_object()?;
+        heap.frame_root(frame, object)?;
+        let answer_key = heap.intern_property_key("answer")?;
+        let missing_key = heap.intern_property_key("missing")?;
+        if !heap.define_own_property(
+            object,
+            answer_key,
+            PropertyDescriptor::data(Value::number(1337.0), true, true, true),
+        )? {
+            bail!("could not install Runtime property-helper benchmark fixture");
+        }
+
+        let array = heap.allocate_array()?;
+        heap.frame_root(frame, array)?;
+        heap.write_array_element(array, 0, Value::number(77.0))?;
+
+        let prefix = heap.allocate_string("value=")?;
+        heap.frame_root(frame, prefix)?;
+        let suffix = heap.allocate_string("!")?;
+        heap.frame_root(frame, suffix)?;
+        let unicode = heap.allocate_string("右")?;
+        heap.frame_root(frame, unicode)?;
+
+        let cases = [
+            (
+                "js_add_number_number",
+                RuntimeHelperOperation::Add(Value::number(19.0), Value::number(23.0)),
+            ),
+            (
+                "js_add_string_number",
+                RuntimeHelperOperation::Add(prefix, Value::number(42.0)),
+            ),
+            (
+                "js_add_number_string",
+                RuntimeHelperOperation::Add(Value::number(42.0), suffix),
+            ),
+            (
+                "js_add_boolean_string",
+                RuntimeHelperOperation::Add(Value::boolean(true), suffix),
+            ),
+            (
+                "js_add_string_unicode",
+                RuntimeHelperOperation::Add(prefix, unicode),
+            ),
+            (
+                "js_get_property_hit",
+                RuntimeHelperOperation::GetProperty(object, answer_key),
+            ),
+            (
+                "js_get_property_miss",
+                RuntimeHelperOperation::GetProperty(object, missing_key),
+            ),
+            (
+                "js_get_element_hit",
+                RuntimeHelperOperation::GetElement(array, Value::number(0.0)),
+            ),
+            (
+                "js_get_element_miss",
+                RuntimeHelperOperation::GetElement(array, Value::number(9.0)),
+            ),
+        ];
+        if sample == 0 {
+            case_names = cases
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>();
+        }
+
+        for index in 0..100_u64 {
+            let (_, operation) = cases[(index % cases.len() as u64) as usize];
+            let warmup = invoke_runtime_helper(&mut heap, operation)?;
+            std::hint::black_box(runtime_helper_value_checksum(&heap, warmup)?);
+        }
+
+        let heap_before = heap.stats();
+        let started = Instant::now();
+        let mut checksum = 0_u64;
+        let mut js_add_calls = 0_u64;
+        let mut property_read_calls = 0_u64;
+        let mut element_read_calls = 0_u64;
+        for index in 0..iterations {
+            let (_, operation) = cases[(index % cases.len() as u64) as usize];
+            match operation {
+                RuntimeHelperOperation::Add(_, _) => js_add_calls += 1,
+                RuntimeHelperOperation::GetProperty(_, _) => property_read_calls += 1,
+                RuntimeHelperOperation::GetElement(_, _) => element_read_calls += 1,
+            }
+            let value = std::hint::black_box(invoke_runtime_helper(
+                &mut heap,
+                std::hint::black_box(operation),
+            )?);
+            let result_hash = runtime_helper_value_checksum(&heap, value)?;
+            checksum = update_checksum(checksum, result_hash, index);
+        }
+        let elapsed_ns = started.elapsed().as_nanos();
+        let heap_after = heap.stats();
+        heap.leave_frame(frame)?;
+
+        samples.push(json!({
+            "sample": sample,
+            "iterations": iterations,
+            "elapsed_ns": elapsed_ns,
+            "nanoseconds_per_call": elapsed_ns as f64 / iterations as f64,
+            "helper_calls": iterations,
+            "helper_call_counts": {
+                "Heap::js_add": js_add_calls,
+                "Heap::get_property": property_read_calls,
+                "Heap::get_element": element_read_calls
+            },
+            "managed_allocations": heap_after.allocations.saturating_sub(heap_before.allocations),
+            "reclaimed_objects": heap_after.reclaimed_objects.saturating_sub(heap_before.reclaimed_objects),
+            "collections": heap_after.collections.saturating_sub(heap_before.collections),
+            "used_bytes_before": heap_before.used_bytes,
+            "used_bytes_after": heap_after.used_bytes,
+            "peak_used_bytes_before": heap_before.peak_used_bytes,
+            "peak_used_bytes_after": heap_after.peak_used_bytes,
+            "checksum": checksum
+        }));
+    }
+
+    let mut elapsed = samples
+        .iter()
+        .map(|sample| sample["elapsed_ns"].as_u64().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let mut allocations = samples
+        .iter()
+        .map(|sample| sample["managed_allocations"].as_u64().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let mut collections = samples
+        .iter()
+        .map(|sample| sample["collections"].as_u64().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let median_elapsed_ns = percentile_u64(&mut elapsed, 50);
+    let p95_elapsed_ns = percentile_u64(&mut elapsed, 95);
+    let median_managed_allocations = percentile_u64(&mut allocations, 50);
+    let p95_managed_allocations = percentile_u64(&mut allocations, 95);
+    let median_collections = percentile_u64(&mut collections, 50);
+    let p95_collections = percentile_u64(&mut collections, 95);
+
+    Ok(json!({
+        "baseline": "generic_runtime_helper",
+        "measurement_kind": "direct_runtime_method_invocation",
+        "native_ffi_dispatch_measured": false,
+        "semantic_oracle": "ogma_runtime::Heap",
+        "input_schedule": "round_robin_verified_primitive_and_property_cases",
+        "cases": case_names,
+        "iterations_per_sample": iterations,
+        "sample_count": sample_count,
+        "elapsed_ns_median": median_elapsed_ns,
+        "elapsed_ns_p95": p95_elapsed_ns,
+        "nanoseconds_per_call_median": median_elapsed_ns as f64 / iterations as f64,
+        "helper_calls_per_sample": iterations,
+        "managed_allocations_per_sample_median": median_managed_allocations,
+        "managed_allocations_per_sample_p95": p95_managed_allocations,
+        "collections_per_sample_median": median_collections,
+        "collections_per_sample_p95": p95_collections,
+        "allocation_accounting": "ogma_runtime::Heap::stats() deltas after 100 warm-up calls; Runtime-managed cells only",
+        "samples": samples,
+        "limitations": [
+            "This measures direct calls to shared Runtime APIs, not an emitted native-to-Runtime ABI trampoline.",
+            "Object-to-primitive coercion remains unsupported by the current M1 Runtime object model.",
+            "Property/element reads exercise the generic Runtime lookup paths; no native shape guard, inline cache or native miss stub is claimed."
+        ]
+    }))
+}
+
 fn native_plan(document: &FunctionDocument) -> Result<NativeFunction> {
     match lower_function(document)? {
         LoweringDecision::Native { function } => Ok(*function),
@@ -1201,6 +1430,9 @@ fn main() -> Result<()> {
         }
     }
 
+    let generic_runtime_helper_baselines =
+        benchmark_runtime_helper_baselines(20_000, 5)?;
+
     let report = json!({
         "schema": "ogma.ogm63.native-lowering-evidence",
         "version": 1,
@@ -1217,6 +1449,7 @@ fn main() -> Result<()> {
             "candidates_are_research_adapters": true,
             "portable_ogmb_interpreter_remains_semantic_oracle": true
         },
+        "generic_runtime_helper_baselines": generic_runtime_helper_baselines,
         "native_functions": [
             branch_results,
             number_truthiness_results,
