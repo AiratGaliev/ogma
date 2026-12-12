@@ -645,6 +645,39 @@ fn interpreter_result(
     }
 }
 
+fn execute_portable_values(
+    document: &FunctionDocument,
+    heap: &mut Heap,
+    arguments: &[Value],
+) -> Result<ExecutionCompletion> {
+    let module = compile_portable_module(std::slice::from_ref(document))?;
+    let function_id = module
+        .functions()
+        .into_iter()
+        .find(|function| function.name == document.function.name)
+        .map(|function| function.id)
+        .with_context(|| {
+            format!(
+                "portable module has no function named {}",
+                document.function.name
+            )
+        })?;
+    let report = module
+        .execute_without_host(
+            heap,
+            &function_id,
+            arguments,
+            ExecutionOptions::default(),
+        )
+        .map_err(|error| {
+            anyhow!(
+                "production interpreter failed for {}: {error:?}",
+                document.function.name
+            )
+        })?;
+    Ok(report.completion)
+}
+
 fn link_object(object: &Path, shared: &Path) -> Result<()> {
     let output = Command::new("cc")
         .arg("-shared")
@@ -1722,6 +1755,116 @@ mod tests {
             assert!(reason.exception.is_some());
             assert!(reason.source.is_some());
         }
+    }
+
+    #[test]
+    fn dynamic_addition_uses_production_runtime_string_and_numeric_semantics_on_fallback() {
+        let root = repo_root().unwrap();
+        let document = dynamic_numeric_arithmetic_document(&root, "js.add").unwrap();
+        assert!(matches!(
+            lower_function(&document).unwrap(),
+            LoweringDecision::PortableFallback { .. }
+        ));
+
+        let mut heap = Heap::new(HeapConfig::default()).unwrap();
+        let caller_frame = heap.enter_frame().unwrap();
+        let prefix = heap.allocate_string("value=").unwrap();
+        heap.frame_root(caller_frame, prefix).unwrap();
+        let completion =
+            execute_portable_values(&document, &mut heap, &[prefix, Value::number(42.0)])
+                .unwrap();
+        let ExecutionCompletion::Return(value) = completion else {
+            panic!("dynamic String + Number must return normally through portable OGMB");
+        };
+        assert_eq!(
+            heap.string_utf16(value).unwrap(),
+            "value=42".encode_utf16().collect::<Vec<_>>()
+        );
+
+        let completion =
+            execute_portable_values(&document, &mut heap, &[Value::number(19.0), Value::number(23.0)])
+                .unwrap();
+        let ExecutionCompletion::Return(value) = completion else {
+            panic!("dynamic Number + Number must return normally through portable OGMB");
+        };
+        assert_eq!(value.as_number(), Some(42.0));
+        heap.leave_frame(caller_frame).unwrap();
+    }
+
+    #[test]
+    fn dynamic_property_and_element_reads_execute_through_production_interpreter_fallback() {
+        let root = repo_root().unwrap();
+        let property_document = dynamic_property_access_document(&root, "js.get_property").unwrap();
+        let element_document = dynamic_property_access_document(&root, "js.get_element").unwrap();
+        assert!(matches!(
+            lower_function(&property_document).unwrap(),
+            LoweringDecision::PortableFallback { .. }
+        ));
+        assert!(matches!(
+            lower_function(&element_document).unwrap(),
+            LoweringDecision::PortableFallback { .. }
+        ));
+
+        let mut heap = Heap::new(HeapConfig::default()).unwrap();
+        let caller_frame = heap.enter_frame().unwrap();
+
+        let object = heap.allocate_object().unwrap();
+        heap.frame_root(caller_frame, object).unwrap();
+        let property_key = heap.intern_property_key("label").unwrap();
+        let property_value = heap.allocate_string("from-property").unwrap();
+        heap.frame_root(caller_frame, property_value).unwrap();
+        assert!(
+            heap.define_own_property(
+                object,
+                property_key,
+                PropertyDescriptor::data(property_value, true, true, true)
+            )
+            .unwrap()
+        );
+        let completion = execute_portable_values(
+            &property_document,
+            &mut heap,
+            &[object, Value::undefined()],
+        )
+        .unwrap();
+        let ExecutionCompletion::Return(value) = completion else {
+            panic!("dynamic property read must return normally through portable OGMB");
+        };
+        assert_eq!(
+            heap.string_utf16(value).unwrap(),
+            "from-property".encode_utf16().collect::<Vec<_>>()
+        );
+
+        let array = heap.allocate_array().unwrap();
+        heap.frame_root(caller_frame, array).unwrap();
+        let element_value = heap.allocate_string("from-element").unwrap();
+        heap.frame_root(caller_frame, element_value).unwrap();
+        heap.write_array_element(array, 0, element_value).unwrap();
+        let completion = execute_portable_values(
+            &element_document,
+            &mut heap,
+            &[array, Value::number(0.0)],
+        )
+        .unwrap();
+        let ExecutionCompletion::Return(value) = completion else {
+            panic!("dynamic element read must return normally through portable OGMB");
+        };
+        assert_eq!(
+            heap.string_utf16(value).unwrap(),
+            "from-element".encode_utf16().collect::<Vec<_>>()
+        );
+
+        let completion = execute_portable_values(
+            &element_document,
+            &mut heap,
+            &[array, Value::number(9.0)],
+        )
+        .unwrap();
+        let ExecutionCompletion::Return(value) = completion else {
+            panic!("missing Array element read must return undefined");
+        };
+        assert!(value.is_undefined());
+        heap.leave_frame(caller_frame).unwrap();
     }
 
     #[test]
