@@ -3205,10 +3205,12 @@ mod tests {
             operands.push(value_id.to_owned());
         }
 
-        entry.parameters.push(BlockParameter::Effect(EffectDefinition {
-            id: "effect_entry".to_owned(),
-            kind: "effect".to_owned(),
-        }));
+        entry
+            .parameters
+            .push(BlockParameter::Effect(EffectDefinition {
+                id: "effect_entry".to_owned(),
+                kind: "effect".to_owned(),
+            }));
         document.function.effect_entry = Some("effect_entry".to_owned());
 
         let mut folded = template.clone();
