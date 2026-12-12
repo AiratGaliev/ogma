@@ -1822,8 +1822,7 @@ mod tests {
     #[test]
     fn dynamic_property_and_element_reads_execute_through_production_interpreter_fallback() {
         let root = repo_root().unwrap();
-        let property_source =
-            dynamic_property_access_document(&root, "js.get_property").unwrap();
+        let property_source = dynamic_property_access_document(&root, "js.get_property").unwrap();
         let element_source = dynamic_property_access_document(&root, "js.get_element").unwrap();
         assert!(matches!(
             lower_function(&property_source).unwrap(),
@@ -1833,10 +1832,8 @@ mod tests {
             lower_function(&element_source).unwrap(),
             LoweringDecision::PortableFallback { .. }
         ));
-        let property_document =
-            portable_document_without_local_handlers(property_source).unwrap();
-        let element_document =
-            portable_document_without_local_handlers(element_source).unwrap();
+        let property_document = portable_document_without_local_handlers(property_source).unwrap();
+        let element_document = portable_document_without_local_handlers(element_source).unwrap();
 
         let mut heap = Heap::new(HeapConfig::default()).unwrap();
         let caller_frame = heap.enter_frame().unwrap();
