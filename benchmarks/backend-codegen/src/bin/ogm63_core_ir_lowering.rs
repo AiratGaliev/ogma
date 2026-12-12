@@ -400,6 +400,21 @@ fn numeric_loop_document(root: &Path) -> Result<FunctionDocument> {
     increment.attributes.clear();
 
     body.instructions = vec![increment];
+    match &mut body.terminator {
+        Terminator::Jump {
+            target,
+            arguments,
+            ..
+        } if target == "loop" => {
+            *arguments = vec![
+                "incremented".to_owned(),
+                "body_limit".to_owned(),
+                "e_add".to_owned(),
+            ];
+        }
+        _ => bail!("numeric loop body must preserve its loop back-edge"),
+    }
+
     let entry = function
         .blocks
         .iter_mut()
