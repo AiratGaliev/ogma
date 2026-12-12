@@ -3307,14 +3307,28 @@ mod tests {
         add.id = "add".to_owned();
         add.op = "js.add".to_owned();
         add.operands = vec!["product".to_owned(), "arg_left".to_owned()];
-        add.result.as_mut().unwrap().id = "sum".to_owned();
+        let add_result = add.result.as_mut().unwrap();
+        add_result.id = "sum".to_owned();
+        add_result.semantic_type = SemanticType::Dynamic;
+        add_result.representation = Representation::Boxed;
         add.effect_in = Some("e2".to_owned());
         add.effect_out = Some("e3".to_owned());
 
-        entry.instructions = vec![subtract, multiply, add];
+        let mut convert_add = add.clone();
+        convert_add.id = "convert_add".to_owned();
+        convert_add.op = "js.to_number".to_owned();
+        convert_add.operands = vec!["sum".to_owned()];
+        let convert_result = convert_add.result.as_mut().unwrap();
+        convert_result.id = "converted_sum".to_owned();
+        convert_result.semantic_type = SemanticType::Number;
+        convert_result.representation = Representation::F64;
+        convert_add.effect_in = Some("e3".to_owned());
+        convert_add.effect_out = Some("e4".to_owned());
+
+        entry.instructions = vec![subtract, multiply, add, convert_add];
         entry.terminator = Terminator::Jump {
             target: "return_block".to_owned(),
-            arguments: vec!["sum".to_owned(), "e3".to_owned()],
+            arguments: vec!["converted_sum".to_owned(), "e4".to_owned()],
             source: source.clone(),
         };
 
@@ -3449,7 +3463,7 @@ mod tests {
         };
 
         assert_eq!(document, original);
-        assert_eq!(function.elided_effect_operation_count, 3);
+        assert_eq!(function.elided_effect_operation_count, 4);
         assert_eq!(function.effect_entry.as_deref(), Some("e0"));
         let entry = function
             .blocks
@@ -3472,6 +3486,24 @@ mod tests {
             .iter()
             .find(|item| item.id == "add")
             .unwrap();
+        let convert_add = entry
+            .instructions
+            .iter()
+            .find(|item| item.id == "convert_add")
+            .unwrap();
+        let original_add = document.function.blocks[0]
+            .instructions
+            .iter()
+            .find(|item| item.id == "add")
+            .unwrap();
+        assert_eq!(
+            original_add.result.as_ref().unwrap().semantic_type,
+            SemanticType::Dynamic
+        );
+        assert_eq!(
+            original_add.result.as_ref().unwrap().representation,
+            Representation::Boxed
+        );
 
         assert_eq!(subtract.core_ir_operation, "js.subtract");
         assert_eq!(
@@ -3518,13 +3550,26 @@ mod tests {
         assert_eq!(add.exception, Some(ExceptionFlow::Propagate));
         assert!(add.exception_flow_elided);
 
+        assert_eq!(convert_add.core_ir_operation, "js.to_number");
+        assert_eq!(
+            convert_add.operation,
+            NativeOperation::Copy {
+                value: "sum".to_owned(),
+            }
+        );
+        assert_eq!(convert_add.result_type, NativeType::F64);
+        assert_eq!(convert_add.effect_in.as_deref(), Some("e3"));
+        assert_eq!(convert_add.effect_out.as_deref(), Some("e4"));
+        assert_eq!(convert_add.exception, Some(ExceptionFlow::Propagate));
+        assert!(convert_add.exception_flow_elided);
+
         let NativeTerminator::Jump {
             effect_arguments, ..
         } = &entry.terminator
         else {
             panic!("numeric arithmetic result must forward its effect token to the return block");
         };
-        assert_eq!(effect_arguments, &vec!["e3".to_owned()]);
+        assert_eq!(effect_arguments, &vec!["e4".to_owned()]);
         assert!(function.optimizations.iter().any(|item| {
             item.instruction_id == "add"
                 && item.operation == "js.add"
@@ -3733,10 +3778,10 @@ mod tests {
 
     #[test]
     fn portable_fallback_diagnostics_preserve_original_effects_and_exception_flow() {
-        let document = load_fixture("tests/core-ir/fixtures/positive-loop-carried-values.json");
+        let document = dynamic_numeric_arithmetic_document("js.add");
         let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
         else {
-            panic!("generic addition must remain on portable OGMB");
+            panic!("dynamic generic addition must remain on portable OGMB");
         };
         let addition = reasons
             .iter()
@@ -3751,7 +3796,6 @@ mod tests {
     #[test]
     fn dynamic_calls_closures_host_and_exceptions_fail_closed_to_portable() {
         for path in [
-            "tests/core-ir/fixtures/positive-loop-carried-values.json",
             "tests/core-ir/fixtures/positive-dynamic-exception.json",
             "tests/core-ir/fixtures/positive-call-boundary.json",
             "tests/core-ir/fixtures/positive-host-call.json",
@@ -3772,10 +3816,6 @@ mod tests {
     #[test]
     fn fallback_preflight_reports_each_unsupported_operation_with_original_contract_metadata() {
         let cases: &[(&str, &[(&str, &str)])] = &[
-            (
-                "tests/core-ir/fixtures/positive-loop-carried-values.json",
-                &[("js.add", "native.dynamic_add_fallback")],
-            ),
             (
                 "tests/core-ir/fixtures/positive-dynamic-exception.json",
                 &[
