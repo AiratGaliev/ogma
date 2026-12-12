@@ -663,12 +663,7 @@ fn execute_portable_values(
             )
         })?;
     let report = module
-        .execute_without_host(
-            heap,
-            &function_id,
-            arguments,
-            ExecutionOptions::default(),
-        )
+        .execute_without_host(heap, &function_id, arguments, ExecutionOptions::default())
         .map_err(|error| {
             anyhow!(
                 "production interpreter failed for {}: {error:?}",
@@ -1771,8 +1766,7 @@ mod tests {
         let prefix = heap.allocate_string("value=").unwrap();
         heap.frame_root(caller_frame, prefix).unwrap();
         let completion =
-            execute_portable_values(&document, &mut heap, &[prefix, Value::number(42.0)])
-                .unwrap();
+            execute_portable_values(&document, &mut heap, &[prefix, Value::number(42.0)]).unwrap();
         let ExecutionCompletion::Return(value) = completion else {
             panic!("dynamic String + Number must return normally through portable OGMB");
         };
@@ -1781,9 +1775,12 @@ mod tests {
             "value=42".encode_utf16().collect::<Vec<_>>()
         );
 
-        let completion =
-            execute_portable_values(&document, &mut heap, &[Value::number(19.0), Value::number(23.0)])
-                .unwrap();
+        let completion = execute_portable_values(
+            &document,
+            &mut heap,
+            &[Value::number(19.0), Value::number(23.0)],
+        )
+        .unwrap();
         let ExecutionCompletion::Return(value) = completion else {
             panic!("dynamic Number + Number must return normally through portable OGMB");
         };
@@ -1821,12 +1818,9 @@ mod tests {
             )
             .unwrap()
         );
-        let completion = execute_portable_values(
-            &property_document,
-            &mut heap,
-            &[object, Value::undefined()],
-        )
-        .unwrap();
+        let completion =
+            execute_portable_values(&property_document, &mut heap, &[object, Value::undefined()])
+                .unwrap();
         let ExecutionCompletion::Return(value) = completion else {
             panic!("dynamic property read must return normally through portable OGMB");
         };
@@ -1840,12 +1834,9 @@ mod tests {
         let element_value = heap.allocate_string("from-element").unwrap();
         heap.frame_root(caller_frame, element_value).unwrap();
         heap.write_array_element(array, 0, element_value).unwrap();
-        let completion = execute_portable_values(
-            &element_document,
-            &mut heap,
-            &[array, Value::number(0.0)],
-        )
-        .unwrap();
+        let completion =
+            execute_portable_values(&element_document, &mut heap, &[array, Value::number(0.0)])
+                .unwrap();
         let ExecutionCompletion::Return(value) = completion else {
             panic!("dynamic element read must return normally through portable OGMB");
         };
@@ -1854,12 +1845,9 @@ mod tests {
             "from-element".encode_utf16().collect::<Vec<_>>()
         );
 
-        let completion = execute_portable_values(
-            &element_document,
-            &mut heap,
-            &[array, Value::number(9.0)],
-        )
-        .unwrap();
+        let completion =
+            execute_portable_values(&element_document, &mut heap, &[array, Value::number(9.0)])
+                .unwrap();
         let ExecutionCompletion::Return(value) = completion else {
             panic!("missing Array element read must return undefined");
         };
