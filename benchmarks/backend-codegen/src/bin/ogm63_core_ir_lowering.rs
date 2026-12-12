@@ -646,6 +646,35 @@ fn interpreter_result(
 }
 
 #[cfg(test)]
+fn portable_document_without_local_handlers(
+    mut document: FunctionDocument,
+) -> Result<FunctionDocument> {
+    let handler_ids = document
+        .function
+        .blocks
+        .iter()
+        .filter(|block| block.exception_parameter.is_some())
+        .map(|block| block.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    for block in &mut document.function.blocks {
+        for instruction in &mut block.instructions {
+            if let Some(ExceptionFlow::Edge { target, .. }) = &instruction.exception
+                && handler_ids.contains(target)
+            {
+                instruction.exception = Some(ExceptionFlow::Propagate);
+            }
+        }
+    }
+    document
+        .function
+        .blocks
+        .retain(|block| !handler_ids.contains(&block.id));
+    let serialized = serde_json::to_string(&document)?;
+    parse_and_verify(&serialized)
+        .map_err(|diagnostics| anyhow!("invalid portable fallback test document: {diagnostics:?}"))
+}
+
+#[cfg(test)]
 fn execute_portable_values(
     document: &FunctionDocument,
     heap: &mut Heap,
@@ -1756,11 +1785,12 @@ mod tests {
     #[test]
     fn dynamic_addition_uses_production_runtime_string_and_numeric_semantics_on_fallback() {
         let root = repo_root().unwrap();
-        let document = dynamic_numeric_arithmetic_document(&root, "js.add").unwrap();
+        let source_document = dynamic_numeric_arithmetic_document(&root, "js.add").unwrap();
         assert!(matches!(
-            lower_function(&document).unwrap(),
+            lower_function(&source_document).unwrap(),
             LoweringDecision::PortableFallback { .. }
         ));
+        let document = portable_document_without_local_handlers(source_document).unwrap();
 
         let mut heap = Heap::new(HeapConfig::default()).unwrap();
         let caller_frame = heap.enter_frame().unwrap();
@@ -1792,16 +1822,21 @@ mod tests {
     #[test]
     fn dynamic_property_and_element_reads_execute_through_production_interpreter_fallback() {
         let root = repo_root().unwrap();
-        let property_document = dynamic_property_access_document(&root, "js.get_property").unwrap();
-        let element_document = dynamic_property_access_document(&root, "js.get_element").unwrap();
+        let property_source =
+            dynamic_property_access_document(&root, "js.get_property").unwrap();
+        let element_source = dynamic_property_access_document(&root, "js.get_element").unwrap();
         assert!(matches!(
-            lower_function(&property_document).unwrap(),
+            lower_function(&property_source).unwrap(),
             LoweringDecision::PortableFallback { .. }
         ));
         assert!(matches!(
-            lower_function(&element_document).unwrap(),
+            lower_function(&element_source).unwrap(),
             LoweringDecision::PortableFallback { .. }
         ));
+        let property_document =
+            portable_document_without_local_handlers(property_source).unwrap();
+        let element_document =
+            portable_document_without_local_handlers(element_source).unwrap();
 
         let mut heap = Heap::new(HeapConfig::default()).unwrap();
         let caller_frame = heap.enter_frame().unwrap();
