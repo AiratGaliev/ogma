@@ -1938,18 +1938,26 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     left,
                     right,
                 } => {
+                    let expected_operation = match comparison {
+                        NativeComparison::NumberEqual | NativeComparison::BooleanEqual => {
+                            "js.strict_equal"
+                        }
+                        NativeComparison::NumberLessThan => "js.less_than",
+                        NativeComparison::NumberGreaterThan => "js.greater_than",
+                    };
                     let expected = match comparison {
                         NativeComparison::NumberEqual
                         | NativeComparison::NumberLessThan
                         | NativeComparison::NumberGreaterThan => NativeType::F64,
                         NativeComparison::BooleanEqual => NativeType::I1,
                     };
-                    if definitions.get(left) != Some(&expected)
+                    if instruction.core_ir_operation != expected_operation
+                        || definitions.get(left) != Some(&expected)
                         || definitions.get(right) != Some(&expected)
                         || instruction.result_type != NativeType::I1
                     {
                         bail!(
-                            "native verifier: comparison {} has an invalid representation",
+                            "native verifier: comparison {} has an invalid Core IR operation or representation",
                             instruction.id
                         );
                     }
@@ -1999,9 +2007,19 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     }
                 }
                 NativeOperation::Copy { value } => {
-                    if definitions.get(value) != Some(&instruction.result_type) {
+                    let valid_source_operation = match instruction.core_ir_operation.as_str() {
+                        "js.copy" => true,
+                        "js.to_number" => {
+                            instruction.result_type == NativeType::F64
+                                && definitions.get(value) == Some(&NativeType::F64)
+                        }
+                        _ => false,
+                    };
+                    if !valid_source_operation
+                        || definitions.get(value) != Some(&instruction.result_type)
+                    {
                         bail!(
-                            "native verifier: copy {} changes representation",
+                            "native verifier: copy {} has an invalid Core IR operation or changes representation",
                             instruction.id
                         );
                     }
@@ -2011,9 +2029,50 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         NativeConstant::F64 { .. } => NativeType::F64,
                         NativeConstant::I1 { .. } => NativeType::I1,
                     };
-                    if instruction.result_type != expected {
+                    let valid_source_operation = match instruction.core_ir_operation.as_str() {
+                        "js.constant" => instruction.operands.is_empty(),
+                        "js.strict_equal" => {
+                            instruction.operands.len() == 2
+                                && instruction.result_type == NativeType::I1
+                                && instruction.operands.iter().all(|operand| {
+                                    matches!(
+                                        definitions.get(operand).copied(),
+                                        Some(NativeType::F64 | NativeType::I1)
+                                    )
+                                })
+                        }
+                        "js.less_than" | "js.greater_than" => {
+                            instruction.operands.len() == 2
+                                && instruction.result_type == NativeType::I1
+                                && instruction.operands.iter().all(|operand| {
+                                    definitions.get(operand) == Some(&NativeType::F64)
+                                })
+                        }
+                        "js.to_boolean" => {
+                            instruction.operands.len() == 1
+                                && instruction.result_type == NativeType::I1
+                                && instruction.operands.first().is_some_and(|operand| {
+                                    matches!(
+                                        definitions.get(operand).copied(),
+                                        Some(NativeType::F64 | NativeType::I1)
+                                    )
+                                })
+                        }
+                        "js.to_number" => {
+                            instruction.operands.len() == 1
+                                && instruction.result_type == NativeType::F64
+                                && instruction.operands.first().is_some_and(|operand| {
+                                    matches!(
+                                        definitions.get(operand).copied(),
+                                        Some(NativeType::F64 | NativeType::I1)
+                                    )
+                                })
+                        }
+                        _ => false,
+                    };
+                    if instruction.result_type != expected || !valid_source_operation {
                         bail!(
-                            "native verifier: constant {} has an invalid representation",
+                            "native verifier: constant {} has an invalid Core IR operation or representation",
                             instruction.id
                         );
                     }
@@ -3610,6 +3669,57 @@ mod tests {
         function
             .optimizations
             .retain(|item| item.instruction_id != "multiply");
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_a_comparison_mapped_from_the_wrong_core_ir_operation() {
+        let document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected the canonical branch fixture to lower natively");
+        };
+        let comparison = function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|instruction| matches!(instruction.operation, NativeOperation::Compare { .. }))
+            .expect("native comparison is missing");
+        comparison.core_ir_operation = "js.less_than".to_owned();
+        assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn native_verifier_rejects_a_constant_mapped_from_an_unsupported_core_ir_operation() {
+        let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
+        let mut constant = document.function.blocks[0].instructions[0].clone();
+        constant.id = "verifier_constant".to_owned();
+        constant.op = "js.constant".to_owned();
+        constant.operands.clear();
+        let result = constant.result.as_mut().unwrap();
+        result.id = "verifier_constant_value".to_owned();
+        result.semantic_type = SemanticType::Number;
+        result.representation = Representation::F64;
+        constant.attributes = BTreeMap::from([
+            ("literal".to_owned(), JsonValue::String("number".to_owned())),
+            ("value".to_owned(), JsonValue::Number(42.into())),
+        ]);
+        constant.effects = Effects::default();
+        constant.effect_in = None;
+        constant.effect_out = None;
+        constant.exception = None;
+        document.function.blocks[0].instructions.push(constant);
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let LoweringDecision::Native { mut function } = lower_function(&document).unwrap() else {
+            panic!("expected the verified numeric constant to lower natively");
+        };
+        let constant = function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .find(|instruction| instruction.id == "verifier_constant")
+            .expect("native constant is missing");
+        constant.core_ir_operation = "js.copy".to_owned();
         assert!(verify_native_function(&function).is_err());
     }
 
