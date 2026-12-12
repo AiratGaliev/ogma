@@ -444,7 +444,9 @@ fn folded_constant_for_operation(
                 (NativeConstant::I1 { value: left }, NativeConstant::I1 { value: right })
                     if *left_type == NativeType::I1 =>
                 {
-                    Some(NativeConstant::I1 { value: left == right })
+                    Some(NativeConstant::I1 {
+                        value: left == right,
+                    })
                 }
                 _ => None,
             }
@@ -482,9 +484,7 @@ fn folded_constant_for_operation(
         },
         "js.to_number" if operands.len() == 1 => match constants.get(&operands[0])? {
             NativeConstant::F64 { bits } => Some(NativeConstant::F64 { bits: *bits }),
-            NativeConstant::I1 { value } => {
-                Some(NativeConstant::f64(u8::from(*value) as f64))
-            }
+            NativeConstant::I1 { value } => Some(NativeConstant::f64(u8::from(*value) as f64)),
         },
         _ => None,
     }
@@ -2166,9 +2166,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                             &known_constants,
                         )
                     };
-                    if instruction.result_type != expected
-                        || expected_constant != Some(*constant)
-                    {
+                    if instruction.result_type != expected || expected_constant != Some(*constant) {
                         bail!(
                             "native verifier: constant {} has an invalid Core IR operation or representation",
                             instruction.id
@@ -3134,7 +3132,11 @@ mod tests {
     fn folded_constant_document(operation: &str) -> FunctionDocument {
         assert!(matches!(
             operation,
-            "js.strict_equal" | "js.less_than" | "js.greater_than" | "js.to_boolean" | "js.to_number"
+            "js.strict_equal"
+                | "js.less_than"
+                | "js.greater_than"
+                | "js.to_boolean"
+                | "js.to_number"
         ));
         let mut document = load_fixture("tests/core-ir/fixtures/positive-ssa-branch.json");
         let mut entry = document.function.blocks[0].clone();
@@ -3213,24 +3215,45 @@ mod tests {
         if operation == "js.to_number" {
             result.semantic_type = SemanticType::Number;
             result.representation = Representation::F64;
-            document.function.return_signature.as_mut().unwrap().semantic_type =
-                SemanticType::Number;
-            document.function.return_signature.as_mut().unwrap().representation =
-                Representation::F64;
+            document
+                .function
+                .return_signature
+                .as_mut()
+                .unwrap()
+                .semantic_type = SemanticType::Number;
+            document
+                .function
+                .return_signature
+                .as_mut()
+                .unwrap()
+                .representation = Representation::F64;
         } else {
             result.semantic_type = SemanticType::Boolean;
             result.representation = Representation::I1;
-            document.function.return_signature.as_mut().unwrap().semantic_type =
-                SemanticType::Boolean;
-            document.function.return_signature.as_mut().unwrap().representation =
-                Representation::I1;
+            document
+                .function
+                .return_signature
+                .as_mut()
+                .unwrap()
+                .semantic_type = SemanticType::Boolean;
+            document
+                .function
+                .return_signature
+                .as_mut()
+                .unwrap()
+                .representation = Representation::I1;
         }
 
-        if matches!(operation, "js.to_number" | "js.less_than" | "js.greater_than") {
-            entry.parameters.push(BlockParameter::Effect(EffectDefinition {
-                id: "effect_entry".to_owned(),
-                kind: "effect".to_owned(),
-            }));
+        if matches!(
+            operation,
+            "js.to_number" | "js.less_than" | "js.greater_than"
+        ) {
+            entry
+                .parameters
+                .push(BlockParameter::Effect(EffectDefinition {
+                    id: "effect_entry".to_owned(),
+                    kind: "effect".to_owned(),
+                }));
             document.function.effect_entry = Some("effect_entry".to_owned());
             folded.effects = Effects {
                 may_allocate: true,
@@ -3253,7 +3276,11 @@ mod tests {
         };
         document.function.blocks = vec![entry];
         document.function.environment.bindings.retain(|binding| {
-            document.function.parameters.iter().any(|parameter| parameter.binding == binding.id)
+            document
+                .function
+                .parameters
+                .iter()
+                .any(|parameter| parameter.binding == binding.id)
         });
         let serialized = serde_json::to_string(&document).unwrap();
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
@@ -3920,7 +3947,10 @@ mod tests {
                 .flat_map(|block| &mut block.instructions)
                 .find(|instruction| instruction.id == "folded_instruction")
                 .expect("folded instruction is missing");
-            assert!(matches!(&folded.operation, NativeOperation::Constant { .. }));
+            assert!(matches!(
+                &folded.operation,
+                NativeOperation::Constant { .. }
+            ));
             folded.operation = NativeOperation::Constant {
                 constant: forged_constant,
             };
@@ -3959,7 +3989,11 @@ mod tests {
         };
         document.function.blocks = vec![entry];
         document.function.environment.bindings.retain(|binding| {
-            document.function.parameters.iter().any(|parameter| parameter.binding == binding.id)
+            document
+                .function
+                .parameters
+                .iter()
+                .any(|parameter| parameter.binding == binding.id)
         });
         let serialized = serde_json::to_string(&document).unwrap();
         let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
@@ -3968,10 +4002,9 @@ mod tests {
         };
         verify_native_function(&function).unwrap();
         let native_constant = &mut function.blocks[0].instructions[0];
-        native_constant.attributes.insert(
-            "value".to_owned(),
-            JsonValue::Number(43.into()),
-        );
+        native_constant
+            .attributes
+            .insert("value".to_owned(), JsonValue::Number(43.into()));
         assert!(verify_native_function(&function).is_err());
     }
 
