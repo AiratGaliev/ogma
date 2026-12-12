@@ -1370,14 +1370,12 @@ impl Heap {
         let text = match value.value_type() {
             ValueType::Undefined => "undefined".to_owned(),
             ValueType::Null => "null".to_owned(),
-            ValueType::Boolean => {
-                if value.as_boolean() == Some(true) {
-                    "true"
-                } else {
-                    "false"
-                }
-                .to_owned()
+            ValueType::Boolean => if value.as_boolean() == Some(true) {
+                "true"
+            } else {
+                "false"
             }
+            .to_owned(),
             ValueType::Number => {
                 let number = value.as_number().unwrap_or(f64::NAN);
                 if number.is_nan() {
@@ -2076,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_js_add_preserves_runtime_allocation_errors_and_rejects_object_coercion() {
+    fn generic_js_add_preserves_heap_limits_and_rejects_object_coercion() {
         let mut heap = heap(4096, 2048);
         let object = heap.allocate_object().unwrap();
         let text = heap.allocate_string("value").unwrap();
@@ -2084,6 +2082,17 @@ mod tests {
             heap.js_add(object, text),
             Err(HeapError::UnsupportedCoercion)
         );
+
+        let mut limited = heap(4096, 128);
+        let left = limited.allocate_string(&"a".repeat(64)).unwrap();
+        let right = limited.allocate_string(&"b".repeat(64)).unwrap();
+        assert!(matches!(
+            limited.js_add(left, right),
+            Err(HeapError::AllocationTooLarge {
+                requested_bytes: 256,
+                maximum_bytes: 128
+            })
+        ));
     }
 
     #[test]
