@@ -2854,6 +2854,9 @@ pub struct OgmaRuntime {
     next_handle_id: Cell<u64>,
     active_handles: RefCell<HashMap<OgmaHandle, HostCallRoot>>,
     handle_frames: RefCell<Vec<Vec<OgmaHandle>>>,
+    next_native_frame_id: Cell<u64>,
+    active_native_frames: RefCell<HashMap<OgmaNativeFrameHandle, ActiveNativeFrame>>,
+    native_frame_stacks: RefCell<Vec<Vec<OgmaNativeFrameHandle>>>,
 }
 
 // SAFETY: OgmaRuntime is intentionally owner-thread-affine. All methods that
@@ -2897,6 +2900,67 @@ pub struct OgmaPersistentHandle {
 pub struct OgmaCallbackHandle {
     opaque: [u64; 5],
 }
+
+/// Opaque handle for one active native shadow-root frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OgmaNativeFrameHandle {
+    opaque: [u64; 5],
+}
+
+/// Versioned descriptor for one native function's precise shadow-root maps.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OgmaNativeFrameDescriptorV1 {
+    /// Must equal `size_of::<OgmaNativeFrameDescriptorV1>()`.
+    pub struct_size: u32,
+    /// Native root protocol version.
+    pub protocol_version: u32,
+    /// Stable non-zero native function identity.
+    pub function_id: u64,
+    /// Number of shadow-root slots allocated by the native frame.
+    pub root_slot_count: u32,
+    /// Number of entries in `safepoints`.
+    pub safepoint_count: u32,
+    /// Read-only array of precise safepoint maps.
+    pub safepoints: *const OgmaNativeSafepointMapV1,
+}
+
+/// One native safepoint's exact sorted set of live shadow-root slots.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OgmaNativeSafepointMapV1 {
+    /// Must equal `size_of::<OgmaNativeSafepointMapV1>()`.
+    pub struct_size: u32,
+    /// Stable function-local safepoint identity.
+    pub safepoint_id: u32,
+    /// Number of entries in `live_slots`.
+    pub live_slot_count: u32,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Sorted unique root slot indices live at this safepoint.
+    pub live_slots: *const u32,
+}
+
+/// One managed value published into a native shadow-root slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OgmaNativeRootSlotV1 {
+    /// Zero-based slot index from the frame descriptor.
+    pub slot: u32,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Opaque callback-scoped managed value handle.
+    pub value: OgmaHandle,
+}
+
+#[derive(Clone)]
+struct ActiveNativeFrame {
+    token: NativeFrameToken,
+    descriptor: NativeFrameDescriptor,
+}
+
+const MAX_NATIVE_FRAME_MAP_ENTRIES: usize = MAX_NATIVE_SAFEPOINTS;
 
 /// Completion kind for a normal JavaScript return.
 pub const COMPLETION_NORMAL: u32 = 0;
@@ -3019,6 +3083,9 @@ impl OgmaRuntime {
             next_handle_id: Cell::new(1),
             active_handles: RefCell::new(HashMap::new()),
             handle_frames: RefCell::new(Vec::new()),
+            next_native_frame_id: Cell::new(1),
+            active_native_frames: RefCell::new(HashMap::new()),
+            native_frame_stacks: RefCell::new(Vec::new()),
         }
     }
 
@@ -3042,10 +3109,16 @@ impl OgmaRuntime {
         if thread::current().id() != self.owner_thread || host_context.is_null() {
             return Err(HostError::Denied);
         }
-        let mut frames = self.handle_frames.borrow_mut();
-        frames.try_reserve(1).map_err(|_| HostError::Denied)?;
-        frames.push(Vec::new());
-        drop(frames);
+        {
+            let mut frames = self.handle_frames.borrow_mut();
+            frames.try_reserve(1).map_err(|_| HostError::Denied)?;
+        }
+        {
+            let mut frames = self.native_frame_stacks.borrow_mut();
+            frames.try_reserve(1).map_err(|_| HostError::Denied)?;
+        }
+        self.handle_frames.borrow_mut().push(Vec::new());
+        self.native_frame_stacks.borrow_mut().push(Vec::new());
         let previous_context_ptr = self.active_context_ptr.replace(host_context);
         let previous_context = self.active_context.replace(context);
         Ok(ActiveCContextGuard {
@@ -3128,6 +3201,12 @@ struct ActiveCContextGuard {
 
 impl Drop for ActiveCContextGuard {
     fn drop(&mut self) {
+        let native_frames = self
+            .runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .pop()
+            .unwrap_or_default();
         let handles = self
             .runtime
             .handle_frames
@@ -3140,6 +3219,12 @@ impl Drop for ActiveCContextGuard {
             // that callback invocation returns and before the borrow is used
             // again. The pointer is never retained beyond this scope.
             let host_context = unsafe { &mut *self.host_context.cast::<HostCallContext<'_>>() };
+            for frame_handle in native_frames.into_iter().rev() {
+                let frame = self.runtime.active_native_frames.borrow_mut().remove(&frame_handle);
+                if let Some(frame) = frame {
+                    let _ = host_context.leave_native_frame(frame.token);
+                }
+            }
             let mut roots = self.runtime.active_handles.borrow_mut();
             for handle in handles {
                 if let Some(root) = roots.remove(&handle) {
