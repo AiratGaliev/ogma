@@ -17,6 +17,7 @@ use ogma_embedding::{
     ogma_native_frame_safepoint,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_runtime::ValueType;
 use oxc_allocator::Allocator;
 use std::{ffi::c_void, mem::size_of, ptr};
 
@@ -189,7 +190,6 @@ fn create_unclosed_native_frame(
     if status != OgmaStatus::OK {
         return status;
     }
-    // SAFETY: descriptor and its arrays remain alive throughout this registration call.
     // SAFETY: descriptor, root handles and frame output remain valid for both calls.
     let status = unsafe {
         ogma_native_frame_enter(
@@ -469,8 +469,8 @@ pub fn run(backend: &str) -> Result<()> {
             )
         })?;
     ensure!(
-        matches!(report.completion, ExecutionCompletion::Return(value) if !value.is_undefined()),
-        "native Core IR copy callback did not return a managed value: {:?}",
+        matches!(report.completion, ExecutionCompletion::Return(value) if value.value_type() == ValueType::Object),
+        "native Core IR copy callback did not return the closure-captured object: {:?}",
         report.completion
     );
     let after_normal = context.heap_stats();
