@@ -117,9 +117,8 @@ fn collect_rlib_search_paths(
             return Ok(());
         }
         Err(error) => {
-            return Err(error).with_context(|| {
-                format!("read Rust artifact directory {}", directory.display())
-            });
+            return Err(error)
+                .with_context(|| format!("read Rust artifact directory {}", directory.display()));
         }
     };
 
@@ -128,7 +127,10 @@ fn collect_rlib_search_paths(
         let file_type = entry.file_type()?;
         let path = entry.path();
         if file_type.is_file() {
-            if path.extension().is_some_and(|extension| extension == "rlib") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "rlib")
+            {
                 dependency_directories.insert(directory.to_path_buf());
                 if path
                     .file_name()
@@ -161,12 +163,7 @@ fn find_embedding_rlib() -> Result<(Vec<PathBuf>, PathBuf)> {
         .context("proof runner executable has no parent directory")?;
     let mut candidates = Vec::new();
     let mut dependency_directories = BTreeSet::new();
-    collect_rlib_search_paths(
-        profile_dir,
-        0,
-        &mut candidates,
-        &mut dependency_directories,
-    )?;
+    collect_rlib_search_paths(profile_dir, 0, &mut candidates, &mut dependency_directories)?;
     candidates.sort();
     let rlib = candidates
         .pop()
