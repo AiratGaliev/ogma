@@ -337,6 +337,7 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     metadata.set_initializer(&context.i8_type().const_array(&constants));
     metadata.set_constant(true);
     metadata.set_linkage(LlvmLinkage::External);
+    metadata.set_alignment(8);
 
     machine.write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("write LLVM OGM-65 object {}: {error}", path.display()))?;
