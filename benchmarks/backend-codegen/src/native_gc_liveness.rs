@@ -5,7 +5,7 @@ use ogma_core_ir::{
     BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation, Terminator,
     verify_document,
 };
-use ogma_runtime::{MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS};
+use ogma_runtime::{MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -96,9 +96,9 @@ pub struct NativeGcSafepoint {
     pub live_slots: Vec<u32>,
     /// Explicit SSA root moves needed to materialize target block parameters on this edge.
     pub edge_transfers: Vec<NativeGcRootTransfer>,
-    /// True when the target exception handler consumes an implicit exception value.
-    /// The exception transfer must materialize that value in its assigned slot before
-    /// the handler's first safepoint; native exception handoff is owned by OGM-66.
+    /// True when this safepoint's exceptional successor requires an explicit Runtime handoff.
+    /// This covers implicit GC-managed exception values and GC block-parameter transfers;
+    /// native exception/completion routing is owned by OGM-66.
     pub requires_exception_handoff: bool,
     /// True when this safepoint is on a suspension-capable operation.
     /// Native frames cannot remain active across suspension without continuation roots.
@@ -151,7 +151,14 @@ impl NativeGcFramePlan {
             bail!("native GC plan must contain at least a function-entry map");
         }
         let mut ids = HashSet::with_capacity(self.safepoints.len());
+        let mut total_live_slots = 0_usize;
         for map in &self.safepoints {
+            total_live_slots = total_live_slots
+                .checked_add(map.live_slots.len())
+                .ok_or_else(|| anyhow::anyhow!("native GC root-map entry count overflow"))?;
+            if total_live_slots > MAX_NATIVE_ROOT_MAP_ENTRIES {
+                bail!("native GC plan exceeds Runtime root-map entry limit");
+            }
             if !ids.insert(map.id)
                 || (map.kind == NativeGcSafepointKind::ControlFlowEdge && map.edge_target.is_none())
                 || map.live_values.iter().collect::<HashSet<_>>().len() != map.live_values.len()
@@ -586,10 +593,12 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     .get(&target_id)
                     .ok_or_else(|| anyhow::anyhow!("missing exception liveness {target_id}"))?
                     .live_in;
-                let (edge_live, edge_exception, _) =
+                let (edge_live, edge_exception, edge_transfers) =
                     edge_live_values(document, target, &arguments, target_live)?;
                 before.extend(edge_live);
-                exception_handoff |= edge_exception;
+                // Exception edges also require an explicit transition when the handler
+                // consumes a GC-managed implicit exception or GC block parameters.
+                exception_handoff |= edge_exception || !edge_transfers.is_empty();
             }
 
             if needs_safepoint(instruction.effects) {
@@ -952,5 +961,13 @@ mod tests {
             .expect("rethrow safepoint");
         assert_eq!(rethrow.live_values, vec!["caught".to_owned()]);
         assert_eq!(rethrow.live_slots.len(), 1);
+
+        let throwing_call = plan
+            .instruction_safepoint("add", NativeGcSafepointKind::InstructionBefore)
+            .expect("potentially throwing Runtime operation safepoint");
+        assert!(
+            throwing_call.requires_exception_handoff,
+            "live implicit exception values must require the exception handoff protocol"
+        );
     }
 }
