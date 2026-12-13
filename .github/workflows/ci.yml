@@ -456,13 +456,13 @@ jobs:
         run: |
           cargo clippy --manifest-path benchmarks/gc-comparison/Cargo.toml --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+          cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features -- -D warnings
 
       - name: Run OGM-26/27 and backend contract tests
         run: |
           cargo test --manifest-path benchmarks/gc-comparison/Cargo.toml --all-features --locked
           cargo test --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all-features --locked
-          cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+          cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features
 
       - name: Execute four native Value/SSA candidates and collect measurements
         run: |
@@ -2346,10 +2346,19 @@ jobs:
       - name: Emit, validate, link and execute both native object candidates
         run: |
           set -euo pipefail
-          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release \
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release \
             --bin ogma-ogm64-native-object-link -- \
             --output-dir "$RUNNER_TEMP/ogm64-native-object-link" \
             --revision "${{ github.event.pull_request.head.sha }}"
+
+      - name: Capture resolved standalone Cargo.lock for final pinning
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ogm64-native-object-link"
+          cp benchmarks/backend-codegen/Cargo.lock "$RUNNER_TEMP/ogm64-native-object-link/backend-codegen.Cargo.lock"
+          echo "===== RESOLVED BACKEND-CODEGEN LOCKFILE ====="
+          cat benchmarks/backend-codegen/Cargo.lock
 
       - name: Validate OGM-64 report and inspect emitted relocations
         shell: bash
