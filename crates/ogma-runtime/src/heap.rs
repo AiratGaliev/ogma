@@ -1446,17 +1446,24 @@ impl Heap {
         }
         for frame_index in 0..self.native_frames.len() {
             let safepoint = self.native_frames[frame_index].active_safepoint;
-            let expected = self.native_frames[frame_index]
+            let expected_len = self.native_frames[frame_index]
                 .descriptor
                 .safepoint(safepoint)
-                .ok_or(HeapError::MissingNativeSafepoint)?;
+                .ok_or(HeapError::MissingNativeSafepoint)?
+                .len();
             let live_count = self.native_frames[frame_index].live_slots.len();
-            if expected.len() != live_count {
+            if expected_len != live_count {
                 return Err(HeapError::InvalidNativeRootMap);
             }
             for root_index in 0..live_count {
+                let expected_slot = self.native_frames[frame_index]
+                    .descriptor
+                    .safepoint(safepoint)
+                    .and_then(|slots| slots.get(root_index))
+                    .copied()
+                    .ok_or(HeapError::InvalidNativeRootMap)?;
                 let slot = self.native_frames[frame_index].live_slots[root_index];
-                if expected[root_index] != slot {
+                if expected_slot != slot {
                     return Err(HeapError::InvalidNativeRootMap);
                 }
                 let root = *self.native_frames[frame_index]
