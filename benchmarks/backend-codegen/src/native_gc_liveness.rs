@@ -313,6 +313,7 @@ fn needs_safepoint(effects: ogma_core_ir::Effects) -> bool {
         || effects.may_throw
         || effects.may_call_host
         || effects.may_reenter
+        || effects.may_suspend
 }
 
 struct PendingSafepoint {
@@ -489,7 +490,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         if matches!(block.terminator, Terminator::Return { .. }) {
             pending_map(
                 &mut pending,
-                (block.instructions.len() as u64) * 4 + 2,
+                (block.instructions.len() as u64) * 4 + 3,
                 NativeGcSafepointKind::FunctionReturn,
                 Some(block.id.clone()),
                 None,
@@ -530,7 +531,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             if needs_safepoint(instruction.effects) {
                 pending_map(
                     &mut instruction_maps,
-                    (instruction_index as u64) * 4,
+                    (instruction_index as u64) * 4 + 1,
                     NativeGcSafepointKind::InstructionBefore,
                     Some(block.id.clone()),
                     Some(instruction.id.clone()),
@@ -546,7 +547,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             }) {
                 pending_map(
                     &mut instruction_maps,
-                    (instruction_index as u64) * 4 + 1,
+                    (instruction_index as u64) * 4 + 2,
                     NativeGcSafepointKind::InstructionAfter,
                     Some(block.id.clone()),
                     Some(instruction.id.clone()),
