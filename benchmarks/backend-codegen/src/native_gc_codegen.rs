@@ -8,7 +8,6 @@
 use anyhow::{Context as _, Result, anyhow};
 use cranelift_codegen::{
     ir::{AbiParam, InstBuilder, UserFuncName, types},
-    isa::TargetIsa,
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -156,7 +155,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         let roots = parameters[3];
         let frame_out = parameters[4];
         let value_handle = parameters[5];
-        let root_value_handle = builder.ins().iadd_imm(roots, 8);
+        let root_value_handle = builder.ins().iadd_imm_u(roots, 8);
 
         let mut aggregate = builder.ins().iconst(types::I32, 0);
         let entry_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_ENTRY as i64);
@@ -297,6 +296,22 @@ fn llvm_helper_type<'ctx>(
     )
 }
 
+fn call_llvm_helper<'ctx>(
+    builder: &inkwell::builder::Builder<'ctx>,
+    function: inkwell::values::FunctionValue<'ctx>,
+    arguments: &[BasicMetadataValueEnum<'ctx>],
+    aggregate: inkwell::values::IntValue<'ctx>,
+    name: &str,
+) -> Result<inkwell::values::IntValue<'ctx>> {
+    let value = builder
+        .build_call(function, arguments, name)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| anyhow!("LLVM helper {name} has no basic status result"))?
+        .into_int_value();
+    Ok(builder.build_or(aggregate, value, &format!("{name}_aggregate"))?)
+}
+
 /// Emits an LLVM PIC object containing the same OGM-65 native frame protocol.
 pub fn emit_llvm(path: &Path) -> Result<()> {
     Target::initialize_all(&InitializationConfig::default());
@@ -395,20 +410,7 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     let value_handle = args[5].into_pointer_value();
     let mut aggregate = i32_type.const_zero();
 
-    let call = |builder: &inkwell::builder::Builder<'_>,
-                function: inkwell::values::FunctionValue<'_>,
-                arguments: &[BasicMetadataValueEnum<'_>],
-                aggregate: inkwell::values::IntValue<'_>,
-                name: &str|
-     -> Result<inkwell::values::IntValue<'_>> {
-        let value = builder
-            .build_call(function, arguments, name)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| anyhow!("LLVM helper {name} has no basic status result"))?
-            .into_int_value();
-        Ok(builder.build_or(aggregate, value, &format!("{name}_aggregate"))?)
-    };
+    let call = call_llvm_helper;
 
     aggregate = call(
         &builder,
