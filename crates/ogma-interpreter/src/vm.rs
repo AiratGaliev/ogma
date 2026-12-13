@@ -775,6 +775,11 @@ impl HostCallContext<'_> {
         self.heap.leave_native_frame(frame)
     }
 
+    /// Resolves a managed value from a currently published native root slot.
+    pub fn native_frame_root(&self, frame: NativeFrameToken, slot: u32) -> Result<Value, HeapError> {
+        self.heap.native_frame_root(frame, slot)
+    }
+
     /// Executes a function in another verified module as a nested activation.
     ///
     /// `entry_function_id` is the stable identity returned by `module.functions()`.
