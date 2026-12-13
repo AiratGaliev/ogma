@@ -17,7 +17,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use inkwell::{
-    AddressSpace, OptimizationLevel,
+    AddressSpace, IntPredicate, OptimizationLevel,
     context::Context,
     module::Linkage as LlvmLinkage,
     targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
@@ -336,6 +336,15 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let one_root = builder.ins().iconst(types::I64, 1);
         let no_roots = builder.ins().iconst(types::I64, 0);
         let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
+        let entry_safepoint = builder.ins().iconst(types::I32, plan.entry.id as i64);
+        let before_safepoint =
+            builder.ins().iconst(types::I32, plan.before_copy.id as i64);
+        let after_safepoint = builder.ins().iconst(types::I32, plan.after_copy.id as i64);
+        let return_safepoint =
+            builder.ins().iconst(types::I32, plan.function_return.id as i64);
+        let cleanup_safepoint = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
+        let slot_zero = builder.ins().iconst(types::I32, 0);
+        let slot_one = builder.ins().iconst(types::I32, 1);
         let mut aggregate = builder.ins().iconst(types::I32, 0);
 
         let call_helper = |builder: &mut FunctionBuilder<'_>,
@@ -346,7 +355,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
             let reference = module.declare_func_in_func(helper, builder.func);
             let call = builder.ins().call(reference, arguments);
             let status = builder.inst_results(call)[0];
-            let no_prior_error = builder.ins().icmp_imm(
+            let no_prior_error = builder.ins().icmp_imm_u(
                 cranelift_codegen::ir::condcodes::IntCC::Equal,
                 aggregate,
                 0,
@@ -364,7 +373,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 descriptor,
-                builder.ins().iconst(types::I32, plan.entry.id as i64),
+                entry_safepoint,
                 roots,
                 one_root,
                 frame_out,
@@ -388,7 +397,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, 0),
+                slot_zero,
                 root0_handle,
             ],
             aggregate,
@@ -401,7 +410,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, plan.before_copy.id as i64),
+                before_safepoint,
                 collect,
                 roots,
                 one_root,
@@ -425,7 +434,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, 0),
+                slot_zero,
                 root1_handle,
             ],
             aggregate,
@@ -438,7 +447,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, plan.after_copy.id as i64),
+                after_safepoint,
                 collect,
                 root1_entry,
                 one_root,
@@ -462,7 +471,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, 1),
+                slot_one,
                 root1_handle,
             ],
             aggregate,
@@ -475,9 +484,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder
-                    .ins()
-                    .iconst(types::I32, plan.function_return.id as i64),
+                return_safepoint,
                 collect,
                 root1_entry,
                 one_root,
@@ -492,7 +499,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, 1),
+                slot_one,
                 result_handle,
             ],
             aggregate,
@@ -512,7 +519,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                builder.ins().iconst(types::I32, plan.cleanup.id as i64),
+                cleanup_safepoint,
                 collect,
                 roots,
                 no_roots,
