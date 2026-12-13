@@ -1,4 +1,4 @@
-//! Cargo-linked Rust host for the OGM-65 Cranelift/LLVM native GC proof.
+// Cargo-linked Rust host for the OGM-65 Cranelift/LLVM native GC proof.
 
 use anyhow::{Context as _, Result, ensure};
 use ogma_compiler::compile_to_bytecode;
@@ -294,7 +294,8 @@ pub fn run(backend: &str) -> Result<()> {
         size_of::<NativeGcMetadataV1>() == 104,
         "host/native metadata layout changed unexpectedly"
     );
-    let engine = Engine::new(EngineConfig::default()).context("create Engine")?;
+    let engine = Engine::new(EngineConfig::default())
+        .map_err(|error| anyhow::anyhow!("create Engine: {error:?}"))?;
     let mut runtime = engine.create_runtime().context("create Runtime")?;
     let mut context = runtime.create_context().context("create Context")?;
     context
@@ -350,7 +351,7 @@ pub fn run(backend: &str) -> Result<()> {
         "native code did not force both declared safepoint collections"
     );
     ensure!(
-        after_normal.reclaimed_objects >= baseline.reclaimed_objects + 1,
+        after_normal.reclaimed_objects > baseline.reclaimed_objects,
         "the object with an empty final native map was not reclaimed"
     );
     let roots = context.root_snapshot();
