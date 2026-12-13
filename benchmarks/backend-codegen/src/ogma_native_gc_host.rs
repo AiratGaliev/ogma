@@ -1,14 +1,19 @@
 // Cargo-linked Rust host for the OGM-65 Cranelift/LLVM native GC proof.
 
+#[path = "core_ir_lowering.rs"]
+mod core_ir_lowering;
+
 use anyhow::{Result, ensure};
+use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
-    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC,
-    EFFECT_MAY_THROW, Engine, EngineConfig, ExecutionCompletion, ExecutionRequest,
-    NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle, OgmaHandle,
-    OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
-    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, ogma_abi_version, ogma_context_create_object,
+    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
+    EFFECT_MAY_GC, EFFECT_MAY_THROW, Engine, EngineConfig, ExecutionCompletion,
+    ExecutionRequest, NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle,
+    OgmaHandle, OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1,
+    OgmaNativeFrameHandle, OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime,
+    OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, ogma_abi_version,
+    ogma_context_create_object, ogma_context_release_value, ogma_native_frame_enter,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -33,7 +38,7 @@ struct NativeGcMetadataV1 {
     function_id: u64,
     root_slot_count: u32,
     safepoint_count: u32,
-    maps: [InlineSafepointV1; 3],
+    maps: [InlineSafepointV1; 5],
 }
 
 unsafe extern "C" {
@@ -43,23 +48,30 @@ unsafe extern "C" {
         runtime: *const c_void,
         context: *const OgmaContextHandle,
         descriptor: *const OgmaNativeFrameDescriptorV1,
-        roots: *const OgmaNativeRootSlotV1,
+        roots: *mut OgmaNativeRootSlotV1,
         frame_out: *mut OgmaNativeFrameHandle,
-        value_handle: *mut OgmaHandle,
+        result_handle: *mut OgmaHandle,
     ) -> OgmaStatus;
 }
 
-static LIVE_SLOT_ZERO: [u32; 1] = [0];
 static FAIL_MODE: u8 = 1;
 static PANIC_MODE: u8 = 2;
 
-fn metadata() -> Result<NativeGcMetadataV1> {
-    // SAFETY: the linked native object defines this immutable, aligned data symbol.
+fn lower_native_gc_function() -> Result<NativeFunction> {
+    let document = ogma_core_ir::parse_and_verify(include_str!("../fixtures/ogm65-native-gc-copy.json"))
+        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}"))?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-65 Core IR fixture did not enter native lowering: {reasons:?}")
+        }
+    }
+}
+
+fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
+    // SAFETY: the linked object defines this immutable, aligned data symbol.
     let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
-    ensure!(
-        value.magic == *b"OGMGC01\0",
-        "linked object has no OGMGC01 metadata"
-    );
+    ensure!(value.magic == *b"OGMGC01\0", "linked object has no OGMGC01 metadata");
     ensure!(
         value.struct_size as usize == size_of::<NativeGcMetadataV1>(),
         "native GC metadata size mismatch: {}",
@@ -69,98 +81,109 @@ fn metadata() -> Result<NativeGcMetadataV1> {
         value.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION,
         "native GC protocol version mismatch"
     );
-    ensure!(
-        value.function_id != 0,
-        "native GC metadata has an empty function ID"
-    );
-    ensure!(
-        value.root_slot_count == 1,
-        "proof expects one native root slot"
-    );
-    ensure!(value.safepoint_count == 3, "proof expects three safepoints");
-    for (index, expected_id) in [0, 1, 2].into_iter().enumerate() {
-        let map = value.maps[index];
-        ensure!(map.struct_size == size_of::<InlineSafepointV1>() as u32);
-        ensure!(map.safepoint_id == expected_id);
-        ensure!(map.reserved == 0);
-        ensure!(map.live_slot_count <= 1);
-        if index < 2 {
-            ensure!(map.live_slot_count == 1 && map.live_slots[0] == 0);
-        } else {
-            ensure!(map.live_slot_count == 0);
+    ensure!(value.function_id == function.gc_frame.function_id);
+    ensure!(value.root_slot_count == function.gc_frame.root_slot_count);
+    ensure!(value.safepoint_count as usize == function.gc_frame.safepoints.len());
+    ensure!(value.safepoint_count == 5, "single-copy proof expects five safepoints");
+    for (record, expected) in value.maps.iter().zip(&function.gc_frame.safepoints) {
+        ensure!(record.struct_size == size_of::<InlineSafepointV1>() as u32);
+        ensure!(record.safepoint_id == expected.id);
+        ensure!(record.reserved == 0);
+        ensure!(record.live_slot_count as usize == expected.live_slots.len());
+        ensure!(record.live_slot_count <= 2);
+        for (index, slot) in expected.live_slots.iter().enumerate() {
+            ensure!(record.live_slots[index] == *slot);
         }
     }
     Ok(value)
 }
 
-fn runtime_maps(metadata: &NativeGcMetadataV1) -> [OgmaNativeSafepointMapV1; 3] {
-    [
-        OgmaNativeSafepointMapV1 {
-            struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
-            safepoint_id: metadata.maps[0].safepoint_id,
-            live_slot_count: metadata.maps[0].live_slot_count,
-            reserved: 0,
-            live_slots: LIVE_SLOT_ZERO.as_ptr(),
-        },
-        OgmaNativeSafepointMapV1 {
-            struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
-            safepoint_id: metadata.maps[1].safepoint_id,
-            live_slot_count: metadata.maps[1].live_slot_count,
-            reserved: 0,
-            live_slots: LIVE_SLOT_ZERO.as_ptr(),
-        },
-        OgmaNativeSafepointMapV1 {
-            struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
-            safepoint_id: metadata.maps[2].safepoint_id,
-            live_slot_count: 0,
-            reserved: 0,
-            live_slots: ptr::null(),
-        },
-    ]
+/// Owns all pointer targets referenced by the versioned native frame descriptor.
+struct RuntimeFrameDescriptor {
+    _live_slots: Vec<Vec<u32>>,
+    _maps: Vec<OgmaNativeSafepointMapV1>,
+    descriptor: OgmaNativeFrameDescriptorV1,
 }
 
-fn runtime_descriptor(
-    metadata: &NativeGcMetadataV1,
-    maps: &[OgmaNativeSafepointMapV1; 3],
-) -> OgmaNativeFrameDescriptorV1 {
-    OgmaNativeFrameDescriptorV1 {
-        struct_size: size_of::<OgmaNativeFrameDescriptorV1>() as u32,
-        protocol_version: metadata.protocol_version,
-        function_id: metadata.function_id,
-        root_slot_count: metadata.root_slot_count,
-        safepoint_count: metadata.safepoint_count,
-        safepoints: maps.as_ptr(),
+impl RuntimeFrameDescriptor {
+    fn new(function: &NativeFunction) -> Result<Self> {
+        let _live_slots = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .map(|map| map.live_slots.clone())
+            .collect::<Vec<_>>();
+        let _maps = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .enumerate()
+            .map(|(index, map)| OgmaNativeSafepointMapV1 {
+                struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
+                safepoint_id: map.id,
+                live_slot_count: map.live_slots.len() as u32,
+                reserved: 0,
+                live_slots: if map.live_slots.is_empty() {
+                    ptr::null()
+                } else {
+                    _live_slots[index].as_ptr()
+                },
+            })
+            .collect::<Vec<_>>();
+        let descriptor = OgmaNativeFrameDescriptorV1 {
+            struct_size: size_of::<OgmaNativeFrameDescriptorV1>() as u32,
+            protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
+            function_id: function.gc_frame.function_id,
+            root_slot_count: function.gc_frame.root_slot_count,
+            safepoint_count: _maps.len() as u32,
+            safepoints: _maps.as_ptr(),
+        };
+        Ok(Self {
+            _live_slots,
+            _maps,
+            descriptor,
+        })
     }
 }
 
-unsafe fn enter_unclosed_native_frame(
+fn create_unclosed_native_frame(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
+    function: &NativeFunction,
     frame_out: &mut OgmaNativeFrameHandle,
 ) -> OgmaStatus {
-    let metadata = match metadata() {
+    let descriptor = match RuntimeFrameDescriptor::new(function) {
         Ok(value) => value,
         Err(_) => return OgmaStatus::INTERNAL_ERROR,
     };
-    let maps = runtime_maps(&metadata);
-    let descriptor = runtime_descriptor(&metadata, &maps);
-    let mut roots = OgmaNativeRootSlotV1 {
+    let entry = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .find(|map| format!("{:?}", map.kind) == "FunctionEntry");
+    let Some(entry) = entry else {
+        return OgmaStatus::INVALID_ARGUMENT;
+    };
+    let mut roots = [OgmaNativeRootSlotV1 {
         slot: 0,
         ..OgmaNativeRootSlotV1::default()
-    };
-    // SAFETY: runtime/context belong to this active C callback.
-    let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots.value) };
+    }, OgmaNativeRootSlotV1 {
+        slot: 1,
+        ..OgmaNativeRootSlotV1::default()
+    }];
+    // SAFETY: Runtime/Context are active for this callback; output is local.
+    let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots[0].value) };
     if status != OgmaStatus::OK {
         return status;
     }
-    // SAFETY: descriptor and maps are live for the duration of this call.
+    // SAFETY: descriptor and its arrays remain alive throughout this registration call.
     unsafe {
-        ogma_embedding::ogma_native_frame_enter(
+        ogma_native_frame_enter(
             runtime,
             &context,
-            &descriptor,
-            0,
-            &roots,
+            &descriptor.descriptor,
+            entry.id,
+            roots.as_ptr(),
             1,
             frame_out,
         )
@@ -178,15 +201,19 @@ unsafe extern "C-unwind" fn native_gc_callback(
     if completion.is_null() || arguments_len != 0 {
         return OgmaStatus::INVALID_ARGUMENT;
     }
+    let function = match lower_native_gc_function() {
+        Ok(function) => function,
+        Err(_) => return OgmaStatus::INTERNAL_ERROR,
+    };
+
     if user_data == ptr::addr_of!(FAIL_MODE).cast_mut().cast::<c_void>() {
         let mut frame = OgmaNativeFrameHandle::default();
-        // SAFETY: this callback is running inside an active Ogma HostCallContext.
-        let status = unsafe { enter_unclosed_native_frame(runtime, context, &mut frame) };
+        let status = create_unclosed_native_frame(runtime, context, &function, &mut frame);
         if status != OgmaStatus::OK {
             return status;
         }
-        // A JavaScript throw is a valid script completion, not a callback transport
-        // failure. The active callback guard must still clean up this unclosed frame.
+        // A JavaScript Throw is a valid script completion, not a callback transport error.
+        // The callback guard must still unregister this intentionally unclosed native frame.
         let mut thrown = OgmaHandle::default();
         // SAFETY: Runtime/Context are active for this callback and output is local.
         let create_status = unsafe { ogma_context_create_object(runtime, &context, &mut thrown) };
@@ -203,39 +230,63 @@ unsafe extern "C-unwind" fn native_gc_callback(
         }
         return OgmaStatus::OK;
     }
+
     if user_data == ptr::addr_of!(PANIC_MODE).cast_mut().cast::<c_void>() {
         let mut frame = OgmaNativeFrameHandle::default();
-        // SAFETY: this callback is running inside an active Ogma HostCallContext.
-        let status = unsafe { enter_unclosed_native_frame(runtime, context, &mut frame) };
+        let status = create_unclosed_native_frame(runtime, context, &function, &mut frame);
         if status != OgmaStatus::OK {
             return status;
         }
         panic!("intentional OGM-65 callback unwind after registering a native frame");
     }
 
-    let native_metadata = match metadata() {
+    let descriptor = match RuntimeFrameDescriptor::new(&function) {
         Ok(value) => value,
         Err(_) => return OgmaStatus::INTERNAL_ERROR,
     };
-    let maps = runtime_maps(&native_metadata);
-    let descriptor = runtime_descriptor(&native_metadata, &maps);
-    let mut roots = OgmaNativeRootSlotV1::default();
+    let mut roots = [
+        OgmaNativeRootSlotV1 {
+            slot: 0,
+            ..OgmaNativeRootSlotV1::default()
+        },
+        OgmaNativeRootSlotV1 {
+            slot: 1,
+            ..OgmaNativeRootSlotV1::default()
+        },
+    ];
     let mut frame = OgmaNativeFrameHandle::default();
-    roots.slot = 0;
-    // SAFETY: runtime/context belong to this active callback; output is local.
-    let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots.value) };
+    let mut result_handle = OgmaHandle::default();
+
+    // This is the managed argument passed to the lowered js.copy instruction.
+    // SAFETY: Runtime/Context are active for this callback and output is local.
+    let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots[0].value) };
     if status != OgmaStatus::OK {
         return status;
     }
-    // SAFETY: all descriptor arrays and pointer arguments remain valid throughout the call.
+    // Create and immediately unroot a dead object so the first generated GC safepoint
+    // proves that the native root map is precise rather than conservatively retaining all.
+    let mut garbage = OgmaHandle::default();
+    // SAFETY: Runtime/Context are active for this callback and output is local.
+    let status = unsafe { ogma_context_create_object(runtime, &context, &mut garbage) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: Runtime/Context are active and this handle belongs to this callback frame.
+    let status = unsafe { ogma_context_release_value(runtime, &context, &garbage) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+
+    // SAFETY: descriptor storage, root slots, frame and result handles remain writable/alive
+    // for the complete generated native call. Its metadata is checked against this exact plan.
     let status = unsafe {
         ogma_ogm65_gc_probe(
             runtime.cast::<c_void>(),
             &context,
-            &descriptor,
-            &roots,
+            &descriptor.descriptor,
+            roots.as_mut_ptr(),
             &mut frame,
-            &mut roots.value,
+            &mut result_handle,
         )
     };
     if status != OgmaStatus::OK {
@@ -246,7 +297,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
         completion.write(OgmaCompletion {
             kind: COMPLETION_NORMAL,
             reserved: 0,
-            value: OgmaHandle::default(),
+            value: result_handle,
         });
     }
     OgmaStatus::OK
@@ -290,7 +341,8 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
         source_text,
     )
     .expect("valid source");
-    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+        .expect("source parses");
     compile_to_bytecode(&parsed)
         .expect("source compiles and verifies to OGMB")
         .functions
@@ -306,11 +358,14 @@ pub fn run(backend: &str) -> Result<()> {
         abi.features & (1 << 5) != 0,
         "Runtime does not advertise native shadow-root support"
     );
-    let metadata = metadata()?;
+    let function = lower_native_gc_function()?;
+    let metadata = validate_linked_metadata(&function)?;
+    let descriptor = RuntimeFrameDescriptor::new(&function)?;
     ensure!(
-        size_of::<NativeGcMetadataV1>() == 104,
+        size_of::<NativeGcMetadataV1>() == 152,
         "host/native metadata layout changed unexpectedly"
     );
+
     let engine = Engine::new(EngineConfig::default())
         .map_err(|error| anyhow::anyhow!("create Engine: {error:?}"))?;
     let mut runtime = engine
@@ -374,18 +429,18 @@ pub fn run(backend: &str) -> Result<()> {
             )
         })?;
     ensure!(
-        matches!(report.completion, ExecutionCompletion::Return(value) if value.is_undefined()),
-        "native callback did not complete normally: {:?}",
+        matches!(report.completion, ExecutionCompletion::Return(value) if !value.is_undefined()),
+        "native Core IR copy callback did not return a managed value: {:?}",
         report.completion
     );
     let after_normal = context.heap_stats();
     ensure!(
-        after_normal.collections >= baseline.collections + 2,
-        "native code did not force both declared safepoint collections"
+        after_normal.collections >= baseline.collections + 4,
+        "generated native code did not force collection at all four declared safepoints"
     );
     ensure!(
         after_normal.reclaimed_objects > baseline.reclaimed_objects,
-        "the object with an empty final native map was not reclaimed"
+        "unrooted garbage was not reclaimed at a native safepoint"
     );
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
@@ -445,12 +500,14 @@ pub fn run(backend: &str) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("unregister panic callback: {error:?}"))?;
 
     println!(
-        "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} live_objects={} collections={} reclaimed={}",
+        "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} roots={} live_objects={} collections={} reclaimed={}",
         metadata.function_id,
         metadata.safepoint_count,
+        metadata.root_slot_count,
         context.heap_stats().live_objects,
         context.heap_stats().collections,
         context.heap_stats().reclaimed_objects
     );
+    let _ = descriptor;
     Ok(())
 }
