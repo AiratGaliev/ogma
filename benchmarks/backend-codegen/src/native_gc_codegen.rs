@@ -7,8 +7,8 @@
 
 use anyhow::{Context as _, Result, anyhow};
 use cranelift_codegen::{
-    isa::TargetIsa,
     ir::{AbiParam, InstBuilder, UserFuncName, types},
+    isa::TargetIsa,
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
