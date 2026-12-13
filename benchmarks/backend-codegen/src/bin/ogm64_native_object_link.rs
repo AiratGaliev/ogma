@@ -163,6 +163,13 @@ fn find_embedding_rlib() -> Result<(Vec<PathBuf>, PathBuf)> {
         .context("proof runner executable has no parent directory")?;
     let mut candidates = Vec::new();
     let mut dependency_directories = BTreeSet::new();
+    // Cargo's standard profile/deps directory may contain symlinked rlibs.
+    // DirEntry::file_type() does not follow those symlinks, so the recursive
+    // inventory below cannot reliably discover this search path from files.
+    let cargo_deps = profile_dir.join("deps");
+    if cargo_deps.is_dir() {
+        dependency_directories.insert(cargo_deps);
+    }
     collect_rlib_search_paths(profile_dir, 0, &mut candidates, &mut dependency_directories)?;
     candidates.sort();
     let rlib = candidates
