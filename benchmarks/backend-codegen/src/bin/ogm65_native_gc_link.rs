@@ -7,8 +7,8 @@ mod native_gc_codegen;
 
 use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
-use ogma_core_ir::parse_and_verify;
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+use ogma_core_ir::parse_and_verify;
 use serde_json::{Value as JsonValue, json};
 use std::{
     collections::BTreeSet,
@@ -30,7 +30,9 @@ fn lower_native_gc_fixture() -> Result<NativeFunction> {
     match lower_function(&document)? {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
-            anyhow::bail!("OGM-65 Core IR fixture did not enter the native lowering pipeline: {reasons:?}")
+            anyhow::bail!(
+                "OGM-65 Core IR fixture did not enter the native lowering pipeline: {reasons:?}"
+            )
         }
     }
 }
@@ -190,7 +192,8 @@ fn emit_candidate(
                 .context("repeat Cranelift OGM-65 object emission")?;
         }
         "llvm" => {
-            native_gc_codegen::emit_llvm(function, &object_path).context("emit LLVM OGM-65 object")?;
+            native_gc_codegen::emit_llvm(function, &object_path)
+                .context("emit LLVM OGM-65 object")?;
             native_gc_codegen::emit_llvm(function, &repeated_path)
                 .context("repeat LLVM OGM-65 object emission")?;
         }
@@ -210,13 +213,15 @@ fn emit_candidate(
         .gc_frame
         .safepoints
         .iter()
-        .map(|map| json!({
-            "id": map.id,
-            "kind": format!("{:?}", map.kind),
-            "live_values": map.live_values,
-            "live_slots": map.live_slots,
-            "edge_target": map.edge_target
-        }))
+        .map(|map| {
+            json!({
+                "id": map.id,
+                "kind": format!("{:?}", map.kind),
+                "live_values": map.live_values,
+                "live_slots": map.live_slots,
+                "edge_target": map.edge_target
+            })
+        })
         .collect::<Vec<_>>();
     let (host, host_stdout) = link_and_run_host(backend, &object_path, root)?;
     fs::remove_file(&repeated_path).ok();

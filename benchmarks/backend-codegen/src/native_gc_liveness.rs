@@ -5,9 +5,9 @@ use ogma_core_ir::{
     BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation, Terminator,
     verify_document,
 };
+use ogma_runtime::{MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use ogma_runtime::{MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS};
 
 /// Stable identity of a native frame's function descriptor.
 pub fn stable_function_id(function_id: &str) -> u64 {
@@ -141,10 +141,16 @@ impl NativeGcFramePlan {
                 || (map.kind == NativeGcSafepointKind::ControlFlowEdge && map.edge_target.is_none())
                 || map.live_values.iter().collect::<HashSet<_>>().len() != map.live_values.len()
                 || map.live_values.len() != map.live_slots.len()
-                || map.live_slots.iter().any(|slot| *slot >= self.root_slot_count)
+                || map
+                    .live_slots
+                    .iter()
+                    .any(|slot| *slot >= self.root_slot_count)
                 || map.live_slots.windows(2).any(|pair| pair[0] >= pair[1])
             {
-                bail!("native GC plan contains an invalid safepoint map {}", map.id);
+                bail!(
+                    "native GC plan contains an invalid safepoint map {}",
+                    map.id
+                );
             }
             for (value_id, slot) in map.live_values.iter().zip(&map.live_slots) {
                 let root = self
@@ -178,9 +184,9 @@ impl NativeGcFramePlan {
         instruction_id: &str,
         kind: NativeGcSafepointKind,
     ) -> Option<&NativeGcSafepoint> {
-        self.safepoints.iter().find(|map| {
-            map.instruction_id.as_deref() == Some(instruction_id) && map.kind == kind
-        })
+        self.safepoints
+            .iter()
+            .find(|map| map.instruction_id.as_deref() == Some(instruction_id) && map.kind == kind)
     }
 }
 
@@ -360,7 +366,6 @@ fn pending_map(
     });
 }
 
-
 /// Compute precise GC liveness from verified SSA definitions, operands, normal CFG edges,
 /// block-parameter transfers and exceptional-handler edges.
 ///
@@ -403,7 +408,9 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             }
         }
         match &block.terminator {
-            Terminator::Return { value: Some(value), .. } => {
+            Terminator::Return {
+                value: Some(value), ..
+            } => {
                 if !state.definitions.contains(value) {
                     add_gc_value(document, &mut state.uses, value);
                 }
@@ -462,7 +469,9 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             .ok_or_else(|| anyhow::anyhow!("missing block liveness {}", block.id))?;
         let mut terminator_live = state.live_out.clone();
         match &block.terminator {
-            Terminator::Return { value: Some(value), .. } => {
+            Terminator::Return {
+                value: Some(value), ..
+            } => {
                 add_gc_value(document, &mut terminator_live, value);
             }
             Terminator::Branch { condition, .. } => {
@@ -552,8 +561,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 );
             }
             if instruction.result.as_ref().is_some_and(|result| {
-                after.contains(&result.id)
-                    && is_gc_managed_representation(result.representation)
+                after.contains(&result.id) && is_gc_managed_representation(result.representation)
             }) {
                 pending_map(
                     &mut instruction_maps,
@@ -711,7 +719,12 @@ mod tests {
         assert_eq!(
             plan.safepoints
                 .iter()
-                .map(|map| (map.id, map.kind, map.live_values.clone(), map.live_slots.clone()))
+                .map(|map| (
+                    map.id,
+                    map.kind,
+                    map.live_values.clone(),
+                    map.live_slots.clone()
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 (
@@ -738,33 +751,41 @@ mod tests {
                     vec!["copied".to_owned()],
                     vec![1]
                 ),
-                (
-                    4,
-                    NativeGcSafepointKind::FrameCleanup,
-                    vec![],
-                    vec![]
-                ),
+                (4, NativeGcSafepointKind::FrameCleanup, vec![], vec![]),
             ]
         );
     }
 
     #[test]
     fn call_boundary_maps_only_references_live_across_each_effectful_call() {
-        let document = fixture(include_str!("../../../tests/core-ir/fixtures/positive-call-boundary.json"));
+        let document = fixture(include_str!(
+            "../../../tests/core-ir/fixtures/positive-call-boundary.json"
+        ));
         let plan = analyze_native_gc_liveness(&document).unwrap();
         let add = plan
-            .instruction_safepoint("add_string_dynamic", NativeGcSafepointKind::InstructionBefore)
+            .instruction_safepoint(
+                "add_string_dynamic",
+                NativeGcSafepointKind::InstructionBefore,
+            )
             .expect("add safepoint");
         assert_eq!(
             add.live_values,
-            vec!["callee".to_owned(), "receiver".to_owned(), "text".to_owned()]
+            vec![
+                "callee".to_owned(),
+                "receiver".to_owned(),
+                "text".to_owned()
+            ]
         );
         let call = plan
             .instruction_safepoint("invoke_dynamic", NativeGcSafepointKind::InstructionBefore)
             .expect("call safepoint");
         assert_eq!(
             call.live_values,
-            vec!["callee".to_owned(), "mixed_sum".to_owned(), "receiver".to_owned()]
+            vec![
+                "callee".to_owned(),
+                "mixed_sum".to_owned(),
+                "receiver".to_owned()
+            ]
         );
         assert!(!call.live_values.contains(&"object_left".to_owned()));
         assert!(!call.live_values.contains(&"object_right".to_owned()));
@@ -772,7 +793,9 @@ mod tests {
 
     #[test]
     fn exception_handler_reference_is_rooted_at_handler_safepoints() {
-        let document = fixture(include_str!("../../../tests/core-ir/fixtures/positive-dynamic-exception.json"));
+        let document = fixture(include_str!(
+            "../../../tests/core-ir/fixtures/positive-dynamic-exception.json"
+        ));
         let plan = analyze_native_gc_liveness(&document).unwrap();
         let rethrow = plan
             .instruction_safepoint("rethrow", NativeGcSafepointKind::InstructionBefore)

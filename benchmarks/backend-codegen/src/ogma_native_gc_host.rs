@@ -8,12 +8,12 @@ use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
-    EFFECT_MAY_GC, EFFECT_MAY_THROW, Engine, EngineConfig, ExecutionCompletion,
-    ExecutionRequest, NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle,
-    OgmaHandle, OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1,
-    OgmaNativeFrameHandle, OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime,
-    OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, ogma_abi_version,
-    ogma_context_create_object, ogma_context_release_value, ogma_native_frame_enter,
+    EFFECT_MAY_GC, EFFECT_MAY_THROW, Engine, EngineConfig, ExecutionCompletion, ExecutionRequest,
+    NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle, OgmaHandle,
+    OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
+    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
+    SIGNATURE_ID_GENERIC, ogma_abi_version, ogma_context_create_object, ogma_context_release_value,
+    ogma_native_frame_enter,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -58,8 +58,11 @@ static FAIL_MODE: u8 = 1;
 static PANIC_MODE: u8 = 2;
 
 fn lower_native_gc_function() -> Result<NativeFunction> {
-    let document = ogma_core_ir::parse_and_verify(include_str!("../fixtures/ogm65-native-gc-copy.json"))
-        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}"))?;
+    let document =
+        ogma_core_ir::parse_and_verify(include_str!("../fixtures/ogm65-native-gc-copy.json"))
+            .map_err(|diagnostics| {
+                anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}")
+            })?;
     match lower_function(&document)? {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
@@ -71,7 +74,10 @@ fn lower_native_gc_function() -> Result<NativeFunction> {
 fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
     // SAFETY: the linked object defines this immutable, aligned data symbol.
     let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
-    ensure!(value.magic == *b"OGMGC01\0", "linked object has no OGMGC01 metadata");
+    ensure!(
+        value.magic == *b"OGMGC01\0",
+        "linked object has no OGMGC01 metadata"
+    );
     ensure!(
         value.struct_size as usize == size_of::<NativeGcMetadataV1>(),
         "native GC metadata size mismatch: {}",
@@ -84,7 +90,10 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
     ensure!(value.function_id == function.gc_frame.function_id);
     ensure!(value.root_slot_count == function.gc_frame.root_slot_count);
     ensure!(value.safepoint_count as usize == function.gc_frame.safepoints.len());
-    ensure!(value.safepoint_count == 5, "single-copy proof expects five safepoints");
+    ensure!(
+        value.safepoint_count == 5,
+        "single-copy proof expects five safepoints"
+    );
     for (record, expected) in value.maps.iter().zip(&function.gc_frame.safepoints) {
         ensure!(record.struct_size == size_of::<InlineSafepointV1>() as u32);
         ensure!(record.safepoint_id == expected.id);
@@ -164,13 +173,16 @@ fn create_unclosed_native_frame(
     let Some(entry) = entry else {
         return OgmaStatus::INVALID_ARGUMENT;
     };
-    let mut roots = [OgmaNativeRootSlotV1 {
-        slot: 0,
-        ..OgmaNativeRootSlotV1::default()
-    }, OgmaNativeRootSlotV1 {
-        slot: 1,
-        ..OgmaNativeRootSlotV1::default()
-    }];
+    let mut roots = [
+        OgmaNativeRootSlotV1 {
+            slot: 0,
+            ..OgmaNativeRootSlotV1::default()
+        },
+        OgmaNativeRootSlotV1 {
+            slot: 1,
+            ..OgmaNativeRootSlotV1::default()
+        },
+    ];
     // SAFETY: Runtime/Context are active for this callback; output is local.
     let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots[0].value) };
     if status != OgmaStatus::OK {
@@ -341,8 +353,7 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
         source_text,
     )
     .expect("valid source");
-    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
-        .expect("source parses");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
     compile_to_bytecode(&parsed)
         .expect("source compiles and verifies to OGMB")
         .functions

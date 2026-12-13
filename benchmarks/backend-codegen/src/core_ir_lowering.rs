@@ -974,8 +974,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             NativeType::from_declaration(signature.semantic_type, signature.representation)
         }),
         Some(NativeType::F64 | NativeType::GcRef)
-    )
-    {
+    ) {
         reasons.push(fallback(
             "native.return_signature_fallback",
             "The native entry ABI returns Number/F64 or ObjectRef/GC-reference values only.",
@@ -1127,11 +1126,14 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         .parameters
         .iter()
         .map(|parameter| {
-            let value_type = NativeType::from_declaration(
-                parameter.semantic_type,
-                parameter.representation,
-            )
-            .ok_or_else(|| anyhow!("native parameter {} has no supported representation", parameter.id))?;
+            let value_type =
+                NativeType::from_declaration(parameter.semantic_type, parameter.representation)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "native parameter {} has no supported representation",
+                            parameter.id
+                        )
+                    })?;
             Ok(NativeParameter {
                 id: parameter.id.clone(),
                 value_type,
@@ -1141,7 +1143,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let return_type = function
         .return_signature
         .as_ref()
-        .and_then(|signature| NativeType::from_declaration(signature.semantic_type, signature.representation))
+        .and_then(|signature| {
+            NativeType::from_declaration(signature.semantic_type, signature.representation)
+        })
         .ok_or_else(|| anyhow!("native function return type has no supported representation"))?;
     let mut blocks = Vec::with_capacity(function.blocks.len());
     let mut source_map = Vec::new();
@@ -1297,7 +1301,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                                 NativeType::F64 => NativeComparison::NumberEqual,
                                 NativeType::I1 => NativeComparison::BooleanEqual,
                                 NativeType::GcRef => {
-                                    bail!("GC-reference strict equality requires Runtime identity semantics")
+                                    bail!(
+                                        "GC-reference strict equality requires Runtime identity semantics"
+                                    )
                                 }
                             };
                             NativeOperation::Compare {
@@ -1873,10 +1879,14 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if function.blocks.is_empty() {
         bail!("native verifier: function has no basic blocks");
     }
-    if function.parameters.iter().any(|parameter| {
-        !matches!(parameter.value_type, NativeType::F64 | NativeType::GcRef)
-    }) {
-        bail!("native verifier: public entry parameters must use Number/F64 or opaque GC references");
+    if function
+        .parameters
+        .iter()
+        .any(|parameter| !matches!(parameter.value_type, NativeType::F64 | NativeType::GcRef))
+    {
+        bail!(
+            "native verifier: public entry parameters must use Number/F64 or opaque GC references"
+        );
     }
     if !matches!(function.return_type, NativeType::F64 | NativeType::GcRef) {
         bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
@@ -1885,8 +1895,15 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if function.gc_frame.root_slot_count > 4096 {
         bail!("native verifier: GC frame exceeds the supported shadow-root slot bound");
     }
-    if function.gc_frame.safepoints.iter().any(|map| map.requires_exception_handoff || map.requires_continuation_transfer) {
-        bail!("native verifier: exception handoff or suspension roots require a dedicated runtime continuation adapter");
+    if function
+        .gc_frame
+        .safepoints
+        .iter()
+        .any(|map| map.requires_exception_handoff || map.requires_continuation_transfer)
+    {
+        bail!(
+            "native verifier: exception handoff or suspension roots require a dedicated runtime continuation adapter"
+        );
     }
     if function.gc_frame.source_function_id != function.id {
         bail!("native verifier: GC frame plan belongs to a different Core IR function");
@@ -2778,7 +2795,9 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                         })?;
                         match input_type {
                             NativeType::I1 => input,
-                            NativeType::GcRef => bail!("ToBoolean cannot consume an opaque GC reference"),
+                            NativeType::GcRef => {
+                                bail!("ToBoolean cannot consume an opaque GC reference")
+                            }
                             NativeType::F64 => {
                                 let zero = builder.ins().f64const(0.0);
                                 let non_zero = builder.ins().fcmp(FloatCC::NotEqual, input, zero);
@@ -3065,7 +3084,9 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                         .context("LLVM ToBoolean operand missing")?;
                     match input_type {
                         NativeType::I1 => input,
-                        NativeType::GcRef => bail!("ToBoolean cannot consume an opaque GC reference"),
+                        NativeType::GcRef => {
+                            bail!("ToBoolean cannot consume an opaque GC reference")
+                        }
                         NativeType::F64 => builder
                             .build_float_compare(
                                 FloatPredicate::ONE,
@@ -4491,7 +4512,6 @@ mod tests {
         assert!(verify_native_function(&function).is_err());
     }
 
-
     #[test]
     fn object_reference_copy_is_lowered_with_precise_native_gc_maps() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -4507,20 +4527,48 @@ mod tests {
         assert_eq!(function.parameters.len(), 1);
         assert_eq!(function.parameters[0].value_type, NativeType::GcRef);
         assert_eq!(function.return_type, NativeType::GcRef);
-        assert_eq!(function.gc_frame.source_function_id, "fn_ogm65_native_gc_copy");
+        assert_eq!(
+            function.gc_frame.source_function_id,
+            "fn_ogm65_native_gc_copy"
+        );
         assert_eq!(function.gc_frame.root_slot_count, 2);
         assert_eq!(
-            function.gc_frame.roots.iter().map(|root| (root.value_id.as_str(), root.slot)).collect::<Vec<_>>(),
+            function
+                .gc_frame
+                .roots
+                .iter()
+                .map(|root| (root.value_id.as_str(), root.slot))
+                .collect::<Vec<_>>(),
             vec![("arg", 0), ("copied", 1)]
         );
         assert_eq!(
-            function.gc_frame.safepoints.iter().map(|map| (map.kind, map.live_slots.clone())).collect::<Vec<_>>(),
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| (map.kind, map.live_slots.clone()))
+                .collect::<Vec<_>>(),
             vec![
-                (native_gc_liveness::NativeGcSafepointKind::FunctionEntry, vec![0]),
-                (native_gc_liveness::NativeGcSafepointKind::InstructionBefore, vec![0]),
-                (native_gc_liveness::NativeGcSafepointKind::InstructionAfter, vec![1]),
-                (native_gc_liveness::NativeGcSafepointKind::FunctionReturn, vec![1]),
-                (native_gc_liveness::NativeGcSafepointKind::FrameCleanup, vec![]),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionEntry,
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionBefore,
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionAfter,
+                    vec![1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionReturn,
+                    vec![1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FrameCleanup,
+                    vec![]
+                ),
             ]
         );
         verify_native_function(&function).expect("verify native object-reference copy");

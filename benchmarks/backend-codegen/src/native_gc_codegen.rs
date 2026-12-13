@@ -5,10 +5,10 @@
 //! from the NativeFunction produced by lower_function; no root map is authored
 //! independently by this backend module.
 
-use anyhow::{Context as _, Result, anyhow, ensure};
 use crate::core_ir_lowering::{
     NativeFunction, NativeOperation, NativeTerminator, verify_native_function,
 };
+use anyhow::{Context as _, Result, anyhow, ensure};
 use cranelift_codegen::{
     ir::{AbiParam, InstBuilder, UserFuncName, types},
     settings::{self, Configurable},
@@ -66,8 +66,7 @@ fn map_by_kind(
         .safepoints
         .iter()
         .filter(|map| {
-            format!("{:?}", map.kind) == kind
-                && map.instruction_id.as_deref() == instruction
+            format!("{:?}", map.kind) == kind && map.instruction_id.as_deref() == instruction
         })
         .collect::<Vec<_>>();
     ensure!(
@@ -194,7 +193,11 @@ pub fn metadata_bytes(plan: &NativeGcCodegenPlan) -> Result<Vec<u8>> {
     for map in maps {
         ensure!(map.live_slots.len() <= plan.root_slot_count as usize);
         ensure!(map.live_slots.windows(2).all(|pair| pair[0] < pair[1]));
-        ensure!(map.live_slots.iter().all(|slot| *slot < plan.root_slot_count));
+        ensure!(
+            map.live_slots
+                .iter()
+                .all(|slot| *slot < plan.root_slot_count)
+        );
     }
     let total_size = METADATA_HEADER_BYTES
         .checked_add(INLINE_MAP_BYTES * maps.len() as u32)
@@ -211,8 +214,20 @@ pub fn metadata_bytes(plan: &NativeGcCodegenPlan) -> Result<Vec<u8>> {
         bytes.extend_from_slice(&map.id.to_le_bytes());
         bytes.extend_from_slice(&(map.live_slots.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&0_u32.to_le_bytes());
-        bytes.extend_from_slice(&map.live_slots.first().copied().unwrap_or_default().to_le_bytes());
-        bytes.extend_from_slice(&map.live_slots.get(1).copied().unwrap_or_default().to_le_bytes());
+        bytes.extend_from_slice(
+            &map.live_slots
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_le_bytes(),
+        );
+        bytes.extend_from_slice(
+            &map.live_slots
+                .get(1)
+                .copied()
+                .unwrap_or_default()
+                .to_le_bytes(),
+        );
     }
     ensure!(bytes.len() == total_size as usize);
     Ok(bytes)
@@ -260,7 +275,13 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         &mut module,
         "ogma_native_frame_enter",
         &[
-            types::I64, types::I64, types::I64, types::I32, types::I64, types::I64, types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
         ],
     )?;
     let release = imported_signature(
@@ -277,7 +298,13 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         &mut module,
         "ogma_native_frame_safepoint",
         &[
-            types::I64, types::I64, types::I64, types::I32, types::I32, types::I64, types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I64,
         ],
     )?;
     let leave = imported_signature(
@@ -322,58 +349,176 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
             builder.ins().bor(aggregate, status)
         };
 
-        aggregate = call_helper(&mut builder, &mut module, enter, &[
-            runtime, context_handle, descriptor,
-            builder.ins().iconst(types::I32, plan.entry.id as i64),
-            roots, one_root, frame_out,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root0_handle], aggregate);
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            enter,
+            &[
+                runtime,
+                context_handle,
+                descriptor,
+                builder.ins().iconst(types::I32, plan.entry.id as i64),
+                roots,
+                one_root,
+                frame_out,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[runtime, context_handle, root0_handle],
+            aggregate,
+        );
 
         // Safepoint before Core IR js.copy. The source argument remains live in slot 0.
-        aggregate = call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, 0), root0_handle,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.before_copy.id as i64),
-            collect, roots, one_root,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root0_handle], aggregate);
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, 0),
+                root0_handle,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, plan.before_copy.id as i64),
+                collect,
+                roots,
+                one_root,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[runtime, context_handle, root0_handle],
+            aggregate,
+        );
 
         // Materialize the copy result in slot 1 by retaining the source reference.
-        aggregate = call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, 0), root1_handle,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.after_copy.id as i64),
-            collect, root1_entry, one_root,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root1_handle], aggregate);
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, 0),
+                root1_handle,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, plan.after_copy.id as i64),
+                collect,
+                root1_entry,
+                one_root,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[runtime, context_handle, root1_handle],
+            aggregate,
+        );
 
         // The return map keeps the copied result live while it is transferred out.
-        aggregate = call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, 1), root1_handle,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.function_return.id as i64),
-            collect, root1_entry, one_root,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, 1), result_handle,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root1_handle], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.cleanup.id as i64),
-            collect, roots, no_roots,
-        ], aggregate);
-        aggregate = call_helper(&mut builder, &mut module, leave, &[runtime, context_handle, frame_out], aggregate);
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, 1),
+                root1_handle,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder
+                    .ins()
+                    .iconst(types::I32, plan.function_return.id as i64),
+                collect,
+                root1_entry,
+                one_root,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, 1),
+                result_handle,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[runtime, context_handle, root1_handle],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                builder.ins().iconst(types::I32, plan.cleanup.id as i64),
+                collect,
+                roots,
+                no_roots,
+            ],
+            aggregate,
+        );
+        aggregate = call_helper(
+            &mut builder,
+            &mut module,
+            leave,
+            &[runtime, context_handle, frame_out],
+            aggregate,
+        );
         builder.ins().return_(&[aggregate]);
         builder.seal_all_blocks();
         builder.finalize(frontend_config);
@@ -396,7 +541,10 @@ fn llvm_helper_type<'ctx>(
     parameter_types: &[inkwell::types::BasicTypeEnum<'ctx>],
 ) -> inkwell::types::FunctionType<'ctx> {
     context.i32_type().fn_type(
-        &parameter_types.iter().map(|ty| (*ty).into()).collect::<Vec<BasicMetadataTypeEnum>>(),
+        &parameter_types
+            .iter()
+            .map(|ty| (*ty).into())
+            .collect::<Vec<BasicMetadataTypeEnum>>(),
         false,
     )
 }
@@ -427,10 +575,17 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
     let cpu = TargetMachine::get_host_cpu_name();
     let features = TargetMachine::get_host_cpu_features();
     let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
-    let features = features.to_str().context("LLVM CPU features are not UTF-8")?;
+    let features = features
+        .to_str()
+        .context("LLVM CPU features are not UTF-8")?;
     let machine = target
         .create_target_machine(
-            &triple, cpu, features, OptimizationLevel::Default, RelocMode::PIC, CodeModel::Default,
+            &triple,
+            cpu,
+            features,
+            OptimizationLevel::Default,
+            RelocMode::PIC,
+            CodeModel::Default,
         )
         .context("create LLVM target machine")?;
     let context = Context::create();
@@ -441,114 +596,297 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
     let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
     let i32_type = context.i32_type();
     let i64_type = context.i64_type();
-    let native_type = i32_type.fn_type(&[
-        pointer.into(), pointer.into(), pointer.into(),
-        pointer.into(), pointer.into(), pointer.into(),
-    ], false);
+    let native_type = i32_type.fn_type(
+        &[
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+        ],
+        false,
+    );
     let native = module.add_function(ENTRY_SYMBOL, native_type, None);
-    let enter = module.add_function("ogma_native_frame_enter", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type, i64_type.into(), pointer_type,
-    ]), None);
-    let release = module.add_function("ogma_context_release_value", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type,
-    ]), None);
-    let retain = module.add_function("ogma_native_frame_retain_root", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type,
-    ]), None);
-    let safepoint = module.add_function("ogma_native_frame_safepoint", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), i32_type.into(), pointer_type, i64_type.into(),
-    ]), None);
-    let leave = module.add_function("ogma_native_frame_leave", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type,
-    ]), None);
+    let enter = module.add_function(
+        "ogma_native_frame_enter",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let release = module.add_function(
+        "ogma_context_release_value",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
+    let retain = module.add_function(
+        "ogma_native_frame_retain_root",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let safepoint = module.add_function(
+        "ogma_native_frame_safepoint",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+            ],
+        ),
+        None,
+    );
+    let leave = module.add_function(
+        "ogma_native_frame_leave",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
 
     let builder = context.create_builder();
     let block = context.append_basic_block(native, "entry");
     builder.position_at_end(block);
-    let args = (0..6).map(|index| native.get_nth_param(index).expect("native parameter")).collect::<Vec<_>>();
+    let args = (0..6)
+        .map(|index| native.get_nth_param(index).expect("native parameter"))
+        .collect::<Vec<_>>();
     let runtime = args[0].into_pointer_value();
     let context_handle = args[1].into_pointer_value();
     let descriptor = args[2].into_pointer_value();
     let roots = args[3].into_pointer_value();
     let frame_out = args[4].into_pointer_value();
     let result_handle = args[5].into_pointer_value();
-    let root0_handle = unsafe { builder.build_gep(context.i8_type(), roots, &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)], "root0_handle")? };
-    let root1_entry = unsafe { builder.build_gep(context.i8_type(), roots, &[i64_type.const_int(ROOT_SLOT_BYTES as u64, false)], "root1_entry")? };
-    let root1_handle = unsafe { builder.build_gep(context.i8_type(), root1_entry, &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)], "root1_handle")? };
+    let root0_handle = unsafe {
+        builder.build_gep(
+            context.i8_type(),
+            roots,
+            &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)],
+            "root0_handle",
+        )?
+    };
+    let root1_entry = unsafe {
+        builder.build_gep(
+            context.i8_type(),
+            roots,
+            &[i64_type.const_int(ROOT_SLOT_BYTES as u64, false)],
+            "root1_entry",
+        )?
+    };
+    let root1_handle = unsafe {
+        builder.build_gep(
+            context.i8_type(),
+            root1_entry,
+            &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)],
+            "root1_handle",
+        )?
+    };
     let one_root = i64_type.const_int(1, false);
     let no_roots = i64_type.const_zero();
     let collect = i32_type.const_int(COLLECT_FLAG as u64, false);
     let mut aggregate = i32_type.const_zero();
 
-    aggregate = call_llvm_helper(&builder, enter, &[
-        runtime.into(), context_handle.into(), descriptor.into(),
-        i32_type.const_int(plan.entry.id as u64, false).into(),
-        roots.into(), one_root.into(), frame_out.into(),
-    ], aggregate, "native_frame_enter")?;
-    aggregate = call_llvm_helper(&builder, release, &[
-        runtime.into(), context_handle.into(), root0_handle.into(),
-    ], aggregate, "release_initial_handle")?;
-    aggregate = call_llvm_helper(&builder, retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_zero().into(), root0_handle.into(),
-    ], aggregate, "reacquire_root0_handle")?;
-    aggregate = call_llvm_helper(&builder, safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.before_copy.id as u64, false).into(),
-        collect.into(), roots.into(), one_root.into(),
-    ], aggregate, "gc_before_copy")?;
-    aggregate = call_llvm_helper(&builder, release, &[
-        runtime.into(), context_handle.into(), root0_handle.into(),
-    ], aggregate, "release_root0_handle")?;
-    aggregate = call_llvm_helper(&builder, retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_zero().into(), root1_handle.into(),
-    ], aggregate, "copy_reference_to_root1")?;
-    aggregate = call_llvm_helper(&builder, safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.after_copy.id as u64, false).into(),
-        collect.into(), root1_entry.into(), one_root.into(),
-    ], aggregate, "gc_after_copy")?;
-    aggregate = call_llvm_helper(&builder, release, &[
-        runtime.into(), context_handle.into(), root1_handle.into(),
-    ], aggregate, "release_copy_handle")?;
-    aggregate = call_llvm_helper(&builder, retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(1, false).into(), root1_handle.into(),
-    ], aggregate, "retain_return_value")?;
-    aggregate = call_llvm_helper(&builder, safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.function_return.id as u64, false).into(),
-        collect.into(), root1_entry.into(), one_root.into(),
-    ], aggregate, "gc_at_return")?;
-    aggregate = call_llvm_helper(&builder, retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(1, false).into(), result_handle.into(),
-    ], aggregate, "transfer_return_handle")?;
-    aggregate = call_llvm_helper(&builder, release, &[
-        runtime.into(), context_handle.into(), root1_handle.into(),
-    ], aggregate, "release_native_return_root_handle")?;
-    aggregate = call_llvm_helper(&builder, safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.cleanup.id as u64, false).into(),
-        collect.into(), roots.into(), no_roots.into(),
-    ], aggregate, "gc_at_frame_cleanup")?;
-    aggregate = call_llvm_helper(&builder, leave, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-    ], aggregate, "native_frame_leave")?;
+    aggregate = call_llvm_helper(
+        &builder,
+        enter,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            descriptor.into(),
+            i32_type.const_int(plan.entry.id as u64, false).into(),
+            roots.into(),
+            one_root.into(),
+            frame_out.into(),
+        ],
+        aggregate,
+        "native_frame_enter",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        release,
+        &[runtime.into(), context_handle.into(), root0_handle.into()],
+        aggregate,
+        "release_initial_handle",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_zero().into(),
+            root0_handle.into(),
+        ],
+        aggregate,
+        "reacquire_root0_handle",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.before_copy.id as u64, false).into(),
+            collect.into(),
+            roots.into(),
+            one_root.into(),
+        ],
+        aggregate,
+        "gc_before_copy",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        release,
+        &[runtime.into(), context_handle.into(), root0_handle.into()],
+        aggregate,
+        "release_root0_handle",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_zero().into(),
+            root1_handle.into(),
+        ],
+        aggregate,
+        "copy_reference_to_root1",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.after_copy.id as u64, false).into(),
+            collect.into(),
+            root1_entry.into(),
+            one_root.into(),
+        ],
+        aggregate,
+        "gc_after_copy",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        release,
+        &[runtime.into(), context_handle.into(), root1_handle.into()],
+        aggregate,
+        "release_copy_handle",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(1, false).into(),
+            root1_handle.into(),
+        ],
+        aggregate,
+        "retain_return_value",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.function_return.id as u64, false)
+                .into(),
+            collect.into(),
+            root1_entry.into(),
+            one_root.into(),
+        ],
+        aggregate,
+        "gc_at_return",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(1, false).into(),
+            result_handle.into(),
+        ],
+        aggregate,
+        "transfer_return_handle",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        release,
+        &[runtime.into(), context_handle.into(), root1_handle.into()],
+        aggregate,
+        "release_native_return_root_handle",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.cleanup.id as u64, false).into(),
+            collect.into(),
+            roots.into(),
+            no_roots.into(),
+        ],
+        aggregate,
+        "gc_at_frame_cleanup",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        leave,
+        &[runtime.into(), context_handle.into(), frame_out.into()],
+        aggregate,
+        "native_frame_leave",
+    )?;
     builder.build_return(Some(&aggregate))?;
-    module.verify().map_err(|error| anyhow!("LLVM OGM-65 module verification failed: {error}"))?;
+    module
+        .verify()
+        .map_err(|error| anyhow!("LLVM OGM-65 module verification failed: {error}"))?;
 
     let array_type = context.i8_type().array_type(metadata_bytes.len() as u32);
     let metadata = module.add_global(array_type, None, METADATA_SYMBOL);
-    let constants = metadata_bytes.iter()
+    let constants = metadata_bytes
+        .iter()
         .map(|byte| context.i8_type().const_int(u64::from(*byte), false))
         .collect::<Vec<_>>();
     metadata.set_initializer(&context.i8_type().const_array(&constants));
     metadata.set_constant(true);
     metadata.set_linkage(LlvmLinkage::External);
     metadata.set_alignment(8);
-    machine.write_to_file(&module, FileType::Object, path)
+    machine
+        .write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("write LLVM OGM-65 object {}: {error}", path.display()))?;
     Ok(())
 }
