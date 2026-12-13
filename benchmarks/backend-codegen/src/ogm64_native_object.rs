@@ -546,13 +546,20 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
         });
     }
     symbols.sort_by(|left, right| {
-        (&left.name, &left.undefined, &left.global, &left.kind, &left.scope).cmp(&(
-            &right.name,
-            &right.undefined,
-            &right.global,
-            &right.kind,
-            &right.scope,
-        ))
+        (
+            &left.name,
+            &left.undefined,
+            &left.global,
+            &left.kind,
+            &left.scope,
+        )
+            .cmp(&(
+                &right.name,
+                &right.undefined,
+                &right.global,
+                &right.kind,
+                &right.scope,
+            ))
     });
 
     Ok(ObjectInventory {
@@ -751,7 +758,10 @@ mod tests {
             .find(|symbol| symbol.name == "ogm64_relocation_fixture")
             .expect("C object entry point must be inventoried");
         assert_eq!(entry.kind, "Text");
-        assert!(entry.global, "compiler emitted a non-global test entry point");
+        assert!(
+            entry.global,
+            "compiler emitted a non-global test entry point"
+        );
 
         let _ = std::fs::remove_file(source_path);
         let _ = std::fs::remove_file(object_path);
