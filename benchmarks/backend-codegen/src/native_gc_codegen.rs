@@ -168,17 +168,16 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         let no_roots = builder.ins().iconst(types::I64, 0);
         let one_root = builder.ins().iconst(types::I64, 1);
         let root_slot_zero = builder.ins().iconst(types::I32, 0);
-        let call_helper =
-            |builder: &mut FunctionBuilder<'_, '_>,
-             module: &mut ObjectModule,
-             helper: cranelift_module::FuncId,
-             arguments: &[cranelift_codegen::ir::Value],
-             aggregate: cranelift_codegen::ir::Value| {
-                let reference = module.declare_func_in_func(helper, builder.func);
-                let call = builder.ins().call(reference, arguments);
-                let status = builder.inst_results(call)[0];
-                builder.ins().bor(aggregate, status)
-            };
+        let call_helper = |builder: &mut FunctionBuilder<'_, '_>,
+                           module: &mut ObjectModule,
+                           helper: cranelift_module::FuncId,
+                           arguments: &[cranelift_codegen::ir::Value],
+                           aggregate: cranelift_codegen::ir::Value| {
+            let reference = module.declare_func_in_func(helper, builder.func);
+            let call = builder.ins().call(reference, arguments);
+            let status = builder.inst_results(call)[0];
+            builder.ins().bor(aggregate, status)
+        };
 
         let status = call_helper(
             &mut builder,
