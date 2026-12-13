@@ -8,6 +8,8 @@ mod native_gc_codegen;
 mod core_ir_lowering;
 
 use anyhow::{Context as _, Result, ensure};
+use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
+use ogma_core_ir::parse_and_verify;
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use serde_json::{Value as JsonValue, json};
 use std::{
@@ -22,6 +24,17 @@ fn repository_root() -> Result<PathBuf> {
         .join("../..")
         .canonicalize()
         .context("resolve Ogma repository root")
+}
+
+fn lower_native_gc_fixture() -> Result<NativeFunction> {
+    let document = parse_and_verify(include_str!("../../fixtures/ogm65-native-gc-copy.json"))
+        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}"))?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-65 Core IR fixture did not enter the native lowering pipeline: {reasons:?}")
+        }
+    }
 }
 
 fn output_directory() -> PathBuf {
@@ -160,7 +173,12 @@ fn link_and_run_host(backend: &str, object_path: &Path, root: &Path) -> Result<(
     Ok((executable, stdout))
 }
 
-fn emit_candidate(backend: &str, output: &Path, root: &Path) -> Result<JsonValue> {
+fn emit_candidate(
+    backend: &str,
+    output: &Path,
+    root: &Path,
+    function: &NativeFunction,
+) -> Result<JsonValue> {
     let backend_dir = output.join(backend);
     fs::create_dir_all(&backend_dir)
         .with_context(|| format!("create OGM-65 output directory {}", backend_dir.display()))?;
@@ -168,14 +186,14 @@ fn emit_candidate(backend: &str, output: &Path, root: &Path) -> Result<JsonValue
     let repeated_path = backend_dir.join("ogma-native-gc-repeat.o");
     match backend {
         "cranelift" => {
-            native_gc_codegen::emit_cranelift(&object_path)
+            native_gc_codegen::emit_cranelift(function, &object_path)
                 .context("emit Cranelift OGM-65 object")?;
-            native_gc_codegen::emit_cranelift(&repeated_path)
+            native_gc_codegen::emit_cranelift(function, &repeated_path)
                 .context("repeat Cranelift OGM-65 object emission")?;
         }
         "llvm" => {
-            native_gc_codegen::emit_llvm(&object_path).context("emit LLVM OGM-65 object")?;
-            native_gc_codegen::emit_llvm(&repeated_path)
+            native_gc_codegen::emit_llvm(function, &object_path).context("emit LLVM OGM-65 object")?;
+            native_gc_codegen::emit_llvm(function, &repeated_path)
                 .context("repeat LLVM OGM-65 object emission")?;
         }
         _ => anyhow::bail!("unknown native backend {backend}"),
@@ -188,6 +206,20 @@ fn emit_candidate(backend: &str, output: &Path, root: &Path) -> Result<JsonValue
     );
     let object_crc32 = format!("{:08x}", crc32fast::hash(&object_bytes));
     let (sections, symbols, relocations, required_symbols) = object_inventory(&object_path)?;
+    let codegen_plan = native_gc_codegen::build_codegen_plan(function)?;
+    let metadata_size = native_gc_codegen::metadata_bytes(&codegen_plan)?.len();
+    let safepoints = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .map(|map| json!({
+            "id": map.id,
+            "kind": format!("{:?}", map.kind),
+            "live_values": map.live_values,
+            "live_slots": map.live_slots,
+            "edge_target": map.edge_target
+        }))
+        .collect::<Vec<_>>();
     let (host, host_stdout) = link_and_run_host(backend, &object_path, root)?;
     fs::remove_file(&repeated_path).ok();
     Ok(json!({
@@ -199,13 +231,12 @@ fn emit_candidate(backend: &str, output: &Path, root: &Path) -> Result<JsonValue
         "deterministic_reemission": true,
         "exported_entry": native_gc_codegen::ENTRY_SYMBOL,
         "exported_metadata": native_gc_codegen::METADATA_SYMBOL,
-        "metadata_bytes": native_gc_codegen::metadata_bytes().len(),
-        "function_id": native_gc_codegen::FUNCTION_ID,
-        "safepoints": [
-            {"id": native_gc_codegen::SAFEPOINT_ENTRY, "live_slots": [0]},
-            {"id": native_gc_codegen::SAFEPOINT_AFTER_RETAIN, "live_slots": [0]},
-            {"id": native_gc_codegen::SAFEPOINT_AFTER_RELEASE, "live_slots": []}
-        ],
+        "metadata_bytes": metadata_size,
+        "function_id": codegen_plan.function_id,
+        "root_slot_count": codegen_plan.root_slot_count,
+        "core_ir_function_id": function.id,
+        "core_ir_operations": function.blocks.iter().flat_map(|block| &block.instructions).map(|instruction| instruction.core_ir_operation.as_str()).collect::<Vec<_>>(),
+        "safepoints": safepoints,
         "sections": sections,
         "symbols": symbols,
         "relocations": relocations,
@@ -226,9 +257,10 @@ fn main() -> Result<()> {
         target == "x86_64-unknown-linux-gnu",
         "OGM-65 native-object proof is scoped to x86_64-unknown-linux-gnu, got {target}"
     );
+    let function = lower_native_gc_fixture()?;
     let candidates = ["cranelift", "llvm"]
         .into_iter()
-        .map(|backend| emit_candidate(backend, &output, &root))
+        .map(|backend| emit_candidate(backend, &output, &root, &function))
         .collect::<Result<Vec<_>>>()?;
     let abi = ogma_embedding::ogma_abi_version();
     let report = json!({
