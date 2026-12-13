@@ -39,7 +39,7 @@ use std::{
 };
 
 #[path = "native_gc_liveness.rs"]
-mod native_gc_liveness;
+pub mod native_gc_liveness;
 use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
 
 /// Physical type emitted by this deliberately narrow first native profile.
