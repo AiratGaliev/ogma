@@ -316,7 +316,8 @@ impl NativeFrameDescriptor {
                 .ok_or(HeapError::SizeOverflow)
         })?;
         std::mem::size_of::<Self>()
-            .checked_add(maps)
+            .checked_add(self.safepoints.capacity().checked_mul(std::mem::size_of::<NativeSafepointMap>()).ok_or(HeapError::SizeOverflow)?)
+            .and_then(|bytes| bytes.checked_add(maps))
             .ok_or(HeapError::SizeOverflow)
     }
 }
