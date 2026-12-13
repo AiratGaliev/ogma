@@ -7,6 +7,7 @@
 
 use anyhow::{Context as _, Result, anyhow};
 use cranelift_codegen::{
+    isa::TargetIsa,
     ir::{AbiParam, InstBuilder, UserFuncName, types},
     settings::{self, Configurable},
 };
@@ -83,6 +84,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
     let isa = cranelift_native::builder()
         .map_err(|error| anyhow!(error))?
         .finish(flags)?;
+    let frontend_config = isa.frontend_config();
     let mut module = ObjectModule::new(ObjectBuilder::new(
         isa,
         "ogma-65-native-gc",
@@ -168,7 +170,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         let no_roots = builder.ins().iconst(types::I64, 0);
         let one_root = builder.ins().iconst(types::I64, 1);
         let root_slot_zero = builder.ins().iconst(types::I32, 0);
-        let call_helper = |builder: &mut FunctionBuilder<'_, '_>,
+        let call_helper = |builder: &mut FunctionBuilder<'_>,
                            module: &mut ObjectModule,
                            helper: cranelift_module::FuncId,
                            arguments: &[cranelift_codegen::ir::Value],
@@ -266,7 +268,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         );
         builder.ins().return_(&[status]);
         builder.seal_all_blocks();
-        builder.finalize();
+        builder.finalize(frontend_config);
     }
     module.define_function(function_id, &mut context)?;
     module.clear_context(&mut context);
@@ -320,7 +322,7 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     let module = context.create_module("ogma_ogm65_native_gc");
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
-    let pointer = context.i8_type().ptr_type(AddressSpace::default());
+    let pointer = context.ptr_type(AddressSpace::default());
     let i32_type = context.i32_type();
     let i64_type = context.i64_type();
     let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
@@ -402,8 +404,8 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
         let value = builder
             .build_call(function, arguments, name)?
             .try_as_basic_value()
-            .left()
-            .ok_or_else(|| anyhow!("LLVM helper {name} has no status result"))?
+            .basic()
+            .ok_or_else(|| anyhow!("LLVM helper {name} has no basic status result"))?
             .into_int_value();
         Ok(builder.build_or(aggregate, value, &format!("{name}_aggregate"))?)
     };
