@@ -66,16 +66,19 @@ pub use ogma_interpreter::{
     StoppedEvent, VariableSnapshot,
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
-pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value, ValueType};
+pub use ogma_runtime::{
+    CollectionReport, HeapError, HeapStats, NativeFrameDescriptor, NativeFrameSnapshot,
+    NativeFrameToken, NativeSafepointMap, RootSnapshot, Value, ValueType,
+};
 use ogma_runtime::{
     Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, PropertyDescriptor,
-    ScopeToken,
+    ScopeToken, NATIVE_ROOT_PROTOCOL_VERSION, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS,
 };
 
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 0;
+pub const ABI_MINOR: u16 = 1;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -89,13 +92,16 @@ pub const FEATURE_PERSISTENT_HANDLES: u64 = 1 << 2;
 pub const FEATURE_CALLBACKS: u64 = 1 << 3;
 /// Feature bit for explicit Normal and Throw completions.
 pub const FEATURE_COMPLETIONS: u64 = 1 << 4;
+/// Feature bit for precise native shadow-root frames and safepoints.
+pub const FEATURE_NATIVE_ROOT_FRAMES: u64 = 1 << 5;
 
 /// All production ABI-v1 features implemented by the embedding boundary.
 pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_ROOT_SCOPES
     | FEATURE_PERSISTENT_HANDLES
     | FEATURE_CALLBACKS
-    | FEATURE_COMPLETIONS;
+    | FEATURE_COMPLETIONS
+    | FEATURE_NATIVE_ROOT_FRAMES;
 
 const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
