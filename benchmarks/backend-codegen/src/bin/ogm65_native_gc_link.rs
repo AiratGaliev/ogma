@@ -4,7 +4,7 @@
 mod native_gc_codegen;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use object::{Object as _, ObjectSymbol as _};
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use serde_json::{Value as JsonValue, json};
 use std::{
     collections::BTreeSet,
