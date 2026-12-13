@@ -40,7 +40,7 @@ use ogma_runtime::{
     BindingDefinition, BindingId, CallActivation, CaptureDefinition, CaptureMode, CollectionReport,
     ExternalMemoryCharge, FunctionDefinition, FunctionId, FunctionKind, Heap, HeapError,
     HostFunctionToken, HostHandle, LexicalEnvironment, NativeFrameDescriptor, NativeFrameToken,
-    NativeSafepointMap, PromiseReaction, PropertyDescriptor, ScopeToken, Value, ValueType,
+    PromiseReaction, PropertyDescriptor, ScopeToken, Value, ValueType,
 };
 
 /// Cancellation signal shared with a host control thread.
