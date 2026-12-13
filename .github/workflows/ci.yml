@@ -450,7 +450,7 @@ jobs:
         run: |
           cargo fmt --manifest-path benchmarks/gc-comparison/Cargo.toml --all -- --check
           cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
 
       - name: Run Clippy on GC, native-boundary and backend evidence crates
         run: |
@@ -2335,7 +2335,7 @@ jobs:
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
       - name: Check OGM-64 proof formatting
-        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run OGM-64 proof Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
