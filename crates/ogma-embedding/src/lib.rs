@@ -3443,11 +3443,10 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
         let descriptor = unsafe { copy_native_frame_descriptor(descriptor)? };
         let expected = descriptor
             .safepoint(entry_safepoint)
-            .ok_or(OgmaStatus::INVALID_ARGUMENT)?
-            .to_vec();
+            .ok_or(OgmaStatus::INVALID_ARGUMENT)?;
         // SAFETY: caller provides a readable root array.
         let values = unsafe {
-            collect_native_root_values(runtime, host_context, context, roots, roots_len, &expected)?
+            collect_native_root_values(runtime, host_context, context, roots, roots_len, expected)?
         };
         {
             let mut stacks = runtime.native_frame_stacks.borrow_mut();
@@ -3474,7 +3473,7 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
             ],
         };
         let token = host_context
-            .enter_native_frame(descriptor.clone(), entry_safepoint, &values)
+            .enter_native_frame(descriptor, entry_safepoint, &values)
             .map_err(native_heap_status)?;
         runtime
             .active_native_frames
