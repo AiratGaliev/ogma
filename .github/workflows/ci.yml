@@ -2383,6 +2383,7 @@ jobs:
               assert "OGM64_RUST_HOST_OK" in item["host_stdout"]
               assert Path(item["object_file"]).is_file()
               assert Path(item["manifest_file"]).is_file()
+              assert Path(item["host_executable"]).is_file()
               manifest = json.loads(Path(item["manifest_file"]).read_text(encoding="utf-8"))
               assert manifest["format"] == "ogma.native-object"
               assert manifest["version"] == "1.0.0"

@@ -99,7 +99,7 @@ fn compile_and_run_rust_host(
     output_dir: &Path,
     repository_root: &Path,
     rustc_version: &str,
-) -> Result<(LinkRecord, String)> {
+) -> Result<(LinkRecord, String, PathBuf)> {
     let backend_dir = output_dir.join(backend);
     let host_source = repository_root.join("benchmarks/backend-codegen/src/ogma_native_host.rs");
     let copied_source = backend_dir.join("ogma_native_host.rs");
@@ -168,14 +168,26 @@ fn compile_and_run_rust_host(
         executable_path.display(),
         wrapper_path.display()
     );
+    let artifact_executable_path = backend_dir.join(
+        executable_path
+            .file_name()
+            .context("Cargo host executable has no filename")?,
+    );
+    fs::copy(&executable_path, &artifact_executable_path).with_context(|| {
+        format!(
+            "copy linked Rust host executable {} to evidence directory {}",
+            executable_path.display(),
+            artifact_executable_path.display()
+        )
+    })?;
 
-    let execution = Command::new(&executable_path)
+    let execution = Command::new(&artifact_executable_path)
         .arg(backend)
         .output()
         .with_context(|| {
             format!(
                 "execute Cargo-linked Rust host {}",
-                executable_path.display()
+                artifact_executable_path.display()
             )
         })?;
     let stdout = String::from_utf8_lossy(&execution.stdout).trim().to_owned();
@@ -207,7 +219,7 @@ fn compile_and_run_rust_host(
             "passed; instantiated Engine/Runtime/Context and called exported C ABI function twice"
                 .to_owned(),
     };
-    Ok((link_record, stdout))
+    Ok((link_record, stdout, artifact_executable_path))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,7 +305,7 @@ fn emit_candidate(
     fs::write(&manifest_path, manifest.to_pretty_json()?)
         .with_context(|| format!("write pre-link manifest {}", manifest_path.display()))?;
 
-    let (link, host_stdout) = compile_and_run_rust_host(
+    let (link, host_stdout, host_executable_path) = compile_and_run_rust_host(
         backend,
         target_triple,
         &object_path,
@@ -313,6 +325,7 @@ fn emit_candidate(
         "target": target_triple,
         "object_file": object_path.display().to_string(),
         "manifest_file": manifest_path.display().to_string(),
+        "host_executable": host_executable_path.display().to_string(),
         "object_size_bytes": object_bytes.len(),
         "object_crc32": crc32,
         "deterministic_reemission": true,
