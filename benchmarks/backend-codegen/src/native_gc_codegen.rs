@@ -35,7 +35,11 @@ pub const COLLECT_FLAG: u32 = 1;
 const METADATA_MAGIC: &[u8; 8] = b"OGMGC01\0";
 const METADATA_HEADER_BYTES: u32 = 32;
 const INLINE_MAP_BYTES: u32 = 24;
-const SAFEPOINTS: [(u32, &[u32]); 3] = [(SAFEPOINT_ENTRY, &[0]), (SAFEPOINT_AFTER_RETAIN, &[0]), (SAFEPOINT_AFTER_RELEASE, &[])];
+const SAFEPOINTS: [(u32, &[u32]); 3] = [
+    (SAFEPOINT_ENTRY, &[0]),
+    (SAFEPOINT_AFTER_RETAIN, &[0]),
+    (SAFEPOINT_AFTER_RELEASE, &[]),
+];
 
 /// Encodes an immutable, fixed-width metadata section emitted into each object.
 pub fn metadata_bytes() -> Vec<u8> {
@@ -92,16 +96,42 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
     signature.returns.push(AbiParam::new(types::I32));
     let function_id = module.declare_function(ENTRY_SYMBOL, Linkage::Export, &signature)?;
 
-    let enter = imported_signature(&mut module, "ogma_native_frame_enter", &[
-        types::I64, types::I64, types::I64, types::I32, types::I64, types::I64, types::I64,
-    ])?;
-    let release = imported_signature(&mut module, "ogma_context_release_value", &[types::I64, types::I64, types::I64])?;
-    let retain = imported_signature(&mut module, "ogma_native_frame_retain_root", &[
-        types::I64, types::I64, types::I64, types::I32, types::I64,
-    ])?;
-    let safepoint = imported_signature(&mut module, "ogma_native_frame_safepoint", &[
-        types::I64, types::I64, types::I64, types::I32, types::I32, types::I64, types::I64,
-    ])?;
+    let enter = imported_signature(
+        &mut module,
+        "ogma_native_frame_enter",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let release = imported_signature(
+        &mut module,
+        "ogma_context_release_value",
+        &[types::I64, types::I64, types::I64],
+    )?;
+    let retain = imported_signature(
+        &mut module,
+        "ogma_native_frame_retain_root",
+        &[types::I64, types::I64, types::I64, types::I32, types::I64],
+    )?;
+    let safepoint = imported_signature(
+        &mut module,
+        "ogma_native_frame_safepoint",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I64,
+        ],
+    )?;
     let leave = imported_signature(
         &mut module,
         "ogma_native_frame_leave",
@@ -128,78 +158,110 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
 
         let mut aggregate = builder.ins().iconst(types::I32, 0);
         let entry_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_ENTRY as i64);
-        let after_retain_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_AFTER_RETAIN as i64);
-        let after_release_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_AFTER_RELEASE as i64);
+        let after_retain_safepoint = builder
+            .ins()
+            .iconst(types::I32, SAFEPOINT_AFTER_RETAIN as i64);
+        let after_release_safepoint = builder
+            .ins()
+            .iconst(types::I32, SAFEPOINT_AFTER_RELEASE as i64);
         let collect_flag = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
         let no_roots = builder.ins().iconst(types::I64, 0);
         let one_root = builder.ins().iconst(types::I64, 1);
         let root_slot_zero = builder.ins().iconst(types::I32, 0);
-        let mut call_helper = |builder: &mut FunctionBuilder<'_, '_>,
-                               module: &mut ObjectModule,
-                               helper: cranelift_module::FuncId,
-                               arguments: &[cranelift_codegen::ir::Value],
-                               aggregate: cranelift_codegen::ir::Value| {
-            let reference = module.declare_func_in_func(helper, builder.func);
-            let call = builder.ins().call(reference, arguments);
-            let status = builder.inst_results(call)[0];
-            builder.ins().bor(aggregate, status)
-        };
+        let mut call_helper =
+            |builder: &mut FunctionBuilder<'_, '_>,
+             module: &mut ObjectModule,
+             helper: cranelift_module::FuncId,
+             arguments: &[cranelift_codegen::ir::Value],
+             aggregate: cranelift_codegen::ir::Value| {
+                let reference = module.declare_func_in_func(helper, builder.func);
+                let call = builder.ins().call(reference, arguments);
+                let status = builder.inst_results(call)[0];
+                builder.ins().bor(aggregate, status)
+            };
 
         let status = call_helper(
-            &mut builder, &mut module, enter,
+            &mut builder,
+            &mut module,
+            enter,
             &[
-                runtime, context_handle, descriptor,
+                runtime,
+                context_handle,
+                descriptor,
                 entry_safepoint,
-                roots, one_root, frame_out,
+                roots,
+                one_root,
+                frame_out,
             ],
             aggregate,
         );
         aggregate = status;
         let status = call_helper(
-            &mut builder, &mut module, release,
+            &mut builder,
+            &mut module,
+            release,
             &[runtime, context_handle, value_handle],
             aggregate,
         );
         aggregate = status;
         let status = call_helper(
-            &mut builder, &mut module, retain,
+            &mut builder,
+            &mut module,
+            retain,
             &[
-                runtime, context_handle, frame_out,
-                root_slot_zero, root_value_handle,
+                runtime,
+                context_handle,
+                frame_out,
+                root_slot_zero,
+                root_value_handle,
             ],
             aggregate,
         );
         aggregate = status;
         let status = call_helper(
-            &mut builder, &mut module, safepoint,
+            &mut builder,
+            &mut module,
+            safepoint,
             &[
-                runtime, context_handle, frame_out,
+                runtime,
+                context_handle,
+                frame_out,
                 after_retain_safepoint,
                 collect_flag,
-                roots, one_root,
+                roots,
+                one_root,
             ],
             aggregate,
         );
         aggregate = status;
         let status = call_helper(
-            &mut builder, &mut module, release,
+            &mut builder,
+            &mut module,
+            release,
             &[runtime, context_handle, root_value_handle],
             aggregate,
         );
         aggregate = status;
         let status = call_helper(
-            &mut builder, &mut module, safepoint,
+            &mut builder,
+            &mut module,
+            safepoint,
             &[
-                runtime, context_handle, frame_out,
+                runtime,
+                context_handle,
+                frame_out,
                 after_release_safepoint,
                 collect_flag,
-                roots, no_roots,
+                roots,
+                no_roots,
             ],
             aggregate,
         );
         aggregate = status;
         let status = call_helper(
-            &mut builder, &mut module, leave,
+            &mut builder,
+            &mut module,
+            leave,
             &[runtime, context_handle, frame_out],
             aggregate,
         );
@@ -226,7 +288,10 @@ fn llvm_helper_type<'ctx>(
     parameter_types: &[inkwell::types::BasicTypeEnum<'ctx>],
 ) -> inkwell::types::FunctionType<'ctx> {
     context.i32_type().fn_type(
-        &parameter_types.iter().map(|ty| (*ty).into()).collect::<Vec<BasicMetadataTypeEnum>>(),
+        &parameter_types
+            .iter()
+            .map(|ty| (*ty).into())
+            .collect::<Vec<BasicMetadataTypeEnum>>(),
         false,
     )
 }
@@ -239,10 +304,19 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     let cpu = TargetMachine::get_host_cpu_name();
     let features = TargetMachine::get_host_cpu_features();
     let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
-    let features = features.to_str().context("LLVM CPU features are not UTF-8")?;
-    let machine = target.create_target_machine(
-        &triple, cpu, features, OptimizationLevel::Default, RelocMode::PIC, CodeModel::Default,
-    ).context("create LLVM OGM-65 target machine")?;
+    let features = features
+        .to_str()
+        .context("LLVM CPU features are not UTF-8")?;
+    let machine = target
+        .create_target_machine(
+            &triple,
+            cpu,
+            features,
+            OptimizationLevel::Default,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .context("create LLVM OGM-65 target machine")?;
     let context = Context::create();
     let module = context.create_module("ogma_ogm65_native_gc");
     module.set_triple(&triple);
@@ -252,19 +326,53 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     let i64_type = context.i64_type();
     let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
     let native_type = i32_type.fn_type(
-        &[pointer.into(), pointer.into(), pointer.into(), pointer.into(), pointer.into(), pointer.into()],
+        &[
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+            pointer.into(),
+        ],
         false,
     );
     let native = module.add_function(ENTRY_SYMBOL, native_type, None);
 
-    let enter_type = llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type, i64_type.into(), pointer_type,
-    ]);
+    let enter_type = llvm_helper_type(
+        &context,
+        &[
+            pointer_type,
+            pointer_type,
+            pointer_type,
+            i32_type.into(),
+            pointer_type,
+            i64_type.into(),
+            pointer_type,
+        ],
+    );
     let release_type = llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]);
-    let retain_type = llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type]);
-    let safepoint_type = llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), i32_type.into(), pointer_type, i64_type.into(),
-    ]);
+    let retain_type = llvm_helper_type(
+        &context,
+        &[
+            pointer_type,
+            pointer_type,
+            pointer_type,
+            i32_type.into(),
+            pointer_type,
+        ],
+    );
+    let safepoint_type = llvm_helper_type(
+        &context,
+        &[
+            pointer_type,
+            pointer_type,
+            pointer_type,
+            i32_type.into(),
+            i32_type.into(),
+            pointer_type,
+            i64_type.into(),
+        ],
+    );
     let leave_type = llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]);
     let enter = module.add_function("ogma_native_frame_enter", enter_type, None);
     let release = module.add_function("ogma_context_release_value", release_type, None);
@@ -275,7 +383,9 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     let builder = context.create_builder();
     let block = context.append_basic_block(native, "entry");
     builder.position_at_end(block);
-    let args = (0..6).map(|index| native.get_nth_param(index).expect("native parameter")).collect::<Vec<_>>();
+    let args = (0..6)
+        .map(|index| native.get_nth_param(index).expect("native parameter"))
+        .collect::<Vec<_>>();
     let runtime = args[0].into_pointer_value();
     let context_handle = args[1].into_pointer_value();
     let descriptor = args[2].into_pointer_value();
@@ -288,54 +398,122 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
                 function: inkwell::values::FunctionValue<'_>,
                 arguments: &[BasicMetadataValueEnum<'_>],
                 aggregate: inkwell::values::IntValue<'_>,
-                name: &str| -> Result<inkwell::values::IntValue<'_>> {
-        let value = builder.build_call(function, arguments, name)?
-            .try_as_basic_value().left()
+                name: &str|
+     -> Result<inkwell::values::IntValue<'_>> {
+        let value = builder
+            .build_call(function, arguments, name)?
+            .try_as_basic_value()
+            .left()
             .ok_or_else(|| anyhow!("LLVM helper {name} has no status result"))?
             .into_int_value();
         Ok(builder.build_or(aggregate, value, &format!("{name}_aggregate"))?)
     };
 
-    aggregate = call(&builder, enter, &[
-        runtime.into(), context_handle.into(), descriptor.into(),
-        i32_type.const_int(SAFEPOINT_ENTRY as u64, false).into(),
-        roots.into(), i64_type.const_int(1, false).into(), frame_out.into(),
-    ], aggregate, "native_frame_enter")?;
-    aggregate = call(&builder, release, &[
-        runtime.into(), context_handle.into(), value_handle.into(),
-    ], aggregate, "release_initial_handle")?;
+    aggregate = call(
+        &builder,
+        enter,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            descriptor.into(),
+            i32_type.const_int(SAFEPOINT_ENTRY as u64, false).into(),
+            roots.into(),
+            i64_type.const_int(1, false).into(),
+            frame_out.into(),
+        ],
+        aggregate,
+        "native_frame_enter",
+    )?;
+    aggregate = call(
+        &builder,
+        release,
+        &[runtime.into(), context_handle.into(), value_handle.into()],
+        aggregate,
+        "release_initial_handle",
+    )?;
     let root_value_handle = unsafe {
-        builder.build_gep(context.i8_type(), roots, &[i64_type.const_int(8, false)], "root_value_handle")?
+        builder.build_gep(
+            context.i8_type(),
+            roots,
+            &[i64_type.const_int(8, false)],
+            "root_value_handle",
+        )?
     };
-    aggregate = call(&builder, retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_zero().into(), root_value_handle.into(),
-    ], aggregate, "retain_native_root")?;
-    aggregate = call(&builder, safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(SAFEPOINT_AFTER_RETAIN as u64, false).into(),
-        i32_type.const_int(COLLECT_FLAG as u64, false).into(),
-        roots.into(), i64_type.const_int(1, false).into(),
-    ], aggregate, "collect_with_native_root")?;
-    aggregate = call(&builder, release, &[
-        runtime.into(), context_handle.into(), root_value_handle.into(),
-    ], aggregate, "release_retained_handle")?;
-    aggregate = call(&builder, safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(SAFEPOINT_AFTER_RELEASE as u64, false).into(),
-        i32_type.const_int(COLLECT_FLAG as u64, false).into(),
-        roots.into(), i64_type.const_zero().into(),
-    ], aggregate, "collect_after_last_native_root")?;
-    aggregate = call(&builder, leave, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-    ], aggregate, "native_frame_leave")?;
+    aggregate = call(
+        &builder,
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_zero().into(),
+            root_value_handle.into(),
+        ],
+        aggregate,
+        "retain_native_root",
+    )?;
+    aggregate = call(
+        &builder,
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(SAFEPOINT_AFTER_RETAIN as u64, false)
+                .into(),
+            i32_type.const_int(COLLECT_FLAG as u64, false).into(),
+            roots.into(),
+            i64_type.const_int(1, false).into(),
+        ],
+        aggregate,
+        "collect_with_native_root",
+    )?;
+    aggregate = call(
+        &builder,
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            root_value_handle.into(),
+        ],
+        aggregate,
+        "release_retained_handle",
+    )?;
+    aggregate = call(
+        &builder,
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(SAFEPOINT_AFTER_RELEASE as u64, false)
+                .into(),
+            i32_type.const_int(COLLECT_FLAG as u64, false).into(),
+            roots.into(),
+            i64_type.const_zero().into(),
+        ],
+        aggregate,
+        "collect_after_last_native_root",
+    )?;
+    aggregate = call(
+        &builder,
+        leave,
+        &[runtime.into(), context_handle.into(), frame_out.into()],
+        aggregate,
+        "native_frame_leave",
+    )?;
     builder.build_return(Some(&aggregate))?;
-    module.verify().map_err(|error| anyhow!("LLVM OGM-65 module verification failed: {error}"))?;
+    module
+        .verify()
+        .map_err(|error| anyhow!("LLVM OGM-65 module verification failed: {error}"))?;
 
     let bytes = metadata_bytes();
     let array_type = context.i8_type().array_type(bytes.len() as u32);
     let metadata = module.add_global(array_type, None, METADATA_SYMBOL);
-    let constants = bytes.iter()
+    let constants = bytes
+        .iter()
         .map(|byte| context.i8_type().const_int(u64::from(*byte), false))
         .collect::<Vec<_>>();
     metadata.set_initializer(&context.i8_type().const_array(&constants));
@@ -343,7 +521,8 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     metadata.set_linkage(LlvmLinkage::External);
     metadata.set_alignment(8);
 
-    machine.write_to_file(&module, FileType::Object, path)
+    machine
+        .write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("write LLVM OGM-65 object {}: {error}", path.display()))?;
     Ok(())
 }

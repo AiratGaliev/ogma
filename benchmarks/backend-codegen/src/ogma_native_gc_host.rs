@@ -5,11 +5,10 @@ use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC,
     EFFECT_MAY_THROW, Engine, EngineConfig, ExecutionCompletion, ExecutionRequest,
-    OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaHostFunctionDescriptor,
-    OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle, OgmaNativeRootSlotV1,
-    OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, NATIVE_ROOT_PROTOCOL_VERSION,
-    ogma_context_create_object, ogma_abi_version,
+    NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle, OgmaHandle,
+    OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
+    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
+    SIGNATURE_ID_GENERIC, ogma_abi_version, ogma_context_create_object,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -57,7 +56,10 @@ static PANIC_MODE: u8 = 2;
 fn metadata() -> Result<NativeGcMetadataV1> {
     // SAFETY: the linked native object defines this immutable, aligned data symbol.
     let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
-    ensure!(value.magic == *b"OGMGC01\0", "linked object has no OGMGC01 metadata");
+    ensure!(
+        value.magic == *b"OGMGC01\0",
+        "linked object has no OGMGC01 metadata"
+    );
     ensure!(
         value.struct_size as usize == size_of::<NativeGcMetadataV1>(),
         "native GC metadata size mismatch: {}",
@@ -67,8 +69,14 @@ fn metadata() -> Result<NativeGcMetadataV1> {
         value.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION,
         "native GC protocol version mismatch"
     );
-    ensure!(value.function_id != 0, "native GC metadata has an empty function ID");
-    ensure!(value.root_slot_count == 1, "proof expects one native root slot");
+    ensure!(
+        value.function_id != 0,
+        "native GC metadata has an empty function ID"
+    );
+    ensure!(
+        value.root_slot_count == 1,
+        "proof expects one native root slot"
+    );
     ensure!(value.safepoint_count == 3, "proof expects three safepoints");
     for (index, expected_id) in [0, 1, 2].into_iter().enumerate() {
         let map = value.maps[index];
@@ -227,7 +235,11 @@ unsafe extern "C-unwind" fn native_gc_callback(
     OgmaStatus::OK
 }
 
-fn host_descriptor(function_id: u64, name: &[u8], user_data: *mut c_void) -> OgmaHostFunctionDescriptor {
+fn host_descriptor(
+    function_id: u64,
+    name: &[u8],
+    user_data: *mut c_void,
+) -> OgmaHostFunctionDescriptor {
     let mut name_buffer = [0_u8; 128];
     name_buffer[..name.len()].copy_from_slice(name);
     OgmaHostFunctionDescriptor {
@@ -261,8 +273,7 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
         source_text,
     )
     .expect("valid source");
-    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
-        .expect("source parses");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
     compile_to_bytecode(&parsed)
         .expect("source compiles and verifies to OGMB")
         .functions
@@ -325,7 +336,8 @@ pub fn run(backend: &str) -> Result<()> {
 
     let baseline = context.heap_stats();
     let callback = context.resolve(normal_function)?;
-    let report = context.execute(&function_id, &[callback], ExecutionRequest::default())
+    let report = context
+        .execute(&function_id, &[callback], ExecutionRequest::default())
         .context("execute linked native code through the production interpreter")?;
     ensure!(
         matches!(report.completion, ExecutionCompletion::Return(value) if value.is_undefined()),
@@ -346,22 +358,28 @@ pub fn run(backend: &str) -> Result<()> {
     ensure!(context.native_frame_snapshots().is_empty());
 
     let failure = context.resolve(failure_function)?;
-    let failed = context.execute(&function_id, &[failure], ExecutionRequest::default())
+    let failed = context
+        .execute(&function_id, &[failure], ExecutionRequest::default())
         .context("execute callback that exits with a registered native frame")?;
     ensure!(matches!(failed.completion, ExecutionCompletion::Throw(_)));
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
-    context.collect().context("collect after callback error cleanup")?;
+    context
+        .collect()
+        .context("collect after callback error cleanup")?;
 
     let panic = context.resolve(panic_function)?;
-    let panicked = context.execute(&function_id, &[panic], ExecutionRequest::default())
+    let panicked = context
+        .execute(&function_id, &[panic], ExecutionRequest::default())
         .context("execute callback that unwinds with a registered native frame")?;
     ensure!(matches!(panicked.completion, ExecutionCompletion::Throw(_)));
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
-    context.collect().context("collect after callback unwind cleanup")?;
+    context
+        .collect()
+        .context("collect after callback unwind cleanup")?;
 
     context.release(normal_function)?;
     context.release(failure_function)?;

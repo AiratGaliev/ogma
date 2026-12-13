@@ -64,14 +64,24 @@ fn object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
     );
     let has_entry = object.symbols().any(|symbol| {
         !symbol.is_undefined()
-            && symbol.name().is_ok_and(|name| name == native_gc_codegen::ENTRY_SYMBOL)
+            && symbol
+                .name()
+                .is_ok_and(|name| name == native_gc_codegen::ENTRY_SYMBOL)
     });
     let has_metadata = object.symbols().any(|symbol| {
         !symbol.is_undefined()
-            && symbol.name().is_ok_and(|name| name == native_gc_codegen::METADATA_SYMBOL)
+            && symbol
+                .name()
+                .is_ok_and(|name| name == native_gc_codegen::METADATA_SYMBOL)
     });
-    ensure!(has_entry, "native object does not export its generated entry point");
-    ensure!(has_metadata, "native object does not export generated root-map metadata");
+    ensure!(
+        has_entry,
+        "native object does not export its generated entry point"
+    );
+    ensure!(
+        has_metadata,
+        "native object does not export generated root-map metadata"
+    );
     let section_count = object.sections().count();
     let symbol_count = object.symbols().count();
     let relocation_count = object
@@ -87,11 +97,7 @@ fn object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
     ))
 }
 
-fn link_and_run_host(
-    backend: &str,
-    object_path: &Path,
-    root: &Path,
-) -> Result<(PathBuf, String)> {
+fn link_and_run_host(backend: &str, object_path: &Path, root: &Path) -> Result<(PathBuf, String)> {
     let binary_name = match backend {
         "cranelift" => "ogma-ogm65-native-host-cranelift",
         "llvm" => "ogma-ogm65-native-host-llvm",
@@ -164,8 +170,7 @@ fn emit_candidate(backend: &str, output: &Path, root: &Path) -> Result<JsonValue
                 .context("repeat Cranelift OGM-65 object emission")?;
         }
         "llvm" => {
-            native_gc_codegen::emit_llvm(&object_path)
-                .context("emit LLVM OGM-65 object")?;
+            native_gc_codegen::emit_llvm(&object_path).context("emit LLVM OGM-65 object")?;
             native_gc_codegen::emit_llvm(&repeated_path)
                 .context("repeat LLVM OGM-65 object emission")?;
         }

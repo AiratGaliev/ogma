@@ -71,8 +71,9 @@ pub use heap::{
     BindingDefinition, BindingId, CallActivation, CaptureDefinition, CaptureMode, CollectionReport,
     CompletePropertyDescriptor, ExternalMemoryCharge, FrameToken, FunctionDefinition, FunctionId,
     FunctionKind, Heap, HeapConfig, HeapError, HeapStats, HostFunctionToken, HostHandle,
-    LexicalEnvironment, MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS, NativeFrameDescriptor,
-    NativeFrameSnapshot, NativeFrameToken, NativeSafepointMap, NATIVE_ROOT_PROTOCOL_VERSION,
-    PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey, RootSnapshot, ScopeToken,
+    LexicalEnvironment, MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS,
+    NATIVE_ROOT_PROTOCOL_VERSION, NativeFrameDescriptor, NativeFrameSnapshot, NativeFrameToken,
+    NativeSafepointMap, PromiseReaction, PromiseState, PropertyDescriptor, PropertyKey,
+    RootSnapshot, ScopeToken,
 };
 pub use value::{Value, ValueType};

@@ -757,7 +757,8 @@ impl HostCallContext<'_> {
         entry_safepoint: u32,
         roots: &[(u32, Value)],
     ) -> Result<NativeFrameToken, HeapError> {
-        self.heap.enter_native_frame(descriptor, entry_safepoint, roots)
+        self.heap
+            .enter_native_frame(descriptor, entry_safepoint, roots)
     }
 
     /// Publishes the exact managed roots live at a native safepoint.
@@ -785,7 +786,11 @@ impl HostCallContext<'_> {
     }
 
     /// Resolves a managed value from a currently published native root slot.
-    pub fn native_frame_root(&self, frame: NativeFrameToken, slot: u32) -> Result<Value, HeapError> {
+    pub fn native_frame_root(
+        &self,
+        frame: NativeFrameToken,
+        slot: u32,
+    ) -> Result<Value, HeapError> {
         self.heap.native_frame_root(frame, slot)
     }
 

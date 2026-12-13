@@ -2461,28 +2461,19 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Format exact OGM-65 Rust files
+      - name: Check OGM-65 Rust formatting
         shell: bash
         run: |
           set -euo pipefail
-          files=(
-            crates/ogma-runtime/src/heap.rs
-            crates/ogma-runtime/src/lib.rs
-            crates/ogma-interpreter/src/vm.rs
-            crates/ogma-embedding/src/lib.rs
-            benchmarks/backend-codegen/src/native_gc_codegen.rs
-            benchmarks/backend-codegen/src/ogma_native_gc_host.rs
+          rustfmt --edition 2024 --config skip_children=true --check \
+            crates/ogma-runtime/src/heap.rs \
+            crates/ogma-runtime/src/lib.rs \
+            crates/ogma-interpreter/src/vm.rs \
+            crates/ogma-embedding/src/lib.rs \
+            benchmarks/backend-codegen/src/native_gc_codegen.rs \
+            benchmarks/backend-codegen/src/ogma_native_gc_host.rs \
             benchmarks/backend-codegen/src/bin/ogm65_native_gc_link.rs
-          )
-          rustfmt --edition 2024 --config skip_children=true "${files[@]}"
-          for file in "${files[@]}"; do
-            printf 'OGM65_FORMATTED_FILE:%s\n' "$file"
-            base64 -w0 "$file"
-            printf '\nOGM65_FORMATTED_END:%s\n' "$file"
-          done
-
-      - name: Check OGM-65 backend proof formatting
-        run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run OGM-65 backend proof Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings

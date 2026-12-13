@@ -295,9 +295,14 @@ impl NativeFrameDescriptor {
                 .checked_add(map.live_slots.len())
                 .ok_or(HeapError::SizeOverflow)?;
             if total_entries > MAX_NATIVE_ROOT_MAP_ENTRIES
-                || self.safepoints[..index].iter().any(|previous| previous.id == map.id)
+                || self.safepoints[..index]
+                    .iter()
+                    .any(|previous| previous.id == map.id)
                 || map.live_slots.len() > self.root_slot_count as usize
-                || map.live_slots.iter().any(|slot| *slot >= self.root_slot_count)
+                || map
+                    .live_slots
+                    .iter()
+                    .any(|slot| *slot >= self.root_slot_count)
                 || map.live_slots.windows(2).any(|pair| pair[0] >= pair[1])
             {
                 return Err(HeapError::InvalidNativeRootMap);
@@ -319,11 +324,22 @@ impl NativeFrameDescriptor {
         let maps = self.safepoints.iter().try_fold(0_usize, |total, map| {
             total
                 .checked_add(std::mem::size_of::<NativeSafepointMap>())
-                .and_then(|bytes| bytes.checked_add(map.live_slots.capacity().checked_mul(std::mem::size_of::<u32>())?))
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        map.live_slots
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<u32>())?,
+                    )
+                })
                 .ok_or(HeapError::SizeOverflow)
         })?;
         std::mem::size_of::<Self>()
-            .checked_add(self.safepoints.capacity().checked_mul(std::mem::size_of::<NativeSafepointMap>()).ok_or(HeapError::SizeOverflow)?)
+            .checked_add(
+                self.safepoints
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<NativeSafepointMap>())
+                    .ok_or(HeapError::SizeOverflow)?,
+            )
             .and_then(|bytes| bytes.checked_add(maps))
             .ok_or(HeapError::SizeOverflow)
     }
@@ -953,13 +969,21 @@ impl Heap {
             }
         };
         let mut root_slots = Vec::new();
-        if let Err(error) = reserve_vec(&mut self.budget, &mut root_slots, descriptor.root_slot_count as usize) {
+        if let Err(error) = reserve_vec(
+            &mut self.budget,
+            &mut root_slots,
+            descriptor.root_slot_count as usize,
+        ) {
             self.budget.release(metadata_bytes)?;
             return Err(error);
         }
         root_slots.resize(descriptor.root_slot_count as usize, ScopeRoot::EMPTY);
         let mut active_slots = Vec::new();
-        if let Err(error) = reserve_vec(&mut self.budget, &mut active_slots, descriptor.root_slot_count as usize) {
+        if let Err(error) = reserve_vec(
+            &mut self.budget,
+            &mut active_slots,
+            descriptor.root_slot_count as usize,
+        ) {
             release_vec_capacity(&mut self.budget, &root_slots)?;
             self.budget.release(metadata_bytes)?;
             return Err(error);
@@ -973,7 +997,9 @@ impl Heap {
         for (slot, value) in roots {
             active_slots.push(*slot);
             root_slots[*slot as usize] = ScopeRoot::from_gc_ref(
-                value.gc_ref().expect("native roots were validated before frame allocation"),
+                value
+                    .gc_ref()
+                    .expect("native roots were validated before frame allocation"),
             );
         }
         self.native_frames.push(NativeRootFrame {
@@ -999,22 +1025,24 @@ impl Heap {
         roots: &[(u32, Value)],
     ) -> Result<(), HeapError> {
         self.check_native_frame(frame)?;
-        let index = self.native_frames.len().checked_sub(1).ok_or(HeapError::InvalidNativeFrame)?;
+        let index = self
+            .native_frames
+            .len()
+            .checked_sub(1)
+            .ok_or(HeapError::InvalidNativeFrame)?;
         let live_slots = self.native_frames[index]
             .descriptor
             .safepoint(safepoint)
             .ok_or(HeapError::InvalidNativeRootMap)?;
-        self.validate_native_roots(
-            &self.native_frames[index].descriptor,
-            live_slots,
-            roots,
-        )?;
+        self.validate_native_roots(&self.native_frames[index].descriptor, live_slots, roots)?;
         let current = &mut self.native_frames[index];
         current.roots.fill(ScopeRoot::EMPTY);
         current.live_slots.clear();
         for (slot, value) in roots {
             current.roots[*slot as usize] = ScopeRoot::from_gc_ref(
-                value.gc_ref().expect("native roots were validated before publication"),
+                value
+                    .gc_ref()
+                    .expect("native roots were validated before publication"),
             );
             current.live_slots.push(*slot);
         }
@@ -1047,11 +1075,17 @@ impl Heap {
         slot: u32,
     ) -> Result<Value, HeapError> {
         self.check_native_frame(frame)?;
-        let current = self.native_frames.last().ok_or(HeapError::InvalidNativeFrame)?;
+        let current = self
+            .native_frames
+            .last()
+            .ok_or(HeapError::InvalidNativeFrame)?;
         if !current.live_slots.contains(&slot) {
             return Err(HeapError::InvalidNativeRootMap);
         }
-        let root = *current.roots.get(slot as usize).ok_or(HeapError::InvalidNativeRootMap)?;
+        let root = *current
+            .roots
+            .get(slot as usize)
+            .ok_or(HeapError::InvalidNativeRootMap)?;
         if root == ScopeRoot::EMPTY {
             return Err(HeapError::InvalidNativeRootMap);
         }
@@ -1061,7 +1095,10 @@ impl Heap {
             generation: root.generation,
         };
         let index = self.validate_ref(reference)?;
-        let cell = self.slots[index].cell.as_ref().ok_or(HeapError::StaleReference)?;
+        let cell = self.slots[index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?;
         Ok(match &cell.kind {
             CellKind::String(_) => Value::from_string(reference),
             CellKind::Function(_) => Value::from_function(reference),
@@ -1075,7 +1112,10 @@ impl Heap {
     /// Leaves the most recently entered native frame and releases its root metadata.
     pub fn leave_native_frame(&mut self, frame: NativeFrameToken) -> Result<(), HeapError> {
         self.check_native_frame(frame)?;
-        let removed = self.native_frames.pop().ok_or(HeapError::InvalidNativeFrame)?;
+        let removed = self
+            .native_frames
+            .pop()
+            .ok_or(HeapError::InvalidNativeFrame)?;
         release_vec_capacity(&mut self.budget, &removed.roots)?;
         release_vec_capacity(&mut self.budget, &removed.live_slots)?;
         self.budget.release(removed.metadata_bytes)?;
@@ -1089,7 +1129,10 @@ impl Heap {
         roots: &[(u32, Value)],
     ) -> Result<(), HeapError> {
         if live_slots.len() != roots.len()
-            || live_slots.iter().zip(roots).any(|(expected, (actual, _))| expected != actual)
+            || live_slots
+                .iter()
+                .zip(roots)
+                .any(|(expected, (actual, _))| expected != actual)
             || descriptor.root_slot_count as usize > MAX_NATIVE_ROOT_SLOTS
         {
             return Err(HeapError::InvalidNativeRootMap);
@@ -1967,9 +2010,17 @@ impl Heap {
         if frame.heap_id != self.heap_id {
             return Err(HeapError::WrongHeap);
         }
-        if self.native_frames.last().is_some_and(|current| current.serial == frame.serial) {
+        if self
+            .native_frames
+            .last()
+            .is_some_and(|current| current.serial == frame.serial)
+        {
             Ok(())
-        } else if self.native_frames.iter().any(|current| current.serial == frame.serial) {
+        } else if self
+            .native_frames
+            .iter()
+            .any(|current| current.serial == frame.serial)
+        {
             Err(HeapError::RootStackOrder)
         } else {
             Err(HeapError::InvalidNativeFrame)
@@ -2323,11 +2374,19 @@ mod tests {
             function_id: 0x6501,
             root_slot_count: 2,
             safepoints: vec![
-                NativeSafepointMap { id: 0, live_slots: vec![0] },
-                NativeSafepointMap { id: 1, live_slots: vec![1] },
+                NativeSafepointMap {
+                    id: 0,
+                    live_slots: vec![0],
+                },
+                NativeSafepointMap {
+                    id: 1,
+                    live_slots: vec![1],
+                },
             ],
         };
-        let frame = heap.enter_native_frame(descriptor, 0, &[(0, first)]).unwrap();
+        let frame = heap
+            .enter_native_frame(descriptor, 0, &[(0, first)])
+            .unwrap();
         let roots = heap.root_snapshot();
         assert_eq!(roots.native_frames, 1);
         assert_eq!(roots.native_frame_roots, 1);
@@ -2339,14 +2398,18 @@ mod tests {
         assert!(heap.validate_value(garbage).is_err());
 
         let second = heap.allocate_string("native-live").unwrap();
-        heap.publish_native_safepoint(frame, 1, &[(1, second)]).unwrap();
+        heap.publish_native_safepoint(frame, 1, &[(1, second)])
+            .unwrap();
         let snapshot = heap.native_frame_snapshots();
         assert_eq!(snapshot[0].safepoint_id, 1);
         assert_eq!(snapshot[0].live_slots, vec![1]);
         let collected = heap.collect().unwrap();
         assert_eq!(collected.marked_objects, 1);
         assert_eq!(collected.reclaimed_objects, 1);
-        assert_eq!(heap.string_utf16(second).unwrap(), "native-live".encode_utf16().collect::<Vec<_>>());
+        assert_eq!(
+            heap.string_utf16(second).unwrap(),
+            "native-live".encode_utf16().collect::<Vec<_>>()
+        );
 
         heap.leave_native_frame(frame).unwrap();
         assert_eq!(heap.root_snapshot().native_frames, 0);
@@ -2361,19 +2424,31 @@ mod tests {
         let descriptor = NativeFrameDescriptor {
             function_id: 0x6502,
             root_slot_count: 2,
-            safepoints: vec![NativeSafepointMap { id: 4, live_slots: vec![0] }],
+            safepoints: vec![NativeSafepointMap {
+                id: 4,
+                live_slots: vec![0],
+            }],
         };
         assert_eq!(
-            heap.enter_native_frame(descriptor.clone(), 4, &[(1, value)]).unwrap_err(),
+            heap.enter_native_frame(descriptor.clone(), 4, &[(1, value)])
+                .unwrap_err(),
             HeapError::InvalidNativeRootMap
         );
         assert_eq!(
-            heap.enter_native_frame(descriptor.clone(), 4, &[(0, Value::number(1.0))]).unwrap_err(),
+            heap.enter_native_frame(descriptor.clone(), 4, &[(0, Value::number(1.0))])
+                .unwrap_err(),
             HeapError::ReferenceRequired
         );
-        let outer = heap.enter_native_frame(descriptor.clone(), 4, &[(0, value)]).unwrap();
-        let inner = heap.enter_native_frame(descriptor, 4, &[(0, value)]).unwrap();
-        assert_eq!(heap.leave_native_frame(outer), Err(HeapError::RootStackOrder));
+        let outer = heap
+            .enter_native_frame(descriptor.clone(), 4, &[(0, value)])
+            .unwrap();
+        let inner = heap
+            .enter_native_frame(descriptor, 4, &[(0, value)])
+            .unwrap();
+        assert_eq!(
+            heap.leave_native_frame(outer),
+            Err(HeapError::RootStackOrder)
+        );
         assert_eq!(heap.root_snapshot().native_frames, 2);
         heap.leave_native_frame(inner).unwrap();
         heap.leave_native_frame(outer).unwrap();
@@ -2386,15 +2461,24 @@ mod tests {
             function_id: 1,
             root_slot_count: 2,
             safepoints: vec![
-                NativeSafepointMap { id: 1, live_slots: vec![0] },
-                NativeSafepointMap { id: 1, live_slots: vec![1] },
+                NativeSafepointMap {
+                    id: 1,
+                    live_slots: vec![0],
+                },
+                NativeSafepointMap {
+                    id: 1,
+                    live_slots: vec![1],
+                },
             ],
         };
         assert_eq!(duplicate.validate(), Err(HeapError::InvalidNativeRootMap));
         let unsorted = NativeFrameDescriptor {
             function_id: 1,
             root_slot_count: 2,
-            safepoints: vec![NativeSafepointMap { id: 1, live_slots: vec![1, 0] }],
+            safepoints: vec![NativeSafepointMap {
+                id: 1,
+                live_slots: vec![1, 0],
+            }],
         };
         assert_eq!(unsorted.validate(), Err(HeapError::InvalidNativeRootMap));
     }
