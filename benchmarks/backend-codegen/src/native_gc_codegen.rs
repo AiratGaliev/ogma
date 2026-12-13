@@ -59,6 +59,7 @@ pub fn metadata_bytes() -> Vec<u8> {
 
 fn imported_signature(
     module: &mut ObjectModule,
+    symbol: &str,
     parameter_types: &[types::Type],
 ) -> Result<cranelift_module::FuncId> {
     let mut signature = module.make_signature();
@@ -66,17 +67,7 @@ fn imported_signature(
         signature.params.push(AbiParam::new(*ty));
     }
     signature.returns.push(AbiParam::new(types::I32));
-    Ok(module.declare_function(
-        match parameter_types.len() {
-            7 => "ogma_native_frame_enter",
-            3 => "ogma_context_release_value_or_leave",
-            5 => "ogma_native_frame_retain_root",
-            8 => "ogma_native_frame_safepoint",
-            _ => return Err(anyhow!("unsupported native GC helper signature")),
-        },
-        Linkage::Import,
-        &signature,
-    )?)
+    Ok(module.declare_function(symbol, Linkage::Import, &signature)?)
 }
 
 /// Emits a Cranelift PIC object containing the OGM-65 native frame protocol.
@@ -101,24 +92,21 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
     signature.returns.push(AbiParam::new(types::I32));
     let function_id = module.declare_function(ENTRY_SYMBOL, Linkage::Export, &signature)?;
 
-    let enter = imported_signature(&mut module, &[
+    let enter = imported_signature(&mut module, "ogma_native_frame_enter", &[
         types::I64, types::I64, types::I64, types::I32, types::I64, types::I64, types::I64,
     ])?;
-    let release = imported_signature(&mut module, &[types::I64, types::I64, types::I64])?;
-    let retain = imported_signature(&mut module, &[
+    let release = imported_signature(&mut module, "ogma_context_release_value", &[types::I64, types::I64, types::I64])?;
+    let retain = imported_signature(&mut module, "ogma_native_frame_retain_root", &[
         types::I64, types::I64, types::I64, types::I32, types::I64,
     ])?;
-    let safepoint = imported_signature(&mut module, &[
+    let safepoint = imported_signature(&mut module, "ogma_native_frame_safepoint", &[
         types::I64, types::I64, types::I64, types::I32, types::I32, types::I64, types::I64,
     ])?;
-    let leave = imported_signature(&mut module, &[types::I64, types::I64, types::I64])?;
-
-    // The import helper above chooses a symbol by signature; declare the
-    // leave helper separately because it intentionally shares the 3-pointer ABI.
-    let mut leave_signature = module.make_signature();
-    for _ in 0..3 { leave_signature.params.push(AbiParam::new(types::I64)); }
-    leave_signature.returns.push(AbiParam::new(types::I32));
-    let leave = module.declare_function("ogma_native_frame_leave", Linkage::Import, &leave_signature)?;
+    let leave = imported_signature(
+        &mut module,
+        "ogma_native_frame_leave",
+        &[types::I64, types::I64, types::I64],
+    )?;
 
     let mut context = module.make_context();
     context.func.name = UserFuncName::user(0, function_id.as_u32());
@@ -138,6 +126,13 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         let value_handle = parameters[5];
 
         let mut aggregate = builder.ins().iconst(types::I32, 0);
+        let entry_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_ENTRY as i64);
+        let after_retain_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_AFTER_RETAIN as i64);
+        let after_release_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_AFTER_RELEASE as i64);
+        let collect_flag = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
+        let no_roots = builder.ins().iconst(types::I64, 0);
+        let one_root = builder.ins().iconst(types::I64, 1);
+        let root_slot_zero = builder.ins().iconst(types::I32, 0);
         let mut call_helper = |builder: &mut FunctionBuilder<'_, '_>,
                                module: &mut ObjectModule,
                                helper: cranelift_module::FuncId,
@@ -153,8 +148,8 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
             &mut builder, &mut module, enter,
             &[
                 runtime, context_handle, descriptor,
-                builder.ins().iconst(types::I32, SAFEPOINT_ENTRY as i64),
-                roots, builder.ins().iconst(types::I64, 1), frame_out,
+                entry_safepoint,
+                roots, one_root, frame_out,
             ],
             aggregate,
         );
@@ -169,7 +164,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
             &mut builder, &mut module, retain,
             &[
                 runtime, context_handle, frame_out,
-                builder.ins().iconst(types::I32, 0), value_handle,
+                root_slot_zero, value_handle,
             ],
             aggregate,
         );
@@ -178,9 +173,9 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
             &mut builder, &mut module, safepoint,
             &[
                 runtime, context_handle, frame_out,
-                builder.ins().iconst(types::I32, SAFEPOINT_AFTER_RETAIN as i64),
-                builder.ins().iconst(types::I32, COLLECT_FLAG as i64),
-                roots, builder.ins().iconst(types::I64, 1),
+                after_retain_safepoint,
+                collect_flag,
+                roots, one_root,
             ],
             aggregate,
         );
@@ -195,9 +190,9 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
             &mut builder, &mut module, safepoint,
             &[
                 runtime, context_handle, frame_out,
-                builder.ins().iconst(types::I32, SAFEPOINT_AFTER_RELEASE as i64),
-                builder.ins().iconst(types::I32, COLLECT_FLAG as i64),
-                roots, builder.ins().iconst(types::I64, 0),
+                after_release_safepoint,
+                collect_flag,
+                roots, no_roots,
             ],
             aggregate,
         );
