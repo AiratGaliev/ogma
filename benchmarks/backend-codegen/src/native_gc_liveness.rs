@@ -44,6 +44,19 @@ pub struct NativeGcRootValue {
     pub slot: u32,
 }
 
+/// SSA root move required on one CFG edge to materialize destination block parameters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NativeGcRootTransfer {
+    /// Root value available at the predecessor edge.
+    pub source_value_id: String,
+    /// Destination block parameter receiving the root.
+    pub destination_value_id: String,
+    /// Source slot live on the predecessor edge.
+    pub source_slot: u32,
+    /// Destination slot reserved for the destination block parameter.
+    pub destination_slot: u32,
+}
+
 /// Position at which a native frame must publish a new exact root map.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +94,8 @@ pub struct NativeGcSafepoint {
     pub live_values: Vec<String>,
     /// Sorted unique root-slot indexes corresponding to live_values.
     pub live_slots: Vec<u32>,
+    /// Explicit SSA root moves needed to materialize target block parameters on this edge.
+    pub edge_transfers: Vec<NativeGcRootTransfer>,
     /// True when the target exception handler consumes an implicit exception value.
     /// The exception transfer must materialize that value in its assigned slot before
     /// the handler's first safepoint; native exception handoff is owned by OGM-66.
@@ -165,6 +180,28 @@ impl NativeGcFramePlan {
                         slot,
                         root.value_id
                     );
+                }
+            }
+            if map.kind != NativeGcSafepointKind::ControlFlowEdge
+                && map.edge_transfers.len() != 0
+            {
+                bail!("native GC edge transfers are only valid on ControlFlowEdge maps");
+            }
+            for transfer in &map.edge_transfers {
+                let source = self
+                    .roots
+                    .get(transfer.source_slot as usize)
+                    .ok_or_else(|| anyhow::anyhow!("native GC source slot {} is out of bounds", transfer.source_slot))?;
+                let destination = self
+                    .roots
+                    .get(transfer.destination_slot as usize)
+                    .ok_or_else(|| anyhow::anyhow!("native GC destination slot {} is out of bounds", transfer.destination_slot))?;
+                if source.value_id != transfer.source_value_id
+                    || destination.value_id != transfer.destination_value_id
+                    || !map.live_values.contains(&transfer.source_value_id)
+                    || transfer.source_slot == transfer.destination_slot
+                {
+                    bail!("native GC safepoint {} contains an invalid edge root transfer", map.id);
                 }
             }
         }
@@ -252,7 +289,7 @@ fn edge_live_values(
     target: &BasicBlock,
     arguments: &[String],
     target_live_in: &BTreeSet<String>,
-) -> Result<(BTreeSet<String>, bool)> {
+) -> Result<(BTreeSet<String>, bool, Vec<PendingRootTransfer>)> {
     if arguments.len() != target.parameters.len() {
         bail!(
             "Core IR edge to {} has {} arguments for {} parameters",
@@ -263,13 +300,21 @@ fn edge_live_values(
     }
     let mut live = BTreeSet::new();
     let mut mapped_parameters = HashSet::new();
+    let mut transfers = Vec::new();
     let mut requires_exception_handoff = false;
     for (parameter, argument) in target.parameters.iter().zip(arguments) {
         match parameter {
             BlockParameter::Value(value) => {
                 mapped_parameters.insert(value.id.clone());
-                if target_live_in.contains(&value.id) {
-                    add_gc_value(document, &mut live, argument);
+                if target_live_in.contains(&value.id)
+                    && is_gc_managed_representation(value.representation)
+                    && is_gc_value(document, argument)
+                {
+                    live.insert(argument.clone());
+                    transfers.push(PendingRootTransfer {
+                        source_value_id: argument.clone(),
+                        destination_value_id: value.id.clone(),
+                    });
                 }
             }
             BlockParameter::Effect(effect) => {
@@ -294,7 +339,10 @@ fn edge_live_values(
         }
         add_gc_value(document, &mut live, value);
     }
-    Ok((live, requires_exception_handoff))
+    transfers.sort_by(|left, right| {
+        left.destination_value_id.cmp(&right.destination_value_id)
+    });
+    Ok((live, requires_exception_handoff, transfers))
 }
 
 fn normal_edges(block: &BasicBlock) -> Vec<(String, Vec<String>)> {
@@ -332,6 +380,12 @@ fn needs_safepoint(effects: ogma_core_ir::Effects) -> bool {
         || effects.may_suspend
 }
 
+#[derive(Clone, Debug)]
+struct PendingRootTransfer {
+    source_value_id: String,
+    destination_value_id: String,
+}
+
 struct PendingSafepoint {
     order: u64,
     kind: NativeGcSafepointKind,
@@ -339,31 +393,13 @@ struct PendingSafepoint {
     instruction_id: Option<String>,
     edge_target: Option<String>,
     live_values: BTreeSet<String>,
+    edge_transfers: Vec<PendingRootTransfer>,
     requires_exception_handoff: bool,
     requires_continuation_transfer: bool,
 }
 
-fn pending_map(
-    maps: &mut Vec<PendingSafepoint>,
-    order: u64,
-    kind: NativeGcSafepointKind,
-    block_id: Option<String>,
-    instruction_id: Option<String>,
-    edge_target: Option<String>,
-    live_values: BTreeSet<String>,
-    requires_exception_handoff: bool,
-    requires_continuation_transfer: bool,
-) {
-    maps.push(PendingSafepoint {
-        order,
-        kind,
-        block_id,
-        instruction_id,
-        edge_target,
-        live_values,
-        requires_exception_handoff,
-        requires_continuation_transfer,
-    });
+fn pending_map(maps: &mut Vec<PendingSafepoint>, map: PendingSafepoint) {
+    maps.push(map);
 }
 
 /// Compute precise GC liveness from verified SSA definitions, operands, normal CFG edges,
