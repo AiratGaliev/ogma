@@ -3351,7 +3351,6 @@ unsafe fn collect_native_root_values(
         }
         let value = runtime.resolve_temp_handle(host_context, context, entry.value)
             .map_err(|_| OgmaStatus::STALE_HANDLE)?;
-        if value.gc_ref().is_none() { return Err(OgmaStatus::TYPE_MISMATCH); }
         values.push((entry.slot, value));
     }
     Ok(values)
