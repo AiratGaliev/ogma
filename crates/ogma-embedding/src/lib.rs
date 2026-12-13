@@ -6115,7 +6115,10 @@ mod tests {
             negotiate_abi(1, 0, FEATURE_OPAQUE_HANDLES | FEATURE_CALLBACKS),
             Ok(OgmaAbiVersion::current())
         );
-        assert_ne!(OgmaAbiVersion::current().features & FEATURE_NATIVE_ROOT_FRAMES, 0);
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_NATIVE_ROOT_FRAMES,
+            0
+        );
         assert_eq!(
             negotiate_abi(1, 0, FEATURE_NATIVE_ROOT_FRAMES),
             Ok(OgmaAbiVersion::current())
