@@ -2,6 +2,8 @@
 
 #[path = "../native_gc_codegen.rs"]
 mod native_gc_codegen;
+#[path = "../native_gc_liveness.rs"]
+mod native_gc_liveness;
 
 use anyhow::{Context as _, Result, ensure};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
