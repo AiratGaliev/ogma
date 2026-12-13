@@ -329,6 +329,10 @@ fn emit_candidate(
         "the narrow numeric branch proof unexpectedly introduced external object dependencies: {:?}",
         manifest.object_file.inventory.required_symbols
     );
+    // Persist the validated object contract before the linker runs, so a
+    // failed link still leaves a complete artifact inventory for diagnosis.
+    fs::write(&manifest_path, manifest.to_pretty_json()?)
+        .with_context(|| format!("write pre-link manifest {}", manifest_path.display()))?;
 
     let (link, host_stdout) = compile_and_run_rust_host(
         backend,

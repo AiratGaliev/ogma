@@ -408,6 +408,10 @@ impl NativeObjectManifest {
                 && self.object_file.inventory.is_64_bit == (expected_width == 64),
             "target pointer width does not match the object-file header"
         );
+        ensure!(
+            self.object_file.inventory.little_endian,
+            "OGM-64 currently supports only little-endian native targets"
+        );
         let expected_endianness = if self.object_file.inventory.little_endian {
             "little"
         } else {
