@@ -280,7 +280,6 @@ pub struct NativeFrameDescriptor {
 impl NativeFrameDescriptor {
     /// Validates map identity, cardinality, ordering and slot bounds.
     pub fn validate(&self) -> Result<(), HeapError> {
-        use std::collections::HashSet;
         if self.function_id == 0
             || self.root_slot_count as usize > MAX_NATIVE_ROOT_SLOTS
             || self.safepoints.is_empty()
@@ -288,9 +287,8 @@ impl NativeFrameDescriptor {
         {
             return Err(HeapError::InvalidNativeRootMap);
         }
-        let mut ids = HashSet::with_capacity(self.safepoints.len());
-        for map in &self.safepoints {
-            if !ids.insert(map.id)
+        for (index, map) in self.safepoints.iter().enumerate() {
+            if self.safepoints[..index].iter().any(|previous| previous.id == map.id)
                 || map.live_slots.len() > self.root_slot_count as usize
                 || map.live_slots.iter().any(|slot| *slot >= self.root_slot_count)
                 || map.live_slots.windows(2).any(|pair| pair[0] >= pair[1])
@@ -935,7 +933,7 @@ impl Heap {
         let live_slots = descriptor
             .safepoint(entry_safepoint)
             .ok_or(HeapError::InvalidNativeRootMap)?;
-        self.validate_native_roots(&descriptor, live_slots, roots)?;
+        let references = self.validate_native_roots(&descriptor, live_slots, roots)?;
         let metadata_bytes = descriptor.charged_metadata_bytes()?;
         self.budget.charge(metadata_bytes)?;
 
@@ -964,9 +962,9 @@ impl Heap {
             self.budget.release(metadata_bytes)?;
             return Err(error);
         }
-        for (slot, value) in roots {
+        for ((slot, _), reference) in roots.iter().zip(references) {
             active_slots.push(*slot);
-            root_slots[*slot as usize] = ScopeRoot::from_gc_ref(value.gc_ref().ok_or(HeapError::ReferenceRequired)?);
+            root_slots[*slot as usize] = ScopeRoot::from_gc_ref(reference);
         }
         self.native_frames.push(NativeRootFrame {
             serial,
@@ -996,16 +994,35 @@ impl Heap {
             .descriptor
             .safepoint(safepoint)
             .ok_or(HeapError::InvalidNativeRootMap)?;
-        self.validate_native_roots(&self.native_frames[index].descriptor, live_slots, roots)?;
+        let references = self.validate_native_roots(
+            &self.native_frames[index].descriptor,
+            live_slots,
+            roots,
+        )?;
         let current = &mut self.native_frames[index];
         current.roots.fill(ScopeRoot::EMPTY);
         current.live_slots.clear();
-        for (slot, value) in roots {
-            current.roots[*slot as usize] = ScopeRoot::from_gc_ref(value.gc_ref().ok_or(HeapError::ReferenceRequired)?);
+        for ((slot, _), reference) in roots.iter().zip(references) {
+            current.roots[*slot as usize] = ScopeRoot::from_gc_ref(reference);
             current.live_slots.push(*slot);
         }
         current.active_safepoint = safepoint;
         Ok(())
+    }
+
+    /// Returns the exact live-slot set for a safepoint in the top native frame.
+    pub fn native_safepoint_slots(
+        &self,
+        frame: NativeFrameToken,
+        safepoint: u32,
+    ) -> Result<&[u32], HeapError> {
+        self.check_native_frame(frame)?;
+        self.native_frames
+            .last()
+            .ok_or(HeapError::InvalidNativeFrame)?
+            .descriptor
+            .safepoint(safepoint)
+            .ok_or(HeapError::InvalidNativeRootMap)
     }
 
     /// Resolves one currently published native root for debugger/host inspection.
@@ -1058,20 +1075,23 @@ impl Heap {
         descriptor: &NativeFrameDescriptor,
         live_slots: &[u32],
         roots: &[(u32, Value)],
-    ) -> Result<(), HeapError> {
+    ) -> Result<Vec<GcRef>, HeapError> {
         if live_slots.len() != roots.len()
             || live_slots.iter().zip(roots).any(|(expected, (actual, _))| expected != actual)
+            || descriptor.root_slot_count as usize > MAX_NATIVE_ROOT_SLOTS
         {
             return Err(HeapError::InvalidNativeRootMap);
         }
+        let mut references = Vec::new();
+        references
+            .try_reserve_exact(roots.len())
+            .map_err(|_| HeapError::AllocationFailed)?;
         for (_, value) in roots {
             let reference = value.gc_ref().ok_or(HeapError::ReferenceRequired)?;
             self.validate_ref(reference)?;
+            references.push(reference);
         }
-        if descriptor.root_slot_count as usize > MAX_NATIVE_ROOT_SLOTS {
-            return Err(HeapError::InvalidNativeRootMap);
-        }
-        Ok(())
+        Ok(references)
     }
 
     /// Opens a temporary root scope.
