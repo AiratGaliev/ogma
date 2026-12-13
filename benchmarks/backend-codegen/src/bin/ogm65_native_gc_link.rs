@@ -4,8 +4,6 @@
 mod core_ir_lowering;
 #[path = "../native_gc_codegen.rs"]
 mod native_gc_codegen;
-#[path = "../core_ir_lowering.rs"]
-mod core_ir_lowering;
 
 use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
