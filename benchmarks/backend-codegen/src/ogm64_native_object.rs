@@ -678,7 +678,6 @@ mod tests {
         assert!(diagnostic.contains("rustc host.rs -C link-arg=module.o -o host"));
     }
 
-
     #[test]
     fn object_inventory_records_real_external_symbol_relocations() {
         let nonce = format!(
