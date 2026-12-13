@@ -669,7 +669,9 @@ mod tests {
             .arg("-o")
             .arg(&library_path)
             .output()
-            .expect("C compiler and system linker are required by the native object proof toolchain");
+            .expect(
+                "C compiler and system linker are required by the native object proof toolchain",
+            );
         assert!(
             output.status.success(),
             "shared-library fixture compilation failed: {}",
@@ -966,14 +968,22 @@ mod tests {
         let error = local_entry
             .validate(&bytes, &target, runtime_abi())
             .expect_err("local text symbol must not be accepted as an exported entry");
-        assert!(error.to_string().contains("not an externally visible text definition"));
+        assert!(
+            error
+                .to_string()
+                .contains("not an externally visible text definition")
+        );
 
         let mut wrong_abi = manifest;
         wrong_abi.entry_point.calling_convention = "Rust".to_owned();
         let error = wrong_abi
             .validate(&bytes, &target, runtime_abi())
             .expect_err("unsupported entry ABI must fail before linking");
-        assert!(error.to_string().contains("calling convention or signature"));
+        assert!(
+            error
+                .to_string()
+                .contains("calling convention or signature")
+        );
     }
 
     #[test]
@@ -981,7 +991,10 @@ mod tests {
         let bytes = compile_manifest_test_shared_library();
         let error = inspect_object(&bytes)
             .expect_err("a shared library must not satisfy the relocatable object contract");
-        assert!(error.to_string().contains("must be a relocatable object file"));
+        assert!(
+            error
+                .to_string()
+                .contains("must be a relocatable object file")
+        );
     }
-
 }
