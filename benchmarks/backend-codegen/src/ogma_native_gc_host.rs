@@ -85,8 +85,8 @@ fn metadata() -> Result<NativeGcMetadataV1> {
     Ok(value)
 }
 
-fn runtime_descriptor(metadata: &NativeGcMetadataV1) -> (OgmaNativeFrameDescriptorV1, [OgmaNativeSafepointMapV1; 3]) {
-    let maps = [
+fn runtime_maps(metadata: &NativeGcMetadataV1) -> [OgmaNativeSafepointMapV1; 3] {
+    [
         OgmaNativeSafepointMapV1 {
             struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
             safepoint_id: metadata.maps[0].safepoint_id,
@@ -108,16 +108,21 @@ fn runtime_descriptor(metadata: &NativeGcMetadataV1) -> (OgmaNativeFrameDescript
             reserved: 0,
             live_slots: ptr::null(),
         },
-    ];
-    let descriptor = OgmaNativeFrameDescriptorV1 {
+    ]
+}
+
+fn runtime_descriptor(
+    metadata: &NativeGcMetadataV1,
+    maps: &[OgmaNativeSafepointMapV1; 3],
+) -> OgmaNativeFrameDescriptorV1 {
+    OgmaNativeFrameDescriptorV1 {
         struct_size: size_of::<OgmaNativeFrameDescriptorV1>() as u32,
         protocol_version: metadata.protocol_version,
         function_id: metadata.function_id,
         root_slot_count: metadata.root_slot_count,
         safepoint_count: metadata.safepoint_count,
         safepoints: maps.as_ptr(),
-    };
-    (descriptor, maps)
+    }
 }
 
 unsafe fn enter_unclosed_native_frame(
@@ -129,7 +134,8 @@ unsafe fn enter_unclosed_native_frame(
         Ok(value) => value,
         Err(_) => return OgmaStatus::INTERNAL_ERROR,
     };
-    let (descriptor, _maps) = runtime_descriptor(&metadata);
+    let maps = runtime_maps(&metadata);
+    let descriptor = runtime_descriptor(&metadata, &maps);
     let mut roots = OgmaNativeRootSlotV1::default();
     roots.slot = 0;
     // SAFETY: runtime/context belong to this active C callback.
@@ -186,7 +192,8 @@ unsafe extern "C-unwind" fn native_gc_callback(
         Ok(value) => value,
         Err(_) => return OgmaStatus::INTERNAL_ERROR,
     };
-    let (descriptor, _maps) = runtime_descriptor(&native_metadata);
+    let maps = runtime_maps(&native_metadata);
+    let descriptor = runtime_descriptor(&native_metadata, &maps);
     let mut roots = OgmaNativeRootSlotV1::default();
     let mut frame = OgmaNativeFrameHandle::default();
     roots.slot = 0;
