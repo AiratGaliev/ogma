@@ -242,6 +242,7 @@ struct RawSafepoint {
     instruction_id: Option<String>,
     edge_target: Option<String>,
     live_values: BTreeSet<String>,
+    edge_transfers: Vec<PendingRootTransfer>,
     requires_exception_handoff: bool,
     requires_continuation_transfer: bool,
 }
@@ -477,7 +478,8 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     .get(target_id.as_str())
                     .ok_or_else(|| anyhow::anyhow!("missing liveness target {target_id}"))?
                     .live_in;
-                let (edge_live, _) = edge_live_values(document, target, &arguments, target_live)?;
+                let (edge_live, _, _) =
+                    edge_live_values(document, target, &arguments, target_live)?;
                 next_out.extend(edge_live);
             }
             let state = liveness
@@ -528,31 +530,38 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 .get(target_id.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing liveness target {target_id}"))?
                 .live_in;
-            let (edge_live, _) = edge_live_values(document, target, &arguments, target_live)?;
+            let (edge_live, _, edge_transfers) =
+                edge_live_values(document, target, &arguments, target_live)?;
             pending_map(
                 &mut pending,
-                (block.instructions.len() as u64) * 4 + 3 + edge_index as u64,
-                NativeGcSafepointKind::ControlFlowEdge,
-                Some(block.id.clone()),
-                None,
-                Some(target_id),
-                edge_live,
-                false,
-                false,
+                PendingSafepoint {
+                    order: (block.instructions.len() as u64) * 4 + 3 + edge_index as u64,
+                    kind: NativeGcSafepointKind::ControlFlowEdge,
+                    block_id: Some(block.id.clone()),
+                    instruction_id: None,
+                    edge_target: Some(target_id),
+                    live_values: edge_live,
+                    edge_transfers,
+                    requires_exception_handoff: false,
+                    requires_continuation_transfer: false,
+                },
             );
         }
 
         if matches!(block.terminator, Terminator::Return { .. }) {
             pending_map(
                 &mut pending,
-                (block.instructions.len() as u64) * 4 + 3,
-                NativeGcSafepointKind::FunctionReturn,
-                Some(block.id.clone()),
-                None,
-                None,
-                terminator_live.clone(),
-                false,
-                false,
+                PendingSafepoint {
+                    order: (block.instructions.len() as u64) * 4 + 3,
+                    kind: NativeGcSafepointKind::FunctionReturn,
+                    block_id: Some(block.id.clone()),
+                    instruction_id: None,
+                    edge_target: None,
+                    live_values: terminator_live.clone(),
+                    edge_transfers: Vec::new(),
+                    requires_exception_handoff: false,
+                    requires_continuation_transfer: false,
+                },
             );
         }
 
@@ -577,7 +586,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     .get(&target_id)
                     .ok_or_else(|| anyhow::anyhow!("missing exception liveness {target_id}"))?
                     .live_in;
-                let (edge_live, edge_exception) =
+                let (edge_live, edge_exception, _) =
                     edge_live_values(document, target, &arguments, target_live)?;
                 before.extend(edge_live);
                 exception_handoff |= edge_exception;
@@ -586,14 +595,17 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             if needs_safepoint(instruction.effects) {
                 pending_map(
                     &mut instruction_maps,
-                    (instruction_index as u64) * 4 + 1,
-                    NativeGcSafepointKind::InstructionBefore,
-                    Some(block.id.clone()),
-                    Some(instruction.id.clone()),
-                    None,
-                    before.clone(),
-                    exception_handoff,
-                    instruction.effects.may_suspend,
+                    PendingSafepoint {
+                        order: (instruction_index as u64) * 4 + 1,
+                        kind: NativeGcSafepointKind::InstructionBefore,
+                        block_id: Some(block.id.clone()),
+                        instruction_id: Some(instruction.id.clone()),
+                        edge_target: None,
+                        live_values: before.clone(),
+                        edge_transfers: Vec::new(),
+                        requires_exception_handoff: exception_handoff,
+                        requires_continuation_transfer: instruction.effects.may_suspend,
+                    },
                 );
             }
             if instruction.result.as_ref().is_some_and(|result| {
@@ -601,14 +613,17 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             }) {
                 pending_map(
                     &mut instruction_maps,
-                    (instruction_index as u64) * 4 + 2,
-                    NativeGcSafepointKind::InstructionAfter,
-                    Some(block.id.clone()),
-                    Some(instruction.id.clone()),
-                    None,
-                    after,
-                    false,
-                    instruction.effects.may_suspend,
+                    PendingSafepoint {
+                        order: (instruction_index as u64) * 4 + 2,
+                        kind: NativeGcSafepointKind::InstructionAfter,
+                        block_id: Some(block.id.clone()),
+                        instruction_id: Some(instruction.id.clone()),
+                        edge_target: None,
+                        live_values: after,
+                        edge_transfers: Vec::new(),
+                        requires_exception_handoff: false,
+                        requires_continuation_transfer: instruction.effects.may_suspend,
+                    },
                 );
             }
             current = before;
@@ -621,18 +636,21 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         });
         pending_map(
             &mut pending,
-            0,
-            if block.id == function.entry_block {
-                NativeGcSafepointKind::FunctionEntry
-            } else {
-                NativeGcSafepointKind::BlockEntry
+            PendingSafepoint {
+                order: 0,
+                kind: if block.id == function.entry_block {
+                    NativeGcSafepointKind::FunctionEntry
+                } else {
+                    NativeGcSafepointKind::BlockEntry
+                },
+                block_id: Some(block.id.clone()),
+                instruction_id: None,
+                edge_target: None,
+                live_values: current,
+                edge_transfers: Vec::new(),
+                requires_exception_handoff: exception_live,
+                requires_continuation_transfer: false,
             },
-            Some(block.id.clone()),
-            None,
-            None,
-            current,
-            exception_live,
-            false,
         );
     }
 
@@ -660,6 +678,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             instruction_id: pending_map.instruction_id,
             edge_target: pending_map.edge_target,
             live_values: pending_map.live_values,
+            edge_transfers: pending_map.edge_transfers,
             requires_exception_handoff: pending_map.requires_exception_handoff,
             requires_continuation_transfer: pending_map.requires_continuation_transfer,
         });
@@ -672,6 +691,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         instruction_id: None,
         edge_target: None,
         live_values: BTreeSet::new(),
+        edge_transfers: Vec::new(),
         requires_exception_handoff: false,
         requires_continuation_transfer: false,
     });
@@ -715,6 +735,26 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 edge_target: map.edge_target,
                 live_values,
                 live_slots,
+                edge_transfers: map
+                    .edge_transfers
+                    .into_iter()
+                    .map(|transfer| {
+                        let source_slot = slots_by_value
+                            .get(transfer.source_value_id.as_str())
+                            .copied()
+                            .ok_or_else(|| anyhow::anyhow!("no native slot for edge source {}", transfer.source_value_id))?;
+                        let destination_slot = slots_by_value
+                            .get(transfer.destination_value_id.as_str())
+                            .copied()
+                            .ok_or_else(|| anyhow::anyhow!("no native slot for edge destination {}", transfer.destination_value_id))?;
+                        Ok(NativeGcRootTransfer {
+                            source_value_id: transfer.source_value_id,
+                            destination_value_id: transfer.destination_value_id,
+                            source_slot,
+                            destination_slot,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
                 requires_exception_handoff: map.requires_exception_handoff,
                 requires_continuation_transfer: map.requires_continuation_transfer,
             })
