@@ -244,7 +244,7 @@ Run on Ubuntu 24.04 with Rust 1.100.0 and LLVM 18:
 ```sh
 sudo apt-get install llvm-18-dev clang-18 build-essential binutils
 LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \
-  cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+  cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \
   cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \

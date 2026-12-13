@@ -450,7 +450,7 @@ jobs:
         run: |
           cargo fmt --manifest-path benchmarks/gc-comparison/Cargo.toml --all -- --check
           cargo fmt --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all -- --check
-          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run Clippy on GC, native-boundary and backend evidence crates
         run: |

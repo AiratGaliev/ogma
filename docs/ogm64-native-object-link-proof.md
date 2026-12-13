@@ -100,7 +100,7 @@ sudo apt-get update
 sudo apt-get install -y llvm-18-dev clang-18 build-essential binutils
 export LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
 
-cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release \

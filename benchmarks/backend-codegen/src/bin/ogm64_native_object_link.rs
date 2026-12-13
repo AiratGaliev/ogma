@@ -11,10 +11,10 @@ mod core_ir_lowering;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use core_ir_lowering::{LoweringDecision, compile_cranelift, compile_llvm, lower_function};
-use ogma_core_ir::{FunctionDocument, parse_and_verify};
 use ogma_backend_codegen_benchmark::ogm64_native_object::{
     LinkRecord, NativeObjectManifest, RuntimeAbiVersion, format_link_failure,
 };
+use ogma_core_ir::{FunctionDocument, parse_and_verify};
 use serde_json::{Value as JsonValue, json};
 use std::{
     env, fs,
@@ -54,8 +54,9 @@ fn load_function(root: &Path) -> Result<core_ir_lowering::NativeFunction> {
     let fixture_path = root.join("tests/core-ir/fixtures/positive-ssa-branch.json");
     let content = fs::read_to_string(&fixture_path)
         .with_context(|| format!("read {}", fixture_path.display()))?;
-    let document: FunctionDocument = parse_and_verify(&content)
-        .map_err(|diagnostics| anyhow!("OGM-64 Core IR input failed verification: {diagnostics:?}"))?;
+    let document: FunctionDocument = parse_and_verify(&content).map_err(|diagnostics| {
+        anyhow!("OGM-64 Core IR input failed verification: {diagnostics:?}")
+    })?;
     match lower_function(&document) {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
@@ -95,14 +96,21 @@ fn find_embedding_rlib() -> Result<(PathBuf, PathBuf)> {
         .context("proof runner executable has no parent directory")?;
     let dependency_dir = release_dir.join("deps");
     let mut candidates = fs::read_dir(&dependency_dir)
-        .with_context(|| format!("read Rust dependency directory {}", dependency_dir.display()))?
+        .with_context(|| {
+            format!(
+                "read Rust dependency directory {}",
+                dependency_dir.display()
+            )
+        })?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("libogma_embedding-"))
-                && path.extension().is_some_and(|extension| extension == "rlib")
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "rlib")
         })
         .collect::<Vec<_>>();
     candidates.sort();
@@ -236,7 +244,10 @@ fn compile_and_run_rust_host(
         driver: "rustc with its configured target linker".to_owned(),
         driver_version: format!(
             "{rustc_version}; {}",
-            program_version("cc", "--version").lines().next().unwrap_or("linker driver version unavailable")
+            program_version("cc", "--version")
+                .lines()
+                .next()
+                .unwrap_or("linker driver version unavailable")
         ),
         arguments: arguments.clone(),
         output_executable: executable_path
@@ -244,7 +255,9 @@ fn compile_and_run_rust_host(
             .and_then(|name| name.to_str())
             .unwrap_or("ogma-native-host")
             .to_owned(),
-        execution_status: "passed; instantiated Engine/Runtime/Context and called exported C ABI function twice".to_owned(),
+        execution_status:
+            "passed; instantiated Engine/Runtime/Context and called exported C ABI function twice"
+                .to_owned(),
     };
     Ok((link_record, stdout))
 }
@@ -380,7 +393,10 @@ fn main() -> Result<()> {
     let function = load_function(&root)?;
     ensure!(
         function.parameters.len() == 2
-            && function.parameters.iter().all(|parameter| parameter.value_type == core_ir_lowering::NativeType::F64)
+            && function
+                .parameters
+                .iter()
+                .all(|parameter| parameter.value_type == core_ir_lowering::NativeType::F64)
             && function.return_type == core_ir_lowering::NativeType::F64,
         "OGM-64 link fixture must lower to the declared C ABI f64(f64, f64) signature"
     );

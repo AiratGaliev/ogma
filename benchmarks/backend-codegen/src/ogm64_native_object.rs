@@ -251,7 +251,11 @@ impl NativeObjectManifest {
     ) -> Result<Self> {
         let inventory = inspect_object(object_bytes)?;
         let pointer_width_bits = if inventory.is_64_bit { 64 } else { 32 };
-        let endianness = if inventory.little_endian { "little" } else { "big" };
+        let endianness = if inventory.little_endian {
+            "little"
+        } else {
+            "big"
+        };
         let target = TargetRecord {
             triple: target_triple.to_owned(),
             architecture: inventory.architecture.clone(),
@@ -459,7 +463,9 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
                     let symbol = file
                         .symbol_by_index(index)
                         .context("relocation references a missing object symbol")?;
-                    let name = symbol.name().context("relocation symbol name is unreadable")?;
+                    let name = symbol
+                        .name()
+                        .context("relocation symbol name is unreadable")?;
                     ensure!(
                         !name.is_empty(),
                         "relocation references an unnamed object symbol in section {name}"
@@ -673,10 +679,13 @@ mod tests {
     }
 
 
-
     #[test]
     fn object_inventory_records_real_external_symbol_relocations() {
-        let nonce = format!("{}-{}", std::process::id(), std::thread::current().name().unwrap_or("test"));
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        );
         let stem = format!("ogm64-relocation-{nonce}");
         let directory = std::env::temp_dir();
         let source_path = directory.join(format!("{stem}.c"));
@@ -707,7 +716,10 @@ mod tests {
             "real compiler-generated object should contain at least one relocation"
         );
         assert!(
-            inventory.required_symbols.iter().any(|symbol| symbol == "ogm64_external"),
+            inventory
+                .required_symbols
+                .iter()
+                .any(|symbol| symbol == "ogm64_external"),
             "external relocation target was not recorded: {:?}",
             inventory.required_symbols
         );
