@@ -1,0 +1,716 @@
+//! Backend-neutral precise liveness for GC-managed values in verified Core IR.
+
+use anyhow::{Result, bail};
+use ogma_core_ir::{
+    BasicBlock, BlockParameter, ExceptionFlow, FunctionDocument, Representation, Terminator,
+    verify_document,
+};
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Stable identity of a native frame's function descriptor.
+pub fn stable_function_id(function_id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in function_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
+/// Whether a Core IR representation can contain a GC-managed JavaScript value.
+#[must_use]
+pub fn is_gc_managed_representation(representation: Representation) -> bool {
+    matches!(
+        representation,
+        Representation::Boxed
+            | Representation::StringRef
+            | Representation::SymbolRef
+            | Representation::BigintRef
+            | Representation::ObjectRef
+            | Representation::ArrayRef
+            | Representation::FunctionRef
+            | Representation::ExceptionRef
+    )
+}
+
+/// Stable assignment from a Core IR SSA value to one native shadow-root slot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NativeGcRootValue {
+    /// Original Core IR value identity.
+    pub value_id: String,
+    /// Fixed zero-based slot within this function's native frame.
+    pub slot: u32,
+}
+
+/// Position at which a native frame must publish a new exact root map.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeGcSafepointKind {
+    /// Before the first native instruction, after function arguments are materialized.
+    FunctionEntry,
+    /// At entry to a non-entry CFG block, after edge arguments become block parameters.
+    BlockEntry,
+    /// Immediately before a Core IR instruction with a GC-capable effect.
+    InstructionBefore,
+    /// Immediately after a GC-capable instruction has materialized its result.
+    InstructionAfter,
+    /// At a normal function return, before transferring the result to the caller.
+    FunctionReturn,
+    /// After the result has been transferred to a callback or host root, before frame teardown.
+    FrameCleanup,
+}
+
+/// Exact live-reference set at one native safepoint.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NativeGcSafepoint {
+    /// Unique function-local safepoint identity.
+    pub id: u32,
+    /// Position in the native control-flow graph.
+    pub kind: NativeGcSafepointKind,
+    /// Core IR basic block containing this safepoint, when applicable.
+    pub block_id: Option<String>,
+    /// Core IR instruction causing the safepoint, when applicable.
+    pub instruction_id: Option<String>,
+    /// Sorted live SSA value identities represented by the map.
+    pub live_values: Vec<String>,
+    /// Sorted unique root-slot indexes corresponding to live_values.
+    pub live_slots: Vec<u32>,
+    /// True when the target exception handler consumes an implicit exception value.
+    /// The exception transfer must materialize that value in its assigned slot before
+    /// the handler's first safepoint; native exception handoff is owned by OGM-66.
+    pub requires_exception_handoff: bool,
+    /// True when this safepoint is on a suspension-capable operation.
+    /// Native frames cannot remain active across suspension without continuation roots.
+    pub requires_continuation_transfer: bool,
+}
+
+/// Validated precise root-map plan derived from one verified Core IR function.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NativeGcFramePlan {
+    /// Stable non-zero function identity.
+    pub function_id: u64,
+    /// Original Core IR function identity.
+    pub source_function_id: String,
+    /// Fixed number of root slots reserved by the native activation.
+    pub root_slot_count: u32,
+    /// Stable SSA-value-to-slot assignment.
+    pub roots: Vec<NativeGcRootValue>,
+    /// All entry, block, effect, return and teardown maps in emission order.
+    pub safepoints: Vec<NativeGcSafepoint>,
+}
+
+impl NativeGcFramePlan {
+    /// Validate the plan's slot assignment, map identity, ordering and bounds.
+    pub fn validate(&self) -> Result<()> {
+        if self.function_id == 0 || self.source_function_id.is_empty() {
+            bail!("native GC plan requires stable non-empty function identity");
+        }
+        if self.roots.len() != self.root_slot_count as usize {
+            bail!(
+                "native GC plan root count mismatch: slots={} roots={}",
+                self.root_slot_count,
+                self.roots.len()
+            );
+        }
+        let mut root_ids = HashSet::with_capacity(self.roots.len());
+        for (expected_slot, root) in self.roots.iter().enumerate() {
+            if root.value_id.is_empty()
+                || root.slot as usize != expected_slot
+                || !root_ids.insert(root.value_id.as_str())
+            {
+                bail!("native GC plan contains duplicate or unstable root slot assignments");
+            }
+        }
+        if self.safepoints.is_empty() {
+            bail!("native GC plan must contain at least a function-entry map");
+        }
+        let mut ids = HashSet::with_capacity(self.safepoints.len());
+        for map in &self.safepoints {
+            if !ids.insert(map.id)
+                || map.live_values.len() != map.live_slots.len()
+                || map.live_slots.iter().any(|slot| *slot >= self.root_slot_count)
+                || map.live_slots.windows(2).any(|pair| pair[0] >= pair[1])
+            {
+                bail!("native GC plan contains an invalid safepoint map {}", map.id);
+            }
+            for (value_id, slot) in map.live_values.iter().zip(&map.live_slots) {
+                let root = self
+                    .roots
+                    .get(*slot as usize)
+                    .ok_or_else(|| anyhow::anyhow!("native GC slot {slot} is out of bounds"))?;
+                if root.value_id != *value_id {
+                    bail!(
+                        "native GC safepoint {} maps {} to slot {}, but slot belongs to {}",
+                        map.id,
+                        value_id,
+                        slot,
+                        root.value_id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Retrieve a safepoint by stable function-local identity.
+    #[must_use]
+    pub fn safepoint(&self, id: u32) -> Option<&NativeGcSafepoint> {
+        self.safepoints.iter().find(|map| map.id == id)
+    }
+
+    /// Find the map produced for a specific instruction boundary.
+    #[must_use]
+    pub fn instruction_safepoint(
+        &self,
+        instruction_id: &str,
+        kind: NativeGcSafepointKind,
+    ) -> Option<&NativeGcSafepoint> {
+        self.safepoints.iter().find(|map| {
+            map.instruction_id.as_deref() == Some(instruction_id) && map.kind == kind
+        })
+    }
+}
+
+#[derive(Default)]
+struct BlockLiveness {
+    uses: BTreeSet<String>,
+    definitions: HashSet<String>,
+    live_in: BTreeSet<String>,
+    live_out: BTreeSet<String>,
+}
+
+struct RawSafepoint {
+    id: u32,
+    kind: NativeGcSafepointKind,
+    block_id: Option<String>,
+    instruction_id: Option<String>,
+    live_values: BTreeSet<String>,
+    requires_exception_handoff: bool,
+    requires_continuation_transfer: bool,
+}
+
+fn is_gc_value(document: &FunctionDocument, value_id: &str) -> bool {
+    let function = &document.function;
+    if function.parameters.iter().any(|parameter| {
+        parameter.id == value_id && is_gc_managed_representation(parameter.representation)
+    }) {
+        return true;
+    }
+    for block in &function.blocks {
+        for parameter in &block.parameters {
+            if let BlockParameter::Value(value) = parameter
+                && value.id == value_id
+                && is_gc_managed_representation(value.representation)
+            {
+                return true;
+            }
+        }
+        if block.exception_parameter.as_ref().is_some_and(|value| {
+            value.id == value_id && is_gc_managed_representation(value.representation)
+        }) {
+            return true;
+        }
+        if block.instructions.iter().any(|instruction| {
+            instruction.result.as_ref().is_some_and(|value| {
+                value.id == value_id && is_gc_managed_representation(value.representation)
+            })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_gc_value(document: &FunctionDocument, set: &mut BTreeSet<String>, value: &str) {
+    if is_gc_value(document, value) {
+        set.insert(value.to_owned());
+    }
+}
+
+fn edge_live_values(
+    document: &FunctionDocument,
+    target: &BasicBlock,
+    arguments: &[String],
+    target_live_in: &BTreeSet<String>,
+) -> Result<(BTreeSet<String>, bool)> {
+    if arguments.len() != target.parameters.len() {
+        bail!(
+            "Core IR edge to {} has {} arguments for {} parameters",
+            target.id,
+            arguments.len(),
+            target.parameters.len()
+        );
+    }
+    let mut live = BTreeSet::new();
+    let mut mapped_parameters = HashSet::new();
+    let mut requires_exception_handoff = false;
+    for (parameter, argument) in target.parameters.iter().zip(arguments) {
+        match parameter {
+            BlockParameter::Value(value) => {
+                mapped_parameters.insert(value.id.clone());
+                if target_live_in.contains(&value.id) {
+                    add_gc_value(document, &mut live, argument);
+                }
+            }
+            BlockParameter::Effect(effect) => {
+                mapped_parameters.insert(effect.id.clone());
+            }
+        }
+    }
+    if let Some(exception_parameter) = &target.exception_parameter
+        && target_live_in.contains(&exception_parameter.id)
+    {
+        requires_exception_handoff =
+            is_gc_managed_representation(exception_parameter.representation);
+    }
+    for value in target_live_in {
+        if mapped_parameters.contains(value)
+            || target
+                .exception_parameter
+                .as_ref()
+                .is_some_and(|exception| exception.id == *value)
+        {
+            continue;
+        }
+        add_gc_value(document, &mut live, value);
+    }
+    Ok((live, requires_exception_handoff))
+}
+
+fn normal_edges(block: &BasicBlock) -> Vec<(String, Vec<String>)> {
+    match &block.terminator {
+        Terminator::Jump {
+            target, arguments, ..
+        } => vec![(target.clone(), arguments.clone())],
+        Terminator::Branch {
+            then_edge,
+            else_edge,
+            ..
+        } => vec![
+            (then_edge.target.clone(), then_edge.arguments.clone()),
+            (else_edge.target.clone(), else_edge.arguments.clone()),
+        ],
+        Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+    }
+}
+
+fn instruction_exception_edge(
+    instruction: &ogma_core_ir::Instruction,
+) -> Option<(String, Vec<String>)> {
+    match instruction.exception.as_ref()? {
+        ExceptionFlow::Propagate => None,
+        ExceptionFlow::Edge { target, arguments } => Some((target.clone(), arguments.clone())),
+    }
+}
+
+fn needs_safepoint(effects: ogma_core_ir::Effects) -> bool {
+    effects.may_gc
+        || effects.may_allocate
+        || effects.may_throw
+        || effects.may_call_host
+        || effects.may_reenter
+}
+
+fn push_map(
+    maps: &mut Vec<RawSafepoint>,
+    next_id: &mut u32,
+    kind: NativeGcSafepointKind,
+    block_id: Option<String>,
+    instruction_id: Option<String>,
+    live_values: BTreeSet<String>,
+    requires_exception_handoff: bool,
+    requires_continuation_transfer: bool,
+) -> Result<()> {
+    let id = *next_id;
+    *next_id = next_id
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("native GC safepoint ID overflow"))?;
+    maps.push(RawSafepoint {
+        id,
+        kind,
+        block_id,
+        instruction_id,
+        live_values,
+        requires_exception_handoff,
+        requires_continuation_transfer,
+    });
+    Ok(())
+}
+
+/// Compute precise GC liveness from verified SSA definitions, operands, normal CFG edges,
+/// block-parameter transfers and exceptional-handler edges.
+///
+/// This analysis is backend-neutral and intentionally does not decide whether the current
+/// native lowering supports every operation. A backend that cannot materialize one of the
+/// maps must reject native lowering rather than silently omit a managed reference.
+pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeGcFramePlan> {
+    let diagnostics = verify_document(document);
+    if !diagnostics.is_empty() {
+        bail!("cannot derive native GC roots from unverified Core IR: {diagnostics:?}");
+    }
+    let function = &document.function;
+    let blocks_by_id = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.as_str(), block))
+        .collect::<HashMap<_, _>>();
+    let mut liveness = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.clone(), BlockLiveness::default()))
+        .collect::<HashMap<_, _>>();
+
+    for block in &function.blocks {
+        let state = liveness
+            .get_mut(&block.id)
+            .ok_or_else(|| anyhow::anyhow!("missing liveness state for block {}", block.id))?;
+        for instruction in &block.instructions {
+            for operand in &instruction.operands {
+                if !state.definitions.contains(operand) {
+                    add_gc_value(document, &mut state.uses, operand);
+                }
+            }
+            if let Some(result) = &instruction.result
+                && is_gc_managed_representation(result.representation)
+            {
+                state.definitions.insert(result.id.clone());
+            }
+        }
+        match &block.terminator {
+            Terminator::Return { value: Some(value), .. } => {
+                if !state.definitions.contains(value) {
+                    add_gc_value(document, &mut state.uses, value);
+                }
+            }
+            Terminator::Branch { condition, .. } => {
+                if !state.definitions.contains(condition) {
+                    add_gc_value(document, &mut state.uses, condition);
+                }
+            }
+            Terminator::Jump { .. }
+            | Terminator::Return { value: None, .. }
+            | Terminator::Unreachable { .. } => {}
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in function.blocks.iter().rev() {
+            let mut next_out = BTreeSet::new();
+            for (target_id, arguments) in normal_edges(block) {
+                let target = blocks_by_id
+                    .get(target_id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing CFG target block {target_id}"))?;
+                let target_live = &liveness
+                    .get(target_id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing liveness target {target_id}"))?
+                    .live_in;
+                let (edge_live, _) = edge_live_values(document, target, &arguments, target_live)?;
+                next_out.extend(edge_live);
+            }
+            let state = liveness
+                .get_mut(&block.id)
+                .ok_or_else(|| anyhow::anyhow!("missing liveness state for block {}", block.id))?;
+            let mut next_in = state.uses.clone();
+            next_in.extend(
+                next_out
+                    .iter()
+                    .filter(|value| !state.definitions.contains(*value))
+                    .cloned(),
+            );
+            if next_out != state.live_out || next_in != state.live_in {
+                state.live_out = next_out;
+                state.live_in = next_in;
+                changed = true;
+            }
+        }
+    }
+
+    let mut raw_maps = Vec::new();
+    let mut next_id = 0_u32;
+    let entry_live = liveness
+        .get(&function.entry_block)
+        .ok_or_else(|| anyhow::anyhow!("function entry block is missing"))?
+        .live_in
+        .clone();
+    push_map(
+        &mut raw_maps,
+        &mut next_id,
+        NativeGcSafepointKind::FunctionEntry,
+        Some(function.entry_block.clone()),
+        None,
+        entry_live,
+        false,
+        false,
+    )?;
+
+    for block in &function.blocks {
+        if block.id != function.entry_block {
+            let entry_live = liveness
+                .get(&block.id)
+                .ok_or_else(|| anyhow::anyhow!("missing block liveness {}", block.id))?
+                .live_in
+                .clone();
+            let exception_live = block.exception_parameter.as_ref().is_some_and(|exception| {
+                entry_live.contains(&exception.id)
+                    && is_gc_managed_representation(exception.representation)
+            });
+            push_map(
+                &mut raw_maps,
+                &mut next_id,
+                NativeGcSafepointKind::BlockEntry,
+                Some(block.id.clone()),
+                None,
+                entry_live,
+                exception_live,
+                false,
+            )?;
+        }
+
+        let state = liveness
+            .get(&block.id)
+            .ok_or_else(|| anyhow::anyhow!("missing block liveness {}", block.id))?;
+        let mut terminator_live = state.live_out.clone();
+        match &block.terminator {
+            Terminator::Return { value: Some(value), .. } => {
+                add_gc_value(document, &mut terminator_live, value);
+            }
+            Terminator::Branch { condition, .. } => {
+                add_gc_value(document, &mut terminator_live, condition);
+            }
+            Terminator::Jump { .. }
+            | Terminator::Return { value: None, .. }
+            | Terminator::Unreachable { .. } => {}
+        }
+        if matches!(block.terminator, Terminator::Return { .. }) {
+            push_map(
+                &mut raw_maps,
+                &mut next_id,
+                NativeGcSafepointKind::FunctionReturn,
+                Some(block.id.clone()),
+                None,
+                terminator_live.clone(),
+                false,
+                false,
+            )?;
+        }
+
+        let mut current = terminator_live;
+        for instruction in block.instructions.iter().rev() {
+            let after = current.clone();
+            let mut before = after.clone();
+            if let Some(result) = &instruction.result {
+                before.remove(&result.id);
+            }
+            for operand in &instruction.operands {
+                add_gc_value(document, &mut before, operand);
+            }
+            let mut exception_handoff = false;
+            if let Some((target_id, arguments)) = instruction_exception_edge(instruction) {
+                let target = blocks_by_id
+                    .get(target_id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing exception target {target_id}"))?;
+                let target_live = &liveness
+                    .get(&target_id)
+                    .ok_or_else(|| anyhow::anyhow!("missing exception liveness {target_id}"))?
+                    .live_in;
+                let (edge_live, edge_exception) =
+                    edge_live_values(document, target, &arguments, target_live)?;
+                before.extend(edge_live);
+                exception_handoff |= edge_exception;
+            }
+
+            if needs_safepoint(instruction.effects) {
+                push_map(
+                    &mut raw_maps,
+                    &mut next_id,
+                    NativeGcSafepointKind::InstructionBefore,
+                    Some(block.id.clone()),
+                    Some(instruction.id.clone()),
+                    before.clone(),
+                    exception_handoff,
+                    instruction.effects.may_suspend,
+                )?;
+            }
+            if instruction.result.as_ref().is_some_and(|result| {
+                after.contains(&result.id)
+                    && is_gc_managed_representation(result.representation)
+            }) {
+                push_map(
+                    &mut raw_maps,
+                    &mut next_id,
+                    NativeGcSafepointKind::InstructionAfter,
+                    Some(block.id.clone()),
+                    Some(instruction.id.clone()),
+                    after,
+                    false,
+                    instruction.effects.may_suspend,
+                )?;
+            }
+            current = before;
+        }
+    }
+
+    // The frame-cleanup map is deliberately empty: generated code first transfers a
+    // return/inspection handle into a callback or host root, then publishes no native roots.
+    push_map(
+        &mut raw_maps,
+        &mut next_id,
+        NativeGcSafepointKind::FrameCleanup,
+        None,
+        None,
+        BTreeSet::new(),
+        false,
+        false,
+    )?;
+
+    let all_live_values = raw_maps
+        .iter()
+        .flat_map(|map| map.live_values.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let root_count = u32::try_from(all_live_values.len())
+        .map_err(|_| anyhow::anyhow!("native GC root-slot count exceeds u32"))?;
+    let roots = all_live_values
+        .into_iter()
+        .enumerate()
+        .map(|(slot, value_id)| NativeGcRootValue {
+            value_id,
+            slot: slot as u32,
+        })
+        .collect::<Vec<_>>();
+    let slots_by_value = roots
+        .iter()
+        .map(|root| (root.value_id.as_str(), root.slot))
+        .collect::<HashMap<_, _>>();
+    let safepoints = raw_maps
+        .into_iter()
+        .map(|map| {
+            let live_values = map.live_values.into_iter().collect::<Vec<_>>();
+            let live_slots = live_values
+                .iter()
+                .map(|value| {
+                    slots_by_value
+                        .get(value.as_str())
+                        .copied()
+                        .ok_or_else(|| anyhow::anyhow!("no native slot for live value {value}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(NativeGcSafepoint {
+                id: map.id,
+                kind: map.kind,
+                block_id: map.block_id,
+                instruction_id: map.instruction_id,
+                live_values,
+                live_slots,
+                requires_exception_handoff: map.requires_exception_handoff,
+                requires_continuation_transfer: map.requires_continuation_transfer,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let plan = NativeGcFramePlan {
+        function_id: stable_function_id(&function.id),
+        source_function_id: function.id.clone(),
+        root_slot_count: root_count,
+        roots,
+        safepoints,
+    };
+    plan.validate()?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogma_core_ir::parse_and_verify;
+
+    fn fixture(source: &str) -> FunctionDocument {
+        parse_and_verify(source).expect("Core IR liveness fixture must verify")
+    }
+
+    #[test]
+    fn gc_reference_copy_emits_entry_before_after_return_and_cleanup_maps() {
+        let document = fixture(include_str!("../fixtures/ogm65-native-gc-copy.json"));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        assert_eq!(plan.root_slot_count, 2);
+        assert_eq!(
+            plan.roots
+                .iter()
+                .map(|root| (root.value_id.as_str(), root.slot))
+                .collect::<Vec<_>>(),
+            vec![("arg", 0), ("copied", 1)]
+        );
+        assert_eq!(
+            plan.safepoints
+                .iter()
+                .map(|map| (map.id, map.kind, map.live_values.clone(), map.live_slots.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    0,
+                    NativeGcSafepointKind::FunctionEntry,
+                    vec!["arg".to_owned()],
+                    vec![0]
+                ),
+                (
+                    1,
+                    NativeGcSafepointKind::InstructionBefore,
+                    vec!["arg".to_owned()],
+                    vec![0]
+                ),
+                (
+                    2,
+                    NativeGcSafepointKind::InstructionAfter,
+                    vec!["copied".to_owned()],
+                    vec![1]
+                ),
+                (
+                    3,
+                    NativeGcSafepointKind::FunctionReturn,
+                    vec!["copied".to_owned()],
+                    vec![1]
+                ),
+                (
+                    4,
+                    NativeGcSafepointKind::FrameCleanup,
+                    vec![],
+                    vec![]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn call_boundary_maps_only_references_live_across_each_effectful_call() {
+        let document = fixture(include_str!("../../../tests/core-ir/fixtures/positive-call-boundary.json"));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        let add = plan
+            .instruction_safepoint("add_string_dynamic", NativeGcSafepointKind::InstructionBefore)
+            .expect("add safepoint");
+        assert_eq!(
+            add.live_values,
+            vec!["callee".to_owned(), "receiver".to_owned(), "text".to_owned()]
+        );
+        let call = plan
+            .instruction_safepoint("invoke_dynamic", NativeGcSafepointKind::InstructionBefore)
+            .expect("call safepoint");
+        assert_eq!(
+            call.live_values,
+            vec!["callee".to_owned(), "mixed_sum".to_owned(), "receiver".to_owned()]
+        );
+        assert!(!call.live_values.contains(&"object_left".to_owned()));
+        assert!(!call.live_values.contains(&"object_right".to_owned()));
+    }
+
+    #[test]
+    fn exception_handler_reference_is_rooted_at_handler_safepoints() {
+        let document = fixture(include_str!("../../../tests/core-ir/fixtures/positive-dynamic-exception.json"));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        let rethrow = plan
+            .instruction_safepoint("rethrow", NativeGcSafepointKind::InstructionBefore)
+            .expect("rethrow safepoint");
+        assert_eq!(rethrow.live_values, vec!["caught".to_owned()]);
+        assert_eq!(rethrow.live_slots.len(), 1);
+    }
+}
