@@ -3,7 +3,7 @@
 #[path = "../native_gc_codegen.rs"]
 mod native_gc_codegen;
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, ensure};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use serde_json::{Value as JsonValue, json};
 use std::{
