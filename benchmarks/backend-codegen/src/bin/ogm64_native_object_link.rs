@@ -19,6 +19,7 @@ use ogm64_native_object::{
 use ogma_core_ir::{FunctionDocument, parse_and_verify};
 use serde_json::{Value as JsonValue, json};
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -91,37 +92,92 @@ fn rustc_version() -> String {
     program_version("rustc", "--version")
 }
 
-fn find_embedding_rlib() -> Result<(PathBuf, PathBuf)> {
+fn collect_rlib_search_paths(
+    directory: &Path,
+    depth: usize,
+    embedding_candidates: &mut Vec<PathBuf>,
+    dependency_directories: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    // Cargo places normal dependency artifacts under deps/ and can place
+    // workspace path-crate artifacts under build/<crate>/<hash>/out.
+    // Search the profile directory recursively, but avoid huge incremental
+    // compiler state and stop before unrelated nested output trees.
+    if depth > 6 {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error)
+            if depth > 0
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+        {
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("read Rust artifact directory {}", directory.display())
+            });
+        }
+    };
+
+    for entry in entries {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_file() {
+            if path.extension().is_some_and(|extension| extension == "rlib") {
+                dependency_directories.insert(directory.to_path_buf());
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("libogma_embedding-"))
+                {
+                    embedding_candidates.push(path);
+                }
+            }
+        } else if file_type.is_dir() {
+            let name = entry.file_name();
+            if name == "incremental" || name == ".fingerprint" || name == "examples" {
+                continue;
+            }
+            collect_rlib_search_paths(
+                &path,
+                depth + 1,
+                embedding_candidates,
+                dependency_directories,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn find_embedding_rlib() -> Result<(Vec<PathBuf>, PathBuf)> {
     let executable = env::current_exe().context("resolve proof runner executable")?;
-    let release_dir = executable
+    let profile_dir = executable
         .parent()
         .context("proof runner executable has no parent directory")?;
-    let dependency_dir = release_dir.join("deps");
-    let mut candidates = fs::read_dir(&dependency_dir)
-        .with_context(|| {
-            format!(
-                "read Rust dependency directory {}",
-                dependency_dir.display()
-            )
-        })?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("libogma_embedding-"))
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "rlib")
-        })
-        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    let mut dependency_directories = BTreeSet::new();
+    collect_rlib_search_paths(
+        profile_dir,
+        0,
+        &mut candidates,
+        &mut dependency_directories,
+    )?;
     candidates.sort();
     let rlib = candidates
         .pop()
         .context("Cargo did not build the ogma-embedding rlib required by the Rust host probe")?;
-    Ok((dependency_dir, rlib))
+    ensure!(
+        !dependency_directories.is_empty(),
+        "Cargo produced no Rust dependency directories below {}",
+        profile_dir.display()
+    );
+    Ok((dependency_directories.into_iter().collect(), rlib))
 }
-
 fn rust_host_source(symbol: &str, backend: &str) -> Result<String> {
     let link_name = serde_json::to_string(symbol)?;
     let backend_literal = serde_json::to_string(backend)?;
@@ -184,7 +240,7 @@ fn compile_and_run_rust_host(
     output_dir: &Path,
     rustc: &str,
     rustc_version: &str,
-    rust_host_dependencies: &Path,
+    rust_host_dependency_directories: &[PathBuf],
     embedding_rlib: &Path,
 ) -> Result<(LinkRecord, String)> {
     let backend_dir = output_dir.join(backend);
@@ -197,20 +253,24 @@ fn compile_and_run_rust_host(
     fs::write(&source_path, rust_host_source(symbol, backend)?)
         .with_context(|| format!("write Rust host source {}", source_path.display()))?;
 
-    let arguments = vec![
+    let mut arguments = vec![
         "--edition=2024".to_owned(),
         "--crate-name".to_owned(),
         format!("ogma_native_host_{backend}"),
         source_path.display().to_string(),
-        "-L".to_owned(),
-        format!("dependency={}", rust_host_dependencies.display()),
+    ];
+    for directory in rust_host_dependency_directories {
+        arguments.push("-L".to_owned());
+        arguments.push(format!("dependency={}", directory.display()));
+    }
+    arguments.extend([
         "--extern".to_owned(),
         format!("ogma_embedding={}", embedding_rlib.display()),
         "-C".to_owned(),
         format!("link-arg={}", object_path.display()),
         "-o".to_owned(),
         executable_path.display().to_string(),
-    ];
+    ]);
     let output = Command::new(rustc)
         .args(&arguments)
         .output()
@@ -274,7 +334,7 @@ fn emit_candidate(
     runtime_abi: RuntimeAbiVersion,
     rustc: &str,
     rustc_version: &str,
-    dependency_dir: &Path,
+    dependency_directories: &[PathBuf],
     embedding_rlib: &Path,
 ) -> Result<JsonValue> {
     let backend_dir = output_dir.join(backend);
@@ -358,7 +418,7 @@ fn emit_candidate(
         output_dir,
         rustc,
         rustc_version,
-        dependency_dir,
+        dependency_directories,
         embedding_rlib,
     )?;
     manifest.link = Some(link);
@@ -407,7 +467,7 @@ fn main() -> Result<()> {
     let target_triple = target_lexicon::HOST.to_string();
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let rustc_version = rustc_version();
-    let (dependency_dir, embedding_rlib) = find_embedding_rlib()?;
+    let (dependency_directories, embedding_rlib) = find_embedding_rlib()?;
     let candidates = ["cranelift", "llvm"]
         .into_iter()
         .map(|backend| {
@@ -420,7 +480,7 @@ fn main() -> Result<()> {
                 runtime_abi,
                 &rustc,
                 &rustc_version,
-                &dependency_dir,
+                &dependency_directories,
                 &embedding_rlib,
             )
         })

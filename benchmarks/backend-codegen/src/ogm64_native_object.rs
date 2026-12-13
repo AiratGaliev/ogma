@@ -474,12 +474,12 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
                         // object structure, not unresolved host/runtime symbols.
                         match symbol.section() {
                             object::SymbolSection::Section(section_index) => {
-                                let target_section = file
-                                    .section_by_index(section_index)
-                                    .context("unnamed relocation symbol references a missing section")?;
-                                let section_name = target_section
-                                    .name()
-                                    .context("unnamed relocation target section name is unreadable")?;
+                                let target_section = file.section_by_index(section_index).context(
+                                    "unnamed relocation symbol references a missing section",
+                                )?;
+                                let section_name = target_section.name().context(
+                                    "unnamed relocation target section name is unreadable",
+                                )?;
                                 format!("<section:{section_name}>")
                             }
                             object::SymbolSection::Undefined => {
