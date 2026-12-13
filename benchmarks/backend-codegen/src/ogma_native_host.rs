@@ -1,7 +1,7 @@
-//! Shared native-object integration host for the isolated OGM-64 proof.
-//!
-//! Cargo compiles this source as two separate binaries so its normal target
-//! dependency metadata and configured linker are used for each native object.
+// Shared native-object integration host for the isolated OGM-64 proof.
+//
+// Cargo compiles this source as two separate binaries so its normal target
+// dependency metadata and configured linker are used for each native object.
 
 use ogma_embedding::{Engine, EngineConfig};
 
