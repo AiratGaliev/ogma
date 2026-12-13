@@ -346,7 +346,14 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
             let reference = module.declare_func_in_func(helper, builder.func);
             let call = builder.ins().call(reference, arguments);
             let status = builder.inst_results(call)[0];
-            builder.ins().bor(aggregate, status)
+            let no_prior_error = builder.ins().icmp_imm(
+                cranelift_codegen::ir::condcodes::IntCC::Equal,
+                aggregate,
+                0,
+            );
+            // OgmaStatus values are sequential error codes, not independent flags.
+            // Preserve the first failure instead of OR-ing two statuses into a third.
+            builder.ins().select(no_prior_error, status, aggregate)
         };
 
         aggregate = call_helper(
@@ -562,7 +569,22 @@ fn call_llvm_helper<'ctx>(
         .basic()
         .ok_or_else(|| anyhow!("LLVM helper {name} has no status result"))?
         .into_int_value();
-    Ok(builder.build_or(aggregate, value, &format!("{name}_aggregate"))?)
+    let no_prior_error = builder.build_int_compare(
+        IntPredicate::EQ,
+        aggregate,
+        aggregate.get_type().const_zero(),
+        &format!("{name}_no_prior_error"),
+    )?;
+    // OgmaStatus values are sequential error codes, not independent flags.
+    // Preserve the first failure instead of OR-ing two statuses into a third.
+    Ok(builder
+        .build_select(
+            no_prior_error,
+            value,
+            aggregate,
+            &format!("{name}_first_error"),
+        )?
+        .into_int_value())
 }
 
 /// Emit the LLVM candidate from the same verified Core IR root-map plan.
