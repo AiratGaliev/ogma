@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
-    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC,
+    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC,
     EFFECT_MAY_THROW, Engine, EngineConfig, ExecutionCompletion, ExecutionRequest,
     NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle, OgmaHandle,
     OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
@@ -182,11 +182,26 @@ unsafe extern "C-unwind" fn native_gc_callback(
         let mut frame = OgmaNativeFrameHandle::default();
         // SAFETY: this callback is running inside an active Ogma HostCallContext.
         let status = unsafe { enter_unclosed_native_frame(runtime, context, &mut frame) };
-        return if status == OgmaStatus::OK {
-            OgmaStatus::CALLBACK_ERROR
-        } else {
-            status
-        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        // A JavaScript throw is a valid script completion, not a callback transport
+        // failure. The active callback guard must still clean up this unclosed frame.
+        let mut thrown = OgmaHandle::default();
+        // SAFETY: Runtime/Context are active for this callback and output is local.
+        let create_status = unsafe { ogma_context_create_object(runtime, &context, &mut thrown) };
+        if create_status != OgmaStatus::OK {
+            return create_status;
+        }
+        // SAFETY: callback supplied writable completion storage.
+        unsafe {
+            completion.write(OgmaCompletion {
+                kind: COMPLETION_THROW,
+                reserved: 0,
+                value: thrown,
+            });
+        }
+        OgmaStatus::OK
     }
     if user_data == ptr::addr_of!(PANIC_MODE).cast_mut().cast::<c_void>() {
         let mut frame = OgmaNativeFrameHandle::default();
