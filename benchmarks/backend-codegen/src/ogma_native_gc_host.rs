@@ -296,7 +296,7 @@ pub fn run(backend: &str) -> Result<()> {
     );
     let engine = Engine::new(EngineConfig::default())
         .map_err(|error| anyhow::anyhow!("create Engine: {error:?}"))?;
-    let mut runtime = engine.create_runtime().context("create Runtime")?;
+    let mut runtime = engine.create_runtime().map_err(|error| anyhow::anyhow!("create Runtime: {error:?}"))?;
     let mut context = runtime.create_context().context("create Context")?;
     context
         .load_module(compile_module(
