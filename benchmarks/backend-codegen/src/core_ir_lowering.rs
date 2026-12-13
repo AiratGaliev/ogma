@@ -1430,9 +1430,6 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         (NativeType::GcRef, _) => {
                             bail!("ToNumber cannot consume an opaque GC reference")
                         }
-                        (NativeType::GcRef, _) => {
-                            bail!("ToNumber cannot consume an opaque GC reference")
-                        }
                     });
                     if instruction.effects.is_effectful() || instruction.exception.is_some() {
                         proof = Some(
@@ -4492,5 +4489,40 @@ mod tests {
             panic!("expected comparison operation");
         }
         assert!(verify_native_function(&function).is_err());
+    }
+
+
+    #[test]
+    fn object_reference_copy_is_lowered_with_precise_native_gc_maps() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-copy.json"))
+            .expect("read OGM-65 Core IR fixture");
+        let document = ogma_core_ir::parse_and_verify(&source)
+            .expect("OGM-65 object-reference copy fixture must verify");
+        let decision = lower_function(&document).expect("lower object-reference copy");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("object-reference copy should use the GC-root-aware native profile");
+        };
+
+        assert_eq!(function.parameters.len(), 1);
+        assert_eq!(function.parameters[0].value_type, NativeType::GcRef);
+        assert_eq!(function.return_type, NativeType::GcRef);
+        assert_eq!(function.gc_frame.source_function_id, "fn_ogm65_native_gc_copy");
+        assert_eq!(function.gc_frame.root_slot_count, 2);
+        assert_eq!(
+            function.gc_frame.roots.iter().map(|root| (root.value_id.as_str(), root.slot)).collect::<Vec<_>>(),
+            vec![("arg", 0), ("copied", 1)]
+        );
+        assert_eq!(
+            function.gc_frame.safepoints.iter().map(|map| (map.kind, map.live_slots.clone())).collect::<Vec<_>>(),
+            vec![
+                (native_gc_liveness::NativeGcSafepointKind::FunctionEntry, vec![0]),
+                (native_gc_liveness::NativeGcSafepointKind::InstructionBefore, vec![0]),
+                (native_gc_liveness::NativeGcSafepointKind::InstructionAfter, vec![1]),
+                (native_gc_liveness::NativeGcSafepointKind::FunctionReturn, vec![1]),
+                (native_gc_liveness::NativeGcSafepointKind::FrameCleanup, vec![]),
+            ]
+        );
+        verify_native_function(&function).expect("verify native object-reference copy");
     }
 }
