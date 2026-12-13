@@ -7,6 +7,7 @@ use ogma_core_ir::{
 };
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use ogma_runtime::{MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS};
 
 /// Stable identity of a native frame's function descriptor.
 pub fn stable_function_id(function_id: &str) -> u64 {
@@ -55,6 +56,8 @@ pub enum NativeGcSafepointKind {
     InstructionBefore,
     /// Immediately after a GC-capable instruction has materialized its result.
     InstructionAfter,
+    /// On a normal control-flow edge before transferring destination block parameters.
+    ControlFlowEdge,
     /// At a normal function return, before transferring the result to the caller.
     FunctionReturn,
     /// After the result has been transferred to a callback or host root, before frame teardown.
@@ -108,6 +111,11 @@ impl NativeGcFramePlan {
         if self.function_id == 0 || self.source_function_id.is_empty() {
             bail!("native GC plan requires stable non-empty function identity");
         }
+        if self.root_slot_count as usize > MAX_NATIVE_ROOT_SLOTS
+            || self.safepoints.len() > MAX_NATIVE_SAFEPOINTS
+        {
+            bail!("native GC frame exceeds Runtime root-map bounds");
+        }
         if self.roots.len() != self.root_slot_count as usize {
             bail!(
                 "native GC plan root count mismatch: slots={} roots={}",
@@ -130,6 +138,8 @@ impl NativeGcFramePlan {
         let mut ids = HashSet::with_capacity(self.safepoints.len());
         for map in &self.safepoints {
             if !ids.insert(map.id)
+                || (map.kind == NativeGcSafepointKind::ControlFlowEdge && map.edge_target.is_none())
+                || map.live_values.iter().collect::<HashSet<_>>().len() != map.live_values.len()
                 || map.live_values.len() != map.live_slots.len()
                 || map.live_slots.iter().any(|slot| *slot >= self.root_slot_count)
                 || map.live_slots.windows(2).any(|pair| pair[0] >= pair[1])
