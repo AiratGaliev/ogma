@@ -1430,6 +1430,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         (NativeType::GcRef, _) => {
                             bail!("ToNumber cannot consume an opaque GC reference")
                         }
+                        (NativeType::GcRef, _) => {
+                            bail!("ToNumber cannot consume an opaque GC reference")
+                        }
                     });
                     if instruction.effects.is_effectful() || instruction.exception.is_some() {
                         proof = Some(
@@ -1509,6 +1512,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     && !instruction.effects.may_suspend
                     && !instruction.effects.may_call_host
                     && !instruction.effects.may_reenter
+                    && !instruction.effects.may_mutate_shape
                     && result_fact.value_type == NativeType::GcRef
                     && operand_facts.len() == 1
                     && operand_facts[0].value_type == NativeType::GcRef;
