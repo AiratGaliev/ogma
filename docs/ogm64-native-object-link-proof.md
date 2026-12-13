@@ -1,0 +1,112 @@
+# OGM-64 — Native object format and Rust-host link proof
+
+## Status and architectural boundary
+
+This document describes an isolated engineering proof, not a production AOT provider.
+OGM-62 recorded an explicit NO-GO for selecting Cranelift or LLVM as the production
+backend. OGM-64 therefore keeps both candidates inside
+benchmarks/backend-codegen and does not add native backend dependencies or object-link
+APIs to the production workspace.
+
+The proof establishes a small, directly linkable native artifact contract. It does
+not close production backend selection, native stack maps/root integration, native
+exception propagation, or final application bundling.
+
+## Artifact contract
+
+Each candidate emits two separate files:
+
+- ogma-native.o — a target-specific relocatable object produced by the existing
+  semantics-preserving OGM-63 lowering.
+- ogma-native.ogma-manifest — a versioned JSON sidecar with format identifier
+  ogma.native-object and schema version 1.0.0.
+
+The manifest records:
+
+- backend candidate and pinned code-generator/toolchain versions;
+- target triple, object format, architecture, pointer width, endianness and the
+  host CPU feature-selection policy;
+- Runtime ABI major/minimum minor/patch compatibility;
+- exported entry symbol, explicit C calling convention and native signature;
+- every section, named symbol, relocation and undefined external symbol;
+- object byte length and CRC32 fingerprint;
+- source revision, Core IR contract, Rust compiler, and repeated-emission result;
+- the Rust linker-driver invocation and host execution outcome.
+
+CRC32 is a deterministic content fingerprint, not a cryptographic signature or
+artifact authenticity mechanism. The manifest schema contains no serialized Rust
+pointer, Runtime-private layout, machine address, or portable .ogmb payload field.
+Unknown fields are rejected during deserialization.
+
+## Pre-link validation
+
+The Rust harness parses the object bytes using the pinned object crate and checks
+the parsed inventory against the manifest before invoking rustc. It rejects:
+
+- unknown manifest format/schema versions;
+- a target triple, architecture, object format, pointer width or endianness mismatch;
+- a Runtime ABI major mismatch or a minimum minor newer than the linked Runtime;
+- a missing/non-exported native entry symbol or an unsupported C signature;
+- object size/fingerprint changes or a changed section/symbol/relocation inventory;
+- object emission that is not byte-identical when repeated with the same inputs.
+
+Undefined object symbols are recorded as the artifact's explicit host/runtime symbol
+requirements. The current two-argument primitive numeric fixture has no external
+native helper references, so the set is empty and checked as such. A future artifact
+using Runtime helpers must list those symbols and the corresponding compatible
+Runtime/host provider; it must not infer them from Rust internal symbols or pointers.
+
+The selected leaf function may legitimately contain no relocation records because
+its machine code references no external function or data. Its emitted relocation
+inventory is still parsed and compared before linking. A separate compiler-generated
+C fixture calls an undefined external function and tests that the same object reader
+records a real relocation and its required symbol. This avoids manufacturing a
+relocation in the AOT function merely to satisfy a non-semantic test condition.
+
+## Direct Rust-host integration
+
+The runner emits the same Core IR branch function using Cranelift 0.137.2 and LLVM
+18, then invokes the pinned Rust compiler with each object file as a direct linker
+input. The generated Rust host links the existing ogma-embedding rlib, obtains
+the public ABI-v1 descriptor, creates an Engine, Runtime and Context, then calls
+the exported object symbol using extern C fn(f64, f64) -> f64. It checks the native
+branch results against known values.
+
+The object and .ogma-manifest are not merged into .ogmb; they remain target
+artifacts. The linked host uses the embedding/interpreter/runtime dependency graph
+needed by this small host. The host does not enable Node compatibility and the
+native code-generation libraries are not linked into the host runtime image.
+
+Linker failures include the backend, target triple, object fingerprint, Rust
+compiler version, reproducible command arguments, stdout and stderr.
+
+## Target and reproducibility boundary
+
+The dedicated OGM-64 CI proof runs on Ubuntu 24.04 and verifies the host-native
+x86_64-unknown-linux-gnu object/link/execution path for both candidates. The
+initial product target matrix was not approved by OGM-62 and is not declared by
+this proof. Consequently this result must not be presented as evidence for ARM64,
+Windows, macOS, cross-linking, or a production supported-target commitment.
+
+Object determinism is checked by emitting the same candidate twice in one pinned
+runner with the same source revision, backend version, target triple and host CPU
+selection, then requiring byte-for-byte equality. This is a bounded same-host
+reproducibility claim, not cross-machine/cross-toolchain reproducibility.
+
+## Reproduction
+
+~~~sh
+sudo apt-get update
+sudo apt-get install -y llvm-18-dev clang-18 build-essential binutils
+export LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
+
+cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
+cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release \
+  --bin ogma-ogm64-native-object-link -- \
+  --output-dir /tmp/ogm64-native-object-link --revision "$(git rev-parse HEAD)"
+~~~
+
+The task-specific CI artifact retains the per-backend object, sidecar manifest,
+generated Rust host source, linked host executable and machine-readable report.

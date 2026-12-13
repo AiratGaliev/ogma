@@ -400,6 +400,7 @@ name = "ogma-backend-codegen-benchmark"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-module",
@@ -407,6 +408,7 @@ dependencies = [
  "cranelift-object",
  "inkwell",
  "libloading",
+ "object",
  "ogma-gc-comparison-proof",
  "ogma-isolate-allocator-proof",
  "ogma-host-execution-scope-proof",
