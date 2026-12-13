@@ -703,6 +703,14 @@ impl HostCallContext<'_> {
         self.heap.allocate_string(text)
     }
 
+    /// Allocates a JavaScript Object in the active Runtime.
+    ///
+    /// The returned Value is transient and must be rooted before any later
+    /// operation that may allocate or collect.
+    pub fn create_object(&mut self) -> Result<Value, HeapError> {
+        self.heap.allocate_object()
+    }
+
     /// Allocates a JavaScript String from exact UTF-16 code units.
     ///
     /// Unlike Rust strings, UTF-16 input may contain lone surrogates. This is
