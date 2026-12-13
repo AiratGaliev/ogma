@@ -40,7 +40,7 @@ unsafe extern "C" {
     static ogma_ogm65_native_gc_metadata: NativeGcMetadataV1;
 
     fn ogma_ogm65_gc_probe(
-        runtime: *const OgmaRuntime,
+        runtime: *const c_void,
         context: *const OgmaContextHandle,
         descriptor: *const OgmaNativeFrameDescriptorV1,
         roots: *const OgmaNativeRootSlotV1,
@@ -213,7 +213,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
     // SAFETY: all descriptor arrays and pointer arguments remain valid throughout the call.
     let status = unsafe {
         ogma_ogm65_gc_probe(
-            runtime,
+            runtime.cast::<c_void>(),
             &context,
             &descriptor,
             &roots,
