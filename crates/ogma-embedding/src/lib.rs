@@ -3664,10 +3664,10 @@ pub unsafe extern "C" fn ogma_context_release_value(
             .release_root(root)
             .map_err(|_| OgmaStatus::STALE_HANDLE)?;
         runtime.active_handles.borrow_mut().remove(&value);
-        if let Some(handles) = runtime.handle_frames.borrow_mut().last_mut() {
-            if let Some(index) = handles.iter().position(|handle| *handle == value) {
-                handles.remove(index);
-            }
+        if let Some(handles) = runtime.handle_frames.borrow_mut().last_mut()
+            && let Some(index) = handles.iter().position(|handle| *handle == value)
+        {
+            handles.remove(index);
         }
         Ok::<_, OgmaStatus>(())
     }));
