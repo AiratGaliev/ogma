@@ -8,7 +8,7 @@ use ogma_embedding::{
     OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaHostFunctionDescriptor,
     OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle, OgmaNativeRootSlotV1,
     OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, NATIVE_SAFEPOINT_COLLECT, NATIVE_ROOT_PROTOCOL_VERSION,
+    SIGNATURE_ID_GENERIC, NATIVE_ROOT_PROTOCOL_VERSION,
     ogma_context_create_object, ogma_abi_version,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
