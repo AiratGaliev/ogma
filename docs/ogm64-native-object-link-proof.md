@@ -66,9 +66,11 @@ relocation in the AOT function merely to satisfy a non-semantic test condition.
 ## Direct Rust-host integration
 
 The runner emits the same Core IR branch function using Cranelift 0.137.2 and LLVM
-18, then invokes the pinned Rust compiler with each object file as a direct linker
-input. The generated Rust host links the existing ogma-embedding rlib, obtains
-the public ABI-v1 descriptor, creates an Engine, Runtime and Context, then calls
+18, then invokes cargo rustc for a dedicated Cargo-managed Rust host target,
+passing each object file as a direct linker argument. Cargo resolves the pinned
+standalone dependency graph and the exact ogma-embedding/transitive metadata for
+the host. The generated Rust host obtains the public ABI-v1 descriptor, creates an
+Engine, Runtime and Context, then calls
 the exported object symbol using extern C fn(f64, f64) -> f64. It checks the native
 branch results against known values.
 

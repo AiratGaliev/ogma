@@ -231,9 +231,11 @@ exercises non-empty relocation parsing and records its undefined external symbol
 so the inventory implementation is tested on both empty and populated relocation
 sets.
 
-The runner then invokes the pinned Rust compiler with the object file as a direct
-link input and the already-built `ogma-embedding` rlib. The linked executable
-creates a real `Engine -> Runtime -> Context` and calls the emitted native symbol
+The runner invokes `cargo rustc` for a separate Cargo-managed Rust host target,
+passing the emitted object as a direct linker argument. Cargo supplies the pinned
+standalone dependency graph, the exact `ogma-embedding` metadata and its transitive
+crate search paths to rustc. The linked executable creates a real
+`Engine -> Runtime -> Context` and calls the emitted native symbol
 twice through its declared `extern "C" fn(f64, f64) -> f64` signature. The narrow
 numeric profile has no external native helper symbols, so its manifest records an
 empty required-symbol set; the host still links and validates the actual Ogma

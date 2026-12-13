@@ -2,8 +2,8 @@
 //!
 //! Both OGM-63 native candidates consume the same verified Core IR function.
 //! Each emits a target object and a versioned sidecar manifest. The manifest
-//! and object are checked before rustc invokes the target linker. A generated
-//! Rust executable links the object directly, creates the real Ogma Runtime,
+//! and object are checked before Cargo invokes rustc and the configured linker.
+//! A Cargo-managed Rust executable links the object directly, creates the real Ogma Runtime,
 //! and calls the exported native function using its declared C ABI.
 
 #[path = "../core_ir_lowering.rs"]
@@ -19,7 +19,6 @@ use ogm64_native_object::{
 use ogma_core_ir::{FunctionDocument, parse_and_verify};
 use serde_json::{Value as JsonValue, json};
 use std::{
-    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -92,209 +91,88 @@ fn rustc_version() -> String {
     program_version("rustc", "--version")
 }
 
-fn collect_rlib_search_paths(
-    directory: &Path,
-    depth: usize,
-    embedding_candidates: &mut Vec<PathBuf>,
-    dependency_directories: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
-    // Cargo places normal dependency artifacts under deps/ and can place
-    // workspace path-crate artifacts under build/<crate>/<hash>/out.
-    // Search the profile directory recursively, but avoid huge incremental
-    // compiler state and stop before unrelated nested output trees.
-    if depth > 6 {
-        return Ok(());
-    }
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error)
-            if depth > 0
-                && matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) =>
-        {
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read Rust artifact directory {}", directory.display()));
-        }
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let path = entry.path();
-        if file_type.is_file() {
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "rlib")
-            {
-                dependency_directories.insert(directory.to_path_buf());
-                if path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("libogma_embedding-"))
-                {
-                    embedding_candidates.push(path);
-                }
-            }
-        } else if file_type.is_dir() {
-            let name = entry.file_name();
-            if name == "incremental" || name == ".fingerprint" || name == "examples" {
-                continue;
-            }
-            collect_rlib_search_paths(
-                &path,
-                depth + 1,
-                embedding_candidates,
-                dependency_directories,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn find_embedding_rlib() -> Result<(Vec<PathBuf>, PathBuf)> {
-    let executable = env::current_exe().context("resolve proof runner executable")?;
-    let profile_dir = executable
-        .parent()
-        .context("proof runner executable has no parent directory")?;
-    let mut candidates = Vec::new();
-    let mut dependency_directories = BTreeSet::new();
-    // Cargo's standard profile/deps directory may contain symlinked rlibs.
-    // DirEntry::file_type() does not follow those symlinks, so the recursive
-    // inventory below cannot reliably discover this search path from files.
-    let cargo_deps = profile_dir.join("deps");
-    if cargo_deps.is_dir() {
-        dependency_directories.insert(cargo_deps);
-    }
-    collect_rlib_search_paths(profile_dir, 0, &mut candidates, &mut dependency_directories)?;
-    candidates.sort();
-    let rlib = candidates
-        .pop()
-        .context("Cargo did not build the ogma-embedding rlib required by the Rust host probe")?;
-    ensure!(
-        !dependency_directories.is_empty(),
-        "Cargo produced no Rust dependency directories below {}",
-        profile_dir.display()
-    );
-    Ok((dependency_directories.into_iter().collect(), rlib))
-}
-fn rust_host_source(symbol: &str, backend: &str) -> Result<String> {
-    let link_name = serde_json::to_string(symbol)?;
-    let backend_literal = serde_json::to_string(backend)?;
-    Ok(format!(
-        r#"use ogma_embedding::{{Engine, EngineConfig}};
-
-unsafe extern "C" {{
-    #[link_name = {link_name}]
-    fn ogma_native_entry(left: f64, right: f64) -> f64;
-}}
-
-fn main() {{
-    let abi = ogma_embedding::ogma_abi_version();
-    if abi.major != ogma_embedding::ABI_VERSION
-        || abi.minor != ogma_embedding::ABI_MINOR
-        || abi.patch != ogma_embedding::ABI_PATCH
-    {{
-        eprintln!("Ogma Runtime ABI descriptor disagrees with the compiled embedding API");
-        std::process::exit(10);
-    }}
-
-    let engine = Engine::new(EngineConfig::default())
-        .unwrap_or_else(|error| panic!("create Ogma Engine: {{error:?}}"));
-    let mut runtime = engine
-        .create_runtime()
-        .unwrap_or_else(|error| panic!("create Ogma Runtime: {{error:?}}"));
-    let _context = runtime
-        .create_context()
-        .unwrap_or_else(|error| panic!("create Ogma Context: {{error:?}}"));
-
-    let equal = unsafe {{ ogma_native_entry(7.0, 7.0) }};
-    let different = unsafe {{ ogma_native_entry(3.0, 5.0) }};
-    if equal.to_bits() != 7.0_f64.to_bits() {{
-        eprintln!("native equality branch returned {{equal:?}}, expected 7.0");
-        std::process::exit(11);
-    }}
-    if different.to_bits() != 5.0_f64.to_bits() {{
-        eprintln!("native inequality branch returned {{different:?}}, expected 5.0");
-        std::process::exit(12);
-    }}
-    println!(
-        "OGM64_RUST_HOST_OK backend={{}} runtime_abi={{}}.{{}}.{{}} results={{equal}},{{different}}",
-        {backend_literal},
-        abi.major,
-        abi.minor,
-        abi.patch
-    );
-}}
-"#
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn compile_and_run_rust_host(
     backend: &str,
     target_triple: &str,
     object_path: &Path,
     object_crc32: &str,
-    symbol: &str,
     output_dir: &Path,
-    rustc: &str,
+    repository_root: &Path,
     rustc_version: &str,
-    rust_host_dependency_directories: &[PathBuf],
-    embedding_rlib: &Path,
 ) -> Result<(LinkRecord, String)> {
     let backend_dir = output_dir.join(backend);
-    let source_path = backend_dir.join("ogma_native_host.rs");
-    let executable_path = backend_dir.join(if cfg!(windows) {
-        "ogma-native-host.exe"
-    } else {
-        "ogma-native-host"
-    });
-    fs::write(&source_path, rust_host_source(symbol, backend)?)
-        .with_context(|| format!("write Rust host source {}", source_path.display()))?;
+    let host_source = repository_root.join("benchmarks/backend-codegen/src/ogma_native_host.rs");
+    let copied_source = backend_dir.join("ogma_native_host.rs");
+    fs::copy(&host_source, &copied_source)
+        .with_context(|| format!("copy Cargo host source {}", host_source.display()))?;
 
-    let mut arguments = vec![
-        "--edition=2024".to_owned(),
-        "--crate-name".to_owned(),
-        format!("ogma_native_host_{backend}"),
-        source_path.display().to_string(),
-    ];
-    for directory in rust_host_dependency_directories {
-        arguments.push("-L".to_owned());
-        arguments.push(format!("dependency={}", directory.display()));
-    }
-    arguments.extend([
-        "--extern".to_owned(),
-        format!("ogma_embedding={}", embedding_rlib.display()),
+    let (binary_name, wrapper_name) = match backend {
+        "cranelift" => (
+            "ogma-ogm64-native-host-cranelift",
+            "ogma_native_host_cranelift.rs",
+        ),
+        "llvm" => ("ogma-ogm64-native-host-llvm", "ogma_native_host_llvm.rs"),
+        other => bail!("unknown native backend candidate {other}"),
+    };
+    let manifest_path = repository_root.join("benchmarks/backend-codegen/Cargo.toml");
+    let wrapper_path = repository_root
+        .join("benchmarks/backend-codegen/src/bin")
+        .join(wrapper_name);
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let arguments = vec![
+        "rustc".to_owned(),
+        "--manifest-path".to_owned(),
+        manifest_path.display().to_string(),
+        "--bin".to_owned(),
+        binary_name.to_owned(),
+        "--release".to_owned(),
+        "--locked".to_owned(),
+        "--".to_owned(),
         "-C".to_owned(),
         format!("link-arg={}", object_path.display()),
-        "-o".to_owned(),
-        executable_path.display().to_string(),
-    ]);
-    let output = Command::new(rustc)
+    ];
+    let output = Command::new(&cargo)
         .args(&arguments)
+        .current_dir(repository_root)
         .output()
-        .with_context(|| format!("invoke rustc to link {backend} native object"))?;
+        .with_context(|| format!("invoke cargo rustc to link {backend} native object"))?;
     if !output.status.success() {
         let diagnostic = format_link_failure(
             backend,
             target_triple,
             object_crc32,
             rustc_version,
-            &format!("rustc {}", arguments.join(" ")),
+            &format!("{} {}", cargo, arguments.join(" ")),
             &String::from_utf8_lossy(&output.stdout),
             &String::from_utf8_lossy(&output.stderr),
         );
         bail!("{diagnostic}");
     }
 
+    let configured_target_dir = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repository_root.join("target"));
+    let target_dir = if configured_target_dir.is_absolute() {
+        configured_target_dir
+    } else {
+        repository_root.join(configured_target_dir)
+    };
+    let executable_path = target_dir.join("release").join(if cfg!(windows) {
+        format!("{binary_name}.exe")
+    } else {
+        binary_name.to_owned()
+    });
+    ensure!(
+        executable_path.is_file(),
+        "cargo rustc succeeded but host executable is missing: {} (wrapper {})",
+        executable_path.display(),
+        wrapper_path.display()
+    );
+
     let execution = Command::new(&executable_path)
+        .arg(backend)
         .output()
-        .with_context(|| format!("execute linked Rust host {}", executable_path.display()))?;
+        .with_context(|| format!("execute Cargo-linked Rust host {}", executable_path.display()))?;
     let stdout = String::from_utf8_lossy(&execution.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&execution.stderr).trim().to_owned();
     ensure!(
@@ -306,20 +184,19 @@ fn compile_and_run_rust_host(
         "linked Rust host did not report its runtime/native-call acceptance marker: {stdout}"
     );
 
+    let driver_version = format!(
+        "{}; {}",
+        program_version(&cargo, "--version"),
+        rustc_version
+    );
     let link_record = LinkRecord {
-        driver: "rustc with its configured target linker".to_owned(),
-        driver_version: format!(
-            "{rustc_version}; {}",
-            program_version("cc", "--version")
-                .lines()
-                .next()
-                .unwrap_or("linker driver version unavailable")
-        ),
+        driver: "cargo rustc -> rustc with its configured target linker".to_owned(),
+        driver_version,
         arguments: arguments.clone(),
         output_executable: executable_path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("ogma-native-host")
+            .unwrap_or(binary_name)
             .to_owned(),
         execution_status:
             "passed; instantiated Engine/Runtime/Context and called exported C ABI function twice"
@@ -336,10 +213,8 @@ fn emit_candidate(
     source_revision: &str,
     target_triple: &str,
     runtime_abi: RuntimeAbiVersion,
-    rustc: &str,
+    repository_root: &Path,
     rustc_version: &str,
-    dependency_directories: &[PathBuf],
-    embedding_rlib: &Path,
 ) -> Result<JsonValue> {
     let backend_dir = output_dir.join(backend);
     fs::create_dir_all(&backend_dir)
@@ -418,12 +293,9 @@ fn emit_candidate(
         target_triple,
         &object_path,
         &crc32,
-        &function.symbol,
         output_dir,
-        rustc,
+        repository_root,
         rustc_version,
-        dependency_directories,
-        embedding_rlib,
     )?;
     manifest.link = Some(link);
     fs::write(&manifest_path, manifest.to_pretty_json()?)
@@ -469,9 +341,12 @@ fn main() -> Result<()> {
 
     let runtime_abi = runtime_abi();
     let target_triple = target_lexicon::HOST.to_string();
-    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let rustc_version = rustc_version();
-    let (dependency_directories, embedding_rlib) = find_embedding_rlib()?;
+    ensure!(
+        function.symbol == "ogma_ogm63_fn0",
+        "OGM-64 Cargo host targets currently link the OGM-63 fixture symbol ogma_ogm63_fn0, got {}",
+        function.symbol
+    );
     let candidates = ["cranelift", "llvm"]
         .into_iter()
         .map(|backend| {
@@ -482,10 +357,8 @@ fn main() -> Result<()> {
                 &source_revision,
                 &target_triple,
                 runtime_abi,
-                &rustc,
+                &root,
                 &rustc_version,
-                &dependency_directories,
-                &embedding_rlib,
             )
         })
         .collect::<Result<Vec<_>>>()?;
