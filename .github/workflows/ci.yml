@@ -456,13 +456,13 @@ jobs:
         run: |
           cargo clippy --manifest-path benchmarks/gc-comparison/Cargo.toml --all-targets --all-features --locked -- -D warnings
           cargo clippy --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all-targets --all-features --locked -- -D warnings
-          cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 
       - name: Run OGM-26/27 and backend contract tests
         run: |
           cargo test --manifest-path benchmarks/gc-comparison/Cargo.toml --all-features --locked
           cargo test --manifest-path benchmarks/native-runtime-boundary/Cargo.toml --all-features --locked
-          cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features
+          cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
       - name: Execute four native Value/SSA candidates and collect measurements
         run: |
@@ -2338,10 +2338,10 @@ jobs:
         run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run OGM-64 proof Clippy
-        run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features -- -D warnings
 
       - name: Run OGM-64 artifact and ABI contract tests
-        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features
 
       - name: Emit, validate, link and execute both native object candidates
         run: |
