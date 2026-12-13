@@ -144,8 +144,10 @@ unsafe fn enter_unclosed_native_frame(
     };
     let maps = runtime_maps(&metadata);
     let descriptor = runtime_descriptor(&metadata, &maps);
-    let mut roots = OgmaNativeRootSlotV1::default();
-    roots.slot = 0;
+    let mut roots = OgmaNativeRootSlotV1 {
+        slot: 0,
+        ..OgmaNativeRootSlotV1::default()
+    };
     // SAFETY: runtime/context belong to this active C callback.
     let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots.value) };
     if status != OgmaStatus::OK {
