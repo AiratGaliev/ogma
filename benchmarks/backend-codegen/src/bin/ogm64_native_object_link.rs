@@ -57,7 +57,7 @@ fn load_function(root: &Path) -> Result<core_ir_lowering::NativeFunction> {
     let document: FunctionDocument = parse_and_verify(&content).map_err(|diagnostics| {
         anyhow!("OGM-64 Core IR input failed verification: {diagnostics:?}")
     })?;
-    match lower_function(&document) {
+    match lower_function(&document)? {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
             bail!("OGM-64 proof fixture unexpectedly requires portable fallback: {reasons:?}")
