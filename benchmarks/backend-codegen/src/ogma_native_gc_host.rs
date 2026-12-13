@@ -296,8 +296,12 @@ pub fn run(backend: &str) -> Result<()> {
     );
     let engine = Engine::new(EngineConfig::default())
         .map_err(|error| anyhow::anyhow!("create Engine: {error:?}"))?;
-    let mut runtime = engine.create_runtime().map_err(|error| anyhow::anyhow!("create Runtime: {error:?}"))?;
-    let mut context = runtime.create_context().map_err(|error| anyhow::anyhow!("create Context: {error:?}"))?;
+    let mut runtime = engine
+        .create_runtime()
+        .map_err(|error| anyhow::anyhow!("create Runtime: {error:?}"))?;
+    let mut context = runtime
+        .create_context()
+        .map_err(|error| anyhow::anyhow!("create Context: {error:?}"))?;
     context
         .load_module(compile_module(
             "function run(callback) { return callback(); }",
@@ -331,15 +335,27 @@ pub fn run(backend: &str) -> Result<()> {
     // SAFETY: static mode markers remain valid for the entire Context lifetime.
     let panic_slot = unsafe { context.register_c_host_function(&panic_descriptor) }
         .map_err(|error| anyhow::anyhow!("register unwind callback: {error:?}"))?;
-    let normal_function = context.create_host_function(normal_slot).map_err(|error| anyhow::anyhow!("create normal callback handle: {error:?}"))?;
-    let failure_function = context.create_host_function(failure_slot).map_err(|error| anyhow::anyhow!("create failure callback handle: {error:?}"))?;
-    let panic_function = context.create_host_function(panic_slot).map_err(|error| anyhow::anyhow!("create panic callback handle: {error:?}"))?;
+    let normal_function = context
+        .create_host_function(normal_slot)
+        .map_err(|error| anyhow::anyhow!("create normal callback handle: {error:?}"))?;
+    let failure_function = context
+        .create_host_function(failure_slot)
+        .map_err(|error| anyhow::anyhow!("create failure callback handle: {error:?}"))?;
+    let panic_function = context
+        .create_host_function(panic_slot)
+        .map_err(|error| anyhow::anyhow!("create panic callback handle: {error:?}"))?;
 
     let baseline = context.heap_stats();
-    let callback = context.resolve(normal_function).map_err(|error| anyhow::anyhow!("resolve normal callback: {error:?}"))?;
+    let callback = context
+        .resolve(normal_function)
+        .map_err(|error| anyhow::anyhow!("resolve normal callback: {error:?}"))?;
     let report = context
         .execute(&function_id, &[callback], ExecutionRequest::default())
-        .map_err(|error| anyhow::anyhow!("execute linked native code through the production interpreter: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "execute linked native code through the production interpreter: {error:?}"
+            )
+        })?;
     ensure!(
         matches!(report.completion, ExecutionCompletion::Return(value) if value.is_undefined()),
         "native callback did not complete normally: {:?}",
@@ -358,36 +374,62 @@ pub fn run(backend: &str) -> Result<()> {
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
 
-    let failure = context.resolve(failure_function).map_err(|error| anyhow::anyhow!("resolve failure callback: {error:?}"))?;
+    let failure = context
+        .resolve(failure_function)
+        .map_err(|error| anyhow::anyhow!("resolve failure callback: {error:?}"))?;
     let failed = context
         .execute(&function_id, &[failure], ExecutionRequest::default())
-        .map_err(|error| anyhow::anyhow!("execute callback that exits with a registered native frame: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("execute callback that exits with a registered native frame: {error:?}")
+        })?;
     ensure!(matches!(failed.completion, ExecutionCompletion::Throw(_)));
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
     context
         .collect()
-        .map_err(|error| anyhow::anyhow!("collect after callback error cleanup: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("collect after callback error cleanup: {error:?}")
+        })?;
 
-    let panic = context.resolve(panic_function).map_err(|error| anyhow::anyhow!("resolve panic callback: {error:?}"))?;
+    let panic = context
+        .resolve(panic_function)
+        .map_err(|error| anyhow::anyhow!("resolve panic callback: {error:?}"))?;
     let panicked = context
         .execute(&function_id, &[panic], ExecutionRequest::default())
-        .map_err(|error| anyhow::anyhow!("execute callback that unwinds with a registered native frame: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "execute callback that unwinds with a registered native frame: {error:?}"
+            )
+        })?;
     ensure!(matches!(panicked.completion, ExecutionCompletion::Throw(_)));
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
     context
         .collect()
-        .map_err(|error| anyhow::anyhow!("collect after callback unwind cleanup: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("collect after callback unwind cleanup: {error:?}")
+        })?;
 
-    context.release(normal_function).map_err(|error| anyhow::anyhow!("release normal callback handle: {error:?}"))?;
-    context.release(failure_function).map_err(|error| anyhow::anyhow!("release failure callback handle: {error:?}"))?;
-    context.release(panic_function).map_err(|error| anyhow::anyhow!("release panic callback handle: {error:?}"))?;
-    context.unregister_host_function(normal_slot).map_err(|error| anyhow::anyhow!("unregister normal callback: {error:?}"))?;
-    context.unregister_host_function(failure_slot).map_err(|error| anyhow::anyhow!("unregister failure callback: {error:?}"))?;
-    context.unregister_host_function(panic_slot).map_err(|error| anyhow::anyhow!("unregister panic callback: {error:?}"))?;
+    context
+        .release(normal_function)
+        .map_err(|error| anyhow::anyhow!("release normal callback handle: {error:?}"))?;
+    context
+        .release(failure_function)
+        .map_err(|error| anyhow::anyhow!("release failure callback handle: {error:?}"))?;
+    context
+        .release(panic_function)
+        .map_err(|error| anyhow::anyhow!("release panic callback handle: {error:?}"))?;
+    context
+        .unregister_host_function(normal_slot)
+        .map_err(|error| anyhow::anyhow!("unregister normal callback: {error:?}"))?;
+    context
+        .unregister_host_function(failure_slot)
+        .map_err(|error| anyhow::anyhow!("unregister failure callback: {error:?}"))?;
+    context
+        .unregister_host_function(panic_slot)
+        .map_err(|error| anyhow::anyhow!("unregister panic callback: {error:?}"))?;
 
     println!(
         "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} live_objects={} collections={} reclaimed={}",
