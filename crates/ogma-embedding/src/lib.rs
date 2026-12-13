@@ -2966,10 +2966,9 @@ pub struct OgmaNativeRootSlotV1 {
     pub value: OgmaHandle,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ActiveNativeFrame {
     token: NativeFrameToken,
-    descriptor: NativeFrameDescriptor,
 }
 
 const MAX_NATIVE_FRAME_MAP_ENTRIES: usize = MAX_NATIVE_SAFEPOINTS;
@@ -3316,7 +3315,14 @@ unsafe fn copy_native_frame_descriptor(
             Vec::new()
         } else {
             // SAFETY: each map's live_slots contains the declared readable entries.
-            unsafe { std::slice::from_raw_parts(source.live_slots, source.live_slot_count as usize) }.to_vec()
+            let source_slots = unsafe {
+                std::slice::from_raw_parts(source.live_slots, source.live_slot_count as usize)
+            };
+            let mut copied_slots = Vec::new();
+            copied_slots.try_reserve_exact(source_slots.len())
+                .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            copied_slots.extend_from_slice(source_slots);
+            copied_slots
         };
         safepoints.push(NativeSafepointMap { id: source.safepoint_id, live_slots });
     }
@@ -3415,7 +3421,7 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
         };
         let token = host_context.enter_native_frame(descriptor.clone(), entry_safepoint, &values)
             .map_err(native_heap_status)?;
-        runtime.active_native_frames.borrow_mut().insert(handle, ActiveNativeFrame { token, descriptor });
+        runtime.active_native_frames.borrow_mut().insert(handle, ActiveNativeFrame { token });
         runtime.native_frame_stacks.borrow_mut().last_mut()
             .ok_or(OgmaStatus::BUSY)?.push(handle);
         runtime.next_native_frame_id.set(next_id);
@@ -3453,12 +3459,14 @@ pub unsafe extern "C" fn ogma_native_frame_safepoint(
             .and_then(|stack| stack.last()).is_some_and(|current| *current == frame);
         if !is_top { return Err(OgmaStatus::STALE_HANDLE); }
         let state = runtime.active_native_frames.borrow().get(&frame)
-            .cloned().ok_or(OgmaStatus::STALE_HANDLE)?;
-        let expected = state.descriptor.safepoint(safepoint)
-            .ok_or(OgmaStatus::INVALID_ARGUMENT)?;
-        // SAFETY: caller provides a readable root array.
-        let values = unsafe {
-            collect_native_root_values(runtime, host_context, context, roots, roots_len, expected)?
+            .copied().ok_or(OgmaStatus::STALE_HANDLE)?;
+        let values = {
+            let expected = host_context.native_safepoint_slots(state.token, safepoint)
+                .map_err(native_heap_status)?;
+            // SAFETY: caller provides a readable root array.
+            unsafe {
+                collect_native_root_values(runtime, host_context, context, roots, roots_len, expected)?
+            }
         };
         host_context.publish_native_safepoint(state.token, safepoint, &values)
             .map_err(native_heap_status)?;
@@ -3492,7 +3500,7 @@ pub unsafe extern "C" fn ogma_native_frame_leave(
             .and_then(|stack| stack.last()).is_some_and(|current| *current == frame);
         if !is_top { return Err(OgmaStatus::STALE_HANDLE); }
         let state = runtime.active_native_frames.borrow().get(&frame)
-            .cloned().ok_or(OgmaStatus::STALE_HANDLE)?;
+            .copied().ok_or(OgmaStatus::STALE_HANDLE)?;
         host_context.leave_native_frame(state.token).map_err(native_heap_status)?;
         runtime.active_native_frames.borrow_mut().remove(&frame);
         runtime.native_frame_stacks.borrow_mut().last_mut()
@@ -3562,7 +3570,7 @@ pub unsafe extern "C" fn ogma_native_frame_retain_root(
             .and_then(|stack| stack.last()).is_some_and(|current| *current == frame);
         if !is_top { return Err(OgmaStatus::STALE_HANDLE); }
         let state = runtime.active_native_frames.borrow().get(&frame)
-            .cloned().ok_or(OgmaStatus::STALE_HANDLE)?;
+            .copied().ok_or(OgmaStatus::STALE_HANDLE)?;
         let value = host_context.native_frame_root(state.token, slot).map_err(native_heap_status)?;
         let handle = runtime.create_temp_handle(host_context, context, value)
             .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
