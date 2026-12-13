@@ -568,6 +568,9 @@ fn result_fact(
         {
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type == NativeType::GcRef || right.value_type == NativeType::GcRef {
+                return None;
+            }
             if left.value_type != right.value_type {
                 return Some(ValueFact {
                     value_type: NativeType::I1,
@@ -658,6 +661,9 @@ fn result_fact(
                     == Some(NativeType::I1) =>
         {
             let input = operand_fact(instruction, 0, facts)?;
+            if input.value_type == NativeType::GcRef {
+                return None;
+            }
             let constant = match input.constant {
                 Some(NativeConstant::F64 { bits }) => {
                     let value = f64::from_bits(bits);
@@ -690,6 +696,7 @@ fn result_fact(
                         Some(NativeConstant::F64 { .. }) | None => None,
                     },
                 }),
+                NativeType::GcRef => None,
             }
         }
         "js.copy" if instruction.operands.len() == 1 => {
@@ -938,6 +945,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     }
 
     let function = &document.function;
+    let gc_frame = analyze_native_gc_liveness(document)
+        .map_err(|error| anyhow!("derive native GC frame plan: {error:#}"))?;
     let facts = analyse_value_facts(document);
     let mut reasons = Vec::new();
 
@@ -949,8 +958,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         ));
     }
     if function.parameters.iter().any(|parameter| {
-        NativeType::from_declaration(parameter.semantic_type, parameter.representation)
-            != Some(NativeType::F64)
+        !matches!(
+            NativeType::from_declaration(parameter.semantic_type, parameter.representation),
+            Some(NativeType::F64 | NativeType::GcRef)
+        )
     }) {
         reasons.push(fallback(
             "native.entry_signature_fallback",
@@ -958,9 +969,12 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             None,
         ));
     }
-    if function.return_signature.as_ref().and_then(|signature| {
-        NativeType::from_declaration(signature.semantic_type, signature.representation)
-    }) != Some(NativeType::F64)
+    if !matches!(
+        function.return_signature.as_ref().and_then(|signature| {
+            NativeType::from_declaration(signature.semantic_type, signature.representation)
+        }),
+        Some(NativeType::F64 | NativeType::GcRef)
+    )
     {
         reasons.push(fallback(
             "native.return_signature_fallback",
@@ -1112,12 +1126,23 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let parameters = function
         .parameters
         .iter()
-        .map(|parameter| NativeParameter {
-            id: parameter.id.clone(),
-            value_type: NativeType::F64,
+        .map(|parameter| {
+            let value_type = NativeType::from_declaration(
+                parameter.semantic_type,
+                parameter.representation,
+            )
+            .ok_or_else(|| anyhow!("native parameter {} has no supported representation", parameter.id))?;
+            Ok(NativeParameter {
+                id: parameter.id.clone(),
+                value_type,
+            })
         })
-        .collect::<Vec<_>>();
-    let return_type = NativeType::F64;
+        .collect::<Result<Vec<_>>>()?;
+    let return_type = function
+        .return_signature
+        .as_ref()
+        .and_then(|signature| NativeType::from_declaration(signature.semantic_type, signature.representation))
+        .ok_or_else(|| anyhow!("native function return type has no supported representation"))?;
     let mut blocks = Vec::with_capacity(function.blocks.len());
     let mut source_map = Vec::new();
     let mut optimizations = Vec::new();
@@ -1471,7 +1496,17 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             {
                 elided_effect_names(instruction.effects)
             } else {
-                if instruction.effects.is_effectful() {
+                let native_gc_reference_copy = instruction.op == "js.copy"
+                    && instruction.effects.may_gc
+                    && !instruction.effects.may_allocate
+                    && !instruction.effects.may_throw
+                    && !instruction.effects.may_suspend
+                    && !instruction.effects.may_call_host
+                    && !instruction.effects.may_reenter
+                    && result_fact.value_type == NativeType::GcRef
+                    && operand_facts.len() == 1
+                    && operand_facts[0].value_type == NativeType::GcRef;
+                if instruction.effects.is_effectful() && !native_gc_reference_copy {
                     reasons.push(fallback(
                         "native.effect_requires_runtime_helper",
                         "An effectful operation without a semantics-preserving primitive proof requires the shared Runtime helper path.",
@@ -1731,12 +1766,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         effect_entry: function.effect_entry.clone(),
         parameters,
         return_type,
+        gc_frame,
         blocks,
         source_map,
         optimizations,
         inline_operation_count,
         elided_effect_operation_count,
-        entry_contract: "Specialized internal Number/F64 ABI. A dynamic caller must prove or guard every argument as Number before calling; otherwise dispatch the canonical function through portable OGMB/interpreter. This object is not a public JavaScript entry point.".to_owned(),
+        entry_contract: "Specialized internal Number/F64 or opaque GC-reference ABI. GC-managed references require a native-root-aware caller that registers the attached frame plan; dynamic callers remain on portable OGMB/interpreter.".to_owned(),
     };
     verify_native_function(&native)?;
     Ok(LoweringDecision::Native {
