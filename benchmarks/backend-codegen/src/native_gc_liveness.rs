@@ -72,6 +72,8 @@ pub struct NativeGcSafepoint {
     pub block_id: Option<String>,
     /// Core IR instruction causing the safepoint, when applicable.
     pub instruction_id: Option<String>,
+    /// Normal CFG edge destination for ControlFlowEdge maps.
+    pub edge_target: Option<String>,
     /// Sorted live SSA value identities represented by the map.
     pub live_values: Vec<String>,
     /// Sorted unique root-slot indexes corresponding to live_values.
@@ -185,6 +187,7 @@ struct RawSafepoint {
     kind: NativeGcSafepointKind,
     block_id: Option<String>,
     instruction_id: Option<String>,
+    edge_target: Option<String>,
     live_values: BTreeSet<String>,
     requires_exception_handoff: bool,
     requires_continuation_transfer: bool,
@@ -312,31 +315,40 @@ fn needs_safepoint(effects: ogma_core_ir::Effects) -> bool {
         || effects.may_reenter
 }
 
-fn push_map(
-    maps: &mut Vec<RawSafepoint>,
-    next_id: &mut u32,
+struct PendingSafepoint {
+    order: u64,
     kind: NativeGcSafepointKind,
     block_id: Option<String>,
     instruction_id: Option<String>,
+    edge_target: Option<String>,
     live_values: BTreeSet<String>,
     requires_exception_handoff: bool,
     requires_continuation_transfer: bool,
-) -> Result<()> {
-    let id = *next_id;
-    *next_id = next_id
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("native GC safepoint ID overflow"))?;
-    maps.push(RawSafepoint {
-        id,
+}
+
+fn pending_map(
+    maps: &mut Vec<PendingSafepoint>,
+    order: u64,
+    kind: NativeGcSafepointKind,
+    block_id: Option<String>,
+    instruction_id: Option<String>,
+    edge_target: Option<String>,
+    live_values: BTreeSet<String>,
+    requires_exception_handoff: bool,
+    requires_continuation_transfer: bool,
+) {
+    maps.push(PendingSafepoint {
+        order,
         kind,
         block_id,
         instruction_id,
+        edge_target,
         live_values,
         requires_exception_handoff,
         requires_continuation_transfer,
     });
-    Ok(())
 }
+
 
 /// Compute precise GC liveness from verified SSA definitions, operands, normal CFG edges,
 /// block-parameter transfers and exceptional-handler edges.
@@ -361,6 +373,8 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         .map(|block| (block.id.clone(), BlockLiveness::default()))
         .collect::<HashMap<_, _>>();
 
+    // Block parameters are deliberately not killed: their identities are live at block
+    // entry and are substituted by predecessor edge arguments.
     for block in &function.blocks {
         let state = liveness
             .get_mut(&block.id)
@@ -394,6 +408,8 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         }
     }
 
+    // Backward fixed-point over the normal CFG. Exceptional edges are attached to the
+    // exact throwing instruction in the second pass, avoiding liveness leaking past it.
     let mut changed = true;
     while changed {
         changed = false;
@@ -428,47 +444,8 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         }
     }
 
-    let mut raw_maps = Vec::new();
-    let mut next_id = 0_u32;
-    let entry_live = liveness
-        .get(&function.entry_block)
-        .ok_or_else(|| anyhow::anyhow!("function entry block is missing"))?
-        .live_in
-        .clone();
-    push_map(
-        &mut raw_maps,
-        &mut next_id,
-        NativeGcSafepointKind::FunctionEntry,
-        Some(function.entry_block.clone()),
-        None,
-        entry_live,
-        false,
-        false,
-    )?;
-
+    let mut pending = Vec::<PendingSafepoint>::new();
     for block in &function.blocks {
-        if block.id != function.entry_block {
-            let entry_live = liveness
-                .get(&block.id)
-                .ok_or_else(|| anyhow::anyhow!("missing block liveness {}", block.id))?
-                .live_in
-                .clone();
-            let exception_live = block.exception_parameter.as_ref().is_some_and(|exception| {
-                entry_live.contains(&exception.id)
-                    && is_gc_managed_representation(exception.representation)
-            });
-            push_map(
-                &mut raw_maps,
-                &mut next_id,
-                NativeGcSafepointKind::BlockEntry,
-                Some(block.id.clone()),
-                None,
-                entry_live,
-                exception_live,
-                false,
-            )?;
-        }
-
         let state = liveness
             .get(&block.id)
             .ok_or_else(|| anyhow::anyhow!("missing block liveness {}", block.id))?;
@@ -484,21 +461,49 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             | Terminator::Return { value: None, .. }
             | Terminator::Unreachable { .. } => {}
         }
+
+        // Every control-flow edge gets its own map: destination block parameters are
+        // substituted back to the predecessor SSA values in this edge's argument list.
+        for (edge_index, (target_id, arguments)) in normal_edges(block).into_iter().enumerate() {
+            let target = blocks_by_id
+                .get(target_id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing CFG target block {target_id}"))?;
+            let target_live = &liveness
+                .get(target_id.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing liveness target {target_id}"))?
+                .live_in;
+            let (edge_live, _) = edge_live_values(document, target, &arguments, target_live)?;
+            pending_map(
+                &mut pending,
+                (block.instructions.len() as u64) * 4 + 3 + edge_index as u64,
+                NativeGcSafepointKind::ControlFlowEdge,
+                Some(block.id.clone()),
+                None,
+                Some(target_id),
+                edge_live,
+                false,
+                false,
+            );
+        }
+
         if matches!(block.terminator, Terminator::Return { .. }) {
-            push_map(
-                &mut raw_maps,
-                &mut next_id,
+            pending_map(
+                &mut pending,
+                (block.instructions.len() as u64) * 4 + 2,
                 NativeGcSafepointKind::FunctionReturn,
                 Some(block.id.clone()),
+                None,
                 None,
                 terminator_live.clone(),
                 false,
                 false,
-            )?;
+            );
         }
 
         let mut current = terminator_live;
-        for instruction in block.instructions.iter().rev() {
+        let mut instruction_maps = Vec::<PendingSafepoint>::new();
+        for (reverse_index, instruction) in block.instructions.iter().rev().enumerate() {
+            let instruction_index = block.instructions.len() - reverse_index - 1;
             let after = current.clone();
             let mut before = after.clone();
             if let Some(result) = &instruction.result {
@@ -523,48 +528,98 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             }
 
             if needs_safepoint(instruction.effects) {
-                push_map(
-                    &mut raw_maps,
-                    &mut next_id,
+                pending_map(
+                    &mut instruction_maps,
+                    (instruction_index as u64) * 4,
                     NativeGcSafepointKind::InstructionBefore,
                     Some(block.id.clone()),
                     Some(instruction.id.clone()),
+                    None,
                     before.clone(),
                     exception_handoff,
                     instruction.effects.may_suspend,
-                )?;
+                );
             }
             if instruction.result.as_ref().is_some_and(|result| {
                 after.contains(&result.id)
                     && is_gc_managed_representation(result.representation)
             }) {
-                push_map(
-                    &mut raw_maps,
-                    &mut next_id,
+                pending_map(
+                    &mut instruction_maps,
+                    (instruction_index as u64) * 4 + 1,
                     NativeGcSafepointKind::InstructionAfter,
                     Some(block.id.clone()),
                     Some(instruction.id.clone()),
+                    None,
                     after,
                     false,
                     instruction.effects.may_suspend,
-                )?;
+                );
             }
             current = before;
         }
+        pending.extend(instruction_maps);
+
+        let exception_live = block.exception_parameter.as_ref().is_some_and(|exception| {
+            current.contains(&exception.id)
+                && is_gc_managed_representation(exception.representation)
+        });
+        pending_map(
+            &mut pending,
+            0,
+            if block.id == function.entry_block {
+                NativeGcSafepointKind::FunctionEntry
+            } else {
+                NativeGcSafepointKind::BlockEntry
+            },
+            Some(block.id.clone()),
+            None,
+            None,
+            current,
+            exception_live,
+            false,
+        );
     }
 
-    // The frame-cleanup map is deliberately empty: generated code first transfers a
-    // return/inspection handle into a callback or host root, then publishes no native roots.
-    push_map(
-        &mut raw_maps,
-        &mut next_id,
-        NativeGcSafepointKind::FrameCleanup,
-        None,
-        None,
-        BTreeSet::new(),
-        false,
-        false,
-    )?;
+    // Stable ordering is block order, then the exact instruction boundary within each block.
+    // A final empty map is published after the result has been transferred into a caller root.
+    pending.sort_by(|left, right| {
+        let left_block = left.block_id.as_deref().unwrap_or("");
+        let right_block = right.block_id.as_deref().unwrap_or("");
+        left_block
+            .cmp(right_block)
+            .then_with(|| left.order.cmp(&right.order))
+            .then_with(|| left.edge_target.cmp(&right.edge_target))
+    });
+    let mut next_id = 0_u32;
+    let mut raw_maps = Vec::with_capacity(pending.len() + 1);
+    for pending_map in pending {
+        let id = next_id;
+        next_id = next_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("native GC safepoint ID overflow"))?;
+        raw_maps.push(RawSafepoint {
+            id,
+            kind: pending_map.kind,
+            block_id: pending_map.block_id,
+            instruction_id: pending_map.instruction_id,
+            edge_target: pending_map.edge_target,
+            live_values: pending_map.live_values,
+            requires_exception_handoff: pending_map.requires_exception_handoff,
+            requires_continuation_transfer: pending_map.requires_continuation_transfer,
+        });
+    }
+    let cleanup_id = next_id;
+    raw_maps.push(RawSafepoint {
+        id: cleanup_id,
+        kind: NativeGcSafepointKind::FrameCleanup,
+        block_id: None,
+        instruction_id: None,
+        edge_target: None,
+        live_values: BTreeSet::new(),
+        requires_exception_handoff: false,
+        requires_continuation_transfer: false,
+    });
 
     let all_live_values = raw_maps
         .iter()
@@ -602,6 +657,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 kind: map.kind,
                 block_id: map.block_id,
                 instruction_id: map.instruction_id,
+                edge_target: map.edge_target,
                 live_values,
                 live_slots,
                 requires_exception_handoff: map.requires_exception_handoff,
