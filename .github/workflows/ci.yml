@@ -2390,13 +2390,26 @@ jobs:
               assert manifest["backend"] == backend
               assert manifest["target"]["triple"] == report["target"]
               assert manifest["runtime_abi"]["major"] == report["runtime_abi"]["major"]
-              assert manifest["link"]["execution_status"].startswith("passed;")
-          print("Validated OGM-64 Cranelift/LLVM object inventories, relocation tables, versioned manifests, Runtime ABI checks and direct Rust-host execution.")
+              link = manifest["link"]
+              assert link["execution_status"].startswith("passed;")
+              assert link["working_directory"]
+              assert link["target_linker_configuration"]
+              assert "version unavailable" not in link["cc_toolchain_version"]
+              assert "version unavailable" not in link["system_linker_version"]
+              assert link["arguments"]
+          print("Validated OGM-64 Cranelift/LLVM object inventories, relocation tables, versioned manifests, Runtime ABI checks, toolchain evidence and direct Rust-host execution.")
           PY
           for object in "$RUNNER_TEMP"/ogm64-native-object-link/*/ogma-native.o; do
             readelf -h "$object"
             readelf -r "$object"
             readelf -s "$object"
+          done
+          for host in "$RUNNER_TEMP"/ogm64-native-object-link/*/ogma-ogm64-native-host-*; do
+            readelf -d "$host" | tee "${host}.dynamic-dependencies.txt"
+            if grep -Eiq 'libLLVM|libclang|libcranelift' "${host}.dynamic-dependencies.txt"; then
+              echo "Code-generation libraries must not be dynamic dependencies of the linked Ogma host: $host" >&2
+              exit 1
+            fi
           done
 
       - name: Upload OGM-64 object, manifest, host and report evidence

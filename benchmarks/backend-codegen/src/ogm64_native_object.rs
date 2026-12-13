@@ -456,11 +456,19 @@ impl NativeObjectManifest {
 /// Parses and inventories the target object file's sections, symbols and relocations.
 pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     let file = object::File::parse(bytes).context("parse target-native object file")?;
+    ensure!(
+        file.kind() == object::ObjectKind::Relocatable,
+        "native artifact must be a relocatable object file, got {:?}",
+        file.kind()
+    );
     let mut sections = Vec::new();
     let mut relocations = Vec::new();
 
     for section in file.sections() {
-        let name = section.name().unwrap_or("<unnamed>").to_owned();
+        let name = section
+            .name()
+            .context("object section name is unreadable")?
+            .to_owned();
         sections.push(SectionRecord {
             name: name.clone(),
             kind: format!("{:?}", section.kind()),
@@ -477,7 +485,7 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
                         .name()
                         .context("relocation symbol name is unreadable")?;
                     if !name.is_empty() {
-                        name.to_owned()
+                        format!("<symbol:{name}>")
                     } else {
                         // ELF commonly represents section-relative relocations
                         // with unnamed STT_SECTION symbols. They are local
@@ -505,10 +513,12 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
                     let target_section = file
                         .section_by_index(index)
                         .context("relocation references a missing object section")?;
-                    target_section
-                        .name()
-                        .context("relocation target section name is unreadable")?
-                        .to_owned()
+                    format!(
+                        "<section:{}>",
+                        target_section
+                            .name()
+                            .context("relocation target section name is unreadable")?
+                    )
                 }
                 RelocationTarget::Absolute => "<absolute>".to_owned(),
                 other => format!("{other:?}"),
@@ -537,7 +547,10 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     let mut symbols = Vec::new();
     let mut required_symbols = BTreeSet::new();
     for symbol in file.symbols() {
-        let name = symbol.name().unwrap_or_default().to_owned();
+        let name = symbol
+            .name()
+            .context("object symbol name is unreadable")?
+            .to_owned();
         if name.is_empty() {
             continue;
         }
@@ -635,6 +648,36 @@ mod tests {
         let bytes = std::fs::read(&object_path).unwrap();
         let _ = std::fs::remove_file(source_path);
         let _ = std::fs::remove_file(object_path);
+        bytes
+    }
+
+    fn compile_manifest_test_shared_library() -> Vec<u8> {
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("ogm64-manifest-shared-{}-{id}", std::process::id());
+        let directory = std::env::temp_dir();
+        let source_path = directory.join(format!("{stem}.c"));
+        let library_path = directory.join(format!("{stem}.so"));
+        std::fs::write(
+            &source_path,
+            "double ogma_shared_entry(double left, double right) { return left + right; }\n",
+        )
+        .unwrap();
+
+        let output = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&source_path)
+            .arg("-o")
+            .arg(&library_path)
+            .output()
+            .expect("C compiler and system linker are required by the native object proof toolchain");
+        assert!(
+            output.status.success(),
+            "shared-library fixture compilation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = std::fs::read(&library_path).unwrap();
+        let _ = std::fs::remove_file(source_path);
+        let _ = std::fs::remove_file(library_path);
         bytes
     }
 
@@ -817,6 +860,14 @@ mod tests {
             "external relocation target was not recorded: {:?}",
             inventory.required_symbols
         );
+        assert!(
+            inventory
+                .relocations
+                .iter()
+                .any(|relocation| relocation.target == "<symbol:ogm64_external>"),
+            "relocation target kind and symbol name were not retained: {:?}",
+            inventory.relocations
+        );
         let entry = inventory
             .symbols
             .iter()
@@ -923,6 +974,14 @@ mod tests {
             .validate(&bytes, &target, runtime_abi())
             .expect_err("unsupported entry ABI must fail before linking");
         assert!(error.to_string().contains("calling convention or signature"));
+    }
+
+    #[test]
+    fn shared_libraries_are_not_accepted_as_relocatable_native_objects() {
+        let bytes = compile_manifest_test_shared_library();
+        let error = inspect_object(&bytes)
+            .expect_err("a shared library must not satisfy the relocatable object contract");
+        assert!(error.to_string().contains("must be a relocatable object file"));
     }
 
 }

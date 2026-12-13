@@ -50,8 +50,12 @@ the parsed inventory against the manifest before invoking rustc. It rejects:
 - a target triple, architecture, object format, pointer width or endianness mismatch;
 - a Runtime ABI major mismatch or a minimum minor newer than the linked Runtime;
 - a missing/non-exported native entry symbol or an unsupported C signature;
-- object size/fingerprint changes or a changed section/symbol/relocation inventory;
+- an executable/shared-library image where a relocatable object is required;
+- unreadable section/symbol metadata, object size/fingerprint changes or a changed
+  section/symbol/relocation inventory;
 - object emission that is not byte-identical when repeated with the same inputs.
+Relocation targets preserve whether they refer to a symbol, section or absolute
+address, avoiding ambiguous name-only targets.
 
 Undefined object symbols are recorded as the artifact's explicit host/runtime symbol
 requirements. The current two-argument primitive numeric fixture has no external
@@ -79,8 +83,10 @@ branch results against known values.
 
 The object and .ogma-manifest are not merged into .ogmb; they remain target
 artifacts. The linked host uses the embedding/interpreter/runtime dependency graph
-needed by this small host. The host does not enable Node compatibility and the
-native code-generation libraries are not linked into the host runtime image.
+needed by this small host. The host does not enable Node compatibility. CI inspects
+the linked executables' dynamic dependency tables and rejects accidental LLVM,
+Clang or Cranelift shared-library dependencies; the production interpreter-only
+dependency-boundary check remains a separate Fast-CI guard.
 
 Linker failures include the backend, target triple, object fingerprint, Rust
 compiler version, reproducible command arguments, stdout and stderr.
