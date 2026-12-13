@@ -388,9 +388,7 @@ pub fn run(backend: &str) -> Result<()> {
     ensure!(context.native_frame_snapshots().is_empty());
     context
         .collect()
-        .map_err(|error| {
-            anyhow::anyhow!("collect after callback error cleanup: {error:?}")
-        })?;
+        .map_err(|error| anyhow::anyhow!("collect after callback error cleanup: {error:?}"))?;
 
     let panic = context
         .resolve(panic_function)
@@ -408,9 +406,7 @@ pub fn run(backend: &str) -> Result<()> {
     ensure!(context.native_frame_snapshots().is_empty());
     context
         .collect()
-        .map_err(|error| {
-            anyhow::anyhow!("collect after callback unwind cleanup: {error:?}")
-        })?;
+        .map_err(|error| anyhow::anyhow!("collect after callback unwind cleanup: {error:?}"))?;
 
     context
         .release(normal_function)
