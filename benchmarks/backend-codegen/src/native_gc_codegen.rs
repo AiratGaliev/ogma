@@ -124,6 +124,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         let roots = parameters[3];
         let frame_out = parameters[4];
         let value_handle = parameters[5];
+        let root_value_handle = builder.ins().iadd_imm(roots, 8);
 
         let mut aggregate = builder.ins().iconst(types::I32, 0);
         let entry_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_ENTRY as i64);
@@ -164,7 +165,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
             &mut builder, &mut module, retain,
             &[
                 runtime, context_handle, frame_out,
-                root_slot_zero, value_handle,
+                root_slot_zero, root_value_handle,
             ],
             aggregate,
         );
@@ -182,7 +183,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         aggregate = status;
         let status = call_helper(
             &mut builder, &mut module, release,
-            &[runtime, context_handle, value_handle],
+            &[runtime, context_handle, root_value_handle],
             aggregate,
         );
         aggregate = status;
@@ -303,9 +304,12 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
     aggregate = call(&builder, release, &[
         runtime.into(), context_handle.into(), value_handle.into(),
     ], aggregate, "release_initial_handle")?;
+    let root_value_handle = unsafe {
+        builder.build_gep(context.i8_type(), roots, &[i64_type.const_int(8, false)], "root_value_handle")?
+    };
     aggregate = call(&builder, retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_zero().into(), value_handle.into(),
+        i32_type.const_zero().into(), root_value_handle.into(),
     ], aggregate, "retain_native_root")?;
     aggregate = call(&builder, safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
@@ -314,7 +318,7 @@ pub fn emit_llvm(path: &Path) -> Result<()> {
         roots.into(), i64_type.const_int(1, false).into(),
     ], aggregate, "collect_with_native_root")?;
     aggregate = call(&builder, release, &[
-        runtime.into(), context_handle.into(), value_handle.into(),
+        runtime.into(), context_handle.into(), root_value_handle.into(),
     ], aggregate, "release_retained_handle")?;
     aggregate = call(&builder, safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
