@@ -19,6 +19,8 @@ extern "C" {
 #define OGMA_FEATURE_CALLBACKS           (UINT64_C(1) << 3)
 #define OGMA_FEATURE_COMPLETIONS         (UINT64_C(1) << 4)
 #define OGMA_FEATURE_NATIVE_ROOT_FRAMES   (UINT64_C(1) << 5)
+#define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
+#define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
 
 #define OGMA_STATUS_OK                   0u
 #define OGMA_STATUS_INVALID_ARGUMENT     1u
@@ -171,7 +173,7 @@ OgmaStatus ogma_context_collect_unrooted(
 /* Native code must publish the exact live-root map before a GC-capable call. */
 OgmaStatus ogma_native_frame_enter(
     const OgmaRuntime *runtime,
-    OgmaContextHandle context,
+    const OgmaContextHandle *context,
     const OgmaNativeFrameDescriptorV1 *descriptor,
     uint32_t entry_safepoint,
     const OgmaNativeRootSlotV1 *roots,
@@ -179,22 +181,29 @@ OgmaStatus ogma_native_frame_enter(
     OgmaNativeFrameHandle *out_frame);
 OgmaStatus ogma_native_frame_safepoint(
     const OgmaRuntime *runtime,
-    OgmaContextHandle context,
-    OgmaNativeFrameHandle frame,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame,
     uint32_t safepoint,
+    uint32_t flags,
     const OgmaNativeRootSlotV1 *roots,
     size_t roots_len);
 OgmaStatus ogma_native_frame_leave(
     const OgmaRuntime *runtime,
-    OgmaContextHandle context,
-    OgmaNativeFrameHandle frame);
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame);
+OgmaStatus ogma_native_frame_retain_root(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame,
+    uint32_t slot,
+    OgmaHandle *out_value);
 OgmaStatus ogma_context_release_value(
     const OgmaRuntime *runtime,
-    OgmaContextHandle context,
-    OgmaHandle value);
+    const OgmaContextHandle *context,
+    const OgmaHandle *value);
 OgmaStatus ogma_context_create_object(
     const OgmaRuntime *runtime,
-    OgmaContextHandle context,
+    const OgmaContextHandle *context,
     OgmaHandle *out_value);
 OgmaStatus ogma_context_create_number(
     const OgmaRuntime *runtime,
