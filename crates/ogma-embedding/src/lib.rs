@@ -67,7 +67,8 @@ pub use ogma_interpreter::{
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
 pub use ogma_runtime::{
-    CollectionReport, HeapError, HeapStats, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS,
+    CollectionReport, HeapError, HeapStats, MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS,
+    MAX_NATIVE_SAFEPOINTS,
     NATIVE_ROOT_PROTOCOL_VERSION, NativeFrameDescriptor, NativeFrameSnapshot, NativeFrameToken,
     NativeSafepointMap, RootSnapshot, Value, ValueType,
 };
