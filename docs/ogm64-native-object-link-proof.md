@@ -31,7 +31,10 @@ The manifest records:
 - every section, named symbol, relocation and undefined external symbol;
 - object byte length and CRC32 fingerprint;
 - source revision, Core IR contract, Rust compiler, and repeated-emission result;
-- the Rust linker-driver invocation and host execution outcome.
+- the exact Cargo/rustc invocation, working directory, target-linker configuration,
+  available C compiler/system-linker versions and host execution outcome.
+  These fields describe the proof environment; they are not a portable authenticated
+  toolchain lockfile.
 
 CRC32 is a deterministic content fingerprint, not a cryptographic signature or
 artifact authenticity mechanism. The manifest schema contains no serialized Rust
@@ -86,9 +89,14 @@ compiler version, reproducible command arguments, stdout and stderr.
 
 The dedicated OGM-64 CI proof runs on Ubuntu 24.04 and verifies the host-native
 x86_64-unknown-linux-gnu object/link/execution path for both candidates. The
-initial product target matrix was not approved by OGM-62 and is not declared by
-this proof. Consequently this result must not be presented as evidence for ARM64,
-Windows, macOS, cross-linking, or a production supported-target commitment.
+architecture specification identifies Windows, Linux and macOS, including ARM64,
+as platform goals, but OGM-62 has not approved the concrete initial OS/ABI/CPU
+matrix. This proof therefore does not satisfy cross-target acceptance by implication.
+Before OGM-64 can be marked complete against the full target criterion, the initial
+matrix must be explicitly approved and every entry must have a real object/link/host
+execution result. Until then this PR establishes only the Linux x86-64 host proof;
+it must not be presented as ARM64, Windows, macOS, cross-linking, or production
+supported-target evidence.
 
 Object determinism is checked by emitting the same candidate twice in one pinned
 runner with the same source revision, backend version, target triple and host CPU

@@ -161,11 +161,19 @@ pub struct BuildRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkRecord {
-    /// Link driver used to invoke the target linker.
+    /// Link orchestration path used to invoke rustc and the target linker.
     pub driver: String,
-    /// Driver/linker version string.
+    /// Cargo and rustc versions used by the link orchestration path.
     pub driver_version: String,
-    /// Reproduction-oriented arguments, with paths relative to the proof output.
+    /// Working directory from which the recorded command was executed.
+    pub working_directory: String,
+    /// Exact target-linker configuration, including relevant Cargo/Rust flags.
+    pub target_linker_configuration: String,
+    /// Version of the C compiler driver available to the Rust target linker.
+    pub cc_toolchain_version: String,
+    /// Version of the system linker installed in the proof environment.
+    pub system_linker_version: String,
+    /// Exact arguments passed to Cargo, including any absolute artifact paths.
     pub arguments: Vec<String>,
     /// Rust host executable filename.
     pub output_executable: String,
@@ -593,7 +601,64 @@ pub fn format_link_failure(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::process::Command;
+    use std::{
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn compile_manifest_test_object() -> Vec<u8> {
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("ogm64-manifest-{}-{id}", std::process::id());
+        let directory = std::env::temp_dir();
+        let source_path = directory.join(format!("{stem}.c"));
+        let object_path = directory.join(format!("{stem}.o"));
+        std::fs::write(
+            &source_path,
+            "static double ogma_test_local(double left, double right) { return left + right; }\ndouble ogma_test_entry(double left, double right) { return left == right ? left : right; }\n",
+        )
+        .unwrap();
+
+        let output = Command::new("cc")
+            .args(["-c", "-fPIC"])
+            .arg(&source_path)
+            .arg("-o")
+            .arg(&object_path)
+            .output()
+            .expect("C compiler is required by the native object proof toolchain");
+        assert!(
+            output.status.success(),
+            "manifest fixture compilation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = std::fs::read(&object_path).unwrap();
+        let _ = std::fs::remove_file(source_path);
+        let _ = std::fs::remove_file(object_path);
+        bytes
+    }
+
+    fn manifest_for_test_object(bytes: &[u8]) -> (NativeObjectManifest, String) {
+        let target = target_lexicon::HOST.to_string();
+        let crc32 = format!("{:08x}", crc32fast::hash(bytes));
+        let manifest = NativeObjectManifest::from_object(
+            "cranelift",
+            "test object toolchain",
+            &target,
+            "test-only host feature selection",
+            runtime_abi(),
+            "fn0",
+            "ogma_test_entry",
+            "test-revision",
+            "rustc test",
+            true,
+            &crc32,
+            "ogma-test.o",
+            bytes,
+        )
+        .unwrap();
+        (manifest, target)
+    }
 
     fn runtime_abi() -> RuntimeAbiVersion {
         RuntimeAbiVersion {
@@ -789,4 +854,75 @@ mod tests {
             .expect_err("newer minimum ABI minor must fail closed");
         assert!(error.to_string().contains("ABI minor"));
     }
+    #[test]
+    fn emitted_manifest_round_trips_and_validates_the_object_before_linking() {
+        let bytes = compile_manifest_test_object();
+        let (manifest, target) = manifest_for_test_object(&bytes);
+        let serialized = manifest.to_pretty_json().unwrap();
+        let parsed: NativeObjectManifest = serde_json::from_str(&serialized).unwrap();
+
+        parsed.validate(&bytes, &target, runtime_abi()).unwrap();
+        assert_eq!(parsed.object_file.size_bytes, bytes.len() as u64);
+        assert_eq!(
+            parsed.object_file.crc32,
+            format!("{:08x}", crc32fast::hash(&bytes))
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_object_size_fingerprint_and_inventory_changes() {
+        let bytes = compile_manifest_test_object();
+        let (manifest, target) = manifest_for_test_object(&bytes);
+
+        let mut wrong_size = manifest.clone();
+        wrong_size.object_file.size_bytes += 1;
+        assert!(
+            wrong_size
+                .validate(&bytes, &target, runtime_abi())
+                .unwrap_err()
+                .to_string()
+                .contains("size mismatch")
+        );
+
+        let mut wrong_inventory = manifest.clone();
+        wrong_inventory.object_file.inventory.sections.clear();
+        assert!(
+            wrong_inventory
+                .validate(&bytes, &target, runtime_abi())
+                .unwrap_err()
+                .to_string()
+                .contains("structure differs")
+        );
+
+        let mut changed_bytes = bytes.clone();
+        changed_bytes[0] ^= 0xff;
+        assert!(
+            manifest
+                .validate(&changed_bytes, &target, runtime_abi())
+                .unwrap_err()
+                .to_string()
+                .contains("CRC32 mismatch")
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_non_global_entry_points_and_unsupported_abis() {
+        let bytes = compile_manifest_test_object();
+        let (manifest, target) = manifest_for_test_object(&bytes);
+
+        let mut local_entry = manifest.clone();
+        local_entry.entry_point.symbol = "ogma_test_local".to_owned();
+        let error = local_entry
+            .validate(&bytes, &target, runtime_abi())
+            .expect_err("local text symbol must not be accepted as an exported entry");
+        assert!(error.to_string().contains("not an externally visible text definition"));
+
+        let mut wrong_abi = manifest;
+        wrong_abi.entry_point.calling_convention = "Rust".to_owned();
+        let error = wrong_abi
+            .validate(&bytes, &target, runtime_abi())
+            .expect_err("unsupported entry ABI must fail before linking");
+        assert!(error.to_string().contains("calling convention or signature"));
+    }
+
 }

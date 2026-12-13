@@ -2346,7 +2346,7 @@ jobs:
       - name: Emit, validate, link and execute both native object candidates
         run: |
           set -euo pipefail
-          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release \
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release --locked \
             --bin ogma-ogm64-native-object-link -- \
             --output-dir "$RUNNER_TEMP/ogm64-native-object-link" \
             --revision "${{ github.event.pull_request.head.sha }}"

@@ -206,9 +206,27 @@ fn compile_and_run_rust_host(
         program_version(&cargo, "--version"),
         rustc_version
     );
+    let linker_env = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target_triple.replace('-', "_").to_ascii_uppercase()
+    );
+    let target_linker_configuration = format!(
+        "{}={}; RUSTFLAGS={}; CARGO_ENCODED_RUSTFLAGS={}",
+        linker_env,
+        env::var(&linker_env).unwrap_or_else(|_| "<rustc target default>".to_owned()),
+        env::var("RUSTFLAGS").unwrap_or_else(|_| "<unset>".to_owned()),
+        env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_else(|_| "<unset>".to_owned())
+    );
+    let working_directory = repository_root.display().to_string();
+    let cc_toolchain_version = program_version("cc", "--version");
+    let system_linker_version = program_version("ld", "--version");
     let link_record = LinkRecord {
         driver: "cargo rustc -> rustc with its configured target linker".to_owned(),
         driver_version,
+        working_directory,
+        target_linker_configuration,
+        cc_toolchain_version,
+        system_linker_version,
         arguments: arguments.clone(),
         output_executable: executable_path
             .file_name()
