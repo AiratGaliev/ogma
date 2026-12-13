@@ -49,8 +49,10 @@ pub struct SymbolRecord {
     pub name: String,
     /// Object symbol kind.
     pub kind: String,
-    /// Object symbol scope.
+    /// Object symbol scope as reported by the object format.
     pub scope: String,
+    /// Whether the object format marks the symbol visible outside this object.
+    pub global: bool,
     /// Whether the symbol is undefined in this object.
     pub undefined: bool,
 }
@@ -333,7 +335,7 @@ impl NativeObjectManifest {
             .find(|symbol| symbol.name == self.entry_point.symbol)
             .context("manifest entry-point symbol is absent from the object")?;
         ensure!(
-            !entry.undefined && entry.kind == "Text" && entry.scope == "Linkage",
+            !entry.undefined && entry.kind == "Text" && entry.global,
             "entry-point symbol {} is not an externally visible text definition",
             self.entry_point.symbol
         );
@@ -539,13 +541,15 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
             name,
             kind: format!("{:?}", symbol.kind()),
             scope: format!("{:?}", symbol.scope()),
+            global: symbol.is_global(),
             undefined,
         });
     }
     symbols.sort_by(|left, right| {
-        (&left.name, &left.undefined, &left.kind, &left.scope).cmp(&(
+        (&left.name, &left.undefined, &left.global, &left.kind, &left.scope).cmp(&(
             &right.name,
             &right.undefined,
+            &right.global,
             &right.kind,
             &right.scope,
         ))
@@ -741,6 +745,13 @@ mod tests {
             "external relocation target was not recorded: {:?}",
             inventory.required_symbols
         );
+        let entry = inventory
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == "ogm64_relocation_fixture")
+            .expect("C object entry point must be inventoried");
+        assert_eq!(entry.kind, "Text");
+        assert!(entry.global, "compiler emitted a non-global test entry point");
 
         let _ = std::fs::remove_file(source_path);
         let _ = std::fs::remove_file(object_path);
