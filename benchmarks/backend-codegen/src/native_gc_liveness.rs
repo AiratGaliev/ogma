@@ -868,6 +868,80 @@ mod tests {
     }
 
     #[test]
+    fn gc_reference_liveness_tracks_phi_like_values_across_branch_and_join_edges() {
+        let document = fixture(include_str!("../fixtures/ogm65-native-gc-join.json"));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        plan.validate().unwrap();
+
+        let root_slot = |value_id: &str| {
+            plan.roots
+                .iter()
+                .find(|root| root.value_id == value_id)
+                .unwrap_or_else(|| panic!("missing root slot for {value_id}"))
+                .slot
+        };
+        assert_eq!(plan.root_slot_count, 4);
+        assert_eq!(root_slot("arg"), 0);
+        assert_ne!(root_slot("left_ref"), root_slot("merged_ref"));
+        assert_ne!(root_slot("right_ref"), root_slot("merged_ref"));
+
+        let edges = plan
+            .safepoints
+            .iter()
+            .filter(|map| map.kind == NativeGcSafepointKind::ControlFlowEdge)
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), 4);
+
+        for (source, target, value) in [
+            ("entry", "left", "arg"),
+            ("entry", "right", "arg"),
+            ("left", "join", "left_ref"),
+            ("right", "join", "right_ref"),
+        ] {
+            let edge = edges
+                .iter()
+                .find(|map| {
+                    map.block_id.as_deref() == Some(source)
+                        && map.edge_target.as_deref() == Some(target)
+                })
+                .unwrap_or_else(|| panic!("missing GC map for {source} -> {target}"));
+            assert_eq!(edge.live_values, vec![value.to_owned()]);
+            assert_eq!(edge.live_slots, vec![root_slot(value)]);
+            let transfer = edge
+                .edge_transfers
+                .first()
+                .expect("live GC block parameter requires a slot transfer");
+            assert_eq!(transfer.source_value_id, value);
+            let target_parameter = match target {
+                "left" => "left_ref",
+                "right" => "right_ref",
+                "join" => "merged_ref",
+                _ => unreachable!(),
+            };
+            assert_eq!(transfer.destination_value_id, target_parameter);
+            assert_eq!(transfer.source_slot, root_slot(value));
+            assert_eq!(transfer.destination_slot, root_slot(target_parameter));
+            assert_ne!(transfer.source_slot, transfer.destination_slot);
+        }
+
+        for (block, value) in [
+            ("left", "left_ref"),
+            ("right", "right_ref"),
+            ("join", "merged_ref"),
+        ] {
+            let entry = plan
+                .safepoints
+                .iter()
+                .find(|map| {
+                    map.kind == NativeGcSafepointKind::BlockEntry
+                        && map.block_id.as_deref() == Some(block)
+                })
+                .expect("block entry map");
+            assert_eq!(entry.live_values, vec![value.to_owned()]);
+        }
+    }
+
+    #[test]
     fn exception_handler_reference_is_rooted_at_handler_safepoints() {
         let document = fixture(include_str!(
             "../../../tests/core-ir/fixtures/positive-dynamic-exception.json"
