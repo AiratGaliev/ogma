@@ -183,7 +183,7 @@ impl NativeGcFramePlan {
                 }
             }
             if map.kind != NativeGcSafepointKind::ControlFlowEdge
-                && map.edge_transfers.len() != 0
+                && !map.edge_transfers.is_empty()
             {
                 bail!("native GC edge transfers are only valid on ControlFlowEdge maps");
             }
