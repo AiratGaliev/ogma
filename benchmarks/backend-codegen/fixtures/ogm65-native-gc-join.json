@@ -57,16 +57,11 @@
     },
     "captures": [],
     "entry_block": "entry",
-    "effect_entry": "e0",
+    "effect_entry": null,
     "blocks": [
       {
         "id": "entry",
-        "parameters": [
-          {
-            "id": "e0",
-            "kind": "effect"
-          }
-        ],
+        "parameters": [],
         "exception_parameter": null,
         "instructions": [],
         "terminator": {
@@ -75,15 +70,13 @@
           "then": {
             "target": "left",
             "arguments": [
-              "arg",
-              "e0"
+              "arg"
             ]
           },
           "else": {
             "target": "right",
             "arguments": [
-              "arg",
-              "e0"
+              "arg"
             ]
           },
           "source": {
@@ -107,10 +100,6 @@
             "kind": "value",
             "semantic_type": "object",
             "representation": "object_ref"
-          },
-          {
-            "id": "e_left",
-            "kind": "effect"
           }
         ],
         "exception_parameter": null,
@@ -119,8 +108,7 @@
           "kind": "jump",
           "target": "join",
           "arguments": [
-            "left_ref",
-            "e_left"
+            "left_ref"
           ],
           "source": {
             "origin": "generated",
@@ -140,10 +128,6 @@
             "kind": "value",
             "semantic_type": "object",
             "representation": "object_ref"
-          },
-          {
-            "id": "e_right",
-            "kind": "effect"
           }
         ],
         "exception_parameter": null,
@@ -152,8 +136,7 @@
           "kind": "jump",
           "target": "join",
           "arguments": [
-            "right_ref",
-            "e_right"
+            "right_ref"
           ],
           "source": {
             "origin": "generated",
@@ -173,10 +156,6 @@
             "kind": "value",
             "semantic_type": "object",
             "representation": "object_ref"
-          },
-          {
-            "id": "e_join",
-            "kind": "effect"
           }
         ],
         "exception_parameter": null,
