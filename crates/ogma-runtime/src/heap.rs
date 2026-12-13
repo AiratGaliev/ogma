@@ -1033,7 +1033,7 @@ impl Heap {
         };
         let index = self.validate_ref(reference)?;
         let cell = self.slots[index].cell.as_ref().ok_or(HeapError::StaleReference)?;
-        Ok(match cell.kind {
+        Ok(match &cell.kind {
             CellKind::String(_) => Value::from_string(reference),
             CellKind::Function(_) => Value::from_function(reference),
             CellKind::Object(_)
