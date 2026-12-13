@@ -3307,8 +3307,13 @@ unsafe fn copy_native_frame_descriptor(
     };
     let mut safepoints = Vec::new();
     safepoints.try_reserve_exact(source_maps.len()).map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+    let mut total_live_slots = 0_usize;
     for source in source_maps {
-        if source.struct_size as usize != std::mem::size_of::<OgmaNativeSafepointMapV1>()
+        total_live_slots = total_live_slots
+            .checked_add(source.live_slot_count as usize)
+            .ok_or(OgmaStatus::INVALID_ARGUMENT)?;
+        if total_live_slots > MAX_NATIVE_ROOT_MAP_ENTRIES
+            || source.struct_size as usize != std::mem::size_of::<OgmaNativeSafepointMapV1>()
             || source.reserved != 0
             || source.live_slot_count as usize > descriptor.root_slot_count as usize
             || (source.live_slot_count != 0 && source.live_slots.is_null())
