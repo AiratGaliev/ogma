@@ -953,7 +953,7 @@ impl Heap {
         }
         root_slots.resize(descriptor.root_slot_count as usize, ScopeRoot::EMPTY);
         let mut active_slots = Vec::new();
-        if let Err(error) = reserve_vec(&mut self.budget, &mut active_slots, live_slots.len()) {
+        if let Err(error) = reserve_vec(&mut self.budget, &mut active_slots, descriptor.root_slot_count as usize) {
             release_vec_capacity(&mut self.budget, &root_slots)?;
             self.budget.release(metadata_bytes)?;
             return Err(error);
@@ -996,8 +996,7 @@ impl Heap {
             .descriptor
             .safepoint(safepoint)
             .ok_or(HeapError::InvalidNativeRootMap)?;
-        let descriptor = self.native_frames[index].descriptor.clone();
-        self.validate_native_roots(&descriptor, live_slots, roots)?;
+        self.validate_native_roots(&self.native_frames[index].descriptor, live_slots, roots)?;
         let current = &mut self.native_frames[index];
         current.roots.fill(ScopeRoot::EMPTY);
         current.live_slots.clear();
@@ -1384,16 +1383,24 @@ impl Heap {
             }
         }
         for frame_index in 0..self.native_frames.len() {
-            let frame = &self.native_frames[frame_index];
-            let live_slots = frame
+            let safepoint = self.native_frames[frame_index].active_safepoint;
+            let expected = self.native_frames[frame_index]
                 .descriptor
-                .safepoint(frame.active_safepoint)
+                .safepoint(safepoint)
                 .ok_or(HeapError::MissingNativeSafepoint)?;
-            if live_slots != frame.live_slots.as_slice() {
+            let live_count = self.native_frames[frame_index].live_slots.len();
+            if expected.len() != live_count {
                 return Err(HeapError::InvalidNativeRootMap);
             }
-            for slot in live_slots {
-                let root = *frame.roots.get(*slot as usize).ok_or(HeapError::InvalidNativeRootMap)?;
+            for root_index in 0..live_count {
+                let slot = self.native_frames[frame_index].live_slots[root_index];
+                if expected[root_index] != slot {
+                    return Err(HeapError::InvalidNativeRootMap);
+                }
+                let root = *self.native_frames[frame_index]
+                    .roots
+                    .get(slot as usize)
+                    .ok_or(HeapError::InvalidNativeRootMap)?;
                 if root == ScopeRoot::EMPTY {
                     return Err(HeapError::InvalidNativeRootMap);
                 }
