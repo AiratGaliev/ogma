@@ -172,7 +172,12 @@ fn compile_and_run_rust_host(
     let execution = Command::new(&executable_path)
         .arg(backend)
         .output()
-        .with_context(|| format!("execute Cargo-linked Rust host {}", executable_path.display()))?;
+        .with_context(|| {
+            format!(
+                "execute Cargo-linked Rust host {}",
+                executable_path.display()
+            )
+        })?;
     let stdout = String::from_utf8_lossy(&execution.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&execution.stderr).trim().to_owned();
     ensure!(
