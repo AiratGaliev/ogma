@@ -168,7 +168,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         let no_roots = builder.ins().iconst(types::I64, 0);
         let one_root = builder.ins().iconst(types::I64, 1);
         let root_slot_zero = builder.ins().iconst(types::I32, 0);
-        let mut call_helper =
+        let call_helper =
             |builder: &mut FunctionBuilder<'_, '_>,
              module: &mut ObjectModule,
              helper: cranelift_module::FuncId,
