@@ -67,12 +67,13 @@ pub use ogma_interpreter::{
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
 pub use ogma_runtime::{
-    CollectionReport, HeapError, HeapStats, NativeFrameDescriptor, NativeFrameSnapshot,
-    NativeFrameToken, NativeSafepointMap, RootSnapshot, Value, ValueType,
+    CollectionReport, HeapError, HeapStats, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS,
+    NATIVE_ROOT_PROTOCOL_VERSION, NativeFrameDescriptor, NativeFrameSnapshot, NativeFrameToken,
+    NativeSafepointMap, RootSnapshot, Value, ValueType,
 };
 use ogma_runtime::{
     Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, PropertyDescriptor,
-    ScopeToken, NATIVE_ROOT_PROTOCOL_VERSION, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS,
+    ScopeToken,
 };
 
 /// ABI major version implemented by this crate.
