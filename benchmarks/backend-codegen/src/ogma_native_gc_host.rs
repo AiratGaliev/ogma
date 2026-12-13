@@ -201,7 +201,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
                 value: thrown,
             });
         }
-        OgmaStatus::OK
+        return OgmaStatus::OK;
     }
     if user_data == ptr::addr_of!(PANIC_MODE).cast_mut().cast::<c_void>() {
         let mut frame = OgmaNativeFrameHandle::default();
