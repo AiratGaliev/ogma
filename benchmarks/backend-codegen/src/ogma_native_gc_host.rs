@@ -227,8 +227,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
     OgmaStatus::OK
 }
 
-fn host_descriptor(function_id: u64, user_data: *mut c_void) -> OgmaHostFunctionDescriptor {
-    let name = b"native.gc.probe";
+fn host_descriptor(function_id: u64, name: &[u8], user_data: *mut c_void) -> OgmaHostFunctionDescriptor {
     let mut name_buffer = [0_u8; 128];
     name_buffer[..name.len()].copy_from_slice(name);
     OgmaHostFunctionDescriptor {
@@ -300,13 +299,15 @@ pub fn run(backend: &str) -> Result<()> {
         .context("missing run(callback) entry point")?
         .id;
 
-    let normal_descriptor = host_descriptor(0x6502, ptr::null_mut());
+    let normal_descriptor = host_descriptor(0x6502, b"native.gc.probe", ptr::null_mut());
     let failure_descriptor = host_descriptor(
         0x6503,
+        b"native.gc.error",
         ptr::addr_of!(FAIL_MODE).cast_mut().cast::<c_void>(),
     );
     let panic_descriptor = host_descriptor(
         0x6504,
+        b"native.gc.panic",
         ptr::addr_of!(PANIC_MODE).cast_mut().cast::<c_void>(),
     );
     // SAFETY: descriptors and callback/user_data storage remain valid until Context is dropped.
