@@ -5,6 +5,10 @@
 //! consume this same verified, backend-neutral lowering plan. Unsupported
 //! operations are explicitly assigned to the portable interpreter.
 
+// This shared proof module is compiled into focused OGM-63/64/65 binaries;
+// each binary intentionally exercises a different subset of the lowering API.
+#![allow(dead_code)]
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
