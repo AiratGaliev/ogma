@@ -12,8 +12,9 @@ use ogma_embedding::{
     NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle, OgmaHandle,
     OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
     OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, ogma_abi_version, ogma_context_create_object, ogma_context_release_value,
-    ogma_native_frame_enter,
+    SIGNATURE_ID_GENERIC, NATIVE_SAFEPOINT_COLLECT, ogma_abi_version,
+    ogma_context_create_object, ogma_context_release_value, ogma_native_frame_enter,
+    ogma_native_frame_safepoint,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -189,7 +190,8 @@ fn create_unclosed_native_frame(
         return status;
     }
     // SAFETY: descriptor and its arrays remain alive throughout this registration call.
-    unsafe {
+    // SAFETY: descriptor, root handles and frame output remain valid for both calls.
+    let status = unsafe {
         ogma_native_frame_enter(
             runtime,
             &context,
@@ -198,6 +200,22 @@ fn create_unclosed_native_frame(
             roots.as_ptr(),
             1,
             frame_out,
+        )
+    };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // Force a real collection while the deliberately unclosed frame is registered.
+    // Its entry map must keep the managed object alive until the callback exits.
+    unsafe {
+        ogma_native_frame_safepoint(
+            runtime,
+            &context,
+            frame_out,
+            entry.id,
+            NATIVE_SAFEPOINT_COLLECT,
+            roots.as_ptr(),
+            1,
         )
     }
 }
@@ -210,7 +228,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
     completion: *mut OgmaCompletion,
     user_data: *mut c_void,
 ) -> OgmaStatus {
-    if completion.is_null() || arguments_len != 0 {
+    if completion.is_null() || arguments_len > 1 || (arguments_len != 0 && arguments.is_null()) {
         return OgmaStatus::INVALID_ARGUMENT;
     }
     let function = match lower_native_gc_function() {
@@ -249,7 +267,16 @@ unsafe extern "C-unwind" fn native_gc_callback(
         if status != OgmaStatus::OK {
             return status;
         }
-        panic!("intentional OGM-65 callback unwind after registering a native frame");
+        let mut temporary = OgmaHandle::default();
+        // This allocation happens after a forced collection while the native frame is active.
+        // The callback scope must release its handle and the frame root during unwind.
+        let status = unsafe {
+            ogma_context_create_object(runtime, &context, &mut temporary)
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        panic!("intentional OGM-65 callback unwind after native-frame GC and allocation");
     }
 
     let descriptor = match RuntimeFrameDescriptor::new(&function) {
@@ -269,12 +296,14 @@ unsafe extern "C-unwind" fn native_gc_callback(
     let mut frame = OgmaNativeFrameHandle::default();
     let mut result_handle = OgmaHandle::default();
 
-    // This is the managed argument passed to the lowered js.copy instruction.
-    // SAFETY: Runtime/Context are active for this callback and output is local.
-    let status = unsafe { ogma_context_create_object(runtime, &context, &mut roots[0].value) };
-    if status != OgmaStatus::OK {
-        return status;
+    // The object comes from a JavaScript closure's captured lexical environment.
+    // Copy its callback-scoped handle into slot zero; the generated code will transfer
+    // it into the native frame before releasing the transient handle.
+    if arguments_len != 1 {
+        return OgmaStatus::INVALID_ARGUMENT;
     }
+    // SAFETY: the callback ABI provides one readable handle for arguments_len == 1.
+    roots[0].value = unsafe { *arguments };
     // Create and immediately unroot a dead object so the first generated GC safepoint
     // proves that the native root map is precise rather than conservatively retaining all.
     let mut garbage = OgmaHandle::default();
