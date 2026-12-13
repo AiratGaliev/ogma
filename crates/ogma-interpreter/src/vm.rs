@@ -770,6 +770,15 @@ impl HostCallContext<'_> {
         self.heap.publish_native_safepoint(frame, safepoint, roots)
     }
 
+    /// Returns the declared exact live-slot set at a native safepoint.
+    pub fn native_safepoint_slots(
+        &self,
+        frame: NativeFrameToken,
+        safepoint: u32,
+    ) -> Result<&[u32], HeapError> {
+        self.heap.native_safepoint_slots(frame, safepoint)
+    }
+
     /// Unregisters the top native frame and releases its roots exactly once.
     pub fn leave_native_frame(&mut self, frame: NativeFrameToken) -> Result<(), HeapError> {
         self.heap.leave_native_frame(frame)
