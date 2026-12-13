@@ -208,3 +208,59 @@ The outcome remains NO-GO. General source/Core IR lowering, direct native Runtim
 ---
 
 The OGM-63 general Core IR lowering implementation, both candidate adapters, interpreter-oracle verification and explicit fallback boundary are documented in [ogm63-native-lowering.md](ogm63-native-lowering.md).
+
+## OGM-64 — Native object manifest and direct Rust-host linking proof
+
+The OGM-64 proof extends the OGM-63 candidate adapters without choosing a production
+backend or adding either candidate to the production Cargo workspace. Both Cranelift
+0.137.2 and LLVM 18 emit a target-native relocatable object from the same verified
+Core IR branch fixture.
+
+The proof creates a separate `.o` object and `.ogma-manifest` JSON sidecar for each
+candidate. Before invoking the linker, it parses the emitted object and validates
+the object format, architecture, pointer width, endianness, sections, exported
+entry symbol, relocation targets, undefined symbol inventory, C calling convention,
+entry signature, Runtime ABI version, object size and CRC32 content fingerprint.
+The CRC32 is an integrity/reproducibility fingerprint, not an authenticity signature.
+A second emission must be byte-identical for the same source, target and toolchain.
+
+The selected leaf-function fixture may have an empty relocation table because it
+does not reference external functions or data. The manifest still inventories and
+checks every relocation present. A separate compiler-generated C object fixture
+exercises non-empty relocation parsing and records its undefined external symbol,
+so the inventory implementation is tested on both empty and populated relocation
+sets.
+
+The runner invokes `cargo rustc` for a separate Cargo-managed Rust host target,
+passing the emitted object as a direct linker argument. Cargo supplies the pinned
+standalone dependency graph, the exact `ogma-embedding` metadata and its transitive
+crate search paths to rustc. The linked executable creates a real
+`Engine -> Runtime -> Context` and calls the emitted native symbol
+twice through its declared `extern "C" fn(f64, f64) -> f64` signature. The narrow
+numeric profile has no external native helper symbols, so its manifest records an
+empty required-symbol set; the host still links and validates the actual Ogma
+Runtime ABI.
+
+Run on Ubuntu 24.04 with Rust 1.100.0 and LLVM 18:
+
+```sh
+sudo apt-get install llvm-18-dev clang-18 build-essential binutils
+LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \
+  cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \
+  cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \
+  cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+LLVM_SYS_181_PREFIX=/usr/lib/llvm-18 \
+  cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --locked --release \
+    --bin ogma-ogm64-native-object-link -- \
+    --output-dir /tmp/ogm64-native-object-link --revision "$(git rev-parse HEAD)"
+```
+
+Current verified target scope is the CI host target `x86_64-unknown-linux-gnu`.
+This is a proof target only, not a product support declaration. OGM-62 left the
+initial product target matrix and production backend selection at NO-GO; no
+cross-target or ARM64 support is inferred by this host-native result. The OGM-64
+CI artifact retains both objects, manifests, linked Rust host executables and the
+machine-readable report. The production interpreter-only dependency graph remains
+unchanged; its existing Fast-CI dependency boundary checks continue to run.
