@@ -2436,7 +2436,7 @@ jobs:
       - name: Checkout tested PR head
         uses: actions/checkout@v4
         with:
-          ref: \${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Install LLVM 18 and native linker tools
@@ -2527,8 +2527,8 @@ jobs:
             readelf -s "$object"
           done
           for host in "$RUNNER_TEMP"/ogm65-native-gc/*/ogma-ogm65-native-host-*; do
-            readelf -d "$host" | tee "\${host}.dynamic-dependencies.txt"
-            if grep -Eiq 'libLLVM|libclang|libcranelift' "\${host}.dynamic-dependencies.txt"; then
+            readelf -d "$host" | tee "${host}.dynamic-dependencies.txt"
+            if grep -Eiq 'libLLVM|libclang|libcranelift' "${host}.dynamic-dependencies.txt"; then
               echo "Code-generation libraries must not be dynamic dependencies of the linked Runtime host: $host" >&2
               exit 1
             fi
@@ -2539,6 +2539,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ogm65-native-gc-root-evidence
-          path: \${{ runner.temp }}/ogm65-native-gc/
+          path: ${{ runner.temp }}/ogm65-native-gc/
           if-no-files-found: warn
           retention-days: 90
