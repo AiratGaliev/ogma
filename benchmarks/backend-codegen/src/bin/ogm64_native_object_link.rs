@@ -8,10 +8,12 @@
 
 #[path = "../core_ir_lowering.rs"]
 mod core_ir_lowering;
+#[path = "../ogm64_native_object.rs"]
+mod ogm64_native_object;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use core_ir_lowering::{LoweringDecision, compile_cranelift, compile_llvm, lower_function};
-use ogma_backend_codegen_benchmark::ogm64_native_object::{
+use ogm64_native_object::{
     LinkRecord, NativeObjectManifest, RuntimeAbiVersion, format_link_failure,
 };
 use ogma_core_ir::{FunctionDocument, parse_and_verify};
