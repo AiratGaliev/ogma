@@ -256,6 +256,8 @@ pub const NATIVE_ROOT_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_NATIVE_ROOT_SLOTS: usize = 4096;
 /// Maximum number of safepoints accepted in one native frame descriptor.
 pub const MAX_NATIVE_SAFEPOINTS: usize = 4096;
+/// Maximum aggregate live-slot entries accepted across one native frame descriptor.
+pub const MAX_NATIVE_ROOT_MAP_ENTRIES: usize = 1 << 20;
 
 /// Precise set of native root slots that are live at one safepoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,8 +289,13 @@ impl NativeFrameDescriptor {
         {
             return Err(HeapError::InvalidNativeRootMap);
         }
+        let mut total_entries = 0_usize;
         for (index, map) in self.safepoints.iter().enumerate() {
-            if self.safepoints[..index].iter().any(|previous| previous.id == map.id)
+            total_entries = total_entries
+                .checked_add(map.live_slots.len())
+                .ok_or(HeapError::SizeOverflow)?;
+            if total_entries > MAX_NATIVE_ROOT_MAP_ENTRIES
+                || self.safepoints[..index].iter().any(|previous| previous.id == map.id)
                 || map.live_slots.len() > self.root_slot_count as usize
                 || map.live_slots.iter().any(|slot| *slot >= self.root_slot_count)
                 || map.live_slots.windows(2).any(|pair| pair[0] >= pair[1])
