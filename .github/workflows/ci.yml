@@ -2507,9 +2507,11 @@ jobs:
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
           expected_maps = [
-              {"id": 0, "live_slots": [0]},
-              {"id": 1, "live_slots": [0]},
-              {"id": 2, "live_slots": []},
+              (0, [0]),  # FunctionEntry
+              (1, [0]),  # Before js.copy
+              (2, [1]),  # After js.copy
+              (3, [1]),  # FunctionReturn
+              (4, []),   # FrameCleanup
           ]
           for backend, item in candidates.items():
               assert item["target"] == report["target"]
@@ -2518,7 +2520,11 @@ jobs:
               assert item["symbols"] > 0
               assert item["relocations"] >= 5
               assert item["deterministic_reemission"] is True
-              assert item["safepoints"] == expected_maps
+              assert [(map_["id"], map_["live_slots"]) for map_ in item["safepoints"]] == expected_maps
+              assert item["root_slot_count"] == 2
+              assert item["core_ir_function_id"] == "fn_ogm65_native_gc_copy"
+              assert item["core_ir_operations"] == ["js.copy"]
+              assert item["metadata_bytes"] == 152
               assert set(item["required_runtime_symbols"]) == {
                   "ogma_context_release_value",
                   "ogma_native_frame_enter",
