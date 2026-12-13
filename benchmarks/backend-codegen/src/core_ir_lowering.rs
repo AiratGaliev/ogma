@@ -965,7 +965,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     }) {
         reasons.push(fallback(
             "native.entry_signature_fallback",
-            "The initial native entry ABI accepts only proven Number/F64 arguments. Dynamic, boxed and Boolean entry values must use the portable dispatcher.",
+            "The native entry ABI accepts proven Number/F64 or ObjectRef/GC-reference arguments. Unsupported dynamic and Boolean entry values remain on the portable dispatcher.",
             None,
         ));
     }
@@ -978,7 +978,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     {
         reasons.push(fallback(
             "native.return_signature_fallback",
-            "The initial native entry ABI returns Number/F64 only.",
+            "The native entry ABI returns Number/F64 or ObjectRef/GC-reference values only.",
             None,
         ));
     }
@@ -1296,6 +1296,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             let comparison = match operand_facts[0].value_type {
                                 NativeType::F64 => NativeComparison::NumberEqual,
                                 NativeType::I1 => NativeComparison::BooleanEqual,
+                                NativeType::GcRef => {
+                                    bail!("GC-reference strict equality requires Runtime identity semantics")
+                                }
                             };
                             NativeOperation::Compare {
                                 comparison,
@@ -1423,6 +1426,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         },
                         (NativeType::I1, Some(NativeConstant::F64 { .. })) => {
                             bail!("Boolean/I1 fact unexpectedly contains an F64 constant")
+                        }
+                        (NativeType::GcRef, _) => {
+                            bail!("ToNumber cannot consume an opaque GC reference")
                         }
                     });
                     if instruction.effects.is_effectful() || instruction.exception.is_some() {
@@ -1866,15 +1872,23 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if function.blocks.is_empty() {
         bail!("native verifier: function has no basic blocks");
     }
-    if function
-        .parameters
-        .iter()
-        .any(|parameter| parameter.value_type != NativeType::F64)
-    {
-        bail!("native verifier: specialized public entry parameters must remain Number/F64");
+    if function.parameters.iter().any(|parameter| {
+        !matches!(parameter.value_type, NativeType::F64 | NativeType::GcRef)
+    }) {
+        bail!("native verifier: public entry parameters must use Number/F64 or opaque GC references");
     }
-    if function.return_type != NativeType::F64 {
-        bail!("native verifier: specialized entry return must remain Number/F64");
+    if !matches!(function.return_type, NativeType::F64 | NativeType::GcRef) {
+        bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
+    }
+    function.gc_frame.validate()?;
+    if function.gc_frame.root_slot_count > 4096 {
+        bail!("native verifier: GC frame exceeds the supported shadow-root slot bound");
+    }
+    if function.gc_frame.safepoints.iter().any(|map| map.requires_exception_handoff || map.requires_continuation_transfer) {
+        bail!("native verifier: exception handoff or suspension roots require a dedicated runtime continuation adapter");
+    }
+    if function.gc_frame.source_function_id != function.id {
+        bail!("native verifier: GC frame plan belongs to a different Core IR function");
     }
 
     let mut block_by_id = HashMap::<String, &NativeBlock>::new();
@@ -2617,6 +2631,9 @@ fn verify_native_edge(
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
     verify_native_function(function)?;
+    if function.gc_frame.root_slot_count != 0 {
+        bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
+    }
     let started = Instant::now();
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed")?;
@@ -2760,6 +2777,7 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                         })?;
                         match input_type {
                             NativeType::I1 => input,
+                            NativeType::GcRef => bail!("ToBoolean cannot consume an opaque GC reference"),
                             NativeType::F64 => {
                                 let zero = builder.ins().f64const(0.0);
                                 let non_zero = builder.ins().fcmp(FloatCC::NotEqual, input, zero);
@@ -2881,6 +2899,9 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
 /// Compile one shared native plan into an LLVM PIC object.
 pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
     verify_native_function(function)?;
+    if function.gc_frame.root_slot_count != 0 {
+        bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
+    }
     let started = Instant::now();
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
@@ -3043,6 +3064,7 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                         .context("LLVM ToBoolean operand missing")?;
                     match input_type {
                         NativeType::I1 => input,
+                        NativeType::GcRef => bail!("ToBoolean cannot consume an opaque GC reference"),
                         NativeType::F64 => builder
                             .build_float_compare(
                                 FloatPredicate::ONE,
