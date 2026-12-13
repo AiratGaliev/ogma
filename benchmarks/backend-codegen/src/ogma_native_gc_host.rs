@@ -223,7 +223,7 @@ fn create_unclosed_native_frame(
 unsafe extern "C-unwind" fn native_gc_callback(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
-    _arguments: *const OgmaHandle,
+    arguments: *const OgmaHandle,
     arguments_len: usize,
     completion: *mut OgmaCompletion,
     user_data: *mut c_void,
