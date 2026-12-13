@@ -1,11 +1,14 @@
-//! OGM-65 backend-generated native shadow-root protocol proof.
+//! Backend-generated native GC proof driven by the verified OGM-63 Core IR lowering plan.
 //!
-//! The generated machine-code entry imports the production embedding ABI,
-//! registers a frame, transfers ownership from a callback handle into the
-//! native root map, forces collection at two safepoints, then leaves the frame.
-//! Both code generators also emit the immutable frame-map metadata symbol.
+//! This focused proof accepts only a one-block ObjectRef copy. Its SSA types,
+//! function identity, slot assignment and every safepoint ID/live-set are read
+//! from the NativeFunction produced by lower_function; no root map is authored
+//! independently by this backend module.
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use crate::core_ir_lowering::{
+    NativeFunction, NativeOperation, NativeTerminator, verify_native_function,
+};
 use cranelift_codegen::{
     ir::{AbiParam, InstBuilder, UserFuncName, types},
     settings::{self, Configurable},
@@ -21,44 +24,198 @@ use inkwell::{
     types::BasicMetadataTypeEnum,
     values::BasicMetadataValueEnum,
 };
+use ogma_embedding::OgmaNativeRootSlotV1;
 use std::{fs, path::Path};
 
 pub const ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
 pub const METADATA_SYMBOL: &str = "ogma_ogm65_native_gc_metadata";
-pub const FUNCTION_ID: u64 = 0x6501;
-pub const ROOT_SLOT_COUNT: u32 = 1;
-pub const SAFEPOINT_ENTRY: u32 = 0;
-pub const SAFEPOINT_AFTER_RETAIN: u32 = 1;
-pub const SAFEPOINT_AFTER_RELEASE: u32 = 2;
 pub const COLLECT_FLAG: u32 = 1;
 
 const METADATA_MAGIC: &[u8; 8] = b"OGMGC01\0";
 const METADATA_HEADER_BYTES: u32 = 32;
 const INLINE_MAP_BYTES: u32 = 24;
-const SAFEPOINTS: [(u32, &[u32]); 3] = [
-    (SAFEPOINT_ENTRY, &[0]),
-    (SAFEPOINT_AFTER_RETAIN, &[0]),
-    (SAFEPOINT_AFTER_RELEASE, &[]),
-];
+const ROOT_SLOT_BYTES: i64 = std::mem::size_of::<OgmaNativeRootSlotV1>() as i64;
+const ROOT_VALUE_OFFSET: i64 = 8;
 
-/// Encodes an immutable, fixed-width metadata section emitted into each object.
-pub fn metadata_bytes() -> Vec<u8> {
-    let mut bytes = Vec::with_capacity((METADATA_HEADER_BYTES + INLINE_MAP_BYTES * 3) as usize);
-    bytes.extend_from_slice(METADATA_MAGIC);
-    bytes.extend_from_slice(&(METADATA_HEADER_BYTES + INLINE_MAP_BYTES * 3).to_le_bytes());
-    bytes.extend_from_slice(&1_u32.to_le_bytes());
-    bytes.extend_from_slice(&FUNCTION_ID.to_le_bytes());
-    bytes.extend_from_slice(&ROOT_SLOT_COUNT.to_le_bytes());
-    bytes.extend_from_slice(&(SAFEPOINTS.len() as u32).to_le_bytes());
-    for (id, slots) in SAFEPOINTS {
-        bytes.extend_from_slice(&INLINE_MAP_BYTES.to_le_bytes());
-        bytes.extend_from_slice(&id.to_le_bytes());
-        bytes.extend_from_slice(&(slots.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&0_u32.to_le_bytes());
-        bytes.extend_from_slice(&slots.first().copied().unwrap_or_default().to_le_bytes());
-        bytes.extend_from_slice(&0_u32.to_le_bytes());
+/// The small OGMGC01 map record embedded in both candidate objects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeGcMetadataMap {
+    pub id: u32,
+    pub live_slots: Vec<u32>,
+}
+
+/// Validated codegen inputs derived from the real native lowering output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeGcCodegenPlan {
+    pub function_id: u64,
+    pub root_slot_count: u32,
+    pub entry: NativeGcMetadataMap,
+    pub before_copy: NativeGcMetadataMap,
+    pub after_copy: NativeGcMetadataMap,
+    pub function_return: NativeGcMetadataMap,
+    pub cleanup: NativeGcMetadataMap,
+}
+
+fn map_by_kind(
+    function: &NativeFunction,
+    kind: &str,
+    instruction: Option<&str>,
+) -> Result<NativeGcMetadataMap> {
+    let matches = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|map| {
+            format!("{:?}", map.kind) == kind
+                && map.instruction_id.as_deref() == instruction
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        matches.len() == 1,
+        "expected exactly one {kind} safepoint, found {}",
+        matches.len()
+    );
+    let map = matches[0];
+    Ok(NativeGcMetadataMap {
+        id: map.id,
+        live_slots: map.live_slots.clone(),
+    })
+}
+
+/// Validate the exact native copy profile implemented by this generated object.
+pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPlan> {
+    verify_native_function(function).context("verify Core IR-derived native function")?;
+    ensure!(
+        function.parameters.len() == 1,
+        "GC proof supports one managed entry parameter"
+    );
+    ensure!(
+        format!("{:?}", function.parameters[0].value_type) == "GcRef"
+            && format!("{:?}", function.return_type) == "GcRef",
+        "GC proof requires ObjectRef/GcRef input and return types"
+    );
+    ensure!(
+        function.blocks.len() == 1,
+        "GC proof currently supports one basic block"
+    );
+    let block = &function.blocks[0];
+    ensure!(
+        block.instructions.len() == 1,
+        "GC proof requires exactly one native instruction"
+    );
+    let instruction = &block.instructions[0];
+    let NativeOperation::Copy { value } = &instruction.operation else {
+        anyhow::bail!("GC proof currently accepts only NativeOperation::Copy");
+    };
+    ensure!(
+        instruction.core_ir_operation == "js.copy"
+            && instruction.operands.len() == 1
+            && instruction.operands[0] == *value
+            && instruction.result_type == function.return_type,
+        "lowered operation is not a representation-preserving GC reference copy"
+    );
+    ensure!(
+        matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &instruction.result),
+        "GC proof expects the copied reference to be the function return value"
+    );
+
+    let entry = map_by_kind(function, "FunctionEntry", None)?;
+    let before_copy = map_by_kind(function, "InstructionBefore", Some(&instruction.id))?;
+    let after_copy = map_by_kind(function, "InstructionAfter", Some(&instruction.id))?;
+    let function_return = map_by_kind(function, "FunctionReturn", None)?;
+    let cleanup = map_by_kind(function, "FrameCleanup", None)?;
+
+    let source = function
+        .gc_frame
+        .roots
+        .iter()
+        .find(|root| root.value_id == *value)
+        .context("native GC liveness omitted the copy source")?;
+    let destination = function
+        .gc_frame
+        .roots
+        .iter()
+        .find(|root| root.value_id == instruction.result)
+        .context("native GC liveness omitted the copy result")?;
+    ensure!(
+        source.slot == 0 && destination.slot == 1,
+        "proof expects source/destination slots [0, 1]"
+    );
+    ensure!(
+        function.gc_frame.root_slot_count == 2,
+        "proof expects two precise native root slots"
+    );
+    ensure!(
+        entry.live_slots == vec![source.slot],
+        "entry map does not keep the argument live"
+    );
+    ensure!(
+        before_copy.live_slots == vec![source.slot],
+        "pre-copy map does not keep the input live"
+    );
+    ensure!(
+        after_copy.live_slots == vec![destination.slot],
+        "post-copy map does not keep the result live"
+    );
+    ensure!(
+        function_return.live_slots == vec![destination.slot],
+        "return map does not keep the result live"
+    );
+    ensure!(
+        cleanup.live_slots.is_empty(),
+        "frame cleanup map must be empty"
+    );
+    ensure!(
+        function.gc_frame.safepoints.len() == 5,
+        "single-copy proof expects entry, before, after, return and cleanup maps"
+    );
+
+    Ok(NativeGcCodegenPlan {
+        function_id: function.gc_frame.function_id,
+        root_slot_count: function.gc_frame.root_slot_count,
+        entry,
+        before_copy,
+        after_copy,
+        function_return,
+        cleanup,
+    })
+}
+
+/// Encode the root-map metadata copied from the Core IR liveness plan.
+pub fn metadata_bytes(plan: &NativeGcCodegenPlan) -> Result<Vec<u8>> {
+    let maps = [
+        &plan.entry,
+        &plan.before_copy,
+        &plan.after_copy,
+        &plan.function_return,
+        &plan.cleanup,
+    ];
+    ensure!(plan.function_id != 0 && plan.root_slot_count == 2);
+    for map in maps {
+        ensure!(map.live_slots.len() <= plan.root_slot_count as usize);
+        ensure!(map.live_slots.windows(2).all(|pair| pair[0] < pair[1]));
+        ensure!(map.live_slots.iter().all(|slot| *slot < plan.root_slot_count));
     }
-    bytes
+    let total_size = METADATA_HEADER_BYTES
+        .checked_add(INLINE_MAP_BYTES * maps.len() as u32)
+        .ok_or_else(|| anyhow!("native GC metadata size overflow"))?;
+    let mut bytes = Vec::with_capacity(total_size as usize);
+    bytes.extend_from_slice(METADATA_MAGIC);
+    bytes.extend_from_slice(&total_size.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&plan.function_id.to_le_bytes());
+    bytes.extend_from_slice(&plan.root_slot_count.to_le_bytes());
+    bytes.extend_from_slice(&(maps.len() as u32).to_le_bytes());
+    for map in maps {
+        bytes.extend_from_slice(&INLINE_MAP_BYTES.to_le_bytes());
+        bytes.extend_from_slice(&map.id.to_le_bytes());
+        bytes.extend_from_slice(&(map.live_slots.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&map.live_slots.first().copied().unwrap_or_default().to_le_bytes());
+        bytes.extend_from_slice(&map.live_slots.get(1).copied().unwrap_or_default().to_le_bytes());
+    }
+    ensure!(bytes.len() == total_size as usize);
+    Ok(bytes)
 }
 
 fn imported_signature(
@@ -74,8 +231,10 @@ fn imported_signature(
     Ok(module.declare_function(symbol, Linkage::Import, &signature)?)
 }
 
-/// Emits a Cranelift PIC object containing the OGM-65 native frame protocol.
-pub fn emit_cranelift(path: &Path) -> Result<()> {
+/// Emit a Cranelift object whose map metadata and safepoint IDs come from function.gc_frame.
+pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
+    let plan = build_codegen_plan(function)?;
+    let metadata_bytes = metadata_bytes(&plan)?;
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed")?;
     flag_builder.set("is_pic", "true")?;
@@ -101,13 +260,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         &mut module,
         "ogma_native_frame_enter",
         &[
-            types::I64,
-            types::I64,
-            types::I64,
-            types::I32,
-            types::I64,
-            types::I64,
-            types::I64,
+            types::I64, types::I64, types::I64, types::I32, types::I64, types::I64, types::I64,
         ],
     )?;
     let release = imported_signature(
@@ -124,13 +277,7 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
         &mut module,
         "ogma_native_frame_safepoint",
         &[
-            types::I64,
-            types::I64,
-            types::I64,
-            types::I32,
-            types::I32,
-            types::I64,
-            types::I64,
+            types::I64, types::I64, types::I64, types::I32, types::I32, types::I64, types::I64,
         ],
     )?;
     let leave = imported_signature(
@@ -145,30 +292,25 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
     let mut builder_context = FunctionBuilderContext::new();
     {
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
-        let entry = builder.create_block();
-        builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
-        let parameters = builder.block_params(entry).to_vec();
-        let runtime = parameters[0];
-        let context_handle = parameters[1];
-        let descriptor = parameters[2];
-        let roots = parameters[3];
-        let frame_out = parameters[4];
-        let value_handle = parameters[5];
-        let root_value_handle = builder.ins().iadd_imm_u(roots, 8);
+        let entry_block = builder.create_block();
+        builder.append_block_params_for_function_params(entry_block);
+        builder.switch_to_block(entry_block);
+        let params = builder.block_params(entry_block).to_vec();
+        let runtime = params[0];
+        let context_handle = params[1];
+        let descriptor = params[2];
+        let roots = params[3];
+        let frame_out = params[4];
+        let result_handle = params[5];
 
-        let mut aggregate = builder.ins().iconst(types::I32, 0);
-        let entry_safepoint = builder.ins().iconst(types::I32, SAFEPOINT_ENTRY as i64);
-        let after_retain_safepoint = builder
-            .ins()
-            .iconst(types::I32, SAFEPOINT_AFTER_RETAIN as i64);
-        let after_release_safepoint = builder
-            .ins()
-            .iconst(types::I32, SAFEPOINT_AFTER_RELEASE as i64);
-        let collect_flag = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
-        let no_roots = builder.ins().iconst(types::I64, 0);
+        let root0_handle = builder.ins().iadd_imm_u(roots, ROOT_VALUE_OFFSET);
+        let root1_entry = builder.ins().iadd_imm_u(roots, ROOT_SLOT_BYTES);
+        let root1_handle = builder.ins().iadd_imm_u(root1_entry, ROOT_VALUE_OFFSET);
         let one_root = builder.ins().iconst(types::I64, 1);
-        let root_slot_zero = builder.ins().iconst(types::I32, 0);
+        let no_roots = builder.ins().iconst(types::I64, 0);
+        let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
+        let mut aggregate = builder.ins().iconst(types::I32, 0);
+
         let call_helper = |builder: &mut FunctionBuilder<'_>,
                            module: &mut ObjectModule,
                            helper: cranelift_module::FuncId,
@@ -180,92 +322,59 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
             builder.ins().bor(aggregate, status)
         };
 
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            enter,
-            &[
-                runtime,
-                context_handle,
-                descriptor,
-                entry_safepoint,
-                roots,
-                one_root,
-                frame_out,
-            ],
-            aggregate,
-        );
-        aggregate = status;
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            release,
-            &[runtime, context_handle, value_handle],
-            aggregate,
-        );
-        aggregate = status;
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            retain,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                root_slot_zero,
-                root_value_handle,
-            ],
-            aggregate,
-        );
-        aggregate = status;
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            safepoint,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                after_retain_safepoint,
-                collect_flag,
-                roots,
-                one_root,
-            ],
-            aggregate,
-        );
-        aggregate = status;
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            release,
-            &[runtime, context_handle, root_value_handle],
-            aggregate,
-        );
-        aggregate = status;
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            safepoint,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                after_release_safepoint,
-                collect_flag,
-                roots,
-                no_roots,
-            ],
-            aggregate,
-        );
-        aggregate = status;
-        let status = call_helper(
-            &mut builder,
-            &mut module,
-            leave,
-            &[runtime, context_handle, frame_out],
-            aggregate,
-        );
-        builder.ins().return_(&[status]);
+        aggregate = call_helper(&mut builder, &mut module, enter, &[
+            runtime, context_handle, descriptor,
+            builder.ins().iconst(types::I32, plan.entry.id as i64),
+            roots, one_root, frame_out,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root0_handle], aggregate);
+
+        // Safepoint before Core IR js.copy. The source argument remains live in slot 0.
+        aggregate = call_helper(&mut builder, &mut module, retain, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, 0), root0_handle,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, plan.before_copy.id as i64),
+            collect, roots, one_root,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root0_handle], aggregate);
+
+        // Materialize the copy result in slot 1 by retaining the source reference.
+        aggregate = call_helper(&mut builder, &mut module, retain, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, 0), root1_handle,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, plan.after_copy.id as i64),
+            collect, root1_entry, one_root,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root1_handle], aggregate);
+
+        // The return map keeps the copied result live while it is transferred out.
+        aggregate = call_helper(&mut builder, &mut module, retain, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, 1), root1_handle,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, plan.function_return.id as i64),
+            collect, root1_entry, one_root,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, retain, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, 1), result_handle,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, release, &[runtime, context_handle, root1_handle], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, safepoint, &[
+            runtime, context_handle, frame_out,
+            builder.ins().iconst(types::I32, plan.cleanup.id as i64),
+            collect, roots, no_roots,
+        ], aggregate);
+        aggregate = call_helper(&mut builder, &mut module, leave, &[runtime, context_handle, frame_out], aggregate);
+        builder.ins().return_(&[aggregate]);
         builder.seal_all_blocks();
         builder.finalize(frontend_config);
     }
@@ -273,11 +382,10 @@ pub fn emit_cranelift(path: &Path) -> Result<()> {
     module.clear_context(&mut context);
 
     let metadata = module.declare_data(METADATA_SYMBOL, Linkage::Export, true, false)?;
-    let mut metadata_description = DataDescription::new();
-    metadata_description.define(metadata_bytes().into_boxed_slice());
-    metadata_description.set_align(8);
-    module.define_data(metadata, &metadata_description)?;
-
+    let mut description = DataDescription::new();
+    description.define(metadata_bytes.into_boxed_slice());
+    description.set_align(8);
+    module.define_data(metadata, &description)?;
     fs::write(path, module.finish().emit()?)
         .with_context(|| format!("write Cranelift OGM-65 object {}", path.display()))?;
     Ok(())
@@ -288,10 +396,7 @@ fn llvm_helper_type<'ctx>(
     parameter_types: &[inkwell::types::BasicTypeEnum<'ctx>],
 ) -> inkwell::types::FunctionType<'ctx> {
     context.i32_type().fn_type(
-        &parameter_types
-            .iter()
-            .map(|ty| (*ty).into())
-            .collect::<Vec<BasicMetadataTypeEnum>>(),
+        &parameter_types.iter().map(|ty| (*ty).into()).collect::<Vec<BasicMetadataTypeEnum>>(),
         false,
     )
 }
@@ -307,225 +412,143 @@ fn call_llvm_helper<'ctx>(
         .build_call(function, arguments, name)?
         .try_as_basic_value()
         .basic()
-        .ok_or_else(|| anyhow!("LLVM helper {name} has no basic status result"))?
+        .ok_or_else(|| anyhow!("LLVM helper {name} has no status result"))?
         .into_int_value();
     Ok(builder.build_or(aggregate, value, &format!("{name}_aggregate"))?)
 }
 
-/// Emits an LLVM PIC object containing the same OGM-65 native frame protocol.
-pub fn emit_llvm(path: &Path) -> Result<()> {
+/// Emit the LLVM candidate from the same verified Core IR root-map plan.
+pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
+    let plan = build_codegen_plan(function)?;
+    let metadata_bytes = metadata_bytes(&plan)?;
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
     let cpu = TargetMachine::get_host_cpu_name();
     let features = TargetMachine::get_host_cpu_features();
     let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
-    let features = features
-        .to_str()
-        .context("LLVM CPU features are not UTF-8")?;
+    let features = features.to_str().context("LLVM CPU features are not UTF-8")?;
     let machine = target
         .create_target_machine(
-            &triple,
-            cpu,
-            features,
-            OptimizationLevel::Default,
-            RelocMode::PIC,
-            CodeModel::Default,
+            &triple, cpu, features, OptimizationLevel::Default, RelocMode::PIC, CodeModel::Default,
         )
-        .context("create LLVM OGM-65 target machine")?;
+        .context("create LLVM target machine")?;
     let context = Context::create();
     let module = context.create_module("ogma_ogm65_native_gc");
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     let pointer = context.ptr_type(AddressSpace::default());
+    let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
     let i32_type = context.i32_type();
     let i64_type = context.i64_type();
-    let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
-    let native_type = i32_type.fn_type(
-        &[
-            pointer.into(),
-            pointer.into(),
-            pointer.into(),
-            pointer.into(),
-            pointer.into(),
-            pointer.into(),
-        ],
-        false,
-    );
+    let native_type = i32_type.fn_type(&[
+        pointer.into(), pointer.into(), pointer.into(),
+        pointer.into(), pointer.into(), pointer.into(),
+    ], false);
     let native = module.add_function(ENTRY_SYMBOL, native_type, None);
-
-    let enter_type = llvm_helper_type(
-        &context,
-        &[
-            pointer_type,
-            pointer_type,
-            pointer_type,
-            i32_type.into(),
-            pointer_type,
-            i64_type.into(),
-            pointer_type,
-        ],
-    );
-    let release_type = llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]);
-    let retain_type = llvm_helper_type(
-        &context,
-        &[
-            pointer_type,
-            pointer_type,
-            pointer_type,
-            i32_type.into(),
-            pointer_type,
-        ],
-    );
-    let safepoint_type = llvm_helper_type(
-        &context,
-        &[
-            pointer_type,
-            pointer_type,
-            pointer_type,
-            i32_type.into(),
-            i32_type.into(),
-            pointer_type,
-            i64_type.into(),
-        ],
-    );
-    let leave_type = llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]);
-    let enter = module.add_function("ogma_native_frame_enter", enter_type, None);
-    let release = module.add_function("ogma_context_release_value", release_type, None);
-    let retain = module.add_function("ogma_native_frame_retain_root", retain_type, None);
-    let safepoint = module.add_function("ogma_native_frame_safepoint", safepoint_type, None);
-    let leave = module.add_function("ogma_native_frame_leave", leave_type, None);
+    let enter = module.add_function("ogma_native_frame_enter", llvm_helper_type(&context, &[
+        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type, i64_type.into(), pointer_type,
+    ]), None);
+    let release = module.add_function("ogma_context_release_value", llvm_helper_type(&context, &[
+        pointer_type, pointer_type, pointer_type,
+    ]), None);
+    let retain = module.add_function("ogma_native_frame_retain_root", llvm_helper_type(&context, &[
+        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type,
+    ]), None);
+    let safepoint = module.add_function("ogma_native_frame_safepoint", llvm_helper_type(&context, &[
+        pointer_type, pointer_type, pointer_type, i32_type.into(), i32_type.into(), pointer_type, i64_type.into(),
+    ]), None);
+    let leave = module.add_function("ogma_native_frame_leave", llvm_helper_type(&context, &[
+        pointer_type, pointer_type, pointer_type,
+    ]), None);
 
     let builder = context.create_builder();
     let block = context.append_basic_block(native, "entry");
     builder.position_at_end(block);
-    let args = (0..6)
-        .map(|index| native.get_nth_param(index).expect("native parameter"))
-        .collect::<Vec<_>>();
+    let args = (0..6).map(|index| native.get_nth_param(index).expect("native parameter")).collect::<Vec<_>>();
     let runtime = args[0].into_pointer_value();
     let context_handle = args[1].into_pointer_value();
     let descriptor = args[2].into_pointer_value();
     let roots = args[3].into_pointer_value();
     let frame_out = args[4].into_pointer_value();
-    let value_handle = args[5].into_pointer_value();
+    let result_handle = args[5].into_pointer_value();
+    let root0_handle = unsafe { builder.build_gep(context.i8_type(), roots, &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)], "root0_handle")? };
+    let root1_entry = unsafe { builder.build_gep(context.i8_type(), roots, &[i64_type.const_int(ROOT_SLOT_BYTES as u64, false)], "root1_entry")? };
+    let root1_handle = unsafe { builder.build_gep(context.i8_type(), root1_entry, &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)], "root1_handle")? };
+    let one_root = i64_type.const_int(1, false);
+    let no_roots = i64_type.const_zero();
+    let collect = i32_type.const_int(COLLECT_FLAG as u64, false);
     let mut aggregate = i32_type.const_zero();
 
-    let call = call_llvm_helper;
-
-    aggregate = call(
-        &builder,
-        enter,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            descriptor.into(),
-            i32_type.const_int(SAFEPOINT_ENTRY as u64, false).into(),
-            roots.into(),
-            i64_type.const_int(1, false).into(),
-            frame_out.into(),
-        ],
-        aggregate,
-        "native_frame_enter",
-    )?;
-    aggregate = call(
-        &builder,
-        release,
-        &[runtime.into(), context_handle.into(), value_handle.into()],
-        aggregate,
-        "release_initial_handle",
-    )?;
-    let root_value_handle = unsafe {
-        builder.build_gep(
-            context.i8_type(),
-            roots,
-            &[i64_type.const_int(8, false)],
-            "root_value_handle",
-        )?
-    };
-    aggregate = call(
-        &builder,
-        retain,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_zero().into(),
-            root_value_handle.into(),
-        ],
-        aggregate,
-        "retain_native_root",
-    )?;
-    aggregate = call(
-        &builder,
-        safepoint,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type
-                .const_int(SAFEPOINT_AFTER_RETAIN as u64, false)
-                .into(),
-            i32_type.const_int(COLLECT_FLAG as u64, false).into(),
-            roots.into(),
-            i64_type.const_int(1, false).into(),
-        ],
-        aggregate,
-        "collect_with_native_root",
-    )?;
-    aggregate = call(
-        &builder,
-        release,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            root_value_handle.into(),
-        ],
-        aggregate,
-        "release_retained_handle",
-    )?;
-    aggregate = call(
-        &builder,
-        safepoint,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type
-                .const_int(SAFEPOINT_AFTER_RELEASE as u64, false)
-                .into(),
-            i32_type.const_int(COLLECT_FLAG as u64, false).into(),
-            roots.into(),
-            i64_type.const_zero().into(),
-        ],
-        aggregate,
-        "collect_after_last_native_root",
-    )?;
-    aggregate = call(
-        &builder,
-        leave,
-        &[runtime.into(), context_handle.into(), frame_out.into()],
-        aggregate,
-        "native_frame_leave",
-    )?;
+    aggregate = call_llvm_helper(&builder, enter, &[
+        runtime.into(), context_handle.into(), descriptor.into(),
+        i32_type.const_int(plan.entry.id as u64, false).into(),
+        roots.into(), one_root.into(), frame_out.into(),
+    ], aggregate, "native_frame_enter")?;
+    aggregate = call_llvm_helper(&builder, release, &[
+        runtime.into(), context_handle.into(), root0_handle.into(),
+    ], aggregate, "release_initial_handle")?;
+    aggregate = call_llvm_helper(&builder, retain, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_zero().into(), root0_handle.into(),
+    ], aggregate, "reacquire_root0_handle")?;
+    aggregate = call_llvm_helper(&builder, safepoint, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_int(plan.before_copy.id as u64, false).into(),
+        collect.into(), roots.into(), one_root.into(),
+    ], aggregate, "gc_before_copy")?;
+    aggregate = call_llvm_helper(&builder, release, &[
+        runtime.into(), context_handle.into(), root0_handle.into(),
+    ], aggregate, "release_root0_handle")?;
+    aggregate = call_llvm_helper(&builder, retain, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_zero().into(), root1_handle.into(),
+    ], aggregate, "copy_reference_to_root1")?;
+    aggregate = call_llvm_helper(&builder, safepoint, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_int(plan.after_copy.id as u64, false).into(),
+        collect.into(), root1_entry.into(), one_root.into(),
+    ], aggregate, "gc_after_copy")?;
+    aggregate = call_llvm_helper(&builder, release, &[
+        runtime.into(), context_handle.into(), root1_handle.into(),
+    ], aggregate, "release_copy_handle")?;
+    aggregate = call_llvm_helper(&builder, retain, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_int(1, false).into(), root1_handle.into(),
+    ], aggregate, "retain_return_value")?;
+    aggregate = call_llvm_helper(&builder, safepoint, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_int(plan.function_return.id as u64, false).into(),
+        collect.into(), root1_entry.into(), one_root.into(),
+    ], aggregate, "gc_at_return")?;
+    aggregate = call_llvm_helper(&builder, retain, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_int(1, false).into(), result_handle.into(),
+    ], aggregate, "transfer_return_handle")?;
+    aggregate = call_llvm_helper(&builder, release, &[
+        runtime.into(), context_handle.into(), root1_handle.into(),
+    ], aggregate, "release_native_return_root_handle")?;
+    aggregate = call_llvm_helper(&builder, safepoint, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+        i32_type.const_int(plan.cleanup.id as u64, false).into(),
+        collect.into(), roots.into(), no_roots.into(),
+    ], aggregate, "gc_at_frame_cleanup")?;
+    aggregate = call_llvm_helper(&builder, leave, &[
+        runtime.into(), context_handle.into(), frame_out.into(),
+    ], aggregate, "native_frame_leave")?;
     builder.build_return(Some(&aggregate))?;
-    module
-        .verify()
-        .map_err(|error| anyhow!("LLVM OGM-65 module verification failed: {error}"))?;
+    module.verify().map_err(|error| anyhow!("LLVM OGM-65 module verification failed: {error}"))?;
 
-    let bytes = metadata_bytes();
-    let array_type = context.i8_type().array_type(bytes.len() as u32);
+    let array_type = context.i8_type().array_type(metadata_bytes.len() as u32);
     let metadata = module.add_global(array_type, None, METADATA_SYMBOL);
-    let constants = bytes
-        .iter()
+    let constants = metadata_bytes.iter()
         .map(|byte| context.i8_type().const_int(u64::from(*byte), false))
         .collect::<Vec<_>>();
     metadata.set_initializer(&context.i8_type().const_array(&constants));
     metadata.set_constant(true);
     metadata.set_linkage(LlvmLinkage::External);
     metadata.set_alignment(8);
-
-    machine
-        .write_to_file(&module, FileType::Object, path)
+    machine.write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("write LLVM OGM-65 object {}: {error}", path.display()))?;
     Ok(())
 }
