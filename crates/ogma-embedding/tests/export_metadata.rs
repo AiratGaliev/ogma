@@ -197,7 +197,7 @@ fn derive_emits_deterministic_versioned_struct_and_enum_descriptors() {
         ogma_embedding::EXPORT_METADATA_ABI_MINOR
     );
     assert_eq!(vector.runtime_abi_major, 1);
-    assert_eq!(vector.runtime_abi_minor, 0);
+    assert_eq!(vector.runtime_abi_minor, ogma_embedding::ABI_MINOR);
     assert_eq!(vector.fields.len(), 2);
     assert_eq!(vector.fields[0].name, "x");
     assert_eq!(vector.fields[0].value_type.kind, ExportValueKind::F64);
