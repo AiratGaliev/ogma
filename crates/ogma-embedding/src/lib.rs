@@ -2973,6 +2973,8 @@ struct ActiveNativeFrame {
 }
 
 const MAX_NATIVE_FRAME_MAP_ENTRIES: usize = MAX_NATIVE_SAFEPOINTS;
+/// Native safepoint flag requesting an immediate full Runtime collection.
+pub const NATIVE_SAFEPOINT_COLLECT: u32 = 1 << 0;
 
 /// Completion kind for a normal JavaScript return.
 pub const COMPLETION_NORMAL: u32 = 0;
@@ -3351,6 +3353,9 @@ unsafe fn collect_native_root_values(
         }
         let value = runtime.resolve_temp_handle(host_context, context, entry.value)
             .map_err(|_| OgmaStatus::STALE_HANDLE)?;
+        if !matches!(value.value_type(), ValueType::String | ValueType::Object | ValueType::Function) {
+            return Err(OgmaStatus::TYPE_MISMATCH);
+        }
         values.push((entry.slot, value));
     }
     Ok(values)
@@ -3359,7 +3364,8 @@ unsafe fn collect_native_root_values(
 fn native_heap_status(error: HeapError) -> OgmaStatus {
     match error {
         HeapError::WrongHeap | HeapError::StaleReference | HeapError::StaleHostHandle => OgmaStatus::STALE_HANDLE,
-        HeapError::InvalidNativeRootMap | HeapError::InvalidNativeFrame | HeapError::ReferenceRequired => OgmaStatus::INVALID_ARGUMENT,
+        HeapError::InvalidNativeRootMap | HeapError::InvalidNativeFrame => OgmaStatus::INVALID_ARGUMENT,
+        HeapError::ReferenceRequired => OgmaStatus::TYPE_MISMATCH,
         HeapError::RootStackOrder => OgmaStatus::BUSY,
         _ => OgmaStatus::INTERNAL_ERROR,
     }
@@ -3374,15 +3380,17 @@ fn native_heap_status(error: HeapError) -> OgmaStatus {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ogma_native_frame_enter(
     runtime: *const OgmaRuntime,
-    context: OgmaContextHandle,
+    context: *const OgmaContextHandle,
     descriptor: *const OgmaNativeFrameDescriptorV1,
     entry_safepoint: u32,
     roots: *const OgmaNativeRootSlotV1,
     roots_len: usize,
     out_frame: *mut OgmaNativeFrameHandle,
 ) -> OgmaStatus {
-    if out_frame.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
+    if context.is_null() || out_frame.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides a readable active Context handle.
+        let context = unsafe { *context };
         // SAFETY: supplied by the active callback and validated by the boundary.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
         // SAFETY: caller provides descriptor memory for this call.
@@ -3426,13 +3434,19 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ogma_native_frame_safepoint(
     runtime: *const OgmaRuntime,
-    context: OgmaContextHandle,
-    frame: OgmaNativeFrameHandle,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
     safepoint: u32,
+    flags: u32,
     roots: *const OgmaNativeRootSlotV1,
     roots_len: usize,
 ) -> OgmaStatus {
+    if context.is_null() || frame.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
+        if flags & !NATIVE_SAFEPOINT_COLLECT != 0 { return Err(OgmaStatus::INVALID_ARGUMENT); }
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
         let is_top = runtime.native_frame_stacks.borrow().last()
@@ -3448,6 +3462,9 @@ pub unsafe extern "C" fn ogma_native_frame_safepoint(
         };
         host_context.publish_native_safepoint(state.token, safepoint, &values)
             .map_err(native_heap_status)?;
+        if flags & NATIVE_SAFEPOINT_COLLECT != 0 {
+            host_context.collect().map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        }
         Ok::<_, OgmaStatus>(())
     }));
     match result { Ok(Ok(())) => OgmaStatus::OK, Ok(Err(status)) => status, Err(_) => OgmaStatus::PANIC }
@@ -3461,10 +3478,14 @@ pub unsafe extern "C" fn ogma_native_frame_safepoint(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ogma_native_frame_leave(
     runtime: *const OgmaRuntime,
-    context: OgmaContextHandle,
-    frame: OgmaNativeFrameHandle,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
 ) -> OgmaStatus {
+    if context.is_null() || frame.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
         let is_top = runtime.native_frame_stacks.borrow().last()
@@ -3488,10 +3509,14 @@ pub unsafe extern "C" fn ogma_native_frame_leave(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ogma_context_release_value(
     runtime: *const OgmaRuntime,
-    context: OgmaContextHandle,
-    value: OgmaHandle,
+    context: *const OgmaContextHandle,
+    value: *const OgmaHandle,
 ) -> OgmaStatus {
+    if context.is_null() || value.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and value handles.
+        let context = unsafe { *context };
+        let value = unsafe { *value };
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
         let root = runtime.active_handles.borrow().get(&value)
@@ -3511,6 +3536,43 @@ pub unsafe extern "C" fn ogma_context_release_value(
     match result { Ok(Ok(())) => OgmaStatus::OK, Ok(Err(status)) => status, Err(_) => OgmaStatus::PANIC }
 }
 
+/// Creates a callback-scoped handle for one managed value in an active native frame.
+///
+/// This helper lets inspection tools verify that published roots remain
+/// resolvable while native execution is paused or after a forced collection.
+///
+/// # Safety
+/// runtime/context/frame identify the active callback and out_value is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_retain_root(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    slot: u32,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null() || frame.is_null() || out_value.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let is_top = runtime.native_frame_stacks.borrow().last()
+            .and_then(|stack| stack.last()).is_some_and(|current| *current == frame);
+        if !is_top { return Err(OgmaStatus::STALE_HANDLE); }
+        let state = runtime.active_native_frames.borrow().get(&frame)
+            .cloned().ok_or(OgmaStatus::STALE_HANDLE)?;
+        let value = host_context.native_frame_root(state.token, slot).map_err(native_heap_status)?;
+        let handle = runtime.create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller provided writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result { Ok(Ok(())) => OgmaStatus::OK, Ok(Err(status)) => status, Err(_) => OgmaStatus::PANIC }
+}
+
 /// Creates a managed JavaScript Object during an active C host callback.
 ///
 /// # Safety
@@ -3518,11 +3580,13 @@ pub unsafe extern "C" fn ogma_context_release_value(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ogma_context_create_object(
     runtime: *const OgmaRuntime,
-    context: OgmaContextHandle,
+    context: *const OgmaContextHandle,
     out_value: *mut OgmaHandle,
 ) -> OgmaStatus {
-    if out_value.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
+    if context.is_null() || out_value.is_null() { return OgmaStatus::INVALID_ARGUMENT; }
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides a readable active Context handle.
+        let context = unsafe { *context };
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
         let value = host_context.create_object().map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
