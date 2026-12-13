@@ -38,6 +38,10 @@ use std::{
     time::Instant,
 };
 
+#[path = "native_gc_liveness.rs"]
+mod native_gc_liveness;
+use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
+
 /// Physical type emitted by this deliberately narrow first native profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +50,8 @@ pub enum NativeType {
     F64,
     /// Boolean stored as a one-byte value in the Cranelift ABI.
     I1,
+    /// Opaque GC-managed JavaScript reference carried as a non-dereferenced handle word.
+    GcRef,
 }
 
 impl NativeType {
@@ -53,6 +59,7 @@ impl NativeType {
         match (semantic, representation) {
             (SemanticType::Number, Representation::F64) => Some(Self::F64),
             (SemanticType::Boolean, Representation::I1) => Some(Self::I1),
+            (SemanticType::Object, Representation::ObjectRef) => Some(Self::GcRef),
             _ => None,
         }
     }
@@ -65,6 +72,7 @@ impl NativeType {
         match self {
             Self::F64 => types::F64,
             Self::I1 => types::I8,
+            Self::GcRef => types::I64,
         }
     }
 
@@ -72,6 +80,7 @@ impl NativeType {
         match self {
             Self::F64 => context.f64_type().into(),
             Self::I1 => context.bool_type().into(),
+            Self::GcRef => context.ptr_type(inkwell::AddressSpace::default()).into(),
         }
     }
 }
@@ -316,6 +325,8 @@ pub struct NativeFunction {
     pub parameters: Vec<NativeParameter>,
     /// Specialized native return type.
     pub return_type: NativeType,
+    /// Precise GC-root and safepoint plan derived from the verified source Core IR.
+    pub gc_frame: NativeGcFramePlan,
     /// Complete lowered control-flow graph.
     pub blocks: Vec<NativeBlock>,
     /// Source/debug provenance retained from the complete input function.
