@@ -1008,6 +1008,41 @@ impl Heap {
         Ok(())
     }
 
+    /// Resolves one currently published native root for debugger/host inspection.
+    ///
+    /// The returned Value is transient; callers that retain it beyond this
+    /// operation must publish it into another active root provider.
+    pub fn native_frame_root(
+        &self,
+        frame: NativeFrameToken,
+        slot: u32,
+    ) -> Result<Value, HeapError> {
+        self.check_native_frame(frame)?;
+        let current = self.native_frames.last().ok_or(HeapError::InvalidNativeFrame)?;
+        if !current.live_slots.contains(&slot) {
+            return Err(HeapError::InvalidNativeRootMap);
+        }
+        let root = *current.roots.get(slot as usize).ok_or(HeapError::InvalidNativeRootMap)?;
+        if root == ScopeRoot::EMPTY {
+            return Err(HeapError::InvalidNativeRootMap);
+        }
+        let reference = GcRef {
+            heap_id: self.heap_id,
+            index: root.index,
+            generation: root.generation,
+        };
+        let index = self.validate_ref(reference)?;
+        let cell = self.slots[index].cell.as_ref().ok_or(HeapError::StaleReference)?;
+        Ok(match cell.kind {
+            CellKind::String(_) => Value::from_string(reference),
+            CellKind::Function(_) => Value::from_function(reference),
+            CellKind::Object(_)
+            | CellKind::Array(_)
+            | CellKind::Environment(_)
+            | CellKind::BindingCell(_) => Value::from_object(reference),
+        })
+    }
+
     /// Leaves the most recently entered native frame and releases its root metadata.
     pub fn leave_native_frame(&mut self, frame: NativeFrameToken) -> Result<(), HeapError> {
         self.check_native_frame(frame)?;
