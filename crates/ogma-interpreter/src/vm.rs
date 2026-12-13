@@ -39,8 +39,8 @@ use ogma_bytecode::{
 use ogma_runtime::{
     BindingDefinition, BindingId, CallActivation, CaptureDefinition, CaptureMode, CollectionReport,
     ExternalMemoryCharge, FunctionDefinition, FunctionId, FunctionKind, Heap, HeapError,
-    HostFunctionToken, HostHandle, LexicalEnvironment, PromiseReaction, PropertyDescriptor,
-    ScopeToken, Value, ValueType,
+    HostFunctionToken, HostHandle, LexicalEnvironment, NativeFrameDescriptor, NativeFrameToken,
+    NativeSafepointMap, PromiseReaction, PropertyDescriptor, ScopeToken, Value, ValueType,
 };
 
 /// Cancellation signal shared with a host control thread.
@@ -740,6 +740,31 @@ impl HostCallContext<'_> {
     /// Releases a callback-local root and invalidates its generation.
     pub fn release_root(&mut self, root: HostCallRoot) -> Result<(), HeapError> {
         self.heap.release_host_handle(root.0)
+    }
+
+    /// Registers a native AOT shadow-root frame in the shared Runtime heap.
+    pub fn enter_native_frame(
+        &mut self,
+        descriptor: NativeFrameDescriptor,
+        entry_safepoint: u32,
+        roots: &[(u32, Value)],
+    ) -> Result<NativeFrameToken, HeapError> {
+        self.heap.enter_native_frame(descriptor, entry_safepoint, roots)
+    }
+
+    /// Publishes the exact managed roots live at a native safepoint.
+    pub fn publish_native_safepoint(
+        &mut self,
+        frame: NativeFrameToken,
+        safepoint: u32,
+        roots: &[(u32, Value)],
+    ) -> Result<(), HeapError> {
+        self.heap.publish_native_safepoint(frame, safepoint, roots)
+    }
+
+    /// Unregisters the top native frame and releases its roots exactly once.
+    pub fn leave_native_frame(&mut self, frame: NativeFrameToken) -> Result<(), HeapError> {
+        self.heap.leave_native_frame(frame)
     }
 
     /// Executes a function in another verified module as a nested activation.
