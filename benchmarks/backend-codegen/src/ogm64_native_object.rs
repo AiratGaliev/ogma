@@ -466,11 +466,30 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
                     let name = symbol
                         .name()
                         .context("relocation symbol name is unreadable")?;
-                    ensure!(
-                        !name.is_empty(),
-                        "relocation references an unnamed object symbol in section {name}"
-                    );
-                    name.to_owned()
+                    if !name.is_empty() {
+                        name.to_owned()
+                    } else {
+                        // ELF commonly represents section-relative relocations
+                        // with unnamed STT_SECTION symbols. They are local
+                        // object structure, not unresolved host/runtime symbols.
+                        match symbol.section() {
+                            object::SymbolSection::Section(section_index) => {
+                                let target_section = file
+                                    .section_by_index(section_index)
+                                    .context("unnamed relocation symbol references a missing section")?;
+                                let section_name = target_section
+                                    .name()
+                                    .context("unnamed relocation target section name is unreadable")?;
+                                format!("<section:{section_name}>")
+                            }
+                            object::SymbolSection::Undefined => {
+                                bail!(
+                                    "relocation references an unnamed undefined external symbol in section {name}"
+                                )
+                            }
+                            section => format!("<anonymous-symbol:{index:?}:{section:?}>"),
+                        }
+                    }
                 }
                 RelocationTarget::Section(index) => {
                     let target_section = file
