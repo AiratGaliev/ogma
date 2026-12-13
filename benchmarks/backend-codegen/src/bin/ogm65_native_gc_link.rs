@@ -1,9 +1,9 @@
 //! OGM-65 native shadow-root object and linked Runtime integration proof.
 
+#[path = "../core_ir_lowering.rs"]
+mod core_ir_lowering;
 #[path = "../native_gc_codegen.rs"]
 mod native_gc_codegen;
-#[path = "../native_gc_liveness.rs"]
-mod native_gc_liveness;
 
 use anyhow::{Context as _, Result, ensure};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
