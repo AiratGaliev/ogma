@@ -2034,6 +2034,46 @@ mod tests {
     }
 
     #[test]
+    fn cfg_join_codegen_plan_preserves_each_predecessor_root_transfer() {
+        let function = lower_fixture(include_str!(
+            "../fixtures/ogm65-native-gc-join-native.json"
+        ));
+        let plan = build_cfg_join_codegen_plan(&function).unwrap();
+        assert_eq!(plan.root_slot_count, 4);
+        assert_eq!(plan.argument_slot, 0);
+        assert_eq!(plan.left_parameter_slot, 1);
+        assert_eq!(plan.merged_parameter_slot, 2);
+        assert_eq!(plan.right_parameter_slot, 3);
+        assert_eq!(plan.entry.live_slots, vec![0]);
+        assert_eq!(plan.entry_to_left.live_slots, vec![0]);
+        assert_eq!(plan.entry_to_right.live_slots, vec![0]);
+        assert_eq!(plan.left_entry.live_slots, vec![1]);
+        assert_eq!(plan.left_to_join.live_slots, vec![1]);
+        assert_eq!(plan.right_entry.live_slots, vec![3]);
+        assert_eq!(plan.right_to_join.live_slots, vec![3]);
+        assert_eq!(plan.join_entry.live_slots, vec![2]);
+        assert_eq!(plan.function_return.live_slots, vec![2]);
+        assert!(plan.cleanup.live_slots.is_empty());
+
+        let bytes = cfg_join_metadata_bytes(&plan).unwrap();
+        assert_eq!(bytes.len(), 272);
+        assert_eq!(&bytes[..8], b"OGMGC01\\0");
+        assert_eq!(read_u32(&bytes, 8), 272);
+        assert_eq!(read_u32(&bytes, 24), 4);
+        assert_eq!(read_u32(&bytes, 28), 10);
+        for (index, map) in plan.ordered_safepoints.iter().enumerate() {
+            let offset = 32 + index * 24;
+            assert_eq!(read_u32(&bytes, offset), 24);
+            assert_eq!(read_u32(&bytes, offset + 4), map.id);
+            assert_eq!(read_u32(&bytes, offset + 8) as usize, map.live_slots.len());
+            assert_eq!(
+                read_u32(&bytes, offset + 16),
+                map.live_slots.first().copied().unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
     fn reference_copy_codegen_profile_remains_supported() {
         let function = lower_fixture(include_str!("../fixtures/ogm65-native-gc-copy.json"));
         let plan = build_codegen_plan(&function).unwrap();
