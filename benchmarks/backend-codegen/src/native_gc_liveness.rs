@@ -419,6 +419,7 @@ struct PendingSafepoint {
     block_id: Option<String>,
     instruction_id: Option<String>,
     edge_target: Option<String>,
+    exception_target: Option<String>,
     live_values: BTreeSet<String>,
     edge_transfers: Vec<PendingRootTransfer>,
     exception_transfers: Vec<PendingRootTransfer>,
