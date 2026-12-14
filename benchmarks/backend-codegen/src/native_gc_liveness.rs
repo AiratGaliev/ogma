@@ -668,11 +668,18 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             for operand in &instruction.operands {
                 add_gc_value(document, &mut before, operand);
             }
-            // Propagation to the caller does not itself materialize a managed
-            // exception value. Native Runtime helpers return their failure through
-            // the status/completion ABI; a GC handoff is required only when an
-            // explicit exceptional successor consumes live managed block values.
-            let mut exception_handoff = false;
+            // A propagated Runtime-helper failure is carried by the ABI status
+            // channel, not by a managed exception object. js.throw is different:
+            // its explicit operand is the completion payload and must remain rooted
+            // until the caller/handler consumes or rethrows it.
+            let mut exception_handoff = matches!(
+                instruction.exception.as_ref(),
+                Some(ExceptionFlow::Propagate)
+            ) && instruction.op == "js.throw"
+                && instruction
+                    .operands
+                    .first()
+                    .is_some_and(|value| is_gc_value(document, value));
             let mut exception_target = None;
             let mut exception_transfers = Vec::new();
             if let Some((target_id, arguments)) = instruction_exception_edge(instruction) {
