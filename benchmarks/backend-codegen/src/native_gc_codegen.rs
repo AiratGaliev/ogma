@@ -1834,16 +1834,25 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     let one_root = i64_type.const_int(1, false);
     let no_roots = i64_type.const_zero();
     let collect = i32_type.const_int(COLLECT_FLAG as u64, false);
-    let helper = |function, arguments: &[BasicMetadataValueEnum<'_>], name: &str| {
-        call_llvm_helper(&builder, &context, function, arguments, i32_type.const_zero(), name)
-    };
+    macro_rules! helper {
+        ($function:expr, $arguments:expr, $name:expr) => {
+            call_llvm_helper(
+                &builder,
+                &context,
+                $function,
+                $arguments,
+                i32_type.const_zero(),
+                $name,
+            )
+        };
+    }
 
-    helper(enter, &[
+    helper!(enter, &[
         runtime.into(), context_handle.into(), descriptor.into(),
         i32_type.const_int(plan.entry.id as u64, false).into(),
         slot_entries[plan.argument_slot as usize].into(), one_root.into(), frame_out.into(),
     ], "cfg_enter")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.argument_slot as usize].into(), one_root.into(),
@@ -1852,40 +1861,40 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     builder.build_conditional_branch(condition, left_block, right_block)?;
 
     builder.position_at_end(left_block);
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.entry_to_left.id as u64, false).into(), collect.into(),
         slot_entries[plan.argument_slot as usize].into(), one_root.into(),
     ], "cfg_entry_to_left")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.argument_slot as usize].into()], "cfg_release_arg_left")?;
-    helper(retain, &[
+    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.argument_slot as usize].into()], "cfg_release_arg_left")?;
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.argument_slot as u64, false).into(),
         slot_handles[plan.left_parameter_slot as usize].into(),
     ], "cfg_retain_left_parameter")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.left_entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.left_parameter_slot as usize].into(), one_root.into(),
     ], "cfg_left_block_entry")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.left_parameter_slot as usize].into()], "cfg_release_left_parameter")?;
-    helper(retain, &[
+    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.left_parameter_slot as usize].into()], "cfg_release_left_parameter")?;
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.left_parameter_slot as u64, false).into(),
         slot_handles[plan.left_parameter_slot as usize].into(),
     ], "cfg_retain_left_edge")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.left_to_join.id as u64, false).into(), collect.into(),
         slot_entries[plan.left_parameter_slot as usize].into(), one_root.into(),
     ], "cfg_left_to_join")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.left_parameter_slot as usize].into()], "cfg_release_left_edge")?;
-    helper(retain, &[
+    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.left_parameter_slot as usize].into()], "cfg_release_left_edge")?;
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.left_parameter_slot as u64, false).into(),
         slot_handles[plan.merged_parameter_slot as usize].into(),
     ], "cfg_retain_merged_left")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.join_entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
@@ -1893,40 +1902,40 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     builder.build_unconditional_branch(join_block)?;
 
     builder.position_at_end(right_block);
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.entry_to_right.id as u64, false).into(), collect.into(),
         slot_entries[plan.argument_slot as usize].into(), one_root.into(),
     ], "cfg_entry_to_right")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.argument_slot as usize].into()], "cfg_release_arg_right")?;
-    helper(retain, &[
+    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.argument_slot as usize].into()], "cfg_release_arg_right")?;
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.argument_slot as u64, false).into(),
         slot_handles[plan.right_parameter_slot as usize].into(),
     ], "cfg_retain_right_parameter")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.right_entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.right_parameter_slot as usize].into(), one_root.into(),
     ], "cfg_right_block_entry")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.right_parameter_slot as usize].into()], "cfg_release_right_parameter")?;
-    helper(retain, &[
+    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.right_parameter_slot as usize].into()], "cfg_release_right_parameter")?;
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.right_parameter_slot as u64, false).into(),
         slot_handles[plan.right_parameter_slot as usize].into(),
     ], "cfg_retain_right_edge")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.right_to_join.id as u64, false).into(), collect.into(),
         slot_entries[plan.right_parameter_slot as usize].into(), one_root.into(),
     ], "cfg_right_to_join")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.right_parameter_slot as usize].into()], "cfg_release_right_edge")?;
-    helper(retain, &[
+    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.right_parameter_slot as usize].into()], "cfg_release_right_edge")?;
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.right_parameter_slot as u64, false).into(),
         slot_handles[plan.merged_parameter_slot as usize].into(),
     ], "cfg_retain_merged_right")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.join_entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
@@ -1934,25 +1943,25 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     builder.build_unconditional_branch(join_block)?;
 
     builder.position_at_end(join_block);
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.function_return.id as u64, false).into(), collect.into(),
         slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
     ], "cfg_function_return")?;
-    helper(release, &[
+    helper!(release, &[
         runtime.into(), context_handle.into(),
         slot_handles[plan.merged_parameter_slot as usize].into(),
     ], "cfg_release_merged_return")?;
-    helper(retain, &[
+    helper!(retain, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.merged_parameter_slot as u64, false).into(),
         result_handle.into(),
     ], "cfg_transfer_return")?;
-    helper(safepoint, &[
+    helper!(safepoint, &[
         runtime.into(), context_handle.into(), frame_out.into(),
         i32_type.const_int(plan.cleanup.id as u64, false).into(), collect.into(), roots.into(), no_roots.into(),
     ], "cfg_frame_cleanup")?;
-    helper(leave, &[runtime.into(), context_handle.into(), frame_out.into()], "cfg_frame_leave")?;
+    helper!(leave, &[runtime.into(), context_handle.into(), frame_out.into()], "cfg_frame_leave")?;
     builder.build_return(Some(&i32_type.const_zero()))?;
     module.verify().map_err(|error| anyhow!("LLVM OGM-65 CFG-join verification failed: {error}"))?;
 
