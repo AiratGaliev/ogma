@@ -1517,7 +1517,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             }
 
             let native_runtime_object_create = instruction.op == "js.object_create"
-                && matches!(&operation, Some(NativeOperation::ObjectCreate))
+                && matches!(&operation, NativeOperation::ObjectCreate)
                 && result_fact.value_type == NativeType::GcRef
                 && operand_facts.is_empty();
             let native_gc_reference_copy = instruction.op == "js.copy"
@@ -1836,6 +1836,7 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         NativeOperation::ToBoolean { value, .. }
         | NativeOperation::ToNumberBoolean { value }
         | NativeOperation::Copy { value } => vec![value],
+        NativeOperation::ObjectCreate => Vec::new(),
     }
 }
 
