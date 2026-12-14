@@ -1577,13 +1577,13 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         let join_entry_id = builder.ins().iconst(types::I32, plan.join_entry.id as i64);
         let return_id = builder.ins().iconst(types::I32, plan.function_return.id as i64);
         let cleanup_id = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
-        let argument_slot = argument_slot;
+        let argument_slot = builder.ins().iconst(types::I32, plan.argument_slot as i64);
         let left_parameter_slot =
-            left_parameter_slot;
+            builder.ins().iconst(types::I32, plan.left_parameter_slot as i64);
         let right_parameter_slot =
-            right_parameter_slot;
+            builder.ins().iconst(types::I32, plan.right_parameter_slot as i64);
         let merged_parameter_slot =
-            merged_parameter_slot;
+            builder.ins().iconst(types::I32, plan.merged_parameter_slot as i64);
         let success_status = builder.ins().iconst(types::I32, 0);
 
         let call_helper = |builder: &mut FunctionBuilder<'_>,
