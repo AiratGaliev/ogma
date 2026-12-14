@@ -2517,11 +2517,11 @@ jobs:
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
           expected_maps = [
-              (0, [0]),  # FunctionEntry
-              (1, [0]),  # Before js.copy
-              (2, [1]),  # After js.copy
-              (3, [1]),  # FunctionReturn
-              (4, []),   # FrameCleanup
+              (0, [0]),     # FunctionEntry: managed input
+              (1, [0]),     # Before js.object_create: input remains rooted
+              (2, [0, 1]),  # After js.object_create: input and result are rooted
+              (3, [1]),     # FunctionReturn: allocated result only
+              (4, []),      # FrameCleanup
           ]
           for backend, item in candidates.items():
               assert item["target"] == report["target"]
@@ -2532,10 +2532,11 @@ jobs:
               assert item["deterministic_reemission"] is True
               assert [(map_["id"], map_["live_slots"]) for map_ in item["safepoints"]] == expected_maps
               assert item["root_slot_count"] == 2
-              assert item["core_ir_function_id"] == "fn_ogm65_native_gc_copy"
-              assert item["core_ir_operations"] == ["js.copy"]
+              assert item["core_ir_function_id"] == "fn_ogm65_native_gc_allocation"
+              assert item["core_ir_operations"] == ["js.object_create", "js.copy"]
               assert item["metadata_bytes"] == 152
               assert set(item["required_runtime_symbols"]) == {
+                  "ogma_context_create_object",
                   "ogma_context_release_value",
                   "ogma_native_frame_enter",
                   "ogma_native_frame_leave",
