@@ -425,9 +425,9 @@ fn pending_map(maps: &mut Vec<PendingSafepoint>, map: PendingSafepoint) {
     maps.push(map);
 }
 
-fn resolve_root_transfers<'a>(
+fn resolve_root_transfers(
     transfers: Vec<PendingRootTransfer>,
-    slots_by_value: &HashMap<&'a str, u32>,
+    slots_by_value: &HashMap<&str, u32>,
 ) -> Result<Vec<NativeGcRootTransfer>> {
     transfers
         .into_iter()
