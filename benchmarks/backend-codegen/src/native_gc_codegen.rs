@@ -1577,6 +1577,14 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         let join_entry_id = builder.ins().iconst(types::I32, plan.join_entry.id as i64);
         let return_id = builder.ins().iconst(types::I32, plan.function_return.id as i64);
         let cleanup_id = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
+        let argument_slot = argument_slot;
+        let left_parameter_slot =
+            left_parameter_slot;
+        let right_parameter_slot =
+            right_parameter_slot;
+        let merged_parameter_slot =
+            merged_parameter_slot;
+        let success_status = builder.ins().iconst(types::I32, 0);
 
         let call_helper = |builder: &mut FunctionBuilder<'_>,
                            module: &mut ObjectModule,
@@ -1623,7 +1631,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.argument_slot as i64),
+            argument_slot,
             slot_handles[plan.left_parameter_slot as usize],
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
@@ -1635,7 +1643,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.left_parameter_slot as i64),
+            left_parameter_slot,
             slot_handles[plan.left_parameter_slot as usize],
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
@@ -1647,7 +1655,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.left_parameter_slot as i64),
+            left_parameter_slot,
             slot_handles[plan.merged_parameter_slot as usize],
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
@@ -1670,7 +1678,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.argument_slot as i64),
+            argument_slot,
             slot_handles[plan.right_parameter_slot as usize],
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
@@ -1682,7 +1690,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.right_parameter_slot as i64),
+            right_parameter_slot,
             slot_handles[plan.right_parameter_slot as usize],
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
@@ -1694,7 +1702,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.right_parameter_slot as i64),
+            right_parameter_slot,
             slot_handles[plan.merged_parameter_slot as usize],
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
@@ -1714,14 +1722,14 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         ]);
         call_helper(&mut builder, &mut module, retain, &[
             runtime, context_handle, frame_out,
-            builder.ins().iconst(types::I32, plan.merged_parameter_slot as i64),
+            merged_parameter_slot,
             result_handle,
         ]);
         call_helper(&mut builder, &mut module, safepoint, &[
             runtime, context_handle, frame_out, cleanup_id, collect, roots, no_roots,
         ]);
         call_helper(&mut builder, &mut module, leave, &[runtime, context_handle, frame_out]);
-        builder.ins().return_(&[builder.ins().iconst(types::I32, 0)]);
+        builder.ins().return_(&[success_status]);
         builder.seal_all_blocks();
         builder.finalize(frontend_config);
     }
