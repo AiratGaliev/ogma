@@ -1,10 +1,11 @@
 //! Backend-generated native GC proof driven by the verified OGM-63 Core IR lowering plan.
 //!
-//! This focused proof accepts a one-block ObjectRef copy or a Runtime object
-//! allocation with a managed input live across the allocation boundary. Its SSA
-//! types, function identity, slot assignment and every safepoint ID/live-set are
-//! read from the NativeFunction produced by lower_function; no root map is
-//! authored independently by this backend module.
+//! The allocation proof accepts a one-block ObjectRef copy or a Runtime object
+//! allocation with a managed input live across the allocation boundary. A separate
+//! four-block CFG-join proof exercises two branch predecessors and their root-slot
+//! transfers. Types, function identity, slot assignment and every safepoint
+//! ID/live-set are derived from the NativeFunction produced by lower_function;
+//! no root map is authored independently by this backend module.
 
 use crate::core_ir_lowering::{
     NativeComparison, NativeFunction, NativeOperation, NativeTerminator, NativeType,
