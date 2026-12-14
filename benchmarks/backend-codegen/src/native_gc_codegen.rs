@@ -417,18 +417,27 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                            module: &mut ObjectModule,
                            helper: cranelift_module::FuncId,
                            arguments: &[cranelift_codegen::ir::Value],
-                           aggregate: cranelift_codegen::ir::Value| {
+                           _aggregate: cranelift_codegen::ir::Value| {
             let reference = module.declare_func_in_func(helper, builder.func);
             let call = builder.ins().call(reference, arguments);
             let status = builder.inst_results(call)[0];
-            let no_prior_error = builder.ins().icmp_imm_u(
+            let succeeded = builder.ins().icmp_imm_u(
                 cranelift_codegen::ir::condcodes::IntCC::Equal,
-                aggregate,
+                status,
                 0,
             );
-            // OgmaStatus values are sequential error codes, not independent flags.
-            // Preserve the first failure instead of OR-ing two statuses into a third.
-            builder.ins().select(no_prior_error, status, aggregate)
+            let success_block = builder.create_block();
+            let failure_block = builder.create_block();
+            builder
+                .ins()
+                .brif(succeeded, success_block, &[], failure_block, &[]);
+            builder.switch_to_block(failure_block);
+            // Stop immediately: a later allocation or collection must never run
+            // after a failed frame registration or safepoint publication. The
+            // active callback guard unwinds any frame that remains registered.
+            builder.ins().return_(&[status]);
+            builder.switch_to_block(success_block);
+            builder.ins().iconst(types::I32, 0)
         };
 
         aggregate = call_helper(
@@ -714,22 +723,26 @@ fn call_llvm_helper<'ctx>(
         .basic()
         .ok_or_else(|| anyhow!("LLVM helper {name} has no status result"))?
         .into_int_value();
-    let no_prior_error = builder.build_int_compare(
+    let caller = builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| anyhow!("LLVM helper {name} has no containing function"))?;
+    let success_block = caller.append_basic_block(&format!("{name}_success"));
+    let failure_block = caller.append_basic_block(&format!("{name}_failure"));
+    let succeeded = builder.build_int_compare(
         IntPredicate::EQ,
-        aggregate,
-        aggregate.get_type().const_zero(),
-        &format!("{name}_no_prior_error"),
+        value,
+        value.get_type().const_zero(),
+        &format!("{name}_succeeded"),
     )?;
-    // OgmaStatus values are sequential error codes, not independent flags.
-    // Preserve the first failure instead of OR-ing two statuses into a third.
-    Ok(builder
-        .build_select(
-            no_prior_error,
-            value,
-            aggregate,
-            &format!("{name}_first_error"),
-        )?
-        .into_int_value())
+    builder.build_conditional_branch(succeeded, success_block, failure_block)?;
+    builder.position_at_end(failure_block);
+    // Do not run any later helper after root publication/registration failed:
+    // it could allocate or collect while the live native roots are not published.
+    // ActiveCContextGuard unwinds any frame that remains registered.
+    builder.build_return(Some(&value))?;
+    builder.position_at_end(success_block);
+    Ok(aggregate.get_type().const_zero())
 }
 
 /// Emit the LLVM candidate from the same verified Core IR root-map plan.
