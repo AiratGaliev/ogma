@@ -1965,16 +1965,21 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if function.gc_frame.root_slot_count > 4096 {
         bail!("native verifier: GC frame exceeds the supported shadow-root slot bound");
     }
-    if function
-        .gc_frame
-        .safepoints
+    let exception_flow_elided = function
+        .blocks
         .iter()
-        .any(|map| {
-            map.exception_target.is_some()
-                || map.requires_exception_handoff
-                || map.requires_continuation_transfer
-        })
-    {
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| instruction.exception_flow_elided)
+        .map(|instruction| instruction.id.as_str())
+        .collect::<HashSet<_>>();
+    if function.gc_frame.safepoints.iter().any(|map| {
+        map.exception_target.is_some()
+            || (map.requires_exception_handoff
+                && !map.instruction_id.as_deref().is_some_and(|id| {
+                    exception_flow_elided.contains(id)
+                }))
+            || map.requires_continuation_transfer
+    }) {
         bail!(
             "native verifier: exceptional control flow, completion handoff or suspension roots require a dedicated Runtime continuation adapter"
         );
