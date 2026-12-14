@@ -2287,6 +2287,19 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::ObjectCreate => {
+                    if instruction.core_ir_operation != "js.object_create"
+                        || !instruction.operands.is_empty()
+                        || instruction.result_type != NativeType::GcRef
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                    {
+                        bail!(
+                            "native verifier: Runtime object allocation {} has an invalid Core IR operation or representation",
+                            instruction.id
+                        );
+                    }
+                }
             }
             if instruction.effects.is_effectful() {
                 let expected_effect = current_effect.ok_or_else(|| {
@@ -2887,6 +2900,12 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
+                    NativeOperation::ObjectCreate => {
+                        bail!(
+                            "Runtime object allocation {} requires the native-root-aware object linker",
+                            instruction.id
+                        )
+                    }
                 };
                 values.insert(instruction.result.clone(), value);
             }
@@ -3178,6 +3197,12 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                     .get(value)
                     .copied()
                     .with_context(|| format!("LLVM copy source {value} missing"))?,
+                NativeOperation::ObjectCreate => {
+                    bail!(
+                        "Runtime object allocation {} requires the native-root-aware object linker",
+                        instruction.id
+                    )
+                }
             };
             values.insert(instruction.result.clone(), value);
         }
