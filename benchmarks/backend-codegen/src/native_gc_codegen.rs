@@ -136,7 +136,7 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
             }
             [allocation, keep_input_live] => {
                 ensure!(
-                    matches!(allocation.operation, NativeOperation::ObjectCreate)
+                    matches!(&allocation.operation, NativeOperation::ObjectCreate)
                         && allocation.core_ir_operation == "js.object_create"
                         && allocation.operands.is_empty()
                         && allocation.result_type == NativeType::GcRef
