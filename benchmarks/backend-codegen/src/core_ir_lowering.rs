@@ -1499,7 +1499,24 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 _ => {}
             }
 
-            let elided_effects = if matches!(
+            let native_gc_reference_copy = instruction.op == "js.copy"
+                && instruction.effects.may_gc
+                && !instruction.effects.may_allocate
+                && !instruction.effects.may_throw
+                && !instruction.effects.may_suspend
+                && !instruction.effects.may_call_host
+                && !instruction.effects.may_reenter
+                && !instruction.effects.may_mutate_shape
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() == 1
+                && operand_facts[0].value_type == NativeType::GcRef;
+            if native_gc_reference_copy && proof.is_none() {
+                proof = Some(
+                    "The reference copy is non-allocating and side-effect free; its declared may_gc obligation is materialized by the exact before/after native shadow-root safepoints"
+                        .to_owned(),
+                );
+            }
+            let elided_effects = if (matches!(
                 instruction.op.as_str(),
                 "js.add"
                     | "js.to_number"
@@ -1508,22 +1525,12 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     | "js.greater_than"
                     | "js.subtract"
                     | "js.multiply"
-            ) && proof.is_some()
+            ) && proof.is_some())
+                || native_gc_reference_copy
             {
                 elided_effect_names(instruction.effects)
             } else {
-                let native_gc_reference_copy = instruction.op == "js.copy"
-                    && instruction.effects.may_gc
-                    && !instruction.effects.may_allocate
-                    && !instruction.effects.may_throw
-                    && !instruction.effects.may_suspend
-                    && !instruction.effects.may_call_host
-                    && !instruction.effects.may_reenter
-                    && !instruction.effects.may_mutate_shape
-                    && result_fact.value_type == NativeType::GcRef
-                    && operand_facts.len() == 1
-                    && operand_facts[0].value_type == NativeType::GcRef;
-                if instruction.effects.is_effectful() && !native_gc_reference_copy {
+                if instruction.effects.is_effectful() {
                     reasons.push(fallback(
                         "native.effect_requires_runtime_helper",
                         "An effectful operation without a semantics-preserving primitive proof requires the shared Runtime helper path.",
@@ -2350,6 +2357,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         &instruction.operation,
                     ),
                     ("js.to_number", NativeOperation::Copy { .. })
+                        | ("js.copy", NativeOperation::Copy { .. })
                         | ("js.to_number", NativeOperation::ToNumberBoolean { .. })
                         | (
                             "js.to_number",
