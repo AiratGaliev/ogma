@@ -416,7 +416,7 @@ pub fn run(backend: &str) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("create Context: {error:?}"))?;
     context
         .load_module(compile_module(
-            "function run(callback) { const captured = {}; function nested() { return callback(captured); } return nested(); }",
+            "function run(callback) { var captured = {}; function nested() { return callback(captured); } return nested(); }",
         ))
         .map_err(|error| anyhow::anyhow!("load JS callback dispatch module: {error:?}"))?;
     let function_id = context
