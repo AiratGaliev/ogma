@@ -321,16 +321,17 @@ impl NativeFrameDescriptor {
     }
 
     fn charged_metadata_bytes(&self) -> Result<usize, HeapError> {
-        let maps = self.safepoints.iter().try_fold(0_usize, |total, map| {
+        // The safepoints Vec allocation already accounts for every
+        // NativeSafepointMap element. Charge only each map's nested slot Vec
+        // here, otherwise the inline map records are counted twice.
+        let live_slot_storage = self.safepoints.iter().try_fold(0_usize, |total, map| {
             total
-                .checked_add(std::mem::size_of::<NativeSafepointMap>())
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        map.live_slots
-                            .capacity()
-                            .checked_mul(std::mem::size_of::<u32>())?,
-                    )
-                })
+                .checked_add(
+                    map.live_slots
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<u32>())
+                        .ok_or(HeapError::SizeOverflow)?,
+                )
                 .ok_or(HeapError::SizeOverflow)
         })?;
         std::mem::size_of::<Self>()
@@ -340,7 +341,7 @@ impl NativeFrameDescriptor {
                     .checked_mul(std::mem::size_of::<NativeSafepointMap>())
                     .ok_or(HeapError::SizeOverflow)?,
             )
-            .and_then(|bytes| bytes.checked_add(maps))
+            .and_then(|bytes| bytes.checked_add(live_slot_storage))
             .ok_or(HeapError::SizeOverflow)
     }
 }
@@ -2415,6 +2416,26 @@ mod tests {
         assert_eq!(heap.root_snapshot().native_frames, 0);
         assert_eq!(heap.root_snapshot().native_frame_roots, 0);
         assert_eq!(heap.collect().unwrap().reclaimed_objects, 1);
+    }
+
+    #[test]
+    fn native_frame_metadata_budget_counts_each_owned_allocation_once() {
+        let mut live_slots = Vec::with_capacity(2);
+        live_slots.extend([0, 1]);
+        let mut safepoints = Vec::with_capacity(3);
+        safepoints.push(NativeSafepointMap {
+            id: 1,
+            live_slots,
+        });
+        let descriptor = NativeFrameDescriptor {
+            function_id: 0x6503,
+            root_slot_count: 2,
+            safepoints,
+        };
+        let expected = std::mem::size_of::<NativeFrameDescriptor>()
+            + descriptor.safepoints.capacity() * std::mem::size_of::<NativeSafepointMap>()
+            + descriptor.safepoints[0].live_slots.capacity() * std::mem::size_of::<u32>();
+        assert_eq!(descriptor.charged_metadata_bytes().unwrap(), expected);
     }
 
     #[test]
