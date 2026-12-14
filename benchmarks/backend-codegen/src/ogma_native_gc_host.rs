@@ -58,6 +58,7 @@ unsafe extern "C" {
 
 static FAIL_MODE: u8 = 1;
 static PANIC_MODE: u8 = 2;
+static CALLBACK_ERROR_MODE: u8 = 3;
 
 fn lower_native_gc_function() -> Result<NativeFunction> {
     let document =
@@ -283,6 +284,22 @@ unsafe extern "C-unwind" fn native_gc_callback(
         return OgmaStatus::OK;
     }
 
+    if user_data == ptr::addr_of!(CALLBACK_ERROR_MODE).cast_mut().cast::<c_void>() {
+        let mut frame = OgmaNativeFrameHandle::default();
+        let status = create_unclosed_native_frame(runtime, context, &function, &mut frame);
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut temporary = OgmaHandle::default();
+        // Return a transport error only after a forced GC with the frame active.
+        // ActiveCContextGuard must unwind both the temporary callback handle and frame.
+        let status = unsafe { ogma_context_create_object(runtime, &context, &mut temporary) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        return OgmaStatus::CALLBACK_ERROR;
+    }
+
     if user_data == ptr::addr_of!(PANIC_MODE).cast_mut().cast::<c_void>() {
         let mut frame = OgmaNativeFrameHandle::default();
         let status = create_unclosed_native_frame(runtime, context, &function, &mut frame);
@@ -460,6 +477,11 @@ pub fn run(backend: &str) -> Result<()> {
         b"native.gc.panic",
         ptr::addr_of!(PANIC_MODE).cast_mut().cast::<c_void>(),
     );
+    let transport_error_descriptor = host_descriptor(
+        0x6505,
+        b"native.gc.transport-error",
+        ptr::addr_of!(CALLBACK_ERROR_MODE).cast_mut().cast::<c_void>(),
+    );
     // SAFETY: descriptors and callback/user_data storage remain valid until Context is dropped.
     let normal_slot = unsafe { context.register_c_host_function(&normal_descriptor) }
         .map_err(|error| anyhow::anyhow!("register linked native GC callback: {error:?}"))?;
@@ -469,6 +491,10 @@ pub fn run(backend: &str) -> Result<()> {
     // SAFETY: static mode markers remain valid for the entire Context lifetime.
     let panic_slot = unsafe { context.register_c_host_function(&panic_descriptor) }
         .map_err(|error| anyhow::anyhow!("register unwind callback: {error:?}"))?;
+    // SAFETY: static mode markers remain valid for the entire Context lifetime.
+    let transport_error_slot =
+        unsafe { context.register_c_host_function(&transport_error_descriptor) }
+            .map_err(|error| anyhow::anyhow!("register transport-error callback: {error:?}"))?;
     let normal_function = context
         .create_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("create normal callback handle: {error:?}"))?;
@@ -478,6 +504,9 @@ pub fn run(backend: &str) -> Result<()> {
     let panic_function = context
         .create_host_function(panic_slot)
         .map_err(|error| anyhow::anyhow!("create panic callback handle: {error:?}"))?;
+    let transport_error_function = context
+        .create_host_function(transport_error_slot)
+        .map_err(|error| anyhow::anyhow!("create transport-error callback handle: {error:?}"))?;
 
     let baseline = context.heap_stats();
     let callback = context
@@ -524,6 +553,27 @@ pub fn run(backend: &str) -> Result<()> {
         .collect()
         .map_err(|error| anyhow::anyhow!("collect after callback error cleanup: {error:?}"))?;
 
+    let transport_error = context
+        .resolve(transport_error_function)
+        .map_err(|error| anyhow::anyhow!("resolve transport-error callback: {error:?}"))?;
+    let transport_error_result =
+        context.execute(&function_id, &[transport_error], ExecutionRequest::default());
+    ensure!(
+        matches!(
+            transport_error_result,
+            Err(ogma_embedding::ContextError::Interpreter(
+                ogma_embedding::InterpreterError::HostCallbackFailed
+            ))
+        ),
+        "non-OK C callback status must become HostCallbackFailed, got {transport_error_result:?}"
+    );
+    let roots = context.root_snapshot();
+    ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
+    ensure!(context.native_frame_snapshots().is_empty());
+    context
+        .collect()
+        .map_err(|error| anyhow::anyhow!("collect after callback transport-error cleanup: {error:?}"))?;
+
     let panic = context
         .resolve(panic_function)
         .map_err(|error| anyhow::anyhow!("resolve panic callback: {error:?}"))?;
@@ -554,6 +604,9 @@ pub fn run(backend: &str) -> Result<()> {
         .release(panic_function)
         .map_err(|error| anyhow::anyhow!("release panic callback handle: {error:?}"))?;
     context
+        .release(transport_error_function)
+        .map_err(|error| anyhow::anyhow!("release transport-error callback handle: {error:?}"))?;
+    context
         .unregister_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("unregister normal callback: {error:?}"))?;
     context
@@ -562,6 +615,9 @@ pub fn run(backend: &str) -> Result<()> {
     context
         .unregister_host_function(panic_slot)
         .map_err(|error| anyhow::anyhow!("unregister panic callback: {error:?}"))?;
+    context
+        .unregister_host_function(transport_error_slot)
+        .map_err(|error| anyhow::anyhow!("unregister transport-error callback: {error:?}"))?;
 
     println!(
         "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} roots={} live_objects={} collections={} reclaimed={}",
