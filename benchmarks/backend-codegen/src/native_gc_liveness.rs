@@ -1084,6 +1084,38 @@ mod tests {
     }
 
     #[test]
+    fn gc_reference_liveness_omits_identity_transfers_on_loop_back_edges() {
+        let document = fixture(include_str!("../fixtures/ogm65-native-gc-loop.json"));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        plan.validate().unwrap();
+
+        let edge = |source: &str, target: &str| {
+            plan.safepoints
+                .iter()
+                .find(|map| {
+                    map.kind == NativeGcSafepointKind::ControlFlowEdge
+                        && map.block_id.as_deref() == Some(source)
+                        && map.edge_target.as_deref() == Some(target)
+                })
+                .unwrap_or_else(|| panic!("missing edge map {source} -> {target}"))
+        };
+
+        let entry_to_loop = edge("entry", "loop");
+        assert_eq!(entry_to_loop.live_values, vec!["created".to_owned()]);
+        assert_eq!(entry_to_loop.edge_transfers.len(), 1);
+        assert_eq!(entry_to_loop.edge_transfers[0].destination_value_id, "loop_ref");
+
+        let back_edge = edge("loop", "loop");
+        assert_eq!(back_edge.live_values, vec!["loop_ref".to_owned()]);
+        assert!(back_edge.edge_transfers.is_empty());
+
+        let loop_to_exit = edge("loop", "exit");
+        assert_eq!(loop_to_exit.live_values, vec!["loop_ref".to_owned()]);
+        assert_eq!(loop_to_exit.edge_transfers.len(), 1);
+        assert_eq!(loop_to_exit.edge_transfers[0].destination_value_id, "final_ref");
+    }
+
+    #[test]
     fn exceptional_edge_liveness_reaches_non_entry_predecessors() {
         let document = fixture(include_str!(
             "../fixtures/ogm65-native-gc-exception-predecessor.json"
