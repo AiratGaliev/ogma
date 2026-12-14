@@ -668,7 +668,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 add_gc_value(document, &mut before, operand);
             }
             let mut exception_handoff = matches!(
-                instruction.exception,
+                instruction.exception.as_ref(),
                 Some(ExceptionFlow::Propagate)
             );
             let mut exception_target = None;
