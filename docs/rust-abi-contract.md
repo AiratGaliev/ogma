@@ -213,3 +213,22 @@ performance experiment, buffer leases/zero-copy, FrameSnapshot/batch CGE APIs,
 the async Future/Waker bridge, bindgen or TypeScript declarations. The
 PromiseJobs queue and host pump are OGM-48. M2/M3 provider selection, generated
 Rust modules and native AOT remain separate architecture milestones.
+
+## Production ABI 1.1 — native shadow-root frames (OGM-65)
+
+The production embedding ABI now advertises **1.1.0** and the optional `FEATURE_NATIVE_ROOT_FRAMES` bit. ABI 1.0 consumers remain compatible when they do not require this feature. Existing ABI-v1 record layouts and existing function signatures are unchanged; the feature adds new symbols and new versioned records only.
+
+The native-root protocol version is independently identified as `NATIVE_ROOT_PROTOCOL_VERSION == 1`. Its C records are:
+
+- `OgmaNativeFrameHandle`: a 40-byte opaque, generation-checked, callback-scoped frame token.
+- `OgmaNativeFrameDescriptorV1`: fixed-size/version fields, stable function ID, root-slot count and pointer/length to immutable safepoint records.
+- `OgmaNativeSafepointMapV1`: fixed-size/version fields, safepoint ID and pointer/length to sorted live slot indexes.
+- `OgmaNativeRootSlotV1`: slot index plus an opaque 40-byte callback value handle. It is not a pointer to a managed object or a Rust `Value`.
+
+`ogma_native_frame_enter` deep-copies and validates the descriptor, validates the entry map and roots against the active Runtime heap, then registers the frame. `ogma_native_frame_safepoint` validates the supplied slot set against the registered descriptor and replaces the published live roots before allowing collection. Passing `OGMA_NATIVE_SAFEPOINT_COLLECT` requests an immediate collection using that map. `ogma_native_frame_leave` requires the top frame and releases it exactly once. `ogma_native_frame_retain_root` can create a callback-scoped opaque handle for a currently published root, and `ogma_context_release_value` relinquishes a callback-local handle after it has been transferred into a native root slot. `ogma_context_create_object` creates a managed object through the same active `HostCallContext`.
+
+The C header contains fixed layout assertions for these new records on the supported 64-bit ABI. Native callbacks must pass the addresses of the context and frame records to the new pointer-based helpers. Descriptors are copied at registration; their source arrays need remain valid only for the call. Safepoint input arrays must remain valid for the helper call. Root slots may contain only managed references accepted by the current Runtime profile, and slot indexes must exactly equal the descriptor's live-slot map.
+
+Every active callback has a native-frame stack. The embedding guard unregisters frames in reverse order on callback return, transport error or Rust unwind, then releases callback-scoped value handles. Rust panic is caught at the existing C-unwind boundary; it must not unwind through a C caller. Native frames are synchronous activations and must not cross a suspension boundary.
+
+The generated-object evidence for this additive feature is described in the OGM-65 section of `native-runtime-boundary-contract.md`. That proof executes a backend-emitted helper-call object against the real embedding Runtime on `x86_64-unknown-linux-gnu`. It does not establish general Core IR managed-value liveness or production backend selection.

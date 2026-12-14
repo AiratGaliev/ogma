@@ -5,6 +5,10 @@
 //! consume this same verified, backend-neutral lowering plan. Unsupported
 //! operations are explicitly assigned to the portable interpreter.
 
+// This shared proof module is compiled into focused OGM-63/64/65 binaries;
+// each binary intentionally exercises a different subset of the lowering API.
+#![allow(dead_code)]
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
@@ -38,6 +42,10 @@ use std::{
     time::Instant,
 };
 
+#[path = "native_gc_liveness.rs"]
+pub mod native_gc_liveness;
+use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
+
 /// Physical type emitted by this deliberately narrow first native profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +54,8 @@ pub enum NativeType {
     F64,
     /// Boolean stored as a one-byte value in the Cranelift ABI.
     I1,
+    /// Opaque GC-managed JavaScript reference carried as a non-dereferenced handle word.
+    GcRef,
 }
 
 impl NativeType {
@@ -53,6 +63,7 @@ impl NativeType {
         match (semantic, representation) {
             (SemanticType::Number, Representation::F64) => Some(Self::F64),
             (SemanticType::Boolean, Representation::I1) => Some(Self::I1),
+            (SemanticType::Object, Representation::ObjectRef) => Some(Self::GcRef),
             _ => None,
         }
     }
@@ -65,6 +76,7 @@ impl NativeType {
         match self {
             Self::F64 => types::F64,
             Self::I1 => types::I8,
+            Self::GcRef => types::I64,
         }
     }
 
@@ -72,6 +84,7 @@ impl NativeType {
         match self {
             Self::F64 => context.f64_type().into(),
             Self::I1 => context.bool_type().into(),
+            Self::GcRef => context.ptr_type(inkwell::AddressSpace::default()).into(),
         }
     }
 }
@@ -163,6 +176,8 @@ pub enum NativeOperation {
     ToNumberBoolean { value: String },
     /// Representation-preserving copy or proven ToNumber(Number) identity.
     Copy { value: String },
+    /// Managed object allocation delegated to the shared Runtime helper ABI.
+    ObjectCreate,
 }
 
 /// One native SSA instruction preserving the Core IR instruction identity.
@@ -316,6 +331,8 @@ pub struct NativeFunction {
     pub parameters: Vec<NativeParameter>,
     /// Specialized native return type.
     pub return_type: NativeType,
+    /// Precise GC-root and safepoint plan derived from the verified source Core IR.
+    pub gc_frame: NativeGcFramePlan,
     /// Complete lowered control-flow graph.
     pub blocks: Vec<NativeBlock>,
     /// Source/debug provenance retained from the complete input function.
@@ -557,6 +574,9 @@ fn result_fact(
         {
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
+            if left.value_type == NativeType::GcRef || right.value_type == NativeType::GcRef {
+                return None;
+            }
             if left.value_type != right.value_type {
                 return Some(ValueFact {
                     value_type: NativeType::I1,
@@ -647,6 +667,9 @@ fn result_fact(
                     == Some(NativeType::I1) =>
         {
             let input = operand_fact(instruction, 0, facts)?;
+            if input.value_type == NativeType::GcRef {
+                return None;
+            }
             let constant = match input.constant {
                 Some(NativeConstant::F64 { bits }) => {
                     let value = f64::from_bits(bits);
@@ -679,7 +702,20 @@ fn result_fact(
                         Some(NativeConstant::F64 { .. }) | None => None,
                     },
                 }),
+                NativeType::GcRef => None,
             }
+        }
+        "js.object_create"
+            if instruction.operands.is_empty()
+                && (NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::GcRef)
+                    || (result.semantic_type == SemanticType::Dynamic
+                        && result.representation == Representation::Boxed)) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
         }
         "js.copy" if instruction.operands.len() == 1 => {
             let input = operand_fact(instruction, 0, facts)?;
@@ -693,6 +729,43 @@ fn result_fact(
         }
         _ => None,
     }
+}
+
+fn native_return_type(
+    document: &FunctionDocument,
+    facts: &HashMap<String, ValueFact>,
+) -> Option<NativeType> {
+    let function = &document.function;
+    let signature = function.return_signature.as_ref()?;
+    if let Some(value_type) =
+        NativeType::from_declaration(signature.semantic_type, signature.representation)
+    {
+        return Some(value_type);
+    }
+    if signature.semantic_type != SemanticType::Dynamic
+        || signature.representation != Representation::Boxed
+    {
+        return None;
+    }
+
+    // A dynamic/boxed public signature can be specialized only when every
+    // actual return value has the same proven opaque managed representation.
+    let mut inferred = None;
+    for block in &function.blocks {
+        if let Terminator::Return {
+            value: Some(value), ..
+        } = &block.terminator
+        {
+            let value_type = facts.get(value)?.value_type;
+            if value_type != NativeType::GcRef
+                || inferred.is_some_and(|previous| previous != value_type)
+            {
+                return None;
+            }
+            inferred = Some(value_type);
+        }
+    }
+    inferred
 }
 
 fn numeric_arithmetic_has_proven_f64_operands(
@@ -927,6 +1000,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     }
 
     let function = &document.function;
+    let gc_frame = analyze_native_gc_liveness(document)
+        .map_err(|error| anyhow!("derive native GC frame plan: {error:#}"))?;
     let facts = analyse_value_facts(document);
     let mut reasons = Vec::new();
 
@@ -938,22 +1013,24 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         ));
     }
     if function.parameters.iter().any(|parameter| {
-        NativeType::from_declaration(parameter.semantic_type, parameter.representation)
-            != Some(NativeType::F64)
+        !matches!(
+            NativeType::from_declaration(parameter.semantic_type, parameter.representation),
+            Some(NativeType::F64 | NativeType::GcRef)
+        )
     }) {
         reasons.push(fallback(
             "native.entry_signature_fallback",
-            "The initial native entry ABI accepts only proven Number/F64 arguments. Dynamic, boxed and Boolean entry values must use the portable dispatcher.",
+            "The native entry ABI accepts proven Number/F64 or ObjectRef/GC-reference arguments. Unsupported dynamic and Boolean entry values remain on the portable dispatcher.",
             None,
         ));
     }
-    if function.return_signature.as_ref().and_then(|signature| {
-        NativeType::from_declaration(signature.semantic_type, signature.representation)
-    }) != Some(NativeType::F64)
-    {
+    if !matches!(
+        native_return_type(document, &facts),
+        Some(NativeType::F64 | NativeType::GcRef)
+    ) {
         reasons.push(fallback(
             "native.return_signature_fallback",
-            "The initial native entry ABI returns Number/F64 only.",
+            "The native entry ABI returns Number/F64 or ObjectRef/GC-reference values only.",
             None,
         ));
     }
@@ -1079,6 +1156,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ))
             }
             "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
+            "js.object_create" if result_fact(instruction, &facts).is_some() => None,
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
             _ => Some((
@@ -1101,12 +1179,23 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let parameters = function
         .parameters
         .iter()
-        .map(|parameter| NativeParameter {
-            id: parameter.id.clone(),
-            value_type: NativeType::F64,
+        .map(|parameter| {
+            let value_type =
+                NativeType::from_declaration(parameter.semantic_type, parameter.representation)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "native parameter {} has no supported representation",
+                            parameter.id
+                        )
+                    })?;
+            Ok(NativeParameter {
+                id: parameter.id.clone(),
+                value_type,
+            })
         })
-        .collect::<Vec<_>>();
-    let return_type = NativeType::F64;
+        .collect::<Result<Vec<_>>>()?;
+    let return_type = native_return_type(document, &facts)
+        .ok_or_else(|| anyhow!("native function return type has no supported representation"))?;
     let mut blocks = Vec::with_capacity(function.blocks.len());
     let mut source_map = Vec::new();
     let mut optimizations = Vec::new();
@@ -1260,6 +1349,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             let comparison = match operand_facts[0].value_type {
                                 NativeType::F64 => NativeComparison::NumberEqual,
                                 NativeType::I1 => NativeComparison::BooleanEqual,
+                                NativeType::GcRef => {
+                                    bail!(
+                                        "GC-reference strict equality requires Runtime identity semantics"
+                                    )
+                                }
                             };
                             NativeOperation::Compare {
                                 comparison,
@@ -1388,6 +1482,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         (NativeType::I1, Some(NativeConstant::F64 { .. })) => {
                             bail!("Boolean/I1 fact unexpectedly contains an F64 constant")
                         }
+                        (NativeType::GcRef, _) => {
+                            bail!("ToNumber cannot consume an opaque GC reference")
+                        }
                     });
                     if instruction.effects.is_effectful() || instruction.exception.is_some() {
                         proof = Some(
@@ -1395,6 +1492,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                                 .to_owned(),
                         );
                     }
+                }
+                "js.object_create"
+                    if operand_facts.is_empty() && result_fact.value_type == NativeType::GcRef =>
+                {
+                    operation = Some(NativeOperation::ObjectCreate);
                 }
                 "js.copy"
                     if operand_facts.len() == 1
@@ -1435,6 +1537,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             | "js.greater_than"
                             | "js.subtract"
                             | "js.multiply"
+                            | "js.object_create"
                     ) =>
                 {
                     reasons.push(fallback(
@@ -1447,7 +1550,31 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 _ => {}
             }
 
-            let elided_effects = if matches!(
+            let native_runtime_object_create = instruction.op == "js.object_create"
+                && matches!(&operation, NativeOperation::ObjectCreate)
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.is_empty();
+            let native_gc_reference_copy = instruction.op == "js.copy"
+                && instruction.effects.may_gc
+                && !instruction.effects.may_allocate
+                && !instruction.effects.may_throw
+                && !instruction.effects.may_suspend
+                && !instruction.effects.may_call_host
+                && !instruction.effects.may_reenter
+                && !instruction.effects.may_mutate_shape
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() == 1
+                && operand_facts[0].value_type == NativeType::GcRef;
+            if native_gc_reference_copy && proof.is_none() {
+                proof = Some(
+                    "The reference copy is non-allocating and side-effect free; its declared may_gc obligation is materialized by the exact before/after native shadow-root safepoints"
+                        .to_owned(),
+                );
+            }
+            let elided_effects = if native_runtime_object_create {
+                // RuntimeObjectCreate preserves allocation/GC effects through the helper ABI.
+                Vec::new()
+            } else if (matches!(
                 instruction.op.as_str(),
                 "js.add"
                     | "js.to_number"
@@ -1456,7 +1583,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     | "js.greater_than"
                     | "js.subtract"
                     | "js.multiply"
-            ) && proof.is_some()
+            ) && proof.is_some())
+                || native_gc_reference_copy
             {
                 elided_effect_names(instruction.effects)
             } else {
@@ -1720,12 +1848,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         effect_entry: function.effect_entry.clone(),
         parameters,
         return_type,
+        gc_frame,
         blocks,
         source_map,
         optimizations,
         inline_operation_count,
         elided_effect_operation_count,
-        entry_contract: "Specialized internal Number/F64 ABI. A dynamic caller must prove or guard every argument as Number before calling; otherwise dispatch the canonical function through portable OGMB/interpreter. This object is not a public JavaScript entry point.".to_owned(),
+        entry_contract: "Specialized internal Number/F64 or opaque GC-reference ABI. GC-managed references require a native-root-aware caller that registers the attached frame plan; dynamic callers remain on portable OGMB/interpreter.".to_owned(),
     };
     verify_native_function(&native)?;
     Ok(LoweringDecision::Native {
@@ -1741,6 +1870,7 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         NativeOperation::ToBoolean { value, .. }
         | NativeOperation::ToNumberBoolean { value }
         | NativeOperation::Copy { value } => vec![value],
+        NativeOperation::ObjectCreate => Vec::new(),
     }
 }
 
@@ -1822,12 +1952,40 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if function
         .parameters
         .iter()
-        .any(|parameter| parameter.value_type != NativeType::F64)
+        .any(|parameter| !matches!(parameter.value_type, NativeType::F64 | NativeType::GcRef))
     {
-        bail!("native verifier: specialized public entry parameters must remain Number/F64");
+        bail!(
+            "native verifier: public entry parameters must use Number/F64 or opaque GC references"
+        );
     }
-    if function.return_type != NativeType::F64 {
-        bail!("native verifier: specialized entry return must remain Number/F64");
+    if !matches!(function.return_type, NativeType::F64 | NativeType::GcRef) {
+        bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
+    }
+    function.gc_frame.validate()?;
+    if function.gc_frame.root_slot_count > 4096 {
+        bail!("native verifier: GC frame exceeds the supported shadow-root slot bound");
+    }
+    let exception_flow_elided = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| instruction.exception_flow_elided)
+        .map(|instruction| instruction.id.as_str())
+        .collect::<HashSet<_>>();
+    if function.gc_frame.safepoints.iter().any(|map| {
+        map.exception_target.is_some()
+            || (map.requires_exception_handoff
+                && !map.instruction_id.as_deref().is_some_and(|id| {
+                    exception_flow_elided.contains(id)
+                }))
+            || map.requires_continuation_transfer
+    }) {
+        bail!(
+            "native verifier: exceptional control flow, completion handoff or suspension roots require a dedicated Runtime continuation adapter"
+        );
+    }
+    if function.gc_frame.source_function_id != function.id {
+        bail!("native verifier: GC frame plan belongs to a different Core IR function");
     }
 
     let mut block_by_id = HashMap::<String, &NativeBlock>::new();
@@ -2173,6 +2331,19 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::ObjectCreate => {
+                    if instruction.core_ir_operation != "js.object_create"
+                        || !instruction.operands.is_empty()
+                        || instruction.result_type != NativeType::GcRef
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                    {
+                        bail!(
+                            "native verifier: Runtime object allocation {} has an invalid Core IR operation or representation",
+                            instruction.id
+                        );
+                    }
+                }
             }
             if instruction.effects.is_effectful() {
                 let expected_effect = current_effect.ok_or_else(|| {
@@ -2231,17 +2402,30 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                 );
             }
 
-            let expected_elided_effects = elided_effect_names(instruction.effects);
+            let runtime_effects_preserved =
+                matches!(
+                    (
+                        instruction.core_ir_operation.as_str(),
+                        &instruction.operation,
+                    ),
+                    ("js.object_create", NativeOperation::ObjectCreate)
+                );
+            let expected_elided_effects = if runtime_effects_preserved {
+                Vec::new()
+            } else {
+                elided_effect_names(instruction.effects)
+            };
             if instruction.elided_effects != expected_elided_effects {
                 bail!(
                     "native verifier: effect-elision summary for {} does not match its original Core IR effects",
                     instruction.id
                 );
             }
-            let exception_can_be_elided = matches!(
-                instruction.exception.as_ref(),
-                Some(ExceptionFlow::Propagate)
-            );
+            let exception_can_be_elided = !runtime_effects_preserved
+                && matches!(
+                    instruction.exception.as_ref(),
+                    Some(ExceptionFlow::Propagate)
+                );
             if instruction.exception_flow_elided != exception_can_be_elided {
                 bail!(
                     "native verifier: exception-flow elision for {} does not match the original Core IR continuation",
@@ -2260,13 +2444,32 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
 
             let has_observable_effect_metadata =
                 instruction.effects.is_effectful() || instruction.exception.is_some();
+            if runtime_effects_preserved
+                && (!instruction.operands.is_empty()
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || matches!(
+                        instruction.exception.as_ref(),
+                        Some(ExceptionFlow::Edge { .. })
+                    ))
+            {
+                bail!(
+                    "native verifier: Runtime object allocation {} lost its GC-capable helper contract",
+                    instruction.id
+                );
+            }
             if has_observable_effect_metadata {
-                let proof_allowed = matches!(
+                let proof_allowed = runtime_effects_preserved
+                    || matches!(
                     (
                         instruction.core_ir_operation.as_str(),
                         &instruction.operation,
                     ),
                     ("js.to_number", NativeOperation::Copy { .. })
+                        | ("js.copy", NativeOperation::Copy { .. })
                         | ("js.to_number", NativeOperation::ToNumberBoolean { .. })
                         | (
                             "js.to_number",
@@ -2327,11 +2530,12 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         instruction.id
                     );
                 }
-                let has_proof = function.optimizations.iter().any(|optimization| {
-                    optimization.instruction_id == instruction.id
-                        && optimization.operation == instruction.core_ir_operation
-                        && !optimization.proof.trim().is_empty()
-                });
+                let has_proof = runtime_effects_preserved
+                    || function.optimizations.iter().any(|optimization| {
+                        optimization.instruction_id == instruction.id
+                            && optimization.operation == instruction.core_ir_operation
+                            && !optimization.proof.trim().is_empty()
+                    });
                 if !has_proof {
                     bail!(
                         "native verifier: effect/exception elision in {} has no matching optimization proof",
@@ -2570,6 +2774,9 @@ fn verify_native_edge(
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
     verify_native_function(function)?;
+    if function.gc_frame.root_slot_count != 0 {
+        bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
+    }
     let started = Instant::now();
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed")?;
@@ -2713,6 +2920,9 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                         })?;
                         match input_type {
                             NativeType::I1 => input,
+                            NativeType::GcRef => {
+                                bail!("ToBoolean cannot consume an opaque GC reference")
+                            }
                             NativeType::F64 => {
                                 let zero = builder.ins().f64const(0.0);
                                 let non_zero = builder.ins().fcmp(FloatCC::NotEqual, input, zero);
@@ -2738,6 +2948,12 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
+                    NativeOperation::ObjectCreate => {
+                        bail!(
+                            "Runtime object allocation {} requires the native-root-aware object linker",
+                            instruction.id
+                        )
+                    }
                 };
                 values.insert(instruction.result.clone(), value);
             }
@@ -2834,6 +3050,9 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
 /// Compile one shared native plan into an LLVM PIC object.
 pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
     verify_native_function(function)?;
+    if function.gc_frame.root_slot_count != 0 {
+        bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
+    }
     let started = Instant::now();
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
@@ -2996,6 +3215,9 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                         .context("LLVM ToBoolean operand missing")?;
                     match input_type {
                         NativeType::I1 => input,
+                        NativeType::GcRef => {
+                            bail!("ToBoolean cannot consume an opaque GC reference")
+                        }
                         NativeType::F64 => builder
                             .build_float_compare(
                                 FloatPredicate::ONE,
@@ -3023,6 +3245,12 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
                     .get(value)
                     .copied()
                     .with_context(|| format!("LLVM copy source {value} missing"))?,
+                NativeOperation::ObjectCreate => {
+                    bail!(
+                        "Runtime object allocation {} requires the native-root-aware object linker",
+                        instruction.id
+                    )
+                }
             };
             values.insert(instruction.result.clone(), value);
         }
@@ -4419,5 +4647,148 @@ mod tests {
             panic!("expected comparison operation");
         }
         assert!(verify_native_function(&function).is_err());
+    }
+
+    #[test]
+    fn object_create_preserves_runtime_effects_and_publishes_exact_allocation_roots() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-allocation.json"))
+                .expect("read OGM-65 object-allocation Core IR fixture");
+        let document = ogma_core_ir::parse_and_verify(&source)
+            .expect("OGM-65 object-allocation fixture must verify");
+        let decision = lower_function(&document).expect("lower Runtime object allocation");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("managed object allocation should use the Runtime-helper native profile");
+        };
+
+        assert_eq!(function.parameters.len(), 1);
+        assert_eq!(function.parameters[0].id, "arg");
+        assert_eq!(function.gc_frame.root_slot_count, 2);
+        assert_eq!(
+            function
+                .gc_frame
+                .roots
+                .iter()
+                .map(|root| (root.value_id.as_str(), root.slot))
+                .collect::<Vec<_>>(),
+            vec![("arg", 0), ("created", 1)]
+        );
+        let allocation = &function.blocks[0].instructions[0];
+        assert_eq!(allocation.id, "allocate_object");
+        assert_eq!(allocation.core_ir_operation, "js.object_create");
+        assert_eq!(allocation.operation, NativeOperation::ObjectCreate);
+        assert!(allocation.effects.may_allocate && allocation.effects.may_gc);
+        assert!(allocation.effects.may_throw);
+        assert!(allocation.effect_in.is_some() && allocation.effect_out.is_some());
+        assert_eq!(allocation.exception, Some(ExceptionFlow::Propagate));
+        assert!(
+            !allocation.exception_flow_elided,
+            "Runtime allocation failures must remain visible through the ABI status channel"
+        );
+        assert!(
+            allocation.elided_effects.is_empty(),
+            "Runtime allocation effects must remain observable through the helper ABI"
+        );
+        assert_eq!(function.return_type, NativeType::GcRef);
+
+        assert_eq!(
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| (map.kind, map.instruction_id.as_deref(), map.live_slots.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionEntry,
+                    None,
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionBefore,
+                    Some("allocate_object"),
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionAfter,
+                    Some("allocate_object"),
+                    vec![0, 1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionReturn,
+                    None,
+                    vec![1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FrameCleanup,
+                    None,
+                    vec![]
+                ),
+            ]
+        );
+        verify_native_function(&function).expect("verify Runtime object-allocation native plan");
+    }
+
+    #[test]
+    fn object_reference_copy_is_lowered_with_precise_native_gc_maps() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-copy.json"))
+            .expect("read OGM-65 Core IR fixture");
+        let document = ogma_core_ir::parse_and_verify(&source)
+            .expect("OGM-65 object-reference copy fixture must verify");
+        let decision = lower_function(&document).expect("lower object-reference copy");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("object-reference copy should use the GC-root-aware native profile");
+        };
+
+        assert_eq!(function.parameters.len(), 1);
+        assert_eq!(function.parameters[0].value_type, NativeType::GcRef);
+        assert_eq!(function.return_type, NativeType::GcRef);
+        assert_eq!(
+            function.gc_frame.source_function_id,
+            "fn_ogm65_native_gc_copy"
+        );
+        assert_eq!(function.gc_frame.root_slot_count, 2);
+        assert_eq!(
+            function
+                .gc_frame
+                .roots
+                .iter()
+                .map(|root| (root.value_id.as_str(), root.slot))
+                .collect::<Vec<_>>(),
+            vec![("arg", 0), ("copied", 1)]
+        );
+        assert_eq!(
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| (map.kind, map.live_slots.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionEntry,
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionBefore,
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionAfter,
+                    vec![1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionReturn,
+                    vec![1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FrameCleanup,
+                    vec![]
+                ),
+            ]
+        );
+        verify_native_function(&function).expect("verify native object-reference copy");
     }
 }

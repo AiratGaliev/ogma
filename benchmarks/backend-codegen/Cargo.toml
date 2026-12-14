@@ -54,6 +54,21 @@ path = "src/bin/ogma_native_host_llvm.rs"
 test = false
 
 [[bin]]
+name = "ogma-ogm65-native-gc-link"
+path = "src/bin/ogm65_native_gc_link.rs"
+test = false
+
+[[bin]]
+name = "ogma-ogm65-native-host-cranelift"
+path = "src/bin/ogma_native_gc_host_cranelift.rs"
+test = false
+
+[[bin]]
+name = "ogma-ogm65-native-host-llvm"
+path = "src/bin/ogma_native_gc_host_llvm.rs"
+test = false
+
+[[bin]]
 name = "ogma-production-runtime-probe"
 path = "src/production_runtime_probe.rs"
 

@@ -1,0 +1,144 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm65_native_gc_allocation",
+    "name": "native_gc_allocation_with_live_input",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "object",
+        "representation": "object_ref",
+        "name": "arg",
+        "binding": "bind_arg"
+      }
+    ],
+    "return": {
+      "semantic_type": "dynamic",
+      "representation": "boxed"
+    },
+    "source_files": [
+      {
+        "id": "ogm65alloc",
+        "path": "benchmarks/backend-codegen/fixtures/ogm65-native-gc-allocation.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm65alloc",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "object",
+          "representation": "object_ref"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "allocate_object",
+            "op": "js.object_create",
+            "operands": [],
+            "result": {
+              "id": "created",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": true,
+              "may_gc": true,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": true,
+              "may_reenter": true,
+              "may_mutate_shape": true
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "OGM-65 real native allocation/safepoint proof",
+              "scope": null,
+              "bindings": [
+                "bind_arg"
+              ],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "e0",
+            "effect_out": "e1",
+            "exception": {
+              "kind": "propagate"
+            }
+          },
+          {
+            "id": "keep_input_live",
+            "op": "js.copy",
+            "operands": [
+              "arg"
+            ],
+            "result": {
+              "id": "arg_after",
+              "kind": "value",
+              "semantic_type": "object",
+              "representation": "object_ref"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": false,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "keep input reference live across allocation",
+              "scope": null,
+              "bindings": [
+                "bind_arg"
+              ],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": null,
+            "effect_out": null,
+            "exception": null
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "created",
+          "source": {
+            "origin": "generated",
+            "reason": "return newly allocated object from native activation",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

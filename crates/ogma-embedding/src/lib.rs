@@ -66,7 +66,11 @@ pub use ogma_interpreter::{
     StoppedEvent, VariableSnapshot,
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
-pub use ogma_runtime::{CollectionReport, HeapError, HeapStats, Value, ValueType};
+pub use ogma_runtime::{
+    CollectionReport, HeapError, HeapStats, MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS,
+    MAX_NATIVE_SAFEPOINTS, NATIVE_ROOT_PROTOCOL_VERSION, NativeFrameDescriptor,
+    NativeFrameSnapshot, NativeFrameToken, NativeSafepointMap, RootSnapshot, Value, ValueType,
+};
 use ogma_runtime::{
     Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, PropertyDescriptor,
     ScopeToken,
@@ -75,7 +79,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 0;
+pub const ABI_MINOR: u16 = 1;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -89,13 +93,16 @@ pub const FEATURE_PERSISTENT_HANDLES: u64 = 1 << 2;
 pub const FEATURE_CALLBACKS: u64 = 1 << 3;
 /// Feature bit for explicit Normal and Throw completions.
 pub const FEATURE_COMPLETIONS: u64 = 1 << 4;
+/// Feature bit for precise native shadow-root frames and safepoints.
+pub const FEATURE_NATIVE_ROOT_FRAMES: u64 = 1 << 5;
 
 /// All production ABI-v1 features implemented by the embedding boundary.
 pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_ROOT_SCOPES
     | FEATURE_PERSISTENT_HANDLES
     | FEATURE_CALLBACKS
-    | FEATURE_COMPLETIONS;
+    | FEATURE_COMPLETIONS
+    | FEATURE_NATIVE_ROOT_FRAMES;
 
 const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
@@ -2624,6 +2631,18 @@ impl Context<'_> {
         self.runtime.heap.stats()
     }
 
+    /// Returns the active root-provider inventory for inspection and diagnostics.
+    #[must_use]
+    pub fn root_snapshot(&self) -> RootSnapshot {
+        self.runtime.heap.root_snapshot()
+    }
+
+    /// Returns metadata for active native frames at their published safepoints.
+    #[must_use]
+    pub fn native_frame_snapshots(&self) -> Vec<NativeFrameSnapshot> {
+        self.runtime.heap.native_frame_snapshots()
+    }
+
     /// Returns the configured capacity for the Runtime-owned PromiseJobs queue.
     #[must_use]
     pub const fn pending_job_limit(&self) -> usize {
@@ -2848,6 +2867,9 @@ pub struct OgmaRuntime {
     next_handle_id: Cell<u64>,
     active_handles: RefCell<HashMap<OgmaHandle, HostCallRoot>>,
     handle_frames: RefCell<Vec<Vec<OgmaHandle>>>,
+    next_native_frame_id: Cell<u64>,
+    active_native_frames: RefCell<HashMap<OgmaNativeFrameHandle, ActiveNativeFrame>>,
+    native_frame_stacks: RefCell<Vec<Vec<OgmaNativeFrameHandle>>>,
 }
 
 // SAFETY: OgmaRuntime is intentionally owner-thread-affine. All methods that
@@ -2891,6 +2913,85 @@ pub struct OgmaPersistentHandle {
 pub struct OgmaCallbackHandle {
     opaque: [u64; 5],
 }
+
+/// Opaque handle for one active native shadow-root frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OgmaNativeFrameHandle {
+    opaque: [u64; 5],
+}
+
+/// Versioned descriptor for one native function's precise shadow-root maps.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OgmaNativeFrameDescriptorV1 {
+    /// Must equal `size_of::<OgmaNativeFrameDescriptorV1>()`.
+    pub struct_size: u32,
+    /// Native root protocol version.
+    pub protocol_version: u32,
+    /// Stable non-zero native function identity.
+    pub function_id: u64,
+    /// Number of shadow-root slots allocated by the native frame.
+    pub root_slot_count: u32,
+    /// Number of entries in `safepoints`.
+    pub safepoint_count: u32,
+    /// Read-only array of precise safepoint maps.
+    pub safepoints: *const OgmaNativeSafepointMapV1,
+}
+
+/// One native safepoint's exact sorted set of live shadow-root slots.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OgmaNativeSafepointMapV1 {
+    /// Must equal `size_of::<OgmaNativeSafepointMapV1>()`.
+    pub struct_size: u32,
+    /// Stable function-local safepoint identity.
+    pub safepoint_id: u32,
+    /// Number of entries in `live_slots`.
+    pub live_slot_count: u32,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Sorted unique root slot indices live at this safepoint.
+    pub live_slots: *const u32,
+}
+
+/// One managed value published into a native shadow-root slot.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OgmaNativeRootSlotV1 {
+    /// Zero-based slot index from the frame descriptor.
+    pub slot: u32,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Opaque callback-scoped managed value handle.
+    pub value: OgmaHandle,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveNativeFrame {
+    token: NativeFrameToken,
+}
+
+/// Distinguish an invalid frame handle from a valid outer frame blocked by LIFO order.
+fn require_top_native_frame(
+    runtime: &OgmaRuntime,
+    frame: OgmaNativeFrameHandle,
+) -> Result<(), OgmaStatus> {
+    let stacks = runtime.native_frame_stacks.borrow();
+    let stack = stacks.last().ok_or(OgmaStatus::BUSY)?;
+    if stack.last() == Some(&frame) {
+        return Ok(());
+    }
+    if stacks.iter().any(|active| active.contains(&frame)) {
+        Err(OgmaStatus::BUSY)
+    } else {
+        Err(OgmaStatus::STALE_HANDLE)
+    }
+}
+
+const MAX_NATIVE_FRAME_MAP_ENTRIES: usize = MAX_NATIVE_SAFEPOINTS;
+/// Native safepoint flag requesting an immediate full Runtime collection.
+pub const NATIVE_SAFEPOINT_COLLECT: u32 = 1 << 0;
 
 /// Completion kind for a normal JavaScript return.
 pub const COMPLETION_NORMAL: u32 = 0;
@@ -3013,6 +3114,9 @@ impl OgmaRuntime {
             next_handle_id: Cell::new(1),
             active_handles: RefCell::new(HashMap::new()),
             handle_frames: RefCell::new(Vec::new()),
+            next_native_frame_id: Cell::new(1),
+            active_native_frames: RefCell::new(HashMap::new()),
+            native_frame_stacks: RefCell::new(Vec::new()),
         }
     }
 
@@ -3036,10 +3140,16 @@ impl OgmaRuntime {
         if thread::current().id() != self.owner_thread || host_context.is_null() {
             return Err(HostError::Denied);
         }
-        let mut frames = self.handle_frames.borrow_mut();
-        frames.try_reserve(1).map_err(|_| HostError::Denied)?;
-        frames.push(Vec::new());
-        drop(frames);
+        {
+            let mut frames = self.handle_frames.borrow_mut();
+            frames.try_reserve(1).map_err(|_| HostError::Denied)?;
+        }
+        {
+            let mut frames = self.native_frame_stacks.borrow_mut();
+            frames.try_reserve(1).map_err(|_| HostError::Denied)?;
+        }
+        self.handle_frames.borrow_mut().push(Vec::new());
+        self.native_frame_stacks.borrow_mut().push(Vec::new());
         let previous_context_ptr = self.active_context_ptr.replace(host_context);
         let previous_context = self.active_context.replace(context);
         Ok(ActiveCContextGuard {
@@ -3122,6 +3232,12 @@ struct ActiveCContextGuard {
 
 impl Drop for ActiveCContextGuard {
     fn drop(&mut self) {
+        let native_frames = self
+            .runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .pop()
+            .unwrap_or_default();
         let handles = self
             .runtime
             .handle_frames
@@ -3134,6 +3250,16 @@ impl Drop for ActiveCContextGuard {
             // that callback invocation returns and before the borrow is used
             // again. The pointer is never retained beyond this scope.
             let host_context = unsafe { &mut *self.host_context.cast::<HostCallContext<'_>>() };
+            for frame_handle in native_frames.into_iter().rev() {
+                let frame = self
+                    .runtime
+                    .active_native_frames
+                    .borrow_mut()
+                    .remove(&frame_handle);
+                if let Some(frame) = frame {
+                    let _ = host_context.leave_native_frame(frame.token);
+                }
+            }
             let mut roots = self.runtime.active_handles.borrow_mut();
             for handle in handles {
                 if let Some(root) = roots.remove(&handle) {
@@ -3179,6 +3305,460 @@ unsafe fn active_c_host_context<'runtime, 'context>(
     Ok((runtime, unsafe {
         &mut *host_context.cast::<HostCallContext<'context>>()
     }))
+}
+
+unsafe fn copy_native_frame_descriptor(
+    descriptor: *const OgmaNativeFrameDescriptorV1,
+) -> Result<NativeFrameDescriptor, OgmaStatus> {
+    if descriptor.is_null() {
+        return Err(OgmaStatus::INVALID_ARGUMENT);
+    }
+    // SAFETY: caller guarantees descriptor storage is readable for this call.
+    let descriptor = unsafe { *descriptor };
+    if descriptor.struct_size as usize != std::mem::size_of::<OgmaNativeFrameDescriptorV1>()
+        || descriptor.protocol_version != NATIVE_ROOT_PROTOCOL_VERSION
+        || descriptor.function_id == 0
+        || descriptor.root_slot_count as usize > MAX_NATIVE_ROOT_SLOTS
+        || descriptor.safepoint_count == 0
+        || descriptor.safepoint_count as usize > MAX_NATIVE_FRAME_MAP_ENTRIES
+        || descriptor.safepoints.is_null()
+    {
+        return Err(OgmaStatus::INVALID_ARGUMENT);
+    }
+    // SAFETY: caller supplies a readable array of the declared length.
+    let source_maps = unsafe {
+        std::slice::from_raw_parts(descriptor.safepoints, descriptor.safepoint_count as usize)
+    };
+    let mut safepoints = Vec::new();
+    safepoints
+        .try_reserve_exact(source_maps.len())
+        .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+    let mut total_live_slots = 0_usize;
+    for source in source_maps {
+        total_live_slots = total_live_slots
+            .checked_add(source.live_slot_count as usize)
+            .ok_or(OgmaStatus::INVALID_ARGUMENT)?;
+        if total_live_slots > MAX_NATIVE_ROOT_MAP_ENTRIES
+            || source.struct_size as usize != std::mem::size_of::<OgmaNativeSafepointMapV1>()
+            || source.reserved != 0
+            || source.live_slot_count as usize > descriptor.root_slot_count as usize
+            || (source.live_slot_count != 0 && source.live_slots.is_null())
+        {
+            return Err(OgmaStatus::INVALID_ARGUMENT);
+        }
+        let live_slots = if source.live_slot_count == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: each map's live_slots contains the declared readable entries.
+            let source_slots = unsafe {
+                std::slice::from_raw_parts(source.live_slots, source.live_slot_count as usize)
+            };
+            let mut copied_slots = Vec::new();
+            copied_slots
+                .try_reserve_exact(source_slots.len())
+                .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            copied_slots.extend_from_slice(source_slots);
+            copied_slots
+        };
+        safepoints.push(NativeSafepointMap {
+            id: source.safepoint_id,
+            live_slots,
+        });
+    }
+    let result = NativeFrameDescriptor {
+        function_id: descriptor.function_id,
+        root_slot_count: descriptor.root_slot_count,
+        safepoints,
+    };
+    result
+        .validate()
+        .map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+    Ok(result)
+}
+
+unsafe fn collect_native_root_values(
+    runtime: &OgmaRuntime,
+    host_context: &HostCallContext<'_>,
+    context: OgmaContextHandle,
+    roots: *const OgmaNativeRootSlotV1,
+    roots_len: usize,
+    expected_slots: &[u32],
+) -> Result<Vec<(u32, Value)>, OgmaStatus> {
+    if roots_len != expected_slots.len()
+        || roots_len > MAX_NATIVE_ROOT_SLOTS
+        || (roots_len != 0 && roots.is_null())
+    {
+        return Err(OgmaStatus::INVALID_ARGUMENT);
+    }
+    let source = if roots_len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller provides a readable root-slot array for roots_len entries.
+        unsafe { std::slice::from_raw_parts(roots, roots_len) }
+    };
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(roots_len)
+        .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+    for (entry, expected_slot) in source.iter().zip(expected_slots) {
+        if entry.reserved != 0 || entry.slot != *expected_slot {
+            return Err(OgmaStatus::INVALID_ARGUMENT);
+        }
+        let value = runtime
+            .resolve_temp_handle(host_context, context, entry.value)
+            .map_err(|_| OgmaStatus::STALE_HANDLE)?;
+        if !matches!(
+            value.value_type(),
+            ValueType::String | ValueType::Object | ValueType::Function
+        ) {
+            return Err(OgmaStatus::TYPE_MISMATCH);
+        }
+        values.push((entry.slot, value));
+    }
+    Ok(values)
+}
+
+fn native_heap_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::WrongHeap | HeapError::StaleReference | HeapError::StaleHostHandle => {
+            OgmaStatus::STALE_HANDLE
+        }
+        HeapError::InvalidNativeRootMap | HeapError::InvalidNativeFrame => {
+            OgmaStatus::INVALID_ARGUMENT
+        }
+        HeapError::ReferenceRequired => OgmaStatus::TYPE_MISMATCH,
+        HeapError::RootStackOrder => OgmaStatus::BUSY,
+        _ => OgmaStatus::INTERNAL_ERROR,
+    }
+}
+
+/// Enters a native shadow-root frame using a copied, validated descriptor.
+///
+/// # Safety
+/// runtime/context must identify the active callback. descriptor, its safepoint
+/// array and nested live-slot arrays must be readable for this call. roots must
+/// exactly match the entry map and out_frame must be writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_enter(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    descriptor: *const OgmaNativeFrameDescriptorV1,
+    entry_safepoint: u32,
+    roots: *const OgmaNativeRootSlotV1,
+    roots_len: usize,
+    out_frame: *mut OgmaNativeFrameHandle,
+) -> OgmaStatus {
+    if context.is_null() || out_frame.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides a readable active Context handle.
+        let context = unsafe { *context };
+        // SAFETY: supplied by the active callback and validated by the boundary.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        // SAFETY: caller provides descriptor memory for this call.
+        let descriptor = unsafe { copy_native_frame_descriptor(descriptor)? };
+        let expected = descriptor
+            .safepoint(entry_safepoint)
+            .ok_or(OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: caller provides a readable root array.
+        let values = unsafe {
+            collect_native_root_values(runtime, host_context, context, roots, roots_len, expected)?
+        };
+        {
+            let mut stacks = runtime.native_frame_stacks.borrow_mut();
+            stacks
+                .last_mut()
+                .ok_or(OgmaStatus::BUSY)?
+                .try_reserve(1)
+                .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        }
+        runtime
+            .active_native_frames
+            .borrow_mut()
+            .try_reserve(1)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        let id = runtime.next_native_frame_id.get();
+        let next_id = id.checked_add(1).ok_or(OgmaStatus::OUT_OF_RANGE)?;
+        let handle = OgmaNativeFrameHandle {
+            opaque: [
+                runtime.runtime_id,
+                context.opaque[1],
+                id,
+                1,
+                NATIVE_ROOT_PROTOCOL_VERSION as u64,
+            ],
+        };
+        let token = host_context
+            .enter_native_frame(descriptor, entry_safepoint, &values)
+            .map_err(native_heap_status)?;
+        runtime
+            .active_native_frames
+            .borrow_mut()
+            .insert(handle, ActiveNativeFrame { token });
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .last_mut()
+            .ok_or(OgmaStatus::BUSY)?
+            .push(handle);
+        runtime.next_native_frame_id.set(next_id);
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_frame.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Publishes precise roots at a native safepoint before any collection-capable operation.
+///
+/// # Safety
+/// runtime/context identify the active callback; roots is readable for roots_len
+/// entries and frame is a live handle created in this callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_safepoint(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    safepoint: u32,
+    flags: u32,
+    roots: *const OgmaNativeRootSlotV1,
+    roots_len: usize,
+) -> OgmaStatus {
+    if context.is_null() || frame.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
+        if flags & !NATIVE_SAFEPOINT_COLLECT != 0 {
+            return Err(OgmaStatus::INVALID_ARGUMENT);
+        }
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        require_top_native_frame(runtime, frame)?;
+        let state = runtime
+            .active_native_frames
+            .borrow()
+            .get(&frame)
+            .copied()
+            .ok_or(OgmaStatus::STALE_HANDLE)?;
+        let values = {
+            let expected = host_context
+                .native_safepoint_slots(state.token, safepoint)
+                .map_err(native_heap_status)?;
+            // SAFETY: caller provides a readable root array.
+            unsafe {
+                collect_native_root_values(
+                    runtime,
+                    host_context,
+                    context,
+                    roots,
+                    roots_len,
+                    expected,
+                )?
+            }
+        };
+        host_context
+            .publish_native_safepoint(state.token, safepoint, &values)
+            .map_err(native_heap_status)?;
+        if flags & NATIVE_SAFEPOINT_COLLECT != 0 {
+            host_context
+                .collect()
+                .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        }
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Leaves the top native frame and releases its shadow roots exactly once.
+///
+/// # Safety
+/// runtime/context identify the active callback and frame is a live token
+/// returned by ogma_native_frame_enter in this callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_leave(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+) -> OgmaStatus {
+    if context.is_null() || frame.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        require_top_native_frame(runtime, frame)?;
+        let state = runtime
+            .active_native_frames
+            .borrow()
+            .get(&frame)
+            .copied()
+            .ok_or(OgmaStatus::STALE_HANDLE)?;
+        host_context
+            .leave_native_frame(state.token)
+            .map_err(native_heap_status)?;
+        runtime.active_native_frames.borrow_mut().remove(&frame);
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .last_mut()
+            .ok_or(OgmaStatus::BUSY)?
+            .pop();
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Releases a callback-scoped value handle after the value has been copied into native roots.
+///
+/// # Safety
+/// runtime/context identify the active callback and value belongs to that callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_release_value(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    value: *const OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null() || value.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and value handles.
+        let context = unsafe { *context };
+        let value = unsafe { *value };
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let root = runtime
+            .active_handles
+            .borrow()
+            .get(&value)
+            .copied()
+            .ok_or(OgmaStatus::STALE_HANDLE)?;
+        let belongs_to_call = runtime
+            .handle_frames
+            .borrow()
+            .last()
+            .is_some_and(|handles| handles.contains(&value));
+        if !belongs_to_call {
+            return Err(OgmaStatus::STALE_HANDLE);
+        }
+        host_context
+            .release_root(root)
+            .map_err(|_| OgmaStatus::STALE_HANDLE)?;
+        runtime.active_handles.borrow_mut().remove(&value);
+        if let Some(handles) = runtime.handle_frames.borrow_mut().last_mut()
+            && let Some(index) = handles.iter().position(|handle| *handle == value)
+        {
+            handles.remove(index);
+        }
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Creates a callback-scoped handle for one managed value in an active native frame.
+///
+/// This helper lets inspection tools verify that published roots remain
+/// resolvable while native execution is paused or after a forced collection.
+///
+/// # Safety
+/// runtime/context/frame identify the active callback and out_value is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_retain_root(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    slot: u32,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null() || frame.is_null() || out_value.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        require_top_native_frame(runtime, frame)?;
+        let state = runtime
+            .active_native_frames
+            .borrow()
+            .get(&frame)
+            .copied()
+            .ok_or(OgmaStatus::STALE_HANDLE)?;
+        let value = host_context
+            .native_frame_root(state.token, slot)
+            .map_err(native_heap_status)?;
+        let handle = runtime
+            .create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller provided writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Creates a managed JavaScript Object during an active C host callback.
+///
+/// # Safety
+/// runtime/context identify the active callback; out_value is writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_create_object(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null() || out_value.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides a readable active Context handle.
+        let context = unsafe { *context };
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let value = host_context
+            .create_object()
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        let handle = runtime
+            .create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
 }
 
 /// Runs a full Runtime collection during an active C host callback.
@@ -5528,12 +6108,20 @@ mod tests {
             negotiate_abi(1, 0, FEATURE_OPAQUE_HANDLES | FEATURE_CALLBACKS),
             Ok(OgmaAbiVersion::current())
         );
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_NATIVE_ROOT_FRAMES,
+            0
+        );
+        assert_eq!(
+            negotiate_abi(1, 0, FEATURE_NATIVE_ROOT_FRAMES),
+            Ok(OgmaAbiVersion::current())
+        );
         assert_eq!(
             negotiate_abi(2, 0, 0),
             Err(AbiNegotiationError::IncompatibleVersion)
         );
         assert_eq!(
-            negotiate_abi(1, 1, 0),
+            negotiate_abi(1, 2, 0),
             Err(AbiNegotiationError::IncompatibleVersion)
         );
         assert_eq!(
@@ -6287,6 +6875,62 @@ mod tests {
     }
 
     #[test]
+    fn nested_native_frames_report_busy_for_a_valid_non_top_frame() {
+        let runtime = OgmaRuntime::new(0x6500);
+        let outer = OgmaNativeFrameHandle {
+            opaque: [1, 2, 3, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        let inner = OgmaNativeFrameHandle {
+            opaque: [1, 2, 4, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        let foreign = OgmaNativeFrameHandle {
+            opaque: [1, 2, 99, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .push(vec![outer, inner]);
+
+        assert_eq!(
+            require_top_native_frame(&runtime, outer),
+            Err(OgmaStatus::BUSY),
+            "an active outer frame is blocked by the nested frame, not stale"
+        );
+        assert_eq!(require_top_native_frame(&runtime, inner), Ok(()));
+        assert_eq!(
+            require_top_native_frame(&runtime, foreign),
+            Err(OgmaStatus::STALE_HANDLE)
+        );
+
+        // A re-entrant callback gets its own stack, but the parent's native
+        // frame remains active and must still be reported as BUSY, not stale.
+        let nested_callback_frame = OgmaNativeFrameHandle {
+            opaque: [1, 2, 5, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .push(vec![nested_callback_frame]);
+        assert_eq!(
+            require_top_native_frame(&runtime, outer),
+            Err(OgmaStatus::BUSY)
+        );
+        assert_eq!(
+            require_top_native_frame(&runtime, nested_callback_frame),
+            Ok(())
+        );
+
+        runtime.native_frame_stacks.borrow_mut().pop();
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .last_mut()
+            .expect("callback frame stack")
+            .pop();
+        assert_eq!(require_top_native_frame(&runtime, outer), Ok(()));
+    }
+
+    #[test]
     fn canonical_c_abi_layouts_match_the_m0_contract() {
         assert_eq!(std::mem::size_of::<OgmaAbiVersion>(), 24);
         assert_eq!(std::mem::size_of::<OgmaContextHandle>(), 40);
@@ -6297,6 +6941,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<OgmaCompletion>(), 48);
         assert_eq!(std::mem::size_of::<OgmaHostFunctionDescriptor>(), 216);
         assert_eq!(std::mem::size_of::<HostFunctionSlot>(), 24);
+
+        // ABI 1.1 native-root records are additive and have fixed C layouts.
+        assert_eq!(std::mem::size_of::<OgmaNativeFrameHandle>(), 40);
+        assert_eq!(std::mem::size_of::<OgmaNativeSafepointMapV1>(), 24);
+        assert_eq!(std::mem::size_of::<OgmaNativeFrameDescriptorV1>(), 32);
+        assert_eq!(std::mem::size_of::<OgmaNativeRootSlotV1>(), 48);
     }
 
     #[test]

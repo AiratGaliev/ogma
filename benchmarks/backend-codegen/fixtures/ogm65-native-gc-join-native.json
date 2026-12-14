@@ -1,0 +1,234 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm65_gc_join_native",
+    "name": "native_gc_reference_join_native_condition",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "object",
+        "representation": "object_ref",
+        "name": "arg",
+        "binding": "bind_arg"
+      },
+      {
+        "id": "left",
+        "kind": "value",
+        "semantic_type": "number",
+        "representation": "f64",
+        "name": "left",
+        "binding": "bind_left"
+      },
+      {
+        "id": "right",
+        "kind": "value",
+        "semantic_type": "number",
+        "representation": "f64",
+        "name": "right",
+        "binding": "bind_right"
+      }
+    ],
+    "return": {
+      "semantic_type": "object",
+      "representation": "object_ref"
+    },
+    "source_files": [
+      {
+        "id": "ogm65join",
+        "path": "benchmarks/backend-codegen/fixtures/ogm65-native-gc-join.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm65join",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "object",
+          "representation": "object_ref"
+        },
+        {
+          "id": "bind_left",
+          "name": "left",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "number",
+          "representation": "f64"
+        },
+        {
+          "id": "bind_right",
+          "name": "right",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "number",
+          "representation": "f64"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": null,
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "branch_condition",
+            "op": "js.strict_equal",
+            "operands": [
+              "left",
+              "right"
+            ],
+            "result": {
+              "id": "take_left",
+              "kind": "value",
+              "semantic_type": "boolean",
+              "representation": "i1"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": false,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "derive the native branch condition from Number inputs using effect-free strict equality",
+              "scope": null,
+              "bindings": [
+                "bind_left",
+                "bind_right"
+              ],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": null,
+            "effect_out": null,
+            "exception": null
+          }
+        ],
+        "terminator": {
+          "kind": "branch",
+          "condition": "take_left",
+          "then": {
+            "target": "left",
+            "arguments": [
+              "arg"
+            ]
+          },
+          "else": {
+            "target": "right",
+            "arguments": [
+              "arg"
+            ]
+          },
+          "source": {
+            "origin": "generated",
+            "reason": "choose one of two incoming root-transfer paths using the native strict-equality result",
+            "scope": null,
+            "bindings": [
+              "bind_arg",
+              "bind_left",
+              "bind_right"
+            ],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "left",
+        "parameters": [
+          {
+            "id": "left_ref",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "jump",
+          "target": "join",
+          "arguments": [
+            "left_ref"
+          ],
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 linked CFG root-transfer proof: transfer a managed reference along a CFG edge",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "right",
+        "parameters": [
+          {
+            "id": "right_ref",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "jump",
+          "target": "join",
+          "arguments": [
+            "right_ref"
+          ],
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 linked CFG root-transfer proof: transfer a managed reference along a CFG edge",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "join",
+        "parameters": [
+          {
+            "id": "merged_ref",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "return",
+          "value": "merged_ref",
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 linked CFG root-transfer proof: return the merged managed reference",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

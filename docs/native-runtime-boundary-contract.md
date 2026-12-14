@@ -131,3 +131,42 @@ This proof does **not** establish:
 - async continuation/suspension roots.
 
 Those remain implementation/integration work for the appropriate later runtime/backend scope. This M0 result freezes the shared boundary invariants and a testable prototype only; it must not be reported as production Runtime/AOT completion.
+
+## OGM-65 M1 Runtime integration — precise shadow-root frames
+
+The production `ogma-runtime` Heap now implements the common native-root provider selected by the OGM-27 boundary contract. This is an additive integration: it uses the existing non-moving mark-sweep collector and does not add a second heap, collector, object identity or raw-pointer registry.
+
+### Runtime contract v1
+
+- `NativeFrameDescriptor` has a stable non-zero function ID, a fixed root-slot count and one or more unique safepoint IDs. Each map is a strictly increasing, duplicate-free set of in-range slot indexes. Descriptor size, slot count, safepoint count and aggregate map entries are bounded and charged to the Runtime heap budget.
+- `enter_native_frame` validates every mapped `Value` against the owning Heap and its generation before registering the frame. A `NativeFrameToken` is owner-thread-only and heap-scoped.
+- `publish_native_safepoint` validates the exact map and every live reference before changing the frame's published roots. The reserved root-slot and live-slot storage is reused; the Heap-side publication does not allocate.
+- Collection enumerates only the active map for each registered native frame and validates it against the frame's current published slot set. Missing or mismatched maps are errors, never a reason to conservatively scan the Rust stack.
+- Nested frames are strict LIFO. `leave_native_frame` rejects an outer frame while an inner frame is active and releases the frame's charged metadata and shadow-root storage exactly once.
+- `native_frame_snapshots`, `native_frame_root` and the Context root snapshot expose function/safepoint/slot identities and checked managed Values for diagnostics. They do not reveal heap addresses or GC-cell layouts.
+
+The versioned C ABI adds the optional `NATIVE_ROOT_FRAMES` feature in ABI 1.1 and protocol version 1. `OgmaNativeFrameDescriptorV1` and `OgmaNativeSafepointMapV1` are copied and validated at entry. `OgmaNativeRootSlotV1` contains a slot index and a callback-scoped opaque `OgmaHandle`; it never contains a `GcRef` or object pointer. Native code calls `ogma_native_frame_enter`, publishes a complete exact root set through `ogma_native_frame_safepoint` before collection/re-entry, and calls `ogma_native_frame_leave` on normal exit. The optional `OGMA_NATIVE_SAFEPOINT_COLLECT` flag forces the shared collector at that published state.
+
+Callback teardown is guarded by the embedding Runtime. On normal return, callback error or Rust unwind, the active callback guard removes any still-registered native frames in reverse order before releasing callback-local handles. Explicit leave removes a frame from the guard's pending set, so it is not released twice. Script completion/status separation remains the existing ABI contract; a transport failure is not rewritten as a JavaScript Throw.
+
+### Generated-object proof and current boundary
+
+`benchmarks/backend-codegen/src/native_gc_codegen.rs` emits a real host-native object using both existing Cranelift and LLVM candidate APIs. Each object contains an exported native entry that calls the versioned Runtime frame helpers, an immutable `OGMGC01` metadata symbol with the precise maps used by that entry, and relocations to the exact native-root ABI functions.
+
+The OGM-65 runner inspects object symbols/relocations, re-emits each object to check deterministic output, links it into a separately compiled Rust host, and executes it against the actual `Engine -> Runtime -> Context` embedding path. The linked Cranelift/LLVM proof currently emits two focused profiles: a one-block managed-object allocation profile and a four-block entry/left/right/join CFG profile. In the allocation profile, the incoming object is published in slot 0 before `ogma_context_create_object`; after the helper returns, the native frame publishes the exact two-slot map (input plus allocation result) before a forced collection. The result is then transferred to a callback-scoped handle before frame cleanup. In the CFG profile, the generated branch chooses either predecessor, carries the incoming managed reference through a predecessor-specific slot into the common join slot, and forces collection at each active entry/edge safepoint. Both branch outcomes are executed for each backend. The host also creates and releases an unrooted object, verifies reclamation at native safepoints, passes a closure-captured object through the callback, retains and inspects a published native root after forced collection, and exercises JavaScript Throw, callback transport-error and Rust-unwind cleanup while a native frame is active. The proof is intentionally limited to `x86_64-unknown-linux-gnu` and does not select a production backend.
+
+The backend-neutral liveness analysis derives roots from verified Core IR definitions, instruction uses, normal CFG edges, block-parameter transfers and exceptional-handler edges. Unit tests also cover the separate one-block reference-copy plan, loop back-edge identity transfers, and exception-predecessor/handler root transfers. The linked CFG proof validates ten metadata maps and four exact source-to-destination transfers against the generated Cranelift/LLVM objects; it is still a constrained four-block emitter, not a general native emitter for arbitrary multi-block Core IR or a physical-register stack-map encoder.
+
+The current proof does not establish native lowering for arbitrary closures/calls, local exception-handler routing, tail calls, async continuations or debugger pause/resume inside native code. Those paths require their corresponding native semantics/lowering work (including OGM-66 and subsequent debugger/JIT work) before full task acceptance can be claimed. A native stack frame must not be kept alive across suspension; a future suspension path must transfer its live references into explicit continuation roots.
+
+### OGM-65 evidence map
+
+| Contract | Current implementation/evidence |
+|---|---|
+| Shared collector sees registered native roots | `Heap::collect`, native root-provider scan and precise collection tests |
+| Exact map validation and bounded metadata | `NativeFrameDescriptor::validate`, FFI deep-copy validation and aggregate limits |
+| Enter/publish/leave and LIFO | `NativeFrameToken`, Heap lifecycle tests and versioned C ABI helpers |
+| Error/unwind cleanup | `ActiveCContextGuard::drop` and linked host callback error/unwind scenarios |
+| Generated backend metadata | Cranelift/LLVM object entry and `OGMGC01` data symbol |
+| Real object link/runtime interaction | `ogma-ogm65-native-gc-link` and its linked Engine/Runtime/Context hosts |
+| Debugger pause and general Core IR liveness | Not established by this proof; requires a later real debugger/AOT lowering integration |

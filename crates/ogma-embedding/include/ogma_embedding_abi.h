@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OGMA_ABI_MAJOR 1u
-#define OGMA_ABI_MINOR 0u
+#define OGMA_ABI_MINOR 1u
 #define OGMA_ABI_PATCH 0u
 #define OGMA_HOST_DESCRIPTOR_VERSION 1u
 
@@ -18,6 +18,9 @@ extern "C" {
 #define OGMA_FEATURE_PERSISTENT_HANDLES  (UINT64_C(1) << 2)
 #define OGMA_FEATURE_CALLBACKS           (UINT64_C(1) << 3)
 #define OGMA_FEATURE_COMPLETIONS         (UINT64_C(1) << 4)
+#define OGMA_FEATURE_NATIVE_ROOT_FRAMES   (UINT64_C(1) << 5)
+#define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
+#define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
 
 #define OGMA_STATUS_OK                   0u
 #define OGMA_STATUS_INVALID_ARGUMENT     1u
@@ -75,6 +78,31 @@ typedef struct OgmaHandle { uint64_t opaque[5]; } OgmaHandle;
 typedef struct OgmaRootScopeHandle { uint64_t opaque[5]; } OgmaRootScopeHandle;
 typedef struct OgmaPersistentHandle { uint64_t opaque[5]; } OgmaPersistentHandle;
 typedef struct OgmaCallbackHandle { uint64_t opaque[5]; } OgmaCallbackHandle;
+typedef struct OgmaNativeFrameHandle { uint64_t opaque[5]; } OgmaNativeFrameHandle;
+
+/* Versioned precise shadow-root metadata; all pointers are call-scoped input. */
+typedef struct OgmaNativeSafepointMapV1 {
+    uint32_t struct_size;
+    uint32_t safepoint_id;
+    uint32_t live_slot_count;
+    uint32_t reserved;
+    const uint32_t *live_slots;
+} OgmaNativeSafepointMapV1;
+
+typedef struct OgmaNativeFrameDescriptorV1 {
+    uint32_t struct_size;
+    uint32_t protocol_version;
+    uint64_t function_id;
+    uint32_t root_slot_count;
+    uint32_t safepoint_count;
+    const OgmaNativeSafepointMapV1 *safepoints;
+} OgmaNativeFrameDescriptorV1;
+
+typedef struct OgmaNativeRootSlotV1 {
+    uint32_t slot;
+    uint32_t reserved;
+    OgmaHandle value;
+} OgmaNativeRootSlotV1;
 
 /* Script completion kind is separate from OgmaStatus transport status. */
 typedef struct OgmaCompletion {
@@ -142,6 +170,41 @@ typedef struct OgmaHostFunctionSlot {
 OgmaStatus ogma_context_collect_unrooted(
     const OgmaRuntime *runtime,
     OgmaContextHandle context);
+/* Native code must publish the exact live-root map before a GC-capable call. */
+OgmaStatus ogma_native_frame_enter(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameDescriptorV1 *descriptor,
+    uint32_t entry_safepoint,
+    const OgmaNativeRootSlotV1 *roots,
+    size_t roots_len,
+    OgmaNativeFrameHandle *out_frame);
+OgmaStatus ogma_native_frame_safepoint(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame,
+    uint32_t safepoint,
+    uint32_t flags,
+    const OgmaNativeRootSlotV1 *roots,
+    size_t roots_len);
+OgmaStatus ogma_native_frame_leave(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame);
+OgmaStatus ogma_native_frame_retain_root(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame,
+    uint32_t slot,
+    OgmaHandle *out_value);
+OgmaStatus ogma_context_release_value(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaHandle *value);
+OgmaStatus ogma_context_create_object(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    OgmaHandle *out_value);
 OgmaStatus ogma_context_create_number(
     const OgmaRuntime *runtime,
     OgmaContextHandle context,
@@ -192,6 +255,10 @@ static_assert(sizeof(OgmaCallbackHandle) == 40, "OgmaCallbackHandle ABI layout m
 static_assert(sizeof(OgmaCompletion) == 48, "OgmaCompletion ABI layout mismatch");
 static_assert(sizeof(OgmaHostFunctionDescriptor) == 216, "OgmaHostFunctionDescriptor ABI layout mismatch");
 static_assert(sizeof(OgmaHostFunctionSlot) == 24, "OgmaHostFunctionSlot ABI layout mismatch");
+static_assert(sizeof(OgmaNativeFrameHandle) == 40, "OgmaNativeFrameHandle ABI layout mismatch");
+static_assert(sizeof(OgmaNativeSafepointMapV1) == 24, "OgmaNativeSafepointMapV1 ABI layout mismatch");
+static_assert(sizeof(OgmaNativeFrameDescriptorV1) == 32, "OgmaNativeFrameDescriptorV1 ABI layout mismatch");
+static_assert(sizeof(OgmaNativeRootSlotV1) == 48, "OgmaNativeRootSlotV1 ABI layout mismatch");
 #else
 _Static_assert(sizeof(OgmaAbiVersion) == 24, "OgmaAbiVersion ABI layout mismatch");
 _Static_assert(sizeof(OgmaContextHandle) == 40, "OgmaContextHandle ABI layout mismatch");
@@ -202,6 +269,10 @@ _Static_assert(sizeof(OgmaCallbackHandle) == 40, "OgmaCallbackHandle ABI layout 
 _Static_assert(sizeof(OgmaCompletion) == 48, "OgmaCompletion ABI layout mismatch");
 _Static_assert(sizeof(OgmaHostFunctionDescriptor) == 216, "OgmaHostFunctionDescriptor ABI layout mismatch");
 _Static_assert(sizeof(OgmaHostFunctionSlot) == 24, "OgmaHostFunctionSlot ABI layout mismatch");
+_Static_assert(sizeof(OgmaNativeFrameHandle) == 40, "OgmaNativeFrameHandle ABI layout mismatch");
+_Static_assert(sizeof(OgmaNativeSafepointMapV1) == 24, "OgmaNativeSafepointMapV1 ABI layout mismatch");
+_Static_assert(sizeof(OgmaNativeFrameDescriptorV1) == 32, "OgmaNativeFrameDescriptorV1 ABI layout mismatch");
+_Static_assert(sizeof(OgmaNativeRootSlotV1) == 48, "OgmaNativeRootSlotV1 ABI layout mismatch");
 #endif
 
 #ifdef __cplusplus
