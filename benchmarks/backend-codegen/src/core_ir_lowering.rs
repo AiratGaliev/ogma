@@ -4670,11 +4670,18 @@ mod tests {
         assert_eq!(allocation.core_ir_operation, "js.object_create");
         assert_eq!(allocation.operation, NativeOperation::ObjectCreate);
         assert!(allocation.effects.may_allocate && allocation.effects.may_gc);
+        assert!(allocation.effects.may_throw);
         assert!(allocation.effect_in.is_some() && allocation.effect_out.is_some());
+        assert_eq!(allocation.exception, Some(ExceptionFlow::Propagate));
+        assert!(
+            !allocation.exception_flow_elided,
+            "Runtime allocation failures must remain visible through the ABI status channel"
+        );
         assert!(
             allocation.elided_effects.is_empty(),
             "Runtime allocation effects must remain observable through the helper ABI"
         );
+        assert_eq!(function.return_type, NativeType::GcRef);
 
         assert_eq!(
             function
