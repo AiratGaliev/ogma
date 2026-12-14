@@ -521,7 +521,7 @@ pub fn run(backend: &str) -> Result<()> {
         })?;
     ensure!(
         matches!(report.completion, ExecutionCompletion::Return(value) if value.value_type() == ValueType::Object),
-        "native Core IR copy callback did not return the closure-captured object: {:?}",
+        "native Core IR allocation callback did not return a managed object: {:?}",
         report.completion
     );
     let after_normal = context.heap_stats();
