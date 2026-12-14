@@ -4577,6 +4577,80 @@ mod tests {
     }
 
     #[test]
+    fn object_create_preserves_runtime_effects_and_publishes_exact_allocation_roots() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source =
+            fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-allocation.json"))
+                .expect("read OGM-65 object-allocation Core IR fixture");
+        let document = ogma_core_ir::parse_and_verify(&source)
+            .expect("OGM-65 object-allocation fixture must verify");
+        let decision = lower_function(&document).expect("lower Runtime object allocation");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("managed object allocation should use the Runtime-helper native profile");
+        };
+
+        assert_eq!(function.parameters.len(), 1);
+        assert_eq!(function.parameters[0].id, "arg");
+        assert_eq!(function.gc_frame.root_slot_count, 2);
+        assert_eq!(
+            function
+                .gc_frame
+                .roots
+                .iter()
+                .map(|root| (root.value_id.as_str(), root.slot))
+                .collect::<Vec<_>>(),
+            vec![("arg", 0), ("created", 1)]
+        );
+        let allocation = &function.blocks[0].instructions[0];
+        assert_eq!(allocation.id, "allocate_object");
+        assert_eq!(allocation.core_ir_operation, "js.object_create");
+        assert_eq!(allocation.operation, NativeOperation::ObjectCreate);
+        assert!(allocation.effects.may_allocate && allocation.effects.may_gc);
+        assert!(allocation.effect_in.is_some() && allocation.effect_out.is_some());
+        assert!(
+            allocation.elided_effects.is_empty(),
+            "Runtime allocation effects must remain observable through the helper ABI"
+        );
+
+        assert_eq!(
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| (map.kind, map.instruction_id.as_deref(), map.live_slots.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionEntry,
+                    None,
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionBefore,
+                    Some("allocate_object"),
+                    vec![0]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::InstructionAfter,
+                    Some("allocate_object"),
+                    vec![0, 1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FunctionReturn,
+                    None,
+                    vec![1]
+                ),
+                (
+                    native_gc_liveness::NativeGcSafepointKind::FrameCleanup,
+                    None,
+                    vec![]
+                ),
+            ]
+        );
+        verify_native_function(&function).expect("verify Runtime object-allocation native plan");
+    }
+
+    #[test]
     fn object_reference_copy_is_lowered_with_precise_native_gc_maps() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let source = fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-copy.json"))
