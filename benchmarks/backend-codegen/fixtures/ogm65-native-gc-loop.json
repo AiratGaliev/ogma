@@ -15,8 +15,8 @@
       }
     ],
     "return": {
-      "semantic_type": "dynamic",
-      "representation": "boxed"
+      "semantic_type": "object",
+      "representation": "object_ref"
     },
     "source_files": [
       {
@@ -60,8 +60,8 @@
             "result": {
               "id": "created",
               "kind": "value",
-              "semantic_type": "dynamic",
-              "representation": "boxed"
+              "semantic_type": "object",
+              "representation": "object_ref"
             },
             "attributes": {},
             "effects": {
