@@ -1706,9 +1706,6 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
             runtime, context_handle, frame_out, join_entry_id, collect,
             slot_entries[plan.merged_parameter_slot as usize], one_root,
         ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.merged_parameter_slot as usize],
-        ]);
         builder.ins().jump(join_block, &[]);
 
         // Both CFG predecessors arrive with the same merged_ref slot active.
@@ -1934,7 +1931,6 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
         i32_type.const_int(plan.join_entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
     ], "cfg_join_entry_right")?;
-    helper(release, &[runtime.into(), context_handle.into(), slot_handles[plan.merged_parameter_slot as usize].into()], "cfg_release_merged_right")?;
     builder.build_unconditional_branch(join_block)?;
 
     builder.position_at_end(join_block);
