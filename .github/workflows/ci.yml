@@ -2554,7 +2554,19 @@ jobs:
             readelf -r "$object"
             readelf -s "$object"
           done
-          for host in "$RUNNER_TEMP"/ogm65-native-gc/*/ogma-ogm65-native-host-*; do
+          target_dir="${CARGO_TARGET_DIR:-target}"
+          if [[ "$target_dir" != /* ]]; then
+            target_dir="$GITHUB_WORKSPACE/$target_dir"
+          fi
+          shopt -s nullglob
+          hosts=("$target_dir"/release/ogma-ogm65-native-host-*)
+          if [[ ${#hosts[@]} -ne 2 ]]; then
+            echo "Expected exactly two linked OGM-65 hosts under $target_dir/release, found ${#hosts[@]}" >&2
+            printf 'host: %s\n' "${hosts[@]}" >&2
+            exit 1
+          fi
+          for host in "${hosts[@]}"; do
+            [[ -x "$host" ]] || { echo "Linked OGM-65 host is not executable: $host" >&2; exit 1; }
             readelf -d "$host" | tee "${host}.dynamic-dependencies.txt"
             if grep -Eiq 'libLLVM|libclang|libcranelift' "${host}.dynamic-dependencies.txt"; then
               echo "Code-generation libraries must not be dynamic dependencies of the linked Runtime host: $host" >&2
