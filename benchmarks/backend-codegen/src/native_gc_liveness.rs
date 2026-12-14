@@ -416,6 +416,7 @@ struct PendingSafepoint {
     edge_target: Option<String>,
     live_values: BTreeSet<String>,
     edge_transfers: Vec<PendingRootTransfer>,
+    exception_transfers: Vec<PendingRootTransfer>,
     requires_exception_handoff: bool,
     requires_continuation_transfer: bool,
 }
