@@ -7,7 +7,8 @@
 //! authored independently by this backend module.
 
 use crate::core_ir_lowering::{
-    NativeFunction, NativeOperation, NativeTerminator, NativeType, verify_native_function,
+    NativeComparison, NativeFunction, NativeOperation, NativeTerminator, NativeType,
+    verify_native_function,
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cranelift_codegen::{
@@ -238,6 +239,283 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         function_return,
         cleanup,
     })
+}
+
+/// Validated branch/join codegen inputs derived from the same Core IR liveness plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeGcCfgJoinPlan {
+    pub function_id: u64,
+    pub root_slot_count: u32,
+    pub argument_slot: u32,
+    pub left_parameter_slot: u32,
+    pub right_parameter_slot: u32,
+    pub merged_parameter_slot: u32,
+    pub entry: NativeGcMetadataMap,
+    pub entry_to_left: NativeGcMetadataMap,
+    pub entry_to_right: NativeGcMetadataMap,
+    pub left_entry: NativeGcMetadataMap,
+    pub left_to_join: NativeGcMetadataMap,
+    pub right_entry: NativeGcMetadataMap,
+    pub right_to_join: NativeGcMetadataMap,
+    pub join_entry: NativeGcMetadataMap,
+    pub function_return: NativeGcMetadataMap,
+    pub cleanup: NativeGcMetadataMap,
+    /// Maps in the exact function-local ID order embedded in OGMGC01 metadata.
+    pub ordered_safepoints: Vec<NativeGcMetadataMap>,
+}
+
+fn map_by_location(
+    function: &NativeFunction,
+    kind: &str,
+    block_id: Option<&str>,
+    edge_target: Option<&str>,
+) -> Result<NativeGcMetadataMap> {
+    let matches = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|map| {
+            format!("{:?}", map.kind) == kind
+                && map.block_id.as_deref() == block_id
+                && map.edge_target.as_deref() == edge_target
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        matches.len() == 1,
+        "expected one {kind} map at block={block_id:?} edge={edge_target:?}, found {}",
+        matches.len()
+    );
+    let map = matches[0];
+    Ok(NativeGcMetadataMap {
+        id: map.id,
+        live_slots: map.live_slots.clone(),
+    })
+}
+
+/// Validate a real native-lowerable branch with two managed-reference predecessors
+/// and one shared join block. Every edge/block map is sourced from Core IR liveness.
+pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGcCfgJoinPlan> {
+    verify_native_function(function).context("verify CFG-join native function")?;
+    ensure!(function.parameters.len() == 3, "CFG join expects ObjectRef + two Number/F64 parameters");
+    ensure!(
+        function.parameters[0].id == "arg"
+            && function.parameters[0].value_type == NativeType::GcRef
+            && function.parameters[1].id == "left"
+            && function.parameters[1].value_type == NativeType::F64
+            && function.parameters[2].id == "right"
+            && function.parameters[2].value_type == NativeType::F64,
+        "CFG join entry parameters do not match its managed-reference/number ABI"
+    );
+    ensure!(function.return_type == NativeType::GcRef);
+    ensure!(function.blocks.len() == 4, "CFG join expects entry/left/right/join blocks");
+    let blocks = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.as_str(), block))
+        .collect::<std::collections::HashMap<_, _>>();
+    let entry = *blocks.get("entry").context("missing entry block")?;
+    let left = *blocks.get("left").context("missing left block")?;
+    let right = *blocks.get("right").context("missing right block")?;
+    let join = *blocks.get("join").context("missing join block")?;
+
+    ensure!(entry.instructions.len() == 1, "CFG entry expects one native branch-condition instruction");
+    let condition = &entry.instructions[0];
+    ensure!(
+        condition.id == "branch_condition"
+            && condition.result == "take_left"
+            && condition.result_type == NativeType::I1
+            && condition.operands == ["left", "right"]
+            && matches!(
+                condition.operation,
+                NativeOperation::Compare {
+                    comparison: NativeComparison::NumberLessThan,
+                    ref left,
+                    ref right
+                } if left == "left" && right == "right"
+            ),
+        "CFG condition must be a native Number/F64 less-than comparison"
+    );
+    ensure!(
+        matches!(
+            &entry.terminator,
+            NativeTerminator::Branch {
+                condition,
+                then_target,
+                then_arguments,
+                else_target,
+                else_arguments,
+                ..
+            } if condition == "take_left"
+                && then_target == "left"
+                && then_arguments == &["arg"]
+                && else_target == "right"
+                && else_arguments == &["arg"]
+        ),
+        "entry must branch to left/right and transfer the managed argument"
+    );
+    ensure!(
+        left.parameters.len() == 1
+            && left.parameters[0].id == "left_ref"
+            && left.parameters[0].value_type == NativeType::GcRef
+            && matches!(
+                &left.terminator,
+                NativeTerminator::Jump { target, arguments, .. }
+                    if target == "join" && arguments == &["left_ref"]
+            ),
+        "left predecessor must forward left_ref to the common join"
+    );
+    ensure!(
+        right.parameters.len() == 1
+            && right.parameters[0].id == "right_ref"
+            && right.parameters[0].value_type == NativeType::GcRef
+            && matches!(
+                &right.terminator,
+                NativeTerminator::Jump { target, arguments, .. }
+                    if target == "join" && arguments == &["right_ref"]
+            ),
+        "right predecessor must forward right_ref to the common join"
+    );
+    ensure!(
+        join.parameters.len() == 1
+            && join.parameters[0].id == "merged_ref"
+            && join.parameters[0].value_type == NativeType::GcRef
+            && matches!(
+                &join.terminator,
+                NativeTerminator::Return { value, .. } if value == "merged_ref"
+            ),
+        "join must return its merged managed-reference block parameter"
+    );
+    ensure!(
+        left.instructions.is_empty() && right.instructions.is_empty() && join.instructions.is_empty(),
+        "CFG proof limits predecessor and join blocks to root transfers"
+    );
+
+    let root_slot = |value: &str| -> Result<u32> {
+        function
+            .gc_frame
+            .roots
+            .iter()
+            .find(|root| root.value_id == value)
+            .map(|root| root.slot)
+            .with_context(|| format!("Core IR liveness omitted root slot for {value}"))
+    };
+    let argument_slot = root_slot("arg")?;
+    let left_parameter_slot = root_slot("left_ref")?;
+    let right_parameter_slot = root_slot("right_ref")?;
+    let merged_parameter_slot = root_slot("merged_ref")?;
+    ensure!(
+        function.gc_frame.root_slot_count == 4
+            && argument_slot == 0
+            && left_parameter_slot == 1
+            && merged_parameter_slot == 2
+            && right_parameter_slot == 3,
+        "CFG join proof expects four deterministic SSA root slots [arg,left_ref,merged_ref,right_ref]"
+    );
+
+    let entry_map = map_by_location(function, "FunctionEntry", Some("entry"), None)?;
+    let entry_to_left = map_by_location(function, "ControlFlowEdge", Some("entry"), Some("left"))?;
+    let entry_to_right = map_by_location(function, "ControlFlowEdge", Some("entry"), Some("right"))?;
+    let left_entry = map_by_location(function, "BlockEntry", Some("left"), None)?;
+    let left_to_join = map_by_location(function, "ControlFlowEdge", Some("left"), Some("join"))?;
+    let right_entry = map_by_location(function, "BlockEntry", Some("right"), None)?;
+    let right_to_join = map_by_location(function, "ControlFlowEdge", Some("right"), Some("join"))?;
+    let join_entry = map_by_location(function, "BlockEntry", Some("join"), None)?;
+    let function_return = map_by_location(function, "FunctionReturn", Some("join"), None)?;
+    let cleanup = map_by_location(function, "FrameCleanup", None, None)?;
+
+    for (map, slots, label) in [
+        (&entry_map, vec![argument_slot], "entry"),
+        (&entry_to_left, vec![argument_slot], "entry->left"),
+        (&entry_to_right, vec![argument_slot], "entry->right"),
+        (&left_entry, vec![left_parameter_slot], "left entry"),
+        (&left_to_join, vec![left_parameter_slot], "left->join"),
+        (&right_entry, vec![right_parameter_slot], "right entry"),
+        (&right_to_join, vec![right_parameter_slot], "right->join"),
+        (&join_entry, vec![merged_parameter_slot], "join entry"),
+        (&function_return, vec![merged_parameter_slot], "function return"),
+        (&cleanup, vec![], "frame cleanup"),
+    ] {
+        ensure!(map.live_slots == slots, "{label} map does not match its exact Core IR live roots");
+    }
+    let expect_transfer = |map: &NativeGcMetadataMap, source: &str, destination: &str| -> Result<()> {
+        let original = function.gc_frame.safepoints.iter().find(|candidate| candidate.id == map.id)
+            .context("missing Core IR safepoint for edge transfer")?;
+        ensure!(
+            original.edge_transfers.len() == 1
+                && original.edge_transfers[0].source_value_id == source
+                && original.edge_transfers[0].destination_value_id == destination
+                && original.edge_transfers[0].source_slot
+                    != original.edge_transfers[0].destination_slot,
+            "CFG edge {} -> {} does not carry the expected distinct root-slot transfer",
+            source,
+            destination
+        );
+        Ok(())
+    };
+    expect_transfer(&entry_to_left, "arg", "left_ref")?;
+    expect_transfer(&entry_to_right, "arg", "right_ref")?;
+    expect_transfer(&left_to_join, "left_ref", "merged_ref")?;
+    expect_transfer(&right_to_join, "right_ref", "merged_ref")?;
+
+    let ordered_safepoints = function.gc_frame.safepoints.iter().map(|map| NativeGcMetadataMap {
+        id: map.id,
+        live_slots: map.live_slots.clone(),
+    }).collect::<Vec<_>>();
+    ensure!(ordered_safepoints.len() == 10, "CFG join proof expects ten distinct root maps");
+    let unique = ordered_safepoints.iter().map(|map| map.id).collect::<std::collections::HashSet<_>>();
+    ensure!(unique.len() == ordered_safepoints.len(), "CFG join safepoint IDs are not unique");
+
+    Ok(NativeGcCfgJoinPlan {
+        function_id: function.gc_frame.function_id,
+        root_slot_count: function.gc_frame.root_slot_count,
+        argument_slot,
+        left_parameter_slot,
+        right_parameter_slot,
+        merged_parameter_slot,
+        entry: entry_map,
+        entry_to_left,
+        entry_to_right,
+        left_entry,
+        left_to_join,
+        right_entry,
+        right_to_join,
+        join_entry,
+        function_return,
+        cleanup,
+        ordered_safepoints,
+    })
+}
+
+/// Encode exact safepoint maps for the generated CFG join object.
+pub fn cfg_join_metadata_bytes(plan: &NativeGcCfgJoinPlan) -> Result<Vec<u8>> {
+    ensure!(plan.function_id != 0 && plan.root_slot_count == 4);
+    let maps = &plan.ordered_safepoints;
+    for map in maps {
+        ensure!(map.live_slots.len() <= plan.root_slot_count as usize);
+        ensure!(map.live_slots.windows(2).all(|pair| pair[0] < pair[1]));
+        ensure!(map.live_slots.iter().all(|slot| *slot < plan.root_slot_count));
+    }
+    let total_size = METADATA_HEADER_BYTES
+        .checked_add(INLINE_MAP_BYTES * maps.len() as u32)
+        .ok_or_else(|| anyhow!("CFG join native GC metadata size overflow"))?;
+    let mut bytes = Vec::with_capacity(total_size as usize);
+    bytes.extend_from_slice(METADATA_MAGIC);
+    bytes.extend_from_slice(&total_size.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&plan.function_id.to_le_bytes());
+    bytes.extend_from_slice(&plan.root_slot_count.to_le_bytes());
+    bytes.extend_from_slice(&(maps.len() as u32).to_le_bytes());
+    for map in maps {
+        ensure!(map.live_slots.len() <= 1, "CFG join proof expects at most one live root slot per map");
+        bytes.extend_from_slice(&INLINE_MAP_BYTES.to_le_bytes());
+        bytes.extend_from_slice(&map.id.to_le_bytes());
+        bytes.extend_from_slice(&(map.live_slots.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&map.live_slots.first().copied().unwrap_or_default().to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+    }
+    ensure!(bytes.len() == total_size as usize);
+    Ok(bytes)
 }
 
 /// Encode the root-map metadata copied from the Core IR liveness plan.
