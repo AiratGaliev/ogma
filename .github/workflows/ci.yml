@@ -2559,14 +2559,18 @@ jobs:
             target_dir="$GITHUB_WORKSPACE/$target_dir"
           fi
           shopt -s nullglob
-          hosts=("$target_dir"/release/ogma-ogm65-native-host-*)
+          hosts=()
+          for candidate in "$target_dir"/release/ogma-ogm65-native-host-*; do
+            if [[ -f "$candidate" && -x "$candidate" ]]; then
+              hosts+=("$candidate")
+            fi
+          done
           if [[ ${#hosts[@]} -ne 2 ]]; then
-            echo "Expected exactly two linked OGM-65 hosts under $target_dir/release, found ${#hosts[@]}" >&2
+            echo "Expected exactly two linked OGM-65 executables under $target_dir/release, found ${#hosts[@]}" >&2
             printf 'host: %s\n' "${hosts[@]}" >&2
             exit 1
           fi
           for host in "${hosts[@]}"; do
-            [[ -x "$host" ]] || { echo "Linked OGM-65 host is not executable: $host" >&2; exit 1; }
             readelf -d "$host" | tee "${host}.dynamic-dependencies.txt"
             if grep -Eiq 'libLLVM|libclang|libcranelift' "${host}.dynamic-dependencies.txt"; then
               echo "Code-generation libraries must not be dynamic dependencies of the linked Runtime host: $host" >&2
