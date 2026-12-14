@@ -37,6 +37,21 @@ fn lower_native_gc_fixture() -> Result<NativeFunction> {
     }
 }
 
+fn lower_native_gc_join_fixture() -> Result<NativeFunction> {
+    let document = parse_and_verify(include_str!(
+        "../../fixtures/ogm65-native-gc-join-native.json"
+    ))
+    .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 CFG-join fixture: {diagnostics:?}"))?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-65 CFG-join fixture did not enter the native lowering pipeline: {reasons:?}"
+            )
+        }
+    }
+}
+
 fn output_directory() -> PathBuf {
     let mut args = env::args().skip(1);
     let mut output = None;
@@ -53,7 +68,12 @@ fn output_directory() -> PathBuf {
     output.unwrap_or_else(|| env::temp_dir().join("ogma-ogm65-native-gc"))
 }
 
-fn object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+fn object_inventory_with_symbols(
+    path: &Path,
+    expected: BTreeSet<String>,
+    entry_symbol: &str,
+    metadata_symbol: &str,
+) -> Result<(usize, usize, usize, Vec<String>)> {
     let bytes = fs::read(path).with_context(|| format!("read object {}", path.display()))?;
     let object = object::File::parse(bytes.as_slice())
         .with_context(|| format!("parse object {}", path.display()))?;
@@ -68,45 +88,28 @@ fn object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
-    let expected = BTreeSet::from([
-        "ogma_context_create_object".to_owned(),
-        "ogma_context_release_value".to_owned(),
-        "ogma_native_frame_enter".to_owned(),
-        "ogma_native_frame_leave".to_owned(),
-        "ogma_native_frame_retain_root".to_owned(),
-        "ogma_native_frame_safepoint".to_owned(),
-    ]);
     ensure!(
         undefined == expected,
         "native object imports do not match the OGM-65 root protocol: {undefined:?}"
     );
     let has_entry = object.symbols().any(|symbol| {
-        !symbol.is_undefined()
-            && symbol
-                .name()
-                .is_ok_and(|name| name == native_gc_codegen::ENTRY_SYMBOL)
+        !symbol.is_undefined() && symbol.name().is_ok_and(|name| name == entry_symbol)
     });
     let has_metadata = object.symbols().any(|symbol| {
-        !symbol.is_undefined()
-            && symbol
-                .name()
-                .is_ok_and(|name| name == native_gc_codegen::METADATA_SYMBOL)
+        !symbol.is_undefined() && symbol.name().is_ok_and(|name| name == metadata_symbol)
     });
-    ensure!(
-        has_entry,
-        "native object does not export its generated entry point"
-    );
-    ensure!(
-        has_metadata,
-        "native object does not export generated root-map metadata"
-    );
+    ensure!(has_entry, "native object does not export its generated entry point");
+    ensure!(has_metadata, "native object does not export generated root-map metadata");
     let section_count = object.sections().count();
     let symbol_count = object.symbols().count();
     let relocation_count = object
         .sections()
         .map(|section| section.relocations().count())
         .sum();
-    ensure!(section_count > 0 && symbol_count > 0 && relocation_count >= expected.len());
+    ensure!(
+        section_count > 0 && symbol_count > 0 && relocation_count >= expected.len(),
+        "native object is missing sections, symbols or Runtime helper relocations"
+    );
     Ok((
         section_count,
         symbol_count,
@@ -115,7 +118,43 @@ fn object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
     ))
 }
 
-fn link_and_run_host(backend: &str, object_path: &Path, root: &Path) -> Result<(PathBuf, String)> {
+fn allocation_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+    object_inventory_with_symbols(
+        path,
+        BTreeSet::from([
+            "ogma_context_create_object".to_owned(),
+            "ogma_context_release_value".to_owned(),
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_retain_root".to_owned(),
+            "ogma_native_frame_safepoint".to_owned(),
+        ]),
+        native_gc_codegen::ENTRY_SYMBOL,
+        native_gc_codegen::METADATA_SYMBOL,
+    )
+}
+
+fn cfg_join_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+    object_inventory_with_symbols(
+        path,
+        BTreeSet::from([
+            "ogma_context_release_value".to_owned(),
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_retain_root".to_owned(),
+            "ogma_native_frame_safepoint".to_owned(),
+        ]),
+        native_gc_codegen::CFG_JOIN_ENTRY_SYMBOL,
+        native_gc_codegen::CFG_JOIN_METADATA_SYMBOL,
+    )
+}
+
+fn link_and_run_host(
+    backend: &str,
+    allocation_object: &Path,
+    cfg_join_object: &Path,
+    root: &Path,
+) -> Result<(PathBuf, String)> {
     let binary_name = match backend {
         "cranelift" => "ogma-ogm65-native-host-cranelift",
         "llvm" => "ogma-ogm65-native-host-llvm",
@@ -123,26 +162,27 @@ fn link_and_run_host(backend: &str, object_path: &Path, root: &Path) -> Result<(
     };
     let manifest_path = root.join("benchmarks/backend-codegen/Cargo.toml");
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let args = [
-        "rustc".to_owned(),
-        "--manifest-path".to_owned(),
-        manifest_path.display().to_string(),
-        "--bin".to_owned(),
-        binary_name.to_owned(),
-        "--release".to_owned(),
-        "--locked".to_owned(),
-        "--".to_owned(),
-        "-C".to_owned(),
-        format!("link-arg={}", object_path.display()),
-    ];
-    let build = Command::new(&cargo)
-        .args(args)
+    let mut command = Command::new(&cargo);
+    command
+        .arg("rustc")
+        .arg("--manifest-path")
+        .arg(&manifest_path)
+        .arg("--bin")
+        .arg(binary_name)
+        .arg("--release")
+        .arg("--locked")
+        .arg("--")
+        .arg("-C")
+        .arg(format!("link-arg={}", allocation_object.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", cfg_join_object.display()));
+    let build = command
         .current_dir(root)
         .output()
-        .with_context(|| format!("cargo rustc link of {backend} OGM-65 object"))?;
+        .with_context(|| format!("cargo rustc link of {backend} OGM-65 objects"))?;
     ensure!(
         build.status.success(),
-        "linking {backend} OGM-65 object failed\nstdout:\n{}\nstderr:\n{}",
+        "linking {backend} OGM-65 objects failed\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&build.stdout),
         String::from_utf8_lossy(&build.stderr)
     );
@@ -185,29 +225,54 @@ fn emit_candidate(
         .with_context(|| format!("create OGM-65 output directory {}", backend_dir.display()))?;
     let object_path = backend_dir.join("ogma-native-gc.o");
     let repeated_path = backend_dir.join("ogma-native-gc-repeat.o");
+    let cfg_object_path = backend_dir.join("ogma-native-gc-cfg-join.o");
+    let cfg_repeated_path = backend_dir.join("ogma-native-gc-cfg-join-repeat.o");
+    let cfg_function = lower_native_gc_join_fixture()?;
+
     match backend {
         "cranelift" => {
             native_gc_codegen::emit_cranelift(function, &object_path)
-                .context("emit Cranelift OGM-65 object")?;
+                .context("emit Cranelift OGM-65 allocation object")?;
             native_gc_codegen::emit_cranelift(function, &repeated_path)
-                .context("repeat Cranelift OGM-65 object emission")?;
+                .context("repeat Cranelift OGM-65 allocation object emission")?;
+            native_gc_codegen::emit_cfg_join_cranelift(&cfg_function, &cfg_object_path)
+                .context("emit Cranelift OGM-65 CFG-join object")?;
+            native_gc_codegen::emit_cfg_join_cranelift(&cfg_function, &cfg_repeated_path)
+                .context("repeat Cranelift OGM-65 CFG-join object emission")?;
         }
         "llvm" => {
             native_gc_codegen::emit_llvm(function, &object_path)
-                .context("emit LLVM OGM-65 object")?;
+                .context("emit LLVM OGM-65 allocation object")?;
             native_gc_codegen::emit_llvm(function, &repeated_path)
-                .context("repeat LLVM OGM-65 object emission")?;
+                .context("repeat LLVM OGM-65 allocation object emission")?;
+            native_gc_codegen::emit_cfg_join_llvm(&cfg_function, &cfg_object_path)
+                .context("emit LLVM OGM-65 CFG-join object")?;
+            native_gc_codegen::emit_cfg_join_llvm(&cfg_function, &cfg_repeated_path)
+                .context("repeat LLVM OGM-65 CFG-join object emission")?;
         }
         _ => anyhow::bail!("unknown native backend {backend}"),
     }
+
     let object_bytes = fs::read(&object_path)?;
     let repeated_bytes = fs::read(&repeated_path)?;
     ensure!(
         object_bytes == repeated_bytes,
-        "{backend} OGM-65 object emission is not deterministic"
+        "{backend} OGM-65 allocation object emission is not deterministic"
     );
+    let cfg_object_bytes = fs::read(&cfg_object_path)?;
+    let cfg_repeated_bytes = fs::read(&cfg_repeated_path)?;
+    ensure!(
+        cfg_object_bytes == cfg_repeated_bytes,
+        "{backend} OGM-65 CFG-join object emission is not deterministic"
+    );
+
     let object_crc32 = format!("{:08x}", crc32fast::hash(&object_bytes));
-    let (sections, symbols, relocations, required_symbols) = object_inventory(&object_path)?;
+    let (sections, symbols, relocations, required_symbols) =
+        allocation_object_inventory(&object_path)?;
+    let cfg_object_crc32 = format!("{:08x}", crc32fast::hash(&cfg_object_bytes));
+    let (cfg_sections, cfg_symbols, cfg_relocations, cfg_required_symbols) =
+        cfg_join_object_inventory(&cfg_object_path)?;
+
     let codegen_plan = native_gc_codegen::build_codegen_plan(function)?;
     let metadata_size = native_gc_codegen::metadata_bytes(&codegen_plan)?.len();
     let safepoints = function
@@ -232,27 +297,62 @@ fn emit_candidate(
             })
         })
         .collect::<Vec<_>>();
-    let (host, host_stdout) = link_and_run_host(backend, &object_path, root)?;
+
+    let cfg_plan = native_gc_codegen::build_cfg_join_codegen_plan(&cfg_function)?;
+    let cfg_metadata_size = native_gc_codegen::cfg_join_metadata_bytes(&cfg_plan)?.len();
+    let cfg_safepoints = cfg_function
+        .gc_frame
+        .safepoints
+        .iter()
+        .map(|map| {
+            json!({
+                "id": map.id,
+                "kind": format!("{:?}", map.kind),
+                "block_id": map.block_id,
+                "edge_target": map.edge_target,
+                "live_values": map.live_values,
+                "live_slots": map.live_slots,
+                "edge_transfers": map.edge_transfers.iter().map(|transfer| json!({
+                    "source_value_id": transfer.source_value_id,
+                    "destination_value_id": transfer.destination_value_id,
+                    "source_slot": transfer.source_slot,
+                    "destination_slot": transfer.destination_slot
+                })).collect::<Vec<_>>()
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let (host, host_stdout) =
+        link_and_run_host(backend, &object_path, &cfg_object_path, root)?;
     fs::remove_file(&repeated_path).ok();
+    fs::remove_file(&cfg_repeated_path).ok();
     Ok(json!({
         "backend": backend,
         "target": target_lexicon::HOST.to_string(),
-        "object_file": object_path.display().to_string(),
-        "object_size_bytes": object_bytes.len(),
-        "object_crc32": object_crc32,
-        "deterministic_reemission": true,
-        "exported_entry": native_gc_codegen::ENTRY_SYMBOL,
-        "exported_metadata": native_gc_codegen::METADATA_SYMBOL,
-        "metadata_bytes": metadata_size,
-        "function_id": codegen_plan.function_id,
-        "root_slot_count": codegen_plan.root_slot_count,
-        "core_ir_function_id": function.id,
-        "core_ir_operations": function.blocks.iter().flat_map(|block| &block.instructions).map(|instruction| instruction.core_ir_operation.as_str()).collect::<Vec<_>>(),
-        "safepoints": safepoints,
-        "sections": sections,
-        "symbols": symbols,
-        "relocations": relocations,
-        "required_runtime_symbols": required_symbols,
+        "allocation_object_file": object_path.display().to_string(),
+        "allocation_object_size_bytes": object_bytes.len(),
+        "allocation_object_crc32": object_crc32,
+        "allocation_object_sections": sections,
+        "allocation_object_symbols": symbols,
+        "allocation_object_relocations": relocations,
+        "allocation_required_runtime_symbols": required_symbols,
+        "allocation_deterministic_reemission": true,
+        "allocation_metadata_bytes": metadata_size,
+        "allocation_function_id": codegen_plan.function_id,
+        "allocation_root_slot_count": codegen_plan.root_slot_count,
+        "allocation_safepoints": safepoints,
+        "cfg_join_object_file": cfg_object_path.display().to_string(),
+        "cfg_join_object_size_bytes": cfg_object_bytes.len(),
+        "cfg_join_object_crc32": cfg_object_crc32,
+        "cfg_join_object_sections": cfg_sections,
+        "cfg_join_object_symbols": cfg_symbols,
+        "cfg_join_object_relocations": cfg_relocations,
+        "cfg_join_required_runtime_symbols": cfg_required_symbols,
+        "cfg_join_deterministic_reemission": true,
+        "cfg_join_metadata_bytes": cfg_metadata_size,
+        "cfg_join_function_id": cfg_plan.function_id,
+        "cfg_join_root_slot_count": cfg_plan.root_slot_count,
+        "cfg_join_safepoints": cfg_safepoints,
         "host_executable": host.display().to_string(),
         "link_and_execution": "passed",
         "host_stdout": host_stdout
