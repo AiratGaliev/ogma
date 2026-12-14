@@ -155,7 +155,12 @@
             "kind": "effect"
           }
         ],
-        "exception_parameter": null,
+        "exception_parameter": {
+          "id": "caught",
+          "kind": "value",
+          "semantic_type": "exception",
+          "representation": "exception_ref"
+        },
         "instructions": [],
         "terminator": {
           "kind": "return",
