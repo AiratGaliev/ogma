@@ -707,8 +707,10 @@ fn result_fact(
         }
         "js.object_create"
             if instruction.operands.is_empty()
-                && NativeType::from_declaration(result.semantic_type, result.representation)
-                    == Some(NativeType::GcRef) =>
+                && (NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::GcRef)
+                    || (result.semantic_type == SemanticType::Dynamic
+                        && result.representation == Representation::Boxed)) =>
         {
             Some(ValueFact {
                 value_type: NativeType::GcRef,
@@ -727,6 +729,43 @@ fn result_fact(
         }
         _ => None,
     }
+}
+
+fn native_return_type(
+    document: &FunctionDocument,
+    facts: &HashMap<String, ValueFact>,
+) -> Option<NativeType> {
+    let function = &document.function;
+    let signature = function.return_signature.as_ref()?;
+    if let Some(value_type) =
+        NativeType::from_declaration(signature.semantic_type, signature.representation)
+    {
+        return Some(value_type);
+    }
+    if signature.semantic_type != SemanticType::Dynamic
+        || signature.representation != Representation::Boxed
+    {
+        return None;
+    }
+
+    // A dynamic/boxed public signature can be specialized only when every
+    // actual return value has the same proven opaque managed representation.
+    let mut inferred = None;
+    for block in &function.blocks {
+        if let Terminator::Return {
+            value: Some(value), ..
+        } = &block.terminator
+        {
+            let value_type = facts.get(value)?.value_type;
+            if value_type != NativeType::GcRef
+                || inferred.is_some_and(|previous| previous != value_type)
+            {
+                return None;
+            }
+            inferred = Some(value_type);
+        }
+    }
+    inferred
 }
 
 fn numeric_arithmetic_has_proven_f64_operands(
@@ -986,9 +1025,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         ));
     }
     if !matches!(
-        function.return_signature.as_ref().and_then(|signature| {
-            NativeType::from_declaration(signature.semantic_type, signature.representation)
-        }),
+        native_return_type(document, &facts),
         Some(NativeType::F64 | NativeType::GcRef)
     ) {
         reasons.push(fallback(
@@ -1119,6 +1156,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ))
             }
             "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
+            "js.object_create" if result_fact(instruction, &facts).is_some() => None,
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
             _ => Some((
@@ -1156,12 +1194,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let return_type = function
-        .return_signature
-        .as_ref()
-        .and_then(|signature| {
-            NativeType::from_declaration(signature.semantic_type, signature.representation)
-        })
+    let return_type = native_return_type(document, &facts)
         .ok_or_else(|| anyhow!("native function return type has no supported representation"))?;
     let mut blocks = Vec::with_capacity(function.blocks.len());
     let mut source_map = Vec::new();
@@ -1504,6 +1537,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             | "js.greater_than"
                             | "js.subtract"
                             | "js.multiply"
+                            | "js.object_create"
                     ) =>
                 {
                     reasons.push(fallback(
@@ -2378,10 +2412,11 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     instruction.id
                 );
             }
-            let exception_can_be_elided = matches!(
-                instruction.exception.as_ref(),
-                Some(ExceptionFlow::Propagate)
-            );
+            let exception_can_be_elided = !runtime_effects_preserved
+                && matches!(
+                    instruction.exception.as_ref(),
+                    Some(ExceptionFlow::Propagate)
+                );
             if instruction.exception_flow_elided != exception_can_be_elided {
                 bail!(
                     "native verifier: exception-flow elision for {} does not match the original Core IR continuation",
@@ -2407,7 +2442,10 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     || !instruction.effects.may_gc
                     || instruction.effect_in.is_none()
                     || instruction.effect_out.is_none()
-                    || instruction.exception.is_some())
+                    || matches!(
+                        instruction.exception.as_ref(),
+                        Some(ExceptionFlow::Edge { .. })
+                    ))
             {
                 bail!(
                     "native verifier: Runtime object allocation {} lost its GC-capable helper contract",
