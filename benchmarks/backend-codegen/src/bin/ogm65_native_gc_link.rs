@@ -25,7 +25,7 @@ fn repository_root() -> Result<PathBuf> {
 }
 
 fn lower_native_gc_fixture() -> Result<NativeFunction> {
-    let document = parse_and_verify(include_str!("../../fixtures/ogm65-native-gc-copy.json"))
+    let document = parse_and_verify(include_str!("../../fixtures/ogm65-native-gc-allocation.json"))
         .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}"))?;
     match lower_function(&document)? {
         LoweringDecision::Native { function } => Ok(*function),
@@ -69,6 +69,7 @@ fn object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
     let expected = BTreeSet::from([
+        "ogma_context_create_object".to_owned(),
         "ogma_context_release_value".to_owned(),
         "ogma_native_frame_enter".to_owned(),
         "ogma_native_frame_leave".to_owned(),
