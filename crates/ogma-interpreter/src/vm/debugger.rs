@@ -2514,8 +2514,7 @@ mod tests {
             .into_iter()
             .map(|function| function.artifact.bytes)
             .collect::<Vec<_>>();
-        let module =
-            ExecutableModule::load(artifacts).expect("compiled artifacts verify");
+        let module = ExecutableModule::load(artifacts).expect("compiled artifacts verify");
         let (mut session, handle) =
             DebuggerSession::new(&module).expect("debugger session is created");
         session.activate().expect("debugger session activates");
