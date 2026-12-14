@@ -1,16 +1,68 @@
 # OGM-62 — production native backend decision record
 
-**Status:** NO-GO — production backend selection deferred; no production codegen crate or backend dependency is added.
-**Decision/evidence refresh date:** 2026-12-11
+**Status:** NO-GO — reassessed 2026-12-14 after OGM-63/64/65; no production codegen crate or backend dependency is added.
+**Decision/evidence refresh date:** 2026-12-14
 **Repository:** AiratGaliev/ogma
-**Baseline revision audited:** 9a2f1ccbd45ed4e29eda01809de4a667ac572dfa
+**Reassessment baseline (`dev`):** `8c256479cfde5aa6e03f9c5748098e771657dbe6`
 **Historical M0 evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
-**Latest measured source revision:** `866bfb74fb2f112830a0b10b45ef00cc40402253`
-**Latest OGM-62 measurement/verification CI run:** [48757105392](https://github.com/AiratGaliev/ogma/actions/runs/48757105392) (Fast CI, OGM-30 and OGM-31 successful; Cranelift and LLVM both emitted PIC objects)
-**Working branch:** feat/ogm-62-select-production-native-backend
+**Latest comparative benchmark revision:** `866bfb74fb2f112830a0b10b45ef00cc40402253`
+**Latest comparative benchmark run:** [48757105392](https://github.com/AiratGaliev/ogma/actions/runs/48757105392). New native evidence: OGM-63 [48962775055](https://github.com/AiratGaliev/ogma/actions/runs/48962775055), OGM-64 [49117848283](https://github.com/AiratGaliev/ogma/actions/runs/49117848283), OGM-65 [49366079988](https://github.com/AiratGaliev/ogma/actions/runs/49366079988).
+**Working branch:** `docs/ogm-62-reassess-production-backend`
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
-## Decision
+## Reassessment — 2026-12-14
+
+**Decision: NO-GO remains.** The explicit reopening condition has been met: OGM-64 object/link evidence and OGM-65 native GC-root/safepoint evidence are both complete and merged; OGM-63 has also delivered a bounded common Core IR lowering proof. These results materially reduce uncertainty, but do not establish the product correctness and target coverage required to select exactly one production backend. No production codegen crate or backend dependency is added.
+
+### New evidence reviewed
+
+| Work | Merged revision on `dev` | Verified evidence | Boundaries |
+|---|---|---|---|
+| [OGM-63 / PR #68](https://github.com/AiratGaliev/ogma/pull/68) | `bffb4a37c5d817303f48fdb622657e4d9a426c98` (head `0ea7c6a6acdffd7a30bae63dc44a427b55f46b9f`) | [CI 48962775055](https://github.com/AiratGaliev/ogma/actions/runs/48962775055), artifacts [16612176580](https://github.com/AiratGaliev/ogma/actions/runs/48962775055/artifacts/16612176580) and [16612410713](https://github.com/AiratGaliev/ogma/actions/runs/48962775055/artifacts/16612410713). Eight native function profiles, 12 explicit portable fallbacks, exact Cranelift/LLVM/interpreter checksum parity; nine dynamic/add/property/element helper cases, with 5 × 20,000 direct generic Runtime helper samples. | This is a bounded verified subset. Generic `js.add`, property/element operations without proven guards, calls, closures, host calls, async and local exception-handler cases retain portable fallback where needed. Direct Heap helper measurements are not native-to-Runtime FFI trampoline measurements. |
+| [OGM-64 / PR #69](https://github.com/AiratGaliev/ogma/pull/69) | `4fb25d937b88f3a472076600af6900a8e1e66bf9` (head `b2d782bcaf894073e948334490b954f7e3fc0a08`) | [CI 49117848283](https://github.com/AiratGaliev/ogma/actions/runs/49117848283), artifact [16677622434](https://github.com/AiratGaliev/ogma/actions/runs/49117848283/artifacts/16677622434). Both candidates deterministically emitted relocatable objects, validated manifests, linked Cargo-managed Rust hosts and executed through `Engine → Runtime → Context`; both returned `7,5` on `x86_64-unknown-linux-gnu`, Runtime ABI 1.0.0. | Cranelift 0.137.2 object: 640 B, 5 sections, 2 symbols, 0 relocations. LLVM 18.1.3/Inkwell 0.11.0 object: 776 B, 6 sections, 2 symbols, 1 relocation. These tiny objects are ABI smoke evidence, not representative application size or production linker coverage. |
+| [OGM-65 / PR #70](https://github.com/AiratGaliev/ogma/pull/70) | `8c256479cfde5aa6e03f9c5748098e771657dbe6` (head `118c14457f9373b8068e74b5b201e2f8bb783598`) | [CI Fast 49366079988](https://github.com/AiratGaliev/ogma/actions/runs/49366079988), artifact [16796577735](https://github.com/AiratGaliev/ogma/actions/runs/49366079988/artifacts/16796577735). Real Runtime Heap/mark-sweep integration now provides native shadow roots, validated descriptors, precise safepoint maps and frame lifecycle; embedding ABI 1.1 adds optional native-root helpers. Both candidate hosts passed allocation and constrained CFG-join proofs: 5 allocation safepoints, 10 CFG maps, 4 root transfers, 24 collections and 74 reclaimed objects. | Two synchronous profiles only. No arbitrary CFG or async-suspension proof; native exception/continuation handoffs without Runtime adapters still fail closed. OGM-66 owns general cross-tier calls and exception routing. |
+
+### Updated hard-gate assessment
+
+| Gate | Current state | Evidence / remaining limitation |
+|---|---|---|
+| Same production Core IR to both candidates | **Verified for OGM-63 bounded subset; broader coverage partial** | Common verified plan reaches both emitters and matches interpreter results. Unsupported dynamic/call/exception cases remain fallback. |
+| Real object emission, relocation, link and execution | **Verified on x86-64 Linux only** | OGM-64 closes the old host-link proof gap; Windows, macOS and ARM64 remain unverified. |
+| Runtime-managed native roots and safepoints | **Verified for OGM-65 allocation and CFG-join profiles; general lifecycle partial** | Actual collector integration is proven for bounded synchronous profiles, not arbitrary native execution. |
+| Native/interpreter calls, exceptions and reentrancy | **Not met for general hybrid dispatch** | OGM-65 validates callback cleanup on normal return, Throw, transport error and C-unwind panic. General cross-tier transitions and native exception/continuation adapters remain fail-closed; OGM-66 is Todo. |
+| Product target matrix | **Not met** | Architecture direction is Windows, Linux, macOS and ARM64, but exact supported triples/ABIs/minimum CPU baselines are not ratified. Only `x86_64-unknown-linux-gnu` has object/link/execute evidence. |
+| Brick Breaker consumer lifecycle and AOT eligibility | **Partial** | 16 pinned source functions compile to Core IR/OGMB; all remain portable with `native_eligibility=not_assessed`. Host-backed EngineApi lifecycle has not run. |
+| SIMD/vectorization over scalar Core IR | **Partial** | Existing C microkernel is not Core IR/JS/TypedArray semantics; LLVM auto and Cranelift explicit two-lane SIMD are not width-matched; Cranelift auto-vectorization remains unmeasured. |
+| Paired performance and total cost | **Partial** | OGM-30 has 101-sample compile/link profiles and isolated RSS for its bounded corpus. There is no whole-consumer native runtime/GC/heap/package comparison using the OGM-64/65 pipeline. |
+| Native debug metadata and debugger feasibility | **Not met** | OGM-69 is Backlog and OGM-70 is Todo; no candidate source-level debug metadata inspection is evidenced. |
+| Interpreter-only dependency isolation | **Verified** | Fast CI dependency-profile checks pass; neither candidate is introduced into the portable interpreter/runtime path. |
+
+### Why neither candidate is selected
+
+Cranelift remains the stronger compile-time candidate in the bounded OGM-30 benchmark (compile p50 about 0.571–0.575 ms versus LLVM about 5.009–5.010 ms). That does not establish superior whole-application AOT performance: paired link intervals overlap, runtime fixtures are mixed, and OGM-63/64/65 provide bounded correctness and feasibility evidence rather than a paired end-to-end consumer performance comparison. The OGM-64 object sizes are from one tiny ABI smoke function.
+
+The architecture document describes Windows/Linux/macOS and ARM64 as the platform direction. OGM-64 explicitly records that the initial product target matrix is not approved. One Linux x86-64 proof cannot justify a production choice against an unresolved matrix. OGM-65 closes a major native GC-root gap but does not prove general cross-tier exception/continuation routing. OGM-66, OGM-71/81, OGM-69/70 and the consumer/SIMD/whole-cost gates remain unresolved.
+
+Correctness and required-target support are hard gates, not tradeable score inputs. Selecting Cranelift solely for compile-time advantage or LLVM solely for its optimizing mid-end would be premature. Keep both isolated as evidence candidates and retain backend-neutral Core IR plus portable OGMB/interpreter as the production path.
+
+### Next evidence required
+
+1. Ratify the target matrix and obtain object/relocation/link/execute evidence for every claimed target; keep low-/mid-range ARM64 conditional until physical-device measurements exist.
+2. Complete OGM-66 native/interpreter transitions, closure/environment lifetime, reentrant callbacks and exception/completion propagation.
+3. Complete OGM-71/81 interpreter/AOT semantic equivalence, negative coverage and target-specific CI.
+4. Run the pinned Brick Breaker lifecycle through its real host-backed EngineApi and determine per-function native eligibility.
+5. Compare LLVM auto-vectorization and Cranelift vector lowering on identical scalar Core IR kernels, including machine code, numeric/tail correctness and alias/type guards.
+6. Measure whole-consumer compile/link/runtime latency, RSS/heap/GC/helper/boxing costs and shipped package footprint on ratified targets.
+7. Complete native debug metadata feasibility (OGM-69) and document toolchain, licensing, MSRV and maintenance constraints.
+
+**Implementation consequence: NO-GO.** Do not add a production codegen crate, production backend dependency or backend-specific Core IR/Runtime contract. Neither candidate is declared technically unsuitable; neither currently passes the project's complete hard gates.
+
+
+## Historical assessment (2026-12-11; superseded by the reassessment above)
+
+The following historical evidence record and gate audit preserve the exact state known on 2026-12-11. Its then-open OGM-63/64/65 items are superseded by the current reassessment; original M0 measurements and their limitations remain valid.
+
+## Historical decision (2026-12-11)
 
 Do not select either Cranelift or LLVM as Ogma's production AOT backend at this revision.
 

@@ -4,9 +4,9 @@ This directory records the production backend decision for M3. It is separate fr
 
 ## Outcome
 
-**NO-GO for production backend selection.** Neither Cranelift nor LLVM is selected as Ogma's production AOT backend. No production backend dependency or codegen crate is introduced. Cranelift shows a substantially shorter compile time on the bounded adapter corpus, but that alone is not sufficient to choose it: link intervals overlap, runtime fixture results are mixed, and production Core IR, Runtime/GC, consumer and target hard gates remain open.
+**NO-GO for production backend selection (reassessed 2026-12-14).** OGM-63, OGM-64 and OGM-65 now provide bounded, real evidence for both Cranelift and LLVM: common Core IR lowering, object emission/link/execute, and Runtime-managed native GC roots/safepoints. Neither backend is selected; no production dependency or codegen crate is added. The remaining hard gates are target-matrix coverage, general cross-tier calls/exceptions, consumer execution/eligibility, Core-IR SIMD, whole-consumer cost and debug metadata.
 
-This is a deliberate NO-GO, not a claim that the candidates are unusable or equivalent. The bounded production Runtime callback/collection probe passes for one exact source-derived Number/F64 profile, while a general AOT execution pipeline remains absent.
+This is a deliberate NO-GO, not a claim that the candidates are unusable or equivalent. Cranelift is much faster to compile in the bounded OGM-30 profiles, but those measurements are not a representative end-to-end native consumer. A single x86-64 Linux host proof does not satisfy the architecture's Windows/Linux/macOS/ARM64 target direction.
 
 ## Latest PIC-corrected evidence
 
@@ -68,17 +68,16 @@ The throughput job runs an isolated C scale/add microkernel, dst[i] = a[i] * sca
 
 All four variants pass exact f64-bit checks for 11 lengths. Widths differ, the Cranelift automatic vectorizer is not evaluated, disjoint buffers are a caller precondition without runtime alias guards, and only x86-64 ran. The production Core IR/JavaScript/TypedArray SIMD gate remains partial.
 
-## Remaining production gates
+## Remaining production gates after OGM-63/64/65
 
-- General semantics-preserving lowering for representative production-produced Core IR and direct Runtime-native dispatch (OGM-63/64).
-- Production native frame/root lifecycle, collector-integrated stack maps and safepoints (OGM-65).
-- Full Brick Breaker EngineApi lifecycle and meaningful per-function AOT eligibility. All 16 functions have explicit records and remain on portable OGMB/interpreter fallback; eligibility is not_assessed, not asserted ineligible.
-- Production SIMD over canonical Core IR/JavaScript or TypedArray semantics, matching widths, numerical constraints and alias/type guards.
-- Whole-consumer heap/GC/runtime costs and shipped deployment footprint.
-- Real object emission, relocation, linking and execution beyond x86-64 Linux. AArch64 Linux, Windows MSVC x86-64 and Apple Silicon are target-lookup-only; no physical low-/mid-range ARM64 evidence exists.
-- Production exception transitions and debug metadata (OGM-64/69/70/71).
+- General native/interpreter execution transitions, reentrant callbacks and exception/completion propagation remain open (OGM-66). OGM-65 callback cleanup and native roots cover bounded synchronous proof profiles only.
+- The initial native target matrix is not ratified. OGM-64/65 have real object/link/execute evidence only for `x86_64-unknown-linux-gnu`; AArch64, Windows and macOS target triples remain unverified.
+- Brick Breaker still has 16 portable interpreter functions with `native_eligibility=not_assessed`; its host-backed EngineApi lifecycle has not run.
+- Production SIMD evidence still needs identical scalar Core IR/JS semantics, matching candidate/target comparisons, alias/type guards and tails.
+- Whole-consumer native latency, memory/heap/GC/helper costs and shipped package footprint remain unmeasured.
+- Native debug metadata and debugger support remain with OGM-69/70; full interpreter/AOT equivalence and target CI remain with OGM-71/81.
 
-The gate-by-gate state and reopening criteria are in decision-record.md and gate-matrix.json. Interpreter-only dependency isolation is verified by Fast CI for default, no-default-features and all-features profiles of ogma-interpreter and ogma-embedding.
+The gate-by-gate state is in [decision-record.md](decision-record.md) and [gate-matrix.json](gate-matrix.json). New proof links: [OGM-63 PR #68](https://github.com/AiratGaliev/ogma/pull/68), [OGM-64 PR #69](https://github.com/AiratGaliev/ogma/pull/69), [OGM-65 PR #70](https://github.com/AiratGaliev/ogma/pull/70). Interpreter-only dependency isolation remains verified by Fast CI.
 
 ## Reproduction
 
