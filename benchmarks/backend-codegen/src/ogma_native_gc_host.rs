@@ -61,7 +61,7 @@ static PANIC_MODE: u8 = 2;
 
 fn lower_native_gc_function() -> Result<NativeFunction> {
     let document =
-        ogma_core_ir::parse_and_verify(include_str!("../fixtures/ogm65-native-gc-copy.json"))
+        ogma_core_ir::parse_and_verify(include_str!("../fixtures/ogm65-native-gc-allocation.json"))
             .map_err(|diagnostics| {
                 anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}")
             })?;
@@ -94,7 +94,7 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
     ensure!(value.safepoint_count as usize == function.gc_frame.safepoints.len());
     ensure!(
         value.safepoint_count == 5,
-        "single-copy proof expects five safepoints"
+        "single-operation proof expects five safepoints"
     );
     for (record, expected) in value.maps.iter().zip(&function.gc_frame.safepoints) {
         ensure!(record.struct_size == size_of::<InlineSafepointV1>() as u32);
