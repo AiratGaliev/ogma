@@ -1816,7 +1816,7 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
             builder.build_gep(
                 context.i8_type(),
                 roots,
-                &[i64_type.const_int(u64::from(slot) * ROOT_SLOT_BYTES as u64, false)],
+                &[i64_type.const_int((slot as u64) * ROOT_SLOT_BYTES as u64, false)],
                 &format!("root_slot_{slot}"),
             )?
         };
