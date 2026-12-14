@@ -2524,41 +2524,85 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
+          assert report["runtime_abi"] == {"major": 1, "minor": 1, "patch": 0}
           assert report["proof_scope"].startswith("generated host-native objects linked into the real Engine")
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
-          expected_maps = [
+          expected_allocation_maps = [
               (0, [0]),     # FunctionEntry: managed input
               (1, [0]),     # Before js.object_create: input remains rooted
               (2, [0, 1]),  # After js.object_create: input and result are rooted
               (3, [1]),     # FunctionReturn: allocated result only
               (4, []),      # FrameCleanup
           ]
+          expected_cfg_maps = [
+              (0, "FunctionEntry", [0]),
+              (1, "ControlFlowEdge", [0]),
+              (2, "ControlFlowEdge", [0]),
+              (3, "BlockEntry", [2]),
+              (4, "FunctionReturn", [2]),
+              (5, "BlockEntry", [1]),
+              (6, "ControlFlowEdge", [1]),
+              (7, "BlockEntry", [3]),
+              (8, "ControlFlowEdge", [3]),
+              (9, "FrameCleanup", []),
+          ]
+          expected_cfg_transfers = {
+              1: [("arg", "left_ref", 0, 1)],
+              2: [("arg", "right_ref", 0, 3)],
+              6: [("left_ref", "merged_ref", 1, 2)],
+              8: [("right_ref", "merged_ref", 3, 2)],
+          }
+          expected_runtime_symbols = {
+              "ogma_context_create_object",
+              "ogma_context_release_value",
+              "ogma_native_frame_enter",
+              "ogma_native_frame_leave",
+              "ogma_native_frame_retain_root",
+              "ogma_native_frame_safepoint",
+          }
           for backend, item in candidates.items():
               assert item["target"] == report["target"]
-              assert item["object_size_bytes"] > 0
-              assert item["sections"] > 0
-              assert item["symbols"] > 0
-              assert item["relocations"] >= 5
-              assert item["deterministic_reemission"] is True
-              assert [(map_["id"], map_["live_slots"]) for map_ in item["safepoints"]] == expected_maps
-              assert item["root_slot_count"] == 2
-              assert item["core_ir_function_id"] == "fn_ogm65_native_gc_allocation"
-              assert item["core_ir_operations"] == ["js.object_create", "js.copy"]
-              assert item["metadata_bytes"] == 152
-              assert set(item["required_runtime_symbols"]) == {
-                  "ogma_context_create_object",
-                  "ogma_context_release_value",
-                  "ogma_native_frame_enter",
-                  "ogma_native_frame_leave",
-                  "ogma_native_frame_retain_root",
-                  "ogma_native_frame_safepoint",
-              }
+              assert item["allocation_object_size_bytes"] > 0
+              assert item["allocation_object_sections"] > 0
+              assert item["allocation_object_symbols"] > 0
+              assert item["allocation_object_relocations"] >= 5
+              assert item["allocation_deterministic_reemission"] is True
+              assert [(map_["id"], map_["live_slots"]) for map_ in item["allocation_safepoints"]] == expected_allocation_maps
+              assert item["allocation_root_slot_count"] == 2
+              assert item["allocation_metadata_bytes"] == 152
+              assert set(item["allocation_required_runtime_symbols"]) == expected_runtime_symbols
+              assert item["cfg_join_object_size_bytes"] > 0
+              assert item["cfg_join_object_sections"] > 0
+              assert item["cfg_join_object_symbols"] > 0
+              assert item["cfg_join_object_relocations"] >= 5
+              assert item["cfg_join_deterministic_reemission"] is True
+              assert item["cfg_join_root_slot_count"] == 4
+              assert item["cfg_join_metadata_bytes"] == 272
+              assert set(item["cfg_join_required_runtime_symbols"]) == expected_runtime_symbols - {"ogma_context_create_object"}
+              actual_cfg_maps = [
+                  (map_["id"], map_["kind"], map_["live_slots"])
+                  for map_ in item["cfg_join_safepoints"]
+              ]
+              assert actual_cfg_maps == expected_cfg_maps
+              for map_ in item["cfg_join_safepoints"]:
+                  actual_transfers = [
+                      (transfer["source_value_id"], transfer["destination_value_id"],
+                       transfer["source_slot"], transfer["destination_slot"])
+                      for transfer in map_["edge_transfers"]
+                  ]
+                  if map_["id"] in expected_cfg_transfers:
+                      assert actual_transfers == expected_cfg_transfers[map_["id"]]
+                  else:
+                      assert actual_transfers == []
               assert item["link_and_execution"] == "passed"
               assert "OGM65_NATIVE_GC_OK" in item["host_stdout"]
-              assert Path(item["object_file"]).is_file()
+              assert "cfg_safepoints=10" in item["host_stdout"]
+              assert "cfg_roots=4" in item["host_stdout"]
+              assert Path(item["allocation_object_file"]).is_file()
+              assert Path(item["cfg_join_object_file"]).is_file()
               assert Path(item["host_executable"]).is_file()
-          print("Validated Cranelift/LLVM OGM-65 object metadata, exact root maps, relocations, deterministic re-emission and real Runtime-host execution.")
+          print("Validated Cranelift/LLVM allocation and CFG-join objects, exact root maps/transfers, relocations, deterministic re-emission and real Runtime-host execution.")
           PY
           for object in "$RUNNER_TEMP"/ogm65-native-gc/*/ogma-native-gc.o; do
             readelf -h "$object"
