@@ -191,7 +191,7 @@ fn create_unclosed_native_frame(
     if status != OgmaStatus::OK {
         return status;
     }
-    // SAFETY: descriptor, root handles and frame output remain valid for both calls.
+    // SAFETY: descriptor, root handles and frame output remain valid for registration.
     let status = unsafe {
         ogma_native_frame_enter(
             runtime,
