@@ -12,9 +12,9 @@ use ogma_embedding::{
     NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion, OgmaContextHandle, OgmaHandle,
     OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
     OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, NATIVE_SAFEPOINT_COLLECT, ogma_abi_version,
+    SIGNATURE_ID_GENERIC, ogma_abi_version, ogma_context_collect_unrooted,
     ogma_context_create_object, ogma_context_release_value, ogma_native_frame_enter,
-    ogma_native_frame_retain_root, ogma_native_frame_safepoint,
+    ogma_native_frame_retain_root,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_runtime::ValueType;
@@ -206,19 +206,15 @@ fn create_unclosed_native_frame(
     if status != OgmaStatus::OK {
         return status;
     }
-    // Force a real collection while the deliberately unclosed frame is registered.
-    // Its entry map must keep the managed object alive until the callback exits.
-    let status = unsafe {
-        ogma_native_frame_safepoint(
-            runtime,
-            &context,
-            frame_out,
-            entry.id,
-            NATIVE_SAFEPOINT_COLLECT,
-            roots.as_ptr(),
-            1,
-        )
-    };
+    // The native frame is now the only root for this object. Remove the original
+    // callback handle before collecting so the test cannot pass through a host-root leak.
+    let status = unsafe { ogma_context_release_value(runtime, &context, &roots[0].value) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // Collect through the Runtime while the native frame remains registered. If the
+    // shadow-root map is wrong, the object is reclaimed and the inspection retain fails.
+    let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
     if status != OgmaStatus::OK {
         return status;
     }
