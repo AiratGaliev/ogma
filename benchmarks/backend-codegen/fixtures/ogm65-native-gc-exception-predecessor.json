@@ -89,6 +89,40 @@
         "exception_parameter": null,
         "instructions": [
           {
+            "id": "copy_handler_value",
+            "op": "js.copy",
+            "operands": [
+              "throw_arg"
+            ],
+            "result": {
+              "id": "local_edge_value",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": false,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "materialize a local GC reference used only by the exceptional handler",
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": null,
+            "effect_out": null,
+            "exception": null
+          },
+          {
             "id": "allocate",
             "op": "js.object_create",
             "operands": [],
@@ -122,6 +156,7 @@
               "kind": "edge",
               "target": "handler",
               "arguments": [
+                "local_edge_value",
                 "throw_arg",
                 "e_after"
               ]
@@ -145,6 +180,12 @@
         "id": "handler",
         "parameters": [
           {
+            "id": "handler_local",
+            "kind": "value",
+            "semantic_type": "dynamic",
+            "representation": "boxed"
+          },
+          {
             "id": "handler_arg",
             "kind": "value",
             "semantic_type": "dynamic",
@@ -161,13 +202,83 @@
           "semantic_type": "exception",
           "representation": "exception_ref"
         },
-        "instructions": [],
+        "instructions": [
+          {
+            "id": "compare_handler_values",
+            "op": "js.strict_equal",
+            "operands": [
+              "handler_local",
+              "handler_arg"
+            ],
+            "result": {
+              "id": "same",
+              "kind": "value",
+              "semantic_type": "boolean",
+              "representation": "i1"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": false,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "keep both exceptional block parameters live at handler entry",
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": null,
+            "effect_out": null,
+            "exception": null
+          },
+          {
+            "id": "copy_handler_return",
+            "op": "js.copy",
+            "operands": [
+              "handler_local"
+            ],
+            "result": {
+              "id": "handled",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": false,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "return the transferred managed value from the exception handler",
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": null,
+            "effect_out": null,
+            "exception": null
+          }
+        ],
         "terminator": {
           "kind": "return",
-          "value": "handler_arg",
+          "value": "handled",
           "source": {
             "origin": "generated",
-            "reason": "exception handler forwards managed edge argument",
+            "reason": "exception handler returns a managed transferred block parameter",
             "scope": null,
             "bindings": [],
             "suspension": null,
