@@ -1318,6 +1318,20 @@ impl DebuggerSession {
         cleanup
     }
 
+    /// Detaches the debugger without changing the independent execution-finished signal.
+    fn detach(&mut self, heap: &mut Heap) -> Result<(), DebuggerError> {
+        self.state = SessionState::Detached;
+        self.step = None;
+        self.pause_requested = false;
+        self.breakpoints.clear();
+        self.event = None;
+        self.active.store(false, Ordering::Release);
+        self.last_instruction.clear();
+        let result = self.release_object_handles(heap);
+        self.reject_pending_commands();
+        result
+    }
+
     fn reject_pending_commands(&mut self) {
         while let Some(command) = self
             .commands
@@ -1638,15 +1652,7 @@ impl DebuggerSession {
                 let _ = reply.send(Ok(self.event.clone()));
             }
             Command::Detach { reply } => {
-                self.state = SessionState::Detached;
-                self.step = None;
-                self.pause_requested = false;
-                self.breakpoints.clear();
-                self.event = None;
-                self.active.store(false, Ordering::Release);
-                self.last_instruction.clear();
-                let result = self.release_object_handles(heap);
-                self.reject_pending_commands();
+                let result = self.detach(heap);
                 let _ = reply.send(result);
             }
             #[cfg(test)]
@@ -2440,9 +2446,9 @@ mod tests {
                 .detach()
                 .expect("detach releases all inspection handles");
             assert_eq!(
-                handle.backend_capabilities().get("executionFinished"),
+                handle.backend_capabilities().get("safeInspection"),
                 Some(&false),
-                "detach must not be reported as execution completion"
+                "detach must immediately disable debugger inspection"
             );
         });
 
@@ -2488,6 +2494,44 @@ mod tests {
         assert_eq!(roots.interpreter_frames, 0);
         assert_eq!(roots.temporary_scopes, 0);
         assert_eq!(roots.persistent_host_roots, 0);
+    }
+
+    #[test]
+    fn detach_disables_debugger_without_marking_execution_finished() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "debugger-detach",
+            "memory:///debugger-detach.js",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("debugger detach test source is valid");
+        let parsed =
+            parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("source compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module =
+            ExecutableModule::load(artifacts).expect("compiled artifacts verify");
+        let (mut session, handle) =
+            DebuggerSession::new(&module).expect("debugger session is created");
+        session.activate().expect("debugger session activates");
+
+        let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+        session
+            .detach(&mut heap)
+            .expect("detaching releases debugger inspection state");
+
+        let capabilities = handle.backend_capabilities();
+        assert_eq!(capabilities.get("safeInspection"), Some(&false));
+        assert_eq!(
+            capabilities.get("executionFinished"),
+            Some(&false),
+            "detach is a debugger lifecycle transition, not an execution completion"
+        );
     }
 
     #[test]
