@@ -82,7 +82,7 @@
         "instructions": [
           {
             "id": "branch_condition",
-            "op": "js.less_than",
+            "op": "js.strict_equal",
             "operands": [
               "left",
               "right"
@@ -105,7 +105,7 @@
             },
             "source": {
               "origin": "generated",
-              "reason": "OGM-65 linked CFG root-transfer proof: derive the native branch condition from Number inputs",
+              "reason": "derive the native branch condition from Number inputs using effect-free strict equality",
               "scope": null,
               "bindings": [
                 "bind_left",
@@ -136,7 +136,7 @@
           },
           "source": {
             "origin": "generated",
-            "reason": "OGM-65 linked CFG root-transfer proof: choose one of two incoming root-transfer paths",
+            "reason": "choose one of two incoming root-transfer paths using the native strict-equality result",
             "scope": null,
             "bindings": [
               "bind_arg",
