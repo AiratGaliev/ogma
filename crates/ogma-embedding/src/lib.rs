@@ -2982,7 +2982,7 @@ fn require_top_native_frame(
     if stack.last() == Some(&frame) {
         return Ok(());
     }
-    if stack.contains(&frame) {
+    if stacks.iter().any(|active| active.contains(&frame)) {
         Err(OgmaStatus::BUSY)
     } else {
         Err(OgmaStatus::STALE_HANDLE)
@@ -6902,6 +6902,25 @@ mod tests {
             Err(OgmaStatus::STALE_HANDLE)
         );
 
+        // A re-entrant callback gets its own stack, but the parent's native
+        // frame remains active and must still be reported as BUSY, not stale.
+        let nested_callback_frame = OgmaNativeFrameHandle {
+            opaque: [1, 2, 5, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .push(vec![nested_callback_frame]);
+        assert_eq!(
+            require_top_native_frame(&runtime, outer),
+            Err(OgmaStatus::BUSY)
+        );
+        assert_eq!(
+            require_top_native_frame(&runtime, nested_callback_frame),
+            Ok(())
+        );
+
+        runtime.native_frame_stacks.borrow_mut().pop();
         runtime
             .native_frame_stacks
             .borrow_mut()
