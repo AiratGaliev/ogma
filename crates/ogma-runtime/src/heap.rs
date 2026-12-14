@@ -2423,10 +2423,7 @@ mod tests {
         let mut live_slots = Vec::with_capacity(2);
         live_slots.extend([0, 1]);
         let mut safepoints = Vec::with_capacity(3);
-        safepoints.push(NativeSafepointMap {
-            id: 1,
-            live_slots,
-        });
+        safepoints.push(NativeSafepointMap { id: 1, live_slots });
         let descriptor = NativeFrameDescriptor {
             function_id: 0x6503,
             root_slot_count: 2,
