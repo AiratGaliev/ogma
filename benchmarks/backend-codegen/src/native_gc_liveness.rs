@@ -94,11 +94,14 @@ pub struct NativeGcSafepoint {
     pub live_values: Vec<String>,
     /// Sorted unique root-slot indexes corresponding to live_values.
     pub live_slots: Vec<u32>,
-    /// Explicit SSA root moves needed to materialize target block parameters on this edge.
+    /// Explicit SSA root moves needed to materialize target block parameters on this normal edge.
     pub edge_transfers: Vec<NativeGcRootTransfer>,
+    /// Explicit SSA root moves needed by the exceptional successor of an instruction.
+    /// The Runtime completion handoff applies these moves when control enters the handler.
+    pub exception_transfers: Vec<NativeGcRootTransfer>,
     /// True when this safepoint's exceptional successor requires an explicit Runtime handoff.
-    /// This covers implicit GC-managed exception values and GC block-parameter transfers;
-    /// native exception/completion routing is owned by OGM-66.
+    /// This also covers implicit GC-managed exception values with no explicit block parameter.
+    /// Native exception/completion routing is owned by OGM-66.
     pub requires_exception_handoff: bool,
     /// True when this safepoint is on a suspension-capable operation.
     /// Native frames cannot remain active across suspension without continuation roots.
@@ -194,7 +197,16 @@ impl NativeGcFramePlan {
             {
                 bail!("native GC edge transfers are only valid on ControlFlowEdge maps");
             }
-            for transfer in &map.edge_transfers {
+            if map.kind != NativeGcSafepointKind::InstructionBefore
+                && !map.exception_transfers.is_empty()
+            {
+                bail!("native GC exception transfers are only valid on InstructionBefore maps");
+            }
+            if !map.exception_transfers.is_empty() && !map.requires_exception_handoff {
+                bail!("native GC exception transfers require an explicit Runtime handoff");
+            }
+            let mut transfer_destinations = HashSet::new();
+            for transfer in map.edge_transfers.iter().chain(&map.exception_transfers) {
                 let source = self
                     .roots
                     .get(transfer.source_slot as usize)
@@ -207,8 +219,9 @@ impl NativeGcFramePlan {
                     || destination.value_id != transfer.destination_value_id
                     || !map.live_values.contains(&transfer.source_value_id)
                     || transfer.source_slot == transfer.destination_slot
+                    || !transfer_destinations.insert(transfer.destination_value_id.as_str())
                 {
-                    bail!("native GC safepoint {} contains an invalid edge root transfer", map.id);
+                    bail!("native GC safepoint {} contains an invalid root transfer", map.id);
                 }
             }
         }
@@ -250,6 +263,7 @@ struct RawSafepoint {
     edge_target: Option<String>,
     live_values: BTreeSet<String>,
     edge_transfers: Vec<PendingRootTransfer>,
+    exception_transfers: Vec<PendingRootTransfer>,
     requires_exception_handoff: bool,
     requires_continuation_transfer: bool,
 }
@@ -408,6 +422,31 @@ struct PendingSafepoint {
 
 fn pending_map(maps: &mut Vec<PendingSafepoint>, map: PendingSafepoint) {
     maps.push(map);
+}
+
+fn resolve_root_transfers<'a>(
+    transfers: Vec<PendingRootTransfer>,
+    slots_by_value: &HashMap<&'a str, u32>,
+) -> Result<Vec<NativeGcRootTransfer>> {
+    transfers
+        .into_iter()
+        .map(|transfer| {
+            let source_slot = slots_by_value
+                .get(transfer.source_value_id.as_str())
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("no native slot for root-transfer source {}", transfer.source_value_id))?;
+            let destination_slot = slots_by_value
+                .get(transfer.destination_value_id.as_str())
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("no native slot for root-transfer destination {}", transfer.destination_value_id))?;
+            Ok(NativeGcRootTransfer {
+                source_value_id: transfer.source_value_id,
+                destination_value_id: transfer.destination_value_id,
+                source_slot,
+                destination_slot,
+            })
+        })
+        .collect()
 }
 
 /// Compute precise GC liveness from verified SSA definitions, operands, normal CFG edges,
@@ -583,6 +622,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     edge_target: Some(target_id),
                     live_values: edge_live,
                     edge_transfers,
+                    exception_transfers: Vec::new(),
                     requires_exception_handoff: false,
                     requires_continuation_transfer: false,
                 },
@@ -600,6 +640,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     edge_target: None,
                     live_values: terminator_live.clone(),
                     edge_transfers: Vec::new(),
+                    exception_transfers: Vec::new(),
                     requires_exception_handoff: false,
                     requires_continuation_transfer: false,
                 },
@@ -619,6 +660,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 add_gc_value(document, &mut before, operand);
             }
             let mut exception_handoff = false;
+            let mut exception_transfers = Vec::new();
             if let Some((target_id, arguments)) = instruction_exception_edge(instruction) {
                 let target = blocks_by_id
                     .get(target_id.as_str())
@@ -630,9 +672,11 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 let (edge_live, edge_exception, edge_transfers) =
                     edge_live_values(document, target, &arguments, target_live)?;
                 before.extend(edge_live);
-                // Exception edges also require an explicit transition when the handler
-                // consumes a GC-managed implicit exception or GC block parameters.
-                exception_handoff |= edge_exception || !edge_transfers.is_empty();
+                // Preserve exact source-to-handler root moves for OGM-66's completion handoff.
+                // An implicit GC-managed exception still requires a handoff when no explicit
+                // block-parameter transfer exists.
+                exception_handoff = edge_exception || !edge_transfers.is_empty();
+                exception_transfers = edge_transfers;
             }
 
             if needs_safepoint(instruction.effects) {
@@ -646,6 +690,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                         edge_target: None,
                         live_values: before.clone(),
                         edge_transfers: Vec::new(),
+                        exception_transfers,
                         requires_exception_handoff: exception_handoff,
                         requires_continuation_transfer: instruction.effects.may_suspend,
                     },
@@ -664,6 +709,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                         edge_target: None,
                         live_values: after,
                         edge_transfers: Vec::new(),
+                        exception_transfers: Vec::new(),
                         requires_exception_handoff: false,
                         requires_continuation_transfer: instruction.effects.may_suspend,
                     },
@@ -691,6 +737,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 edge_target: None,
                 live_values: current,
                 edge_transfers: Vec::new(),
+                exception_transfers: Vec::new(),
                 requires_exception_handoff: exception_live,
                 requires_continuation_transfer: false,
             },
@@ -722,6 +769,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             edge_target: pending_map.edge_target,
             live_values: pending_map.live_values,
             edge_transfers: pending_map.edge_transfers,
+            exception_transfers: pending_map.exception_transfers,
             requires_exception_handoff: pending_map.requires_exception_handoff,
             requires_continuation_transfer: pending_map.requires_continuation_transfer,
         });
@@ -735,6 +783,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         edge_target: None,
         live_values: BTreeSet::new(),
         edge_transfers: Vec::new(),
+        exception_transfers: Vec::new(),
         requires_exception_handoff: false,
         requires_continuation_transfer: false,
     });
@@ -778,26 +827,11 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 edge_target: map.edge_target,
                 live_values,
                 live_slots,
-                edge_transfers: map
-                    .edge_transfers
-                    .into_iter()
-                    .map(|transfer| {
-                        let source_slot = slots_by_value
-                            .get(transfer.source_value_id.as_str())
-                            .copied()
-                            .ok_or_else(|| anyhow::anyhow!("no native slot for edge source {}", transfer.source_value_id))?;
-                        let destination_slot = slots_by_value
-                            .get(transfer.destination_value_id.as_str())
-                            .copied()
-                            .ok_or_else(|| anyhow::anyhow!("no native slot for edge destination {}", transfer.destination_value_id))?;
-                        Ok(NativeGcRootTransfer {
-                            source_value_id: transfer.source_value_id,
-                            destination_value_id: transfer.destination_value_id,
-                            source_slot,
-                            destination_slot,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
+                edge_transfers: resolve_root_transfers(map.edge_transfers, &slots_by_value)?,
+                exception_transfers: resolve_root_transfers(
+                    map.exception_transfers,
+                    &slots_by_value,
+                )?,
                 requires_exception_handoff: map.requires_exception_handoff,
                 requires_continuation_transfer: map.requires_continuation_transfer,
             })
