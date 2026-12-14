@@ -14,7 +14,7 @@ use ogma_embedding::{
     OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
     SIGNATURE_ID_GENERIC, NATIVE_SAFEPOINT_COLLECT, ogma_abi_version,
     ogma_context_create_object, ogma_context_release_value, ogma_native_frame_enter,
-    ogma_native_frame_safepoint,
+    ogma_native_frame_retain_root, ogma_native_frame_safepoint,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_runtime::ValueType;
@@ -207,7 +207,7 @@ fn create_unclosed_native_frame(
     }
     // Force a real collection while the deliberately unclosed frame is registered.
     // Its entry map must keep the managed object alive until the callback exits.
-    unsafe {
+    let status = unsafe {
         ogma_native_frame_safepoint(
             runtime,
             &context,
@@ -217,7 +217,29 @@ fn create_unclosed_native_frame(
             roots.as_ptr(),
             1,
         )
+    };
+    if status != OgmaStatus::OK {
+        return status;
     }
+
+    // Simulate a debugger/inspector pausing at the published safepoint: materialize
+    // an independent callback handle from the native shadow-root, then release it.
+    // This proves the root remains resolvable after the forced collection without
+    // exposing a raw managed pointer or letting the inspection handle escape the callback.
+    let mut inspected = OgmaHandle::default();
+    let status = unsafe {
+        ogma_native_frame_retain_root(
+            runtime,
+            &context,
+            frame_out,
+            0,
+            &mut inspected,
+        )
+    };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    unsafe { ogma_context_release_value(runtime, &context, &inspected) }
 }
 
 unsafe extern "C-unwind" fn native_gc_callback(
