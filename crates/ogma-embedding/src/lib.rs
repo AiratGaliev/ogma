@@ -6892,6 +6892,12 @@ mod tests {
         assert_eq!(std::mem::size_of::<OgmaCompletion>(), 48);
         assert_eq!(std::mem::size_of::<OgmaHostFunctionDescriptor>(), 216);
         assert_eq!(std::mem::size_of::<HostFunctionSlot>(), 24);
+
+        // ABI 1.1 native-root records are additive and have fixed C layouts.
+        assert_eq!(std::mem::size_of::<OgmaNativeFrameHandle>(), 40);
+        assert_eq!(std::mem::size_of::<OgmaNativeSafepointMapV1>(), 24);
+        assert_eq!(std::mem::size_of::<OgmaNativeFrameDescriptorV1>(), 32);
+        assert_eq!(std::mem::size_of::<OgmaNativeRootSlotV1>(), 48);
     }
 
     #[test]
