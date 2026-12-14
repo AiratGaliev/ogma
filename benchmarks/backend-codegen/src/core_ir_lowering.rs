@@ -176,6 +176,8 @@ pub enum NativeOperation {
     ToNumberBoolean { value: String },
     /// Representation-preserving copy or proven ToNumber(Number) identity.
     Copy { value: String },
+    /// Managed object allocation delegated to the shared Runtime helper ABI.
+    ObjectCreate,
 }
 
 /// One native SSA instruction preserving the Core IR instruction identity.
@@ -702,6 +704,16 @@ fn result_fact(
                 }),
                 NativeType::GcRef => None,
             }
+        }
+        "js.object_create"
+            if instruction.operands.is_empty()
+                && NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::GcRef) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
         }
         "js.copy" if instruction.operands.len() == 1 => {
             let input = operand_fact(instruction, 0, facts)?;
@@ -1448,6 +1460,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         );
                     }
                 }
+                "js.object_create"
+                    if operand_facts.is_empty() && result_fact.value_type == NativeType::GcRef =>
+                {
+                    operation = Some(NativeOperation::ObjectCreate);
+                }
                 "js.copy"
                     if operand_facts.len() == 1
                         && operand_facts[0].value_type == result_fact.value_type =>
@@ -1499,6 +1516,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 _ => {}
             }
 
+            let native_runtime_object_create = instruction.op == "js.object_create"
+                && matches!(operation, Some(NativeOperation::ObjectCreate))
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.is_empty();
             let native_gc_reference_copy = instruction.op == "js.copy"
                 && instruction.effects.may_gc
                 && !instruction.effects.may_allocate
@@ -1516,7 +1537,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         .to_owned(),
                 );
             }
-            let elided_effects = if (matches!(
+            let elided_effects = if native_runtime_object_create {
+                // RuntimeObjectCreate preserves allocation/GC effects through the helper ABI.
+                Vec::new()
+            } else if (matches!(
                 instruction.op.as_str(),
                 "js.add"
                     | "js.to_number"
@@ -2321,7 +2345,19 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                 );
             }
 
-            let expected_elided_effects = elided_effect_names(instruction.effects);
+            let runtime_effects_preserved =
+                matches!(
+                    (
+                        instruction.core_ir_operation.as_str(),
+                        &instruction.operation,
+                    ),
+                    ("js.object_create", NativeOperation::ObjectCreate)
+                );
+            let expected_elided_effects = if runtime_effects_preserved {
+                Vec::new()
+            } else {
+                elided_effect_names(instruction.effects)
+            };
             if instruction.elided_effects != expected_elided_effects {
                 bail!(
                     "native verifier: effect-elision summary for {} does not match its original Core IR effects",
@@ -2350,8 +2386,23 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
 
             let has_observable_effect_metadata =
                 instruction.effects.is_effectful() || instruction.exception.is_some();
+            if runtime_effects_preserved
+                && (instruction.operands.len() != 0
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || instruction.exception.is_some())
+            {
+                bail!(
+                    "native verifier: Runtime object allocation {} lost its GC-capable helper contract",
+                    instruction.id
+                );
+            }
             if has_observable_effect_metadata {
-                let proof_allowed = matches!(
+                let proof_allowed = runtime_effects_preserved
+                    || matches!(
                     (
                         instruction.core_ir_operation.as_str(),
                         &instruction.operation,
@@ -2418,11 +2469,12 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         instruction.id
                     );
                 }
-                let has_proof = function.optimizations.iter().any(|optimization| {
-                    optimization.instruction_id == instruction.id
-                        && optimization.operation == instruction.core_ir_operation
-                        && !optimization.proof.trim().is_empty()
-                });
+                let has_proof = runtime_effects_preserved
+                    || function.optimizations.iter().any(|optimization| {
+                        optimization.instruction_id == instruction.id
+                            && optimization.operation == instruction.core_ir_operation
+                            && !optimization.proof.trim().is_empty()
+                    });
                 if !has_proof {
                     bail!(
                         "native verifier: effect/exception elision in {} has no matching optimization proof",
