@@ -1768,7 +1768,7 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     let i32_type = context.i32_type();
     let i64_type = context.i64_type();
     let f64_type = context.f64_type();
-    let mut parameters = vec![
+    let parameters = vec![
         pointer.into(), pointer.into(), pointer.into(), pointer.into(), pointer.into(), pointer.into(),
         f64_type.into(), f64_type.into(),
     ];
