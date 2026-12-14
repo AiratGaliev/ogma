@@ -43,8 +43,21 @@ struct NativeGcMetadataV1 {
     maps: [InlineSafepointV1; 5],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeGcCfgMetadataV1 {
+    magic: [u8; 8],
+    struct_size: u32,
+    protocol_version: u32,
+    function_id: u64,
+    root_slot_count: u32,
+    safepoint_count: u32,
+    maps: [InlineSafepointV1; 10],
+}
+
 unsafe extern "C" {
     static ogma_ogm65_native_gc_metadata: NativeGcMetadataV1;
+    static ogma_ogm65_cfg_gc_metadata: NativeGcCfgMetadataV1;
 
     fn ogma_ogm65_gc_probe(
         runtime: *const c_void,
@@ -54,11 +67,24 @@ unsafe extern "C" {
         frame_out: *mut OgmaNativeFrameHandle,
         result_handle: *mut OgmaHandle,
     ) -> OgmaStatus;
+
+    fn ogma_ogm65_cfg_join_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        result_handle: *mut OgmaHandle,
+        left: f64,
+        right: f64,
+    ) -> OgmaStatus;
 }
 
 static FAIL_MODE: u8 = 1;
 static PANIC_MODE: u8 = 2;
 static CALLBACK_ERROR_MODE: u8 = 3;
+static CFG_LEFT_MODE: u8 = 4;
+static CFG_RIGHT_MODE: u8 = 5;
 
 fn lower_native_gc_function() -> Result<NativeFunction> {
     let document =
@@ -70,6 +96,21 @@ fn lower_native_gc_function() -> Result<NativeFunction> {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
             anyhow::bail!("OGM-65 Core IR fixture did not enter native lowering: {reasons:?}")
+        }
+    }
+}
+
+fn lower_native_gc_join_function() -> Result<NativeFunction> {
+    let document = ogma_core_ir::parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-join-native.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-65 native CFG-join fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-65 CFG-join fixture did not lower natively: {reasons:?}")
         }
     }
 }
@@ -103,6 +144,34 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
         ensure!(record.reserved == 0);
         ensure!(record.live_slot_count as usize == expected.live_slots.len());
         ensure!(record.live_slot_count <= 2);
+        for (index, slot) in expected.live_slots.iter().enumerate() {
+            ensure!(record.live_slots[index] == *slot);
+        }
+    }
+    Ok(value)
+}
+
+fn validate_linked_cfg_metadata(function: &NativeFunction) -> Result<NativeGcCfgMetadataV1> {
+    // SAFETY: the linked CFG object defines this immutable, aligned data symbol.
+    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_cfg_gc_metadata)) };
+    ensure!(value.magic == *b"OGMGC01\\0", "linked CFG object has no OGMGC01 metadata");
+    ensure!(
+        value.struct_size as usize == size_of::<NativeGcCfgMetadataV1>(),
+        "CFG native GC metadata size mismatch: {}",
+        value.struct_size
+    );
+    ensure!(value.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION);
+    ensure!(value.function_id == function.gc_frame.function_id);
+    ensure!(value.root_slot_count == function.gc_frame.root_slot_count);
+    ensure!(value.root_slot_count == 4);
+    ensure!(value.safepoint_count as usize == function.gc_frame.safepoints.len());
+    ensure!(value.safepoint_count == 10, "CFG join proof expects ten safepoints");
+    for (record, expected) in value.maps.iter().zip(&function.gc_frame.safepoints) {
+        ensure!(record.struct_size == size_of::<InlineSafepointV1>() as u32);
+        ensure!(record.safepoint_id == expected.id);
+        ensure!(record.reserved == 0);
+        ensure!(record.live_slot_count as usize == expected.live_slots.len());
+        ensure!(record.live_slot_count <= 1);
         for (index, slot) in expected.live_slots.iter().enumerate() {
             ensure!(record.live_slots[index] == *slot);
         }
@@ -312,6 +381,63 @@ unsafe extern "C-unwind" fn native_gc_callback(
             return status;
         }
         panic!("intentional OGM-65 callback unwind after native-frame GC and allocation");
+    }
+
+    if user_data == ptr::addr_of!(CFG_LEFT_MODE).cast_mut().cast::<c_void>()
+        || user_data == ptr::addr_of!(CFG_RIGHT_MODE).cast_mut().cast::<c_void>()
+    {
+        if arguments_len != 1 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        let cfg_function = match lower_native_gc_join_function() {
+            Ok(value) => value,
+            Err(_) => return OgmaStatus::INTERNAL_ERROR,
+        };
+        let cfg_descriptor = match RuntimeFrameDescriptor::new(&cfg_function) {
+            Ok(value) => value,
+            Err(_) => return OgmaStatus::INTERNAL_ERROR,
+        };
+        let mut roots = [
+            OgmaNativeRootSlotV1 { slot: 0, ..OgmaNativeRootSlotV1::default() },
+            OgmaNativeRootSlotV1 { slot: 1, ..OgmaNativeRootSlotV1::default() },
+            OgmaNativeRootSlotV1 { slot: 2, ..OgmaNativeRootSlotV1::default() },
+            OgmaNativeRootSlotV1 { slot: 3, ..OgmaNativeRootSlotV1::default() },
+        ];
+        // The object is a real closure-captured managed reference from the interpreter.
+        // SAFETY: callback ABI provides one readable handle when arguments_len == 1.
+        roots[0].value = unsafe { *arguments };
+        let mut frame = OgmaNativeFrameHandle::default();
+        let mut result_handle = OgmaHandle::default();
+        let (left, right) = if user_data == ptr::addr_of!(CFG_LEFT_MODE).cast_mut().cast::<c_void>() {
+            (0.0, 1.0)
+        } else {
+            (1.0, 0.0)
+        };
+        // SAFETY: descriptor/root arrays and outputs stay alive for the entire generated call.
+        let status = unsafe {
+            ogma_ogm65_cfg_join_probe(
+                runtime.cast::<c_void>(),
+                &context,
+                &cfg_descriptor.descriptor,
+                roots.as_mut_ptr(),
+                &mut frame,
+                &mut result_handle,
+                left,
+                right,
+            )
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        // SAFETY: the callback supplied writable completion storage.
+        unsafe {
+            completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: result_handle,
+            });
+        }
+        return OgmaStatus::OK;
     }
 
     let descriptor = match RuntimeFrameDescriptor::new(&function) {
