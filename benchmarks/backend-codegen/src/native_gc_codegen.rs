@@ -348,6 +348,11 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         "ogma_context_release_value",
         &[types::I64, types::I64, types::I64],
     )?;
+    let create_object = imported_signature(
+        &mut module,
+        "ogma_context_create_object",
+        &[types::I64, types::I64, types::I64],
+    )?;
     let retain = imported_signature(
         &mut module,
         "ogma_native_frame_retain_root",
@@ -393,6 +398,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let root1_entry = builder.ins().iadd_imm_u(roots, ROOT_SLOT_BYTES);
         let root1_handle = builder.ins().iadd_imm_u(root1_entry, ROOT_VALUE_OFFSET);
         let one_root = builder.ins().iconst(types::I64, 1);
+        let two_roots = builder.ins().iconst(types::I64, 2);
         let no_roots = builder.ins().iconst(types::I64, 0);
         let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
         let entry_safepoint = builder.ins().iconst(types::I32, plan.entry.id as i64);
@@ -439,137 +445,209 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
             ],
             aggregate,
         );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            release,
-            &[runtime, context_handle, root0_handle],
-            aggregate,
-        );
 
-        // Safepoint before Core IR js.copy. The source argument remains live in slot 0.
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            retain,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                slot_zero,
-                root0_handle,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            safepoint,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                before_safepoint,
-                collect,
-                roots,
-                one_root,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            release,
-            &[runtime, context_handle, root0_handle],
-            aggregate,
-        );
+        match plan.operation_kind {
+            NativeGcOperationKind::Copy => {
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_zero, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        before_safepoint,
+                        collect,
+                        roots,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_zero, root1_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        after_safepoint,
+                        collect,
+                        root1_entry,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root1_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_one, root1_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        return_safepoint,
+                        collect,
+                        root1_entry,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_one, result_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root1_handle],
+                    aggregate,
+                );
+            }
+            NativeGcOperationKind::ObjectCreate => {
+                // The incoming object is installed in the native frame before any GC-capable call.
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_zero, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        before_safepoint,
+                        collect,
+                        roots,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                // Runtime allocation may itself collect. The caller's native frame still
+                // publishes the pre-allocation map containing the live input reference.
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    create_object,
+                    &[runtime, context_handle, root1_handle],
+                    aggregate,
+                );
+                // The allocation result is now a callback-scoped handle. Publish both
+                // the live input and result in the exact post-allocation map before GC.
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        after_safepoint,
+                        collect,
+                        roots,
+                        two_roots,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root0_handle],
+                    aggregate,
+                );
+                // The input copy is a no-op alias; its last use has passed. Keep only
+                // the allocated object live while transferring the function result.
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        return_safepoint,
+                        collect,
+                        root1_entry,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_one, result_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root1_handle],
+                    aggregate,
+                );
+            }
+        }
 
-        // Materialize the copy result in slot 1 by retaining the source reference.
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            retain,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                slot_zero,
-                root1_handle,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            safepoint,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                after_safepoint,
-                collect,
-                root1_entry,
-                one_root,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            release,
-            &[runtime, context_handle, root1_handle],
-            aggregate,
-        );
-
-        // The return map keeps the copied result live while it is transferred out.
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            retain,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                slot_one,
-                root1_handle,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            safepoint,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                return_safepoint,
-                collect,
-                root1_entry,
-                one_root,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            retain,
-            &[
-                runtime,
-                context_handle,
-                frame_out,
-                slot_one,
-                result_handle,
-            ],
-            aggregate,
-        );
-        aggregate = call_helper(
-            &mut builder,
-            &mut module,
-            release,
-            &[runtime, context_handle, root1_handle],
-            aggregate,
-        );
         aggregate = call_helper(
             &mut builder,
             &mut module,
