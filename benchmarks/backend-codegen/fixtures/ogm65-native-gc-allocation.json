@@ -15,8 +15,8 @@
       }
     ],
     "return": {
-      "semantic_type": "object",
-      "representation": "object_ref"
+      "semantic_type": "dynamic",
+      "representation": "boxed"
     },
     "source_files": [
       {
@@ -60,8 +60,8 @@
             "result": {
               "id": "created",
               "kind": "value",
-              "semantic_type": "object",
-              "representation": "object_ref"
+              "semantic_type": "dynamic",
+              "representation": "boxed"
             },
             "attributes": {},
             "effects": {
@@ -85,7 +85,9 @@
             },
             "effect_in": "e0",
             "effect_out": "e1",
-            "exception": null
+            "exception": {
+              "kind": "propagate"
+            }
           },
           {
             "id": "keep_input_live",
