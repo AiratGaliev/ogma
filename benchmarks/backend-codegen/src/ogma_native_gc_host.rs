@@ -611,6 +611,16 @@ pub fn run(backend: &str) -> Result<()> {
         b"native.gc.transport-error",
         ptr::addr_of!(CALLBACK_ERROR_MODE).cast_mut().cast::<c_void>(),
     );
+    let cfg_left_descriptor = host_descriptor(
+        0x6506,
+        b"native.gc.cfg-left",
+        ptr::addr_of!(CFG_LEFT_MODE).cast_mut().cast::<c_void>(),
+    );
+    let cfg_right_descriptor = host_descriptor(
+        0x6507,
+        b"native.gc.cfg-right",
+        ptr::addr_of!(CFG_RIGHT_MODE).cast_mut().cast::<c_void>(),
+    );
     // SAFETY: descriptors and callback/user_data storage remain valid until Context is dropped.
     let normal_slot = unsafe { context.register_c_host_function(&normal_descriptor) }
         .map_err(|error| anyhow::anyhow!("register linked native GC callback: {error:?}"))?;
@@ -624,6 +634,12 @@ pub fn run(backend: &str) -> Result<()> {
     let transport_error_slot =
         unsafe { context.register_c_host_function(&transport_error_descriptor) }
             .map_err(|error| anyhow::anyhow!("register transport-error callback: {error:?}"))?;
+    // SAFETY: CFG branch mode markers remain valid for the complete Context lifetime.
+    let cfg_left_slot = unsafe { context.register_c_host_function(&cfg_left_descriptor) }
+        .map_err(|error| anyhow::anyhow!("register CFG-left callback: {error:?}"))?;
+    // SAFETY: CFG branch mode markers remain valid for the complete Context lifetime.
+    let cfg_right_slot = unsafe { context.register_c_host_function(&cfg_right_descriptor) }
+        .map_err(|error| anyhow::anyhow!("register CFG-right callback: {error:?}"))?;
     let normal_function = context
         .create_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("create normal callback handle: {error:?}"))?;
@@ -636,6 +652,12 @@ pub fn run(backend: &str) -> Result<()> {
     let transport_error_function = context
         .create_host_function(transport_error_slot)
         .map_err(|error| anyhow::anyhow!("create transport-error callback handle: {error:?}"))?;
+    let cfg_left_function = context
+        .create_host_function(cfg_left_slot)
+        .map_err(|error| anyhow::anyhow!("create CFG-left callback handle: {error:?}"))?;
+    let cfg_right_function = context
+        .create_host_function(cfg_right_slot)
+        .map_err(|error| anyhow::anyhow!("create CFG-right callback handle: {error:?}"))?;
 
     let baseline = context.heap_stats();
     let callback = context
@@ -665,6 +687,35 @@ pub fn run(backend: &str) -> Result<()> {
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
+
+    let mut cfg_baseline = after_normal;
+    for (callback_handle, branch_label) in [
+        (cfg_left_function, "left"),
+        (cfg_right_function, "right"),
+    ] {
+        let callback = context
+            .resolve(callback_handle)
+            .map_err(|error| anyhow::anyhow!("resolve CFG-{branch_label} callback: {error:?}"))?;
+        let report = context
+            .execute(&function_id, &[callback], ExecutionRequest::default())
+            .map_err(|error| {
+                anyhow::anyhow!("execute linked native CFG-{branch_label} callback: {error:?}")
+            })?;
+        ensure!(
+            matches!(report.completion, ExecutionCompletion::Return(value) if value.value_type() == ValueType::Object),
+            "native CFG-{branch_label} path did not return the managed input object: {:?}",
+            report.completion
+        );
+        let after_cfg = context.heap_stats();
+        ensure!(
+            after_cfg.collections >= cfg_baseline.collections + 7,
+            "generated native CFG-{branch_label} path did not collect at each of its seven safepoints"
+        );
+        let roots = context.root_snapshot();
+        ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
+        ensure!(context.native_frame_snapshots().is_empty());
+        cfg_baseline = after_cfg;
+    }
 
     let failure = context
         .resolve(failure_function)
@@ -736,6 +787,12 @@ pub fn run(backend: &str) -> Result<()> {
         .release(transport_error_function)
         .map_err(|error| anyhow::anyhow!("release transport-error callback handle: {error:?}"))?;
     context
+        .release(cfg_left_function)
+        .map_err(|error| anyhow::anyhow!("release CFG-left callback handle: {error:?}"))?;
+    context
+        .release(cfg_right_function)
+        .map_err(|error| anyhow::anyhow!("release CFG-right callback handle: {error:?}"))?;
+    context
         .unregister_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("unregister normal callback: {error:?}"))?;
     context
@@ -747,12 +804,21 @@ pub fn run(backend: &str) -> Result<()> {
     context
         .unregister_host_function(transport_error_slot)
         .map_err(|error| anyhow::anyhow!("unregister transport-error callback: {error:?}"))?;
+    context
+        .unregister_host_function(cfg_left_slot)
+        .map_err(|error| anyhow::anyhow!("unregister CFG-left callback: {error:?}"))?;
+    context
+        .unregister_host_function(cfg_right_slot)
+        .map_err(|error| anyhow::anyhow!("unregister CFG-right callback: {error:?}"))?;
 
     println!(
-        "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} roots={} live_objects={} collections={} reclaimed={}",
+        "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} roots={} cfg_function_id={} cfg_safepoints={} cfg_roots={} live_objects={} collections={} reclaimed={}",
         metadata.function_id,
         metadata.safepoint_count,
         metadata.root_slot_count,
+        cfg_metadata.function_id,
+        cfg_metadata.safepoint_count,
+        cfg_metadata.root_slot_count,
         context.heap_stats().live_objects,
         context.heap_stats().collections,
         context.heap_stats().reclaimed_objects
