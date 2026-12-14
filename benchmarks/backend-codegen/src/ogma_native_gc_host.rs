@@ -505,14 +505,16 @@ pub fn run(backend: &str) -> Result<()> {
     let panic = context
         .resolve(panic_function)
         .map_err(|error| anyhow::anyhow!("resolve panic callback: {error:?}"))?;
-    let panicked = context
-        .execute(&function_id, &[panic], ExecutionRequest::default())
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "execute callback that unwinds with a registered native frame: {error:?}"
-            )
-        })?;
-    ensure!(matches!(panicked.completion, ExecutionCompletion::Throw(_)));
+    let panic_result = context.execute(&function_id, &[panic], ExecutionRequest::default());
+    ensure!(
+        matches!(
+            panic_result,
+            Err(ogma_embedding::ContextError::Interpreter(
+                ogma_embedding::InterpreterError::HostCallbackPanicked
+            ))
+        ),
+        "C-unwind panic must be contained and returned as HostCallbackPanicked, got {panic_result:?}"
+    );
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
