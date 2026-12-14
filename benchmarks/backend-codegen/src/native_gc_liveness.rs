@@ -1060,26 +1060,46 @@ mod tests {
             })
             .expect("throwing block entry map");
         assert_eq!(throwing_entry.live_values, vec!["throw_arg".to_owned()]);
+        assert!(
+            !throwing_entry.live_values.contains(&"local_edge_value".to_owned()),
+            "an SSA value defined inside the throwing block must not leak into its entry map"
+        );
 
         let before = plan
             .instruction_safepoint("allocate", NativeGcSafepointKind::InstructionBefore)
             .expect("allocation before-map");
-        assert_eq!(before.live_values, vec!["throw_arg".to_owned()]);
+        assert_eq!(
+            before.live_values,
+            vec!["local_edge_value".to_owned(), "throw_arg".to_owned()]
+        );
         assert!(before.requires_exception_handoff);
+        assert_eq!(before.exception_transfers.len(), 2);
+        for (source, destination) in [
+            ("throw_arg", "handler_arg"),
+            ("local_edge_value", "handler_local"),
+        ] {
+            let transfer = before
+                .exception_transfers
+                .iter()
+                .find(|transfer| transfer.destination_value_id == destination)
+                .unwrap_or_else(|| panic!("missing exceptional root transfer to {destination}"));
+            assert_eq!(transfer.source_value_id, source);
+            assert_eq!(transfer.source_slot, slot(source));
+            assert_eq!(transfer.destination_slot, slot(destination));
+            assert_ne!(transfer.source_slot, transfer.destination_slot);
+        }
 
-        let handler_edge = plan
+        let handler_entry = plan
             .safepoints
             .iter()
             .find(|map| {
-                map.kind == NativeGcSafepointKind::ControlFlowEdge
-                    && map.block_id.as_deref() == Some("throwing")
-                    && map.edge_target.as_deref() == Some("handler")
+                map.kind == NativeGcSafepointKind::BlockEntry
+                    && map.block_id.as_deref() == Some("handler")
             })
-            .expect("throwing -> handler edge map");
-        assert_eq!(handler_edge.live_values, vec!["throw_arg".to_owned()]);
+            .expect("exception handler block entry map");
         assert_eq!(
-            handler_edge.edge_transfers[0].destination_value_id,
-            "handler_arg"
+            handler_entry.live_values,
+            vec!["handler_arg".to_owned(), "handler_local".to_owned()]
         );
 
         let after = plan
