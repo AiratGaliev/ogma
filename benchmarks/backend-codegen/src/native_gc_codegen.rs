@@ -7,7 +7,7 @@
 //! authored independently by this backend module.
 
 use crate::core_ir_lowering::{
-    NativeFunction, NativeOperation, NativeTerminator, verify_native_function,
+    NativeFunction, NativeOperation, NativeTerminator, NativeType, verify_native_function,
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cranelift_codegen::{
