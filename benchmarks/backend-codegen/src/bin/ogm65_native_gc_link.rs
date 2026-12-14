@@ -220,7 +220,15 @@ fn emit_candidate(
                 "kind": format!("{:?}", map.kind),
                 "live_values": map.live_values,
                 "live_slots": map.live_slots,
-                "edge_target": map.edge_target
+                "edge_target": map.edge_target,
+                "edge_transfers": map.edge_transfers.iter().map(|transfer| json!({
+                    "source_value_id": transfer.source_value_id,
+                    "destination_value_id": transfer.destination_value_id,
+                    "source_slot": transfer.source_slot,
+                    "destination_slot": transfer.destination_slot
+                })).collect::<Vec<_>>(),
+                "requires_exception_handoff": map.requires_exception_handoff,
+                "requires_continuation_transfer": map.requires_continuation_transfer
             })
         })
         .collect::<Vec<_>>();
