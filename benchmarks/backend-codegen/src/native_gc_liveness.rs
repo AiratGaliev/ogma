@@ -470,8 +470,11 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         }
     }
 
-    // Backward fixed-point over the normal CFG. Exceptional edges are attached to the
-    // exact throwing instruction in the second pass, avoiding liveness leaking past it.
+    // Backward fixed-point over the normal CFG and exceptional successors.
+    // Exceptional edge operands must reach the throwing block's live_in so its
+    // normal predecessor transfers them before native execution enters that block.
+    // Values defined earlier in the same block are deliberately kept local: the
+    // instruction-level reverse pass propagates their operands to the actual throw.
     let mut changed = true;
     while changed {
         changed = false;
@@ -489,16 +492,47 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     edge_live_values(document, target, &arguments, target_live)?;
                 next_out.extend(edge_live);
             }
+
+            let mut exceptional_in = BTreeSet::new();
+            for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+                let Some((target_id, arguments)) = instruction_exception_edge(instruction) else {
+                    continue;
+                };
+                let target = blocks_by_id
+                    .get(target_id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing exception target block {target_id}"))?;
+                let target_live = &liveness
+                    .get(target_id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing exception liveness {target_id}"))?
+                    .live_in;
+                let (edge_live, _, _) =
+                    edge_live_values(document, target, &arguments, target_live)?;
+                let locally_defined_before_throw = block.instructions[..instruction_index]
+                    .iter()
+                    .filter_map(|prior| prior.result.as_ref())
+                    .map(|result| result.id.as_str())
+                    .collect::<HashSet<_>>();
+                exceptional_in.extend(
+                    edge_live
+                        .into_iter()
+                        .filter(|value| !locally_defined_before_throw.contains(value.as_str())),
+                );
+            }
+
             let state = liveness
-                .get_mut(&block.id)
+                .get(&block.id)
                 .ok_or_else(|| anyhow::anyhow!("missing liveness state for block {}", block.id))?;
             let mut next_in = state.uses.clone();
+            next_in.extend(exceptional_in);
             next_in.extend(
                 next_out
                     .iter()
                     .filter(|value| !state.definitions.contains(*value))
                     .cloned(),
             );
+            let state = liveness
+                .get_mut(&block.id)
+                .ok_or_else(|| anyhow::anyhow!("missing liveness state for block {}", block.id))?;
             if next_out != state.live_out || next_in != state.live_in {
                 state.live_out = next_out;
                 state.live_in = next_in;
