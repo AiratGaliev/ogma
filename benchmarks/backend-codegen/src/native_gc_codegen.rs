@@ -44,14 +44,25 @@ pub struct NativeGcMetadataMap {
     pub live_slots: Vec<u32>,
 }
 
+/// Managed operation covered by the linked native GC proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeGcOperationKind {
+    /// Non-allocating reference copy with explicit before/after GC safepoints.
+    Copy,
+    /// Runtime-managed object allocation while the native caller frame remains rooted.
+    ObjectCreate,
+}
+
 /// Validated codegen inputs derived from the real native lowering output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeGcCodegenPlan {
     pub function_id: u64,
     pub root_slot_count: u32,
+    pub operation_kind: NativeGcOperationKind,
+    pub operation_id: String,
     pub entry: NativeGcMetadataMap,
-    pub before_copy: NativeGcMetadataMap,
-    pub after_copy: NativeGcMetadataMap,
+    pub before_operation: NativeGcMetadataMap,
+    pub after_operation: NativeGcMetadataMap,
     pub function_return: NativeGcMetadataMap,
     pub cleanup: NativeGcMetadataMap,
 }
@@ -81,7 +92,8 @@ fn map_by_kind(
     })
 }
 
-/// Validate the exact native copy profile implemented by this generated object.
+/// Validate one of the deliberately narrow native GC profiles implemented by
+/// the real selected-backend object generator.
 pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPlan> {
     verify_native_function(function).context("verify Core IR-derived native function")?;
     ensure!(
@@ -98,29 +110,70 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         "GC proof currently supports one basic block"
     );
     let block = &function.blocks[0];
-    ensure!(
-        block.instructions.len() == 1,
-        "GC proof requires exactly one native instruction"
-    );
-    let instruction = &block.instructions[0];
-    let NativeOperation::Copy { value } = &instruction.operation else {
-        anyhow::bail!("GC proof currently accepts only NativeOperation::Copy");
-    };
-    ensure!(
-        instruction.core_ir_operation == "js.copy"
-            && instruction.operands.len() == 1
-            && instruction.operands[0] == *value
-            && instruction.result_type == function.return_type,
-        "lowered operation is not a representation-preserving GC reference copy"
-    );
-    ensure!(
-        matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &instruction.result),
-        "GC proof expects the copied reference to be the function return value"
-    );
+    let (operation_kind, operation_id, source_value, destination_value) =
+        match block.instructions.as_slice() {
+            [instruction] => {
+                let NativeOperation::Copy { value } = &instruction.operation else {
+                    anyhow::bail!("GC copy proof requires NativeOperation::Copy");
+                };
+                ensure!(
+                    instruction.core_ir_operation == "js.copy"
+                        && instruction.operands.len() == 1
+                        && instruction.operands[0] == *value
+                        && instruction.result_type == function.return_type,
+                    "lowered operation is not a representation-preserving GC reference copy"
+                );
+                ensure!(
+                    matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &instruction.result),
+                    "GC copy proof expects the copied reference to be returned"
+                );
+                (
+                    NativeGcOperationKind::Copy,
+                    instruction.id.clone(),
+                    value.clone(),
+                    instruction.result.clone(),
+                )
+            }
+            [allocation, keep_input_live] => {
+                ensure!(
+                    matches!(allocation.operation, NativeOperation::ObjectCreate)
+                        && allocation.core_ir_operation == "js.object_create"
+                        && allocation.operands.is_empty()
+                        && allocation.result_type == NativeType::GcRef
+                        && allocation.effects.may_allocate
+                        && allocation.effects.may_gc,
+                    "allocation proof requires a GC-capable Runtime object-create helper"
+                );
+                let NativeOperation::Copy { value } = &keep_input_live.operation else {
+                    anyhow::bail!("allocation proof requires a post-allocation input copy");
+                };
+                ensure!(
+                    keep_input_live.core_ir_operation == "js.copy"
+                        && keep_input_live.operands == vec![function.parameters[0].id.clone()]
+                        && value == &function.parameters[0].id
+                        && keep_input_live.result_type == NativeType::GcRef
+                        && !keep_input_live.effects.is_effectful(),
+                    "allocation proof must keep its managed argument live through the allocation"
+                );
+                ensure!(
+                    matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &allocation.result),
+                    "allocation proof must return the Runtime-created object"
+                );
+                (
+                    NativeGcOperationKind::ObjectCreate,
+                    allocation.id.clone(),
+                    function.parameters[0].id.clone(),
+                    allocation.result.clone(),
+                )
+            }
+            _ => anyhow::bail!("GC proof accepts a copy or allocation-plus-live-input profile"),
+        };
 
     let entry = map_by_kind(function, "FunctionEntry", None)?;
-    let before_copy = map_by_kind(function, "InstructionBefore", Some(&instruction.id))?;
-    let after_copy = map_by_kind(function, "InstructionAfter", Some(&instruction.id))?;
+    let before_operation =
+        map_by_kind(function, "InstructionBefore", Some(&operation_id))?;
+    let after_operation =
+        map_by_kind(function, "InstructionAfter", Some(&operation_id))?;
     let function_return = map_by_kind(function, "FunctionReturn", None)?;
     let cleanup = map_by_kind(function, "FrameCleanup", None)?;
 
@@ -128,14 +181,14 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         .gc_frame
         .roots
         .iter()
-        .find(|root| root.value_id == *value)
-        .context("native GC liveness omitted the copy source")?;
+        .find(|root| root.value_id == source_value)
+        .context("native GC liveness omitted the operation source")?;
     let destination = function
         .gc_frame
         .roots
         .iter()
-        .find(|root| root.value_id == instruction.result)
-        .context("native GC liveness omitted the copy result")?;
+        .find(|root| root.value_id == destination_value)
+        .context("native GC liveness omitted the operation destination")?;
     ensure!(
         source.slot == 0 && destination.slot == 1,
         "proof expects source/destination slots [0, 1]"
@@ -149,12 +202,16 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         "entry map does not keep the argument live"
     );
     ensure!(
-        before_copy.live_slots == vec![source.slot],
-        "pre-copy map does not keep the input live"
+        before_operation.live_slots == vec![source.slot],
+        "pre-operation map does not keep the managed input live"
     );
+    let expected_after = match operation_kind {
+        NativeGcOperationKind::Copy => vec![destination.slot],
+        NativeGcOperationKind::ObjectCreate => vec![source.slot, destination.slot],
+    };
     ensure!(
-        after_copy.live_slots == vec![destination.slot],
-        "post-copy map does not keep the result live"
+        after_operation.live_slots == expected_after,
+        "post-operation map does not describe the exact live managed references"
     );
     ensure!(
         function_return.live_slots == vec![destination.slot],
@@ -166,15 +223,17 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
     );
     ensure!(
         function.gc_frame.safepoints.len() == 5,
-        "single-copy proof expects entry, before, after, return and cleanup maps"
+        "single-operation proof expects entry, before, after, return and cleanup maps"
     );
 
     Ok(NativeGcCodegenPlan {
         function_id: function.gc_frame.function_id,
         root_slot_count: function.gc_frame.root_slot_count,
+        operation_kind,
+        operation_id,
         entry,
-        before_copy,
-        after_copy,
+        before_operation,
+        after_operation,
         function_return,
         cleanup,
     })
@@ -184,8 +243,8 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
 pub fn metadata_bytes(plan: &NativeGcCodegenPlan) -> Result<Vec<u8>> {
     let maps = [
         &plan.entry,
-        &plan.before_copy,
-        &plan.after_copy,
+        &plan.before_operation,
+        &plan.after_operation,
         &plan.function_return,
         &plan.cleanup,
     ];
@@ -338,8 +397,8 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
         let entry_safepoint = builder.ins().iconst(types::I32, plan.entry.id as i64);
         let before_safepoint =
-            builder.ins().iconst(types::I32, plan.before_copy.id as i64);
-        let after_safepoint = builder.ins().iconst(types::I32, plan.after_copy.id as i64);
+            builder.ins().iconst(types::I32, plan.before_operation.id as i64);
+        let after_safepoint = builder.ins().iconst(types::I32, plan.after_operation.id as i64);
         let return_safepoint =
             builder.ins().iconst(types::I32, plan.function_return.id as i64);
         let cleanup_safepoint = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
@@ -777,7 +836,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             runtime.into(),
             context_handle.into(),
             frame_out.into(),
-            i32_type.const_int(plan.before_copy.id as u64, false).into(),
+            i32_type.const_int(plan.before_operation.id as u64, false).into(),
             collect.into(),
             roots.into(),
             one_root.into(),
@@ -812,7 +871,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             runtime.into(),
             context_handle.into(),
             frame_out.into(),
-            i32_type.const_int(plan.after_copy.id as u64, false).into(),
+            i32_type.const_int(plan.after_operation.id as u64, false).into(),
             collect.into(),
             root1_entry.into(),
             one_root.into(),
