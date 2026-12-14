@@ -1,9 +1,10 @@
 //! Backend-generated native GC proof driven by the verified OGM-63 Core IR lowering plan.
 //!
-//! This focused proof accepts only a one-block ObjectRef copy. Its SSA types,
-//! function identity, slot assignment and every safepoint ID/live-set are read
-//! from the NativeFunction produced by lower_function; no root map is authored
-//! independently by this backend module.
+//! This focused proof accepts a one-block ObjectRef copy or a Runtime object
+//! allocation with a managed input live across the allocation boundary. Its SSA
+//! types, function identity, slot assignment and every safepoint ID/live-set are
+//! read from the NativeFunction produced by lower_function; no root map is
+//! authored independently by this backend module.
 
 use crate::core_ir_lowering::{
     NativeFunction, NativeOperation, NativeTerminator, verify_native_function,
@@ -1170,4 +1171,79 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
         .write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("write LLVM OGM-65 object {}: {error}", path.display()))?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_ir_lowering::{LoweringDecision, lower_function};
+    use ogma_core_ir::parse_and_verify;
+
+    fn lower_fixture(source: &str) -> NativeFunction {
+        let document = parse_and_verify(source).expect("native GC fixture must verify");
+        match lower_function(&document).expect("native GC fixture must lower") {
+            LoweringDecision::Native { function } => *function,
+            LoweringDecision::PortableFallback { reasons } => {
+                panic!("native GC fixture unexpectedly fell back: {reasons:?}")
+            }
+        }
+    }
+
+    fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn allocation_codegen_plan_preserves_the_exact_runtime_safepoint_maps() {
+        let function =
+            lower_fixture(include_str!("../fixtures/ogm65-native-gc-allocation.json"));
+        let plan = build_codegen_plan(&function).unwrap();
+        assert_eq!(plan.operation_kind, NativeGcOperationKind::ObjectCreate);
+        assert_eq!(plan.operation_id, "allocate_object");
+        assert_eq!(plan.root_slot_count, 2);
+        assert_eq!(plan.entry.live_slots, vec![0]);
+        assert_eq!(plan.before_operation.live_slots, vec![0]);
+        assert_eq!(plan.after_operation.live_slots, vec![0, 1]);
+        assert_eq!(plan.function_return.live_slots, vec![1]);
+        assert!(plan.cleanup.live_slots.is_empty());
+
+        let bytes = metadata_bytes(&plan).unwrap();
+        assert_eq!(bytes.len(), 152);
+        assert_eq!(&bytes[..8], b"OGMGC01\0");
+        assert_eq!(read_u32(&bytes, 8), 152);
+        assert_eq!(read_u32(&bytes, 24), 2);
+        assert_eq!(read_u32(&bytes, 28), 5);
+
+        let expected = [
+            (plan.entry.id, vec![0]),
+            (plan.before_operation.id, vec![0]),
+            (plan.after_operation.id, vec![0, 1]),
+            (plan.function_return.id, vec![1]),
+            (plan.cleanup.id, vec![]),
+        ];
+        for (index, (id, slots)) in expected.into_iter().enumerate() {
+            let offset = 32 + index * 24;
+            assert_eq!(read_u32(&bytes, offset), 24);
+            assert_eq!(read_u32(&bytes, offset + 4), id);
+            assert_eq!(read_u32(&bytes, offset + 8) as usize, slots.len());
+            assert_eq!(
+                read_u32(&bytes, offset + 16),
+                slots.first().copied().unwrap_or_default()
+            );
+            assert_eq!(
+                read_u32(&bytes, offset + 20),
+                slots.get(1).copied().unwrap_or_default()
+            );
+        }
+    }
+
+    #[test]
+    fn reference_copy_codegen_profile_remains_supported() {
+        let function = lower_fixture(include_str!("../fixtures/ogm65-native-gc-copy.json"));
+        let plan = build_codegen_plan(&function).unwrap();
+        assert_eq!(plan.operation_kind, NativeGcOperationKind::Copy);
+        assert_eq!(plan.operation_id, "copy_gc_reference");
+        assert_eq!(plan.before_operation.live_slots, vec![0]);
+        assert_eq!(plan.after_operation.live_slots, vec![1]);
+        assert_eq!(metadata_bytes(&plan).unwrap().len(), 152);
+    }
 }
