@@ -951,6 +951,76 @@ mod tests {
     }
 
     #[test]
+    fn exceptional_edge_liveness_reaches_non_entry_predecessors() {
+        let document = fixture(include_str!(
+            "../fixtures/ogm65-native-gc-exception-predecessor.json"
+        ));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        plan.validate().unwrap();
+
+        let slot = |value_id: &str| {
+            plan.roots
+                .iter()
+                .find(|root| root.value_id == value_id)
+                .unwrap_or_else(|| panic!("missing root slot for {value_id}"))
+                .slot
+        };
+        let entry_edge = plan
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some("entry")
+                    && map.edge_target.as_deref() == Some("throwing")
+            })
+            .expect("entry -> throwing edge map");
+        assert_eq!(entry_edge.live_values, vec!["arg".to_owned()]);
+        assert_eq!(entry_edge.live_slots, vec![slot("arg")]);
+        let entry_transfer = entry_edge
+            .edge_transfers
+            .first()
+            .expect("predecessor must transfer the handler-live block parameter");
+        assert_eq!(entry_transfer.source_value_id, "arg");
+        assert_eq!(entry_transfer.destination_value_id, "throw_arg");
+
+        let throwing_entry = plan
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == NativeGcSafepointKind::BlockEntry
+                    && map.block_id.as_deref() == Some("throwing")
+            })
+            .expect("throwing block entry map");
+        assert_eq!(throwing_entry.live_values, vec!["throw_arg".to_owned()]);
+
+        let before = plan
+            .instruction_safepoint("allocate", NativeGcSafepointKind::InstructionBefore)
+            .expect("allocation before-map");
+        assert_eq!(before.live_values, vec!["throw_arg".to_owned()]);
+        assert!(before.requires_exception_handoff);
+
+        let handler_edge = plan
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some("throwing")
+                    && map.edge_target.as_deref() == Some("handler")
+            })
+            .expect("throwing -> handler edge map");
+        assert_eq!(handler_edge.live_values, vec!["throw_arg".to_owned()]);
+        assert_eq!(
+            handler_edge.edge_transfers[0].destination_value_id,
+            "handler_arg"
+        );
+
+        let after = plan
+            .instruction_safepoint("allocate", NativeGcSafepointKind::InstructionAfter)
+            .expect("allocation after-map");
+        assert_eq!(after.live_values, vec!["created".to_owned()]);
+    }
+
+    #[test]
     fn exception_handler_reference_is_rooted_at_handler_safepoints() {
         let document = fixture(include_str!(
             "../../../tests/core-ir/fixtures/positive-dynamic-exception.json"
