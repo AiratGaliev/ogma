@@ -90,6 +90,8 @@ pub struct NativeGcSafepoint {
     pub instruction_id: Option<String>,
     /// Normal CFG edge destination for ControlFlowEdge maps.
     pub edge_target: Option<String>,
+    /// Local exception-handler destination for an instruction's exceptional edge.
+    pub exception_target: Option<String>,
     /// Sorted live SSA value identities represented by the map.
     pub live_values: Vec<String>,
     /// Sorted unique root-slot indexes corresponding to live_values.
@@ -198,12 +200,14 @@ impl NativeGcFramePlan {
                 bail!("native GC edge transfers are only valid on ControlFlowEdge maps");
             }
             if map.kind != NativeGcSafepointKind::InstructionBefore
-                && !map.exception_transfers.is_empty()
+                && (map.exception_target.is_some() || !map.exception_transfers.is_empty())
             {
-                bail!("native GC exception transfers are only valid on InstructionBefore maps");
+                bail!("native GC exception targets and transfers are only valid on InstructionBefore maps");
             }
-            if !map.exception_transfers.is_empty() && !map.requires_exception_handoff {
-                bail!("native GC exception transfers require an explicit Runtime handoff");
+            if !map.exception_transfers.is_empty()
+                && (!map.requires_exception_handoff || map.exception_target.is_none())
+            {
+                bail!("native GC exception transfers require a targeted Runtime handoff");
             }
             let mut transfer_destinations = HashSet::new();
             for transfer in map.edge_transfers.iter().chain(&map.exception_transfers) {
@@ -261,6 +265,7 @@ struct RawSafepoint {
     block_id: Option<String>,
     instruction_id: Option<String>,
     edge_target: Option<String>,
+    exception_target: Option<String>,
     live_values: BTreeSet<String>,
     edge_transfers: Vec<PendingRootTransfer>,
     exception_transfers: Vec<PendingRootTransfer>,
@@ -621,6 +626,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     block_id: Some(block.id.clone()),
                     instruction_id: None,
                     edge_target: Some(target_id),
+                    exception_target: None,
                     live_values: edge_live,
                     edge_transfers,
                     exception_transfers: Vec::new(),
@@ -639,6 +645,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                     block_id: Some(block.id.clone()),
                     instruction_id: None,
                     edge_target: None,
+                    exception_target: None,
                     live_values: terminator_live.clone(),
                     edge_transfers: Vec::new(),
                     exception_transfers: Vec::new(),
@@ -660,9 +667,14 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             for operand in &instruction.operands {
                 add_gc_value(document, &mut before, operand);
             }
-            let mut exception_handoff = false;
+            let mut exception_handoff = matches!(
+                instruction.exception,
+                Some(ExceptionFlow::Propagate)
+            );
+            let mut exception_target = None;
             let mut exception_transfers = Vec::new();
             if let Some((target_id, arguments)) = instruction_exception_edge(instruction) {
+                exception_target = Some(target_id.clone());
                 let target = blocks_by_id
                     .get(target_id.as_str())
                     .ok_or_else(|| anyhow::anyhow!("missing exception target {target_id}"))?;
@@ -689,6 +701,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                         block_id: Some(block.id.clone()),
                         instruction_id: Some(instruction.id.clone()),
                         edge_target: None,
+                        exception_target,
                         live_values: before.clone(),
                         edge_transfers: Vec::new(),
                         exception_transfers,
@@ -708,6 +721,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                         block_id: Some(block.id.clone()),
                         instruction_id: Some(instruction.id.clone()),
                         edge_target: None,
+                        exception_target: None,
                         live_values: after,
                         edge_transfers: Vec::new(),
                         exception_transfers: Vec::new(),
@@ -736,6 +750,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 block_id: Some(block.id.clone()),
                 instruction_id: None,
                 edge_target: None,
+                exception_target: None,
                 live_values: current,
                 edge_transfers: Vec::new(),
                 exception_transfers: Vec::new(),
@@ -768,6 +783,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
             block_id: pending_map.block_id,
             instruction_id: pending_map.instruction_id,
             edge_target: pending_map.edge_target,
+            exception_target: pending_map.exception_target,
             live_values: pending_map.live_values,
             edge_transfers: pending_map.edge_transfers,
             exception_transfers: pending_map.exception_transfers,
@@ -782,6 +798,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
         block_id: None,
         instruction_id: None,
         edge_target: None,
+        exception_target: None,
         live_values: BTreeSet::new(),
         edge_transfers: Vec::new(),
         exception_transfers: Vec::new(),
@@ -826,6 +843,7 @@ pub fn analyze_native_gc_liveness(document: &FunctionDocument) -> Result<NativeG
                 block_id: map.block_id,
                 instruction_id: map.instruction_id,
                 edge_target: map.edge_target,
+                exception_target: map.exception_target,
                 live_values,
                 live_slots,
                 edge_transfers: resolve_root_transfers(map.edge_transfers, &slots_by_value)?,
