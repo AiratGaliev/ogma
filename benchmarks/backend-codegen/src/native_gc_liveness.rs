@@ -338,10 +338,14 @@ fn edge_live_values(
                     && is_gc_value(document, argument)
                 {
                     live.insert(argument.clone());
-                    transfers.push(PendingRootTransfer {
-                        source_value_id: argument.clone(),
-                        destination_value_id: value.id.clone(),
-                    });
+                    // An identity edge already has the destination SSA value in
+                    // the same slot; materializing a self-transfer is unnecessary.
+                    if argument != &value.id {
+                        transfers.push(PendingRootTransfer {
+                            source_value_id: argument.clone(),
+                            destination_value_id: value.id.clone(),
+                        });
+                    }
                 }
             }
             BlockParameter::Effect(effect) => {
@@ -1044,6 +1048,39 @@ mod tests {
                 .expect("block entry map");
             assert_eq!(entry.live_values, vec![value.to_owned()]);
         }
+    }
+
+    #[test]
+    fn gc_reference_liveness_omits_identity_transfers_on_loop_back_edges() {
+        let document = fixture(include_str!("../fixtures/ogm65-native-gc-loop.json"));
+        let plan = analyze_native_gc_liveness(&document).unwrap();
+        plan.validate().unwrap();
+
+        let loop_edge = plan
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some("loop")
+                    && map.edge_target.as_deref() == Some("loop")
+            })
+            .expect("loop back-edge map");
+        assert_eq!(loop_edge.live_values, vec!["loop_ref".to_owned()]);
+        assert_eq!(loop_edge.live_slots.len(), 1);
+        assert!(loop_edge.edge_transfers.is_empty());
+
+        let entry_edge = plan
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some("entry")
+                    && map.edge_target.as_deref() == Some("loop")
+            })
+            .expect("entry-to-loop edge map");
+        assert_eq!(entry_edge.live_values, vec!["arg".to_owned()]);
+        assert_eq!(entry_edge.edge_transfers.len(), 1);
+        assert_eq!(entry_edge.edge_transfers[0].destination_value_id, "loop_ref");
     }
 
     #[test]
