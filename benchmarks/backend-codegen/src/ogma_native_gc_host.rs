@@ -409,7 +409,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
         let mut frame = OgmaNativeFrameHandle::default();
         let mut result_handle = OgmaHandle::default();
         let (left, right) = if user_data == ptr::addr_of!(CFG_LEFT_MODE).cast_mut().cast::<c_void>() {
-            (0.0, 1.0)
+            (0.0, 0.0)
         } else {
             (1.0, 0.0)
         };
