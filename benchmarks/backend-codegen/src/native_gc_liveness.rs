@@ -1150,5 +1150,6 @@ mod tests {
             throwing_call.requires_exception_handoff,
             "live implicit exception values must require the exception handoff protocol"
         );
+        assert_eq!(throwing_call.exception_target.as_deref(), Some("handler"));
     }
 }
