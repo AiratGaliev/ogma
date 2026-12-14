@@ -122,45 +122,11 @@
             "effect_in": null,
             "effect_out": null,
             "exception": null
-          },
-          {
-            "id": "copy_created_object",
-            "op": "js.copy",
-            "operands": [
-              "created"
-            ],
-            "result": {
-              "id": "created_copy",
-              "kind": "value",
-              "semantic_type": "object",
-              "representation": "object_ref"
-            },
-            "attributes": {},
-            "effects": {
-              "may_allocate": false,
-              "may_gc": false,
-              "may_throw": false,
-              "may_suspend": false,
-              "may_call_host": false,
-              "may_reenter": false,
-              "may_mutate_shape": false
-            },
-            "source": {
-              "origin": "generated",
-              "reason": "return the newly allocated managed object",
-              "scope": null,
-              "bindings": [],
-              "suspension": null,
-              "inline_chain": []
-            },
-            "effect_in": null,
-            "effect_out": null,
-            "exception": null
           }
         ],
         "terminator": {
           "kind": "return",
-          "value": "created_copy",
+          "value": "created",
           "source": {
             "origin": "generated",
             "reason": "return newly allocated object from native activation",
