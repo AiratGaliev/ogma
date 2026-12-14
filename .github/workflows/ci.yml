@@ -2440,7 +2440,18 @@ jobs:
           persist-credentials: false
 
       - name: Install LLVM 18 and native linker tools
+        shell: bash
         run: |
+          set -euo pipefail
+          # The hosted image may contain third-party APT feeds unrelated to this
+          # proof. A failing optional feed must not prevent installing Ubuntu's
+          # pinned LLVM toolchain.
+          while IFS= read -r -d '' source; do
+            if grep -q 'packages.microsoft.com' "$source"; then
+              echo "Disabling unrelated hosted-runner APT source: $source"
+              sudo mv "$source" "${source}.disabled"
+            fi
+          done < <(find /etc/apt/sources.list.d -maxdepth 1 -type f -print0)
           sudo apt-get update
           sudo apt-get install -y llvm-18-dev clang-18 build-essential binutils
 
