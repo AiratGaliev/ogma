@@ -795,6 +795,11 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
         llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
         None,
     );
+    let create_object = module.add_function(
+        "ogma_context_create_object",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
     let retain = module.add_function(
         "ogma_native_frame_retain_root",
         llvm_helper_type(
@@ -868,6 +873,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
         )?
     };
     let one_root = i64_type.const_int(1, false);
+    let two_roots = i64_type.const_int(2, false);
     let no_roots = i64_type.const_zero();
     let collect = i32_type.const_int(COLLECT_FLAG as u64, false);
     let mut aggregate = i32_type.const_zero();
@@ -887,133 +893,242 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
         aggregate,
         "native_frame_enter",
     )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        release,
-        &[runtime.into(), context_handle.into(), root0_handle.into()],
-        aggregate,
-        "release_initial_handle",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        retain,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_zero().into(),
-            root0_handle.into(),
-        ],
-        aggregate,
-        "reacquire_root0_handle",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        safepoint,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_int(plan.before_operation.id as u64, false).into(),
-            collect.into(),
-            roots.into(),
-            one_root.into(),
-        ],
-        aggregate,
-        "gc_before_copy",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        release,
-        &[runtime.into(), context_handle.into(), root0_handle.into()],
-        aggregate,
-        "release_root0_handle",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        retain,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_zero().into(),
-            root1_handle.into(),
-        ],
-        aggregate,
-        "copy_reference_to_root1",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        safepoint,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_int(plan.after_operation.id as u64, false).into(),
-            collect.into(),
-            root1_entry.into(),
-            one_root.into(),
-        ],
-        aggregate,
-        "gc_after_copy",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        release,
-        &[runtime.into(), context_handle.into(), root1_handle.into()],
-        aggregate,
-        "release_copy_handle",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        retain,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_int(1, false).into(),
-            root1_handle.into(),
-        ],
-        aggregate,
-        "retain_return_value",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        safepoint,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type
-                .const_int(plan.function_return.id as u64, false)
-                .into(),
-            collect.into(),
-            root1_entry.into(),
-            one_root.into(),
-        ],
-        aggregate,
-        "gc_at_return",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        retain,
-        &[
-            runtime.into(),
-            context_handle.into(),
-            frame_out.into(),
-            i32_type.const_int(1, false).into(),
-            result_handle.into(),
-        ],
-        aggregate,
-        "transfer_return_handle",
-    )?;
-    aggregate = call_llvm_helper(
-        &builder,
-        release,
-        &[runtime.into(), context_handle.into(), root1_handle.into()],
-        aggregate,
-        "release_native_return_root_handle",
-    )?;
+
+    match plan.operation_kind {
+        NativeGcOperationKind::Copy => {
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root0_handle.into()],
+                aggregate,
+                "release_initial_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_zero().into(),
+                    root0_handle.into(),
+                ],
+                aggregate,
+                "reacquire_root0_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(plan.before_operation.id as u64, false).into(),
+                    collect.into(),
+                    roots.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_before_copy",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root0_handle.into()],
+                aggregate,
+                "release_root0_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_zero().into(),
+                    root1_handle.into(),
+                ],
+                aggregate,
+                "copy_reference_to_root1",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(plan.after_operation.id as u64, false).into(),
+                    collect.into(),
+                    root1_entry.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_after_copy",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root1_handle.into()],
+                aggregate,
+                "release_copy_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(1, false).into(),
+                    root1_handle.into(),
+                ],
+                aggregate,
+                "retain_return_value",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type
+                        .const_int(plan.function_return.id as u64, false)
+                        .into(),
+                    collect.into(),
+                    root1_entry.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_at_return",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(1, false).into(),
+                    result_handle.into(),
+                ],
+                aggregate,
+                "transfer_return_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root1_handle.into()],
+                aggregate,
+                "release_native_return_root_handle",
+            )?;
+        }
+        NativeGcOperationKind::ObjectCreate => {
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root0_handle.into()],
+                aggregate,
+                "release_initial_argument_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_zero().into(),
+                    root0_handle.into(),
+                ],
+                aggregate,
+                "reacquire_argument_root",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(plan.before_operation.id as u64, false).into(),
+                    collect.into(),
+                    roots.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_before_object_allocation",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                create_object,
+                &[runtime.into(), context_handle.into(), root1_handle.into()],
+                aggregate,
+                "runtime_object_create",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(plan.after_operation.id as u64, false).into(),
+                    collect.into(),
+                    roots.into(),
+                    two_roots.into(),
+                ],
+                aggregate,
+                "gc_after_object_allocation",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root0_handle.into()],
+                aggregate,
+                "release_last_input_root",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type
+                        .const_int(plan.function_return.id as u64, false)
+                        .into(),
+                    collect.into(),
+                    root1_entry.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_before_object_return",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(1, false).into(),
+                    result_handle.into(),
+                ],
+                aggregate,
+                "transfer_allocated_object_return",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                release,
+                &[runtime.into(), context_handle.into(), root1_handle.into()],
+                aggregate,
+                "release_allocated_object_handle",
+            )?;
+        }
+    }
+
     aggregate = call_llvm_helper(
         &builder,
         safepoint,
