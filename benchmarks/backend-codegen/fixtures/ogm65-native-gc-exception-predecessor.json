@@ -8,8 +8,8 @@
       {
         "id": "arg",
         "kind": "value",
-        "semantic_type": "object",
-        "representation": "object_ref",
+        "semantic_type": "dynamic",
+        "representation": "boxed",
         "name": "arg",
         "binding": "bind_arg"
       }
@@ -34,8 +34,8 @@
           "name": "arg",
           "kind": "parameter",
           "mutable": true,
-          "semantic_type": "object",
-          "representation": "object_ref"
+          "semantic_type": "dynamic",
+          "representation": "boxed"
         }
       ]
     },
@@ -78,8 +78,8 @@
           {
             "id": "throw_arg",
             "kind": "value",
-            "semantic_type": "object",
-            "representation": "object_ref"
+            "semantic_type": "dynamic",
+            "representation": "boxed"
           },
           {
             "id": "e_throw",
@@ -147,8 +147,8 @@
           {
             "id": "handler_arg",
             "kind": "value",
-            "semantic_type": "object",
-            "representation": "object_ref"
+            "semantic_type": "dynamic",
+            "representation": "boxed"
           },
           {
             "id": "e_handler",
