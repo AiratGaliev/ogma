@@ -1,0 +1,175 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm65_exception_predecessor",
+    "name": "exception_edge_liveness_from_non_entry_block",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "object",
+        "representation": "object_ref",
+        "name": "arg",
+        "binding": "bind_arg"
+      }
+    ],
+    "return": {
+      "semantic_type": "object",
+      "representation": "object_ref"
+    },
+    "source_files": [
+      {
+        "id": "ogm65exception",
+        "path": "benchmarks/backend-codegen/fixtures/ogm65-native-gc-exception-predecessor.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm65exception",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "object",
+          "representation": "object_ref"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "jump",
+          "target": "throwing",
+          "arguments": [
+            "arg",
+            "e0"
+          ],
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 exceptional liveness predecessor fixture",
+            "scope": null,
+            "bindings": [
+              "bind_arg"
+            ],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "throwing",
+        "parameters": [
+          {
+            "id": "throw_arg",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          },
+          {
+            "id": "e_throw",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "allocate",
+            "op": "js.object_create",
+            "operands": [],
+            "result": {
+              "id": "created",
+              "kind": "value",
+              "semantic_type": "object",
+              "representation": "object_ref"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": true,
+              "may_gc": true,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": true,
+              "may_reenter": true,
+              "may_mutate_shape": true
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "OGM-65 exceptional edge liveness fixture",
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "e_throw",
+            "effect_out": "e_after",
+            "exception": {
+              "kind": "edge",
+              "target": "handler",
+              "arguments": [
+                "throw_arg",
+                "e_after"
+              ]
+            }
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "created",
+          "source": {
+            "origin": "generated",
+            "reason": "normal allocation result return",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "handler",
+        "parameters": [
+          {
+            "id": "handler_arg",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          },
+          {
+            "id": "e_handler",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "return",
+          "value": "handler_arg",
+          "source": {
+            "origin": "generated",
+            "reason": "exception handler forwards managed edge argument",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}
