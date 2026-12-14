@@ -2401,7 +2401,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             let has_observable_effect_metadata =
                 instruction.effects.is_effectful() || instruction.exception.is_some();
             if runtime_effects_preserved
-                && (instruction.operands.len() != 0
+                && (!instruction.operands.is_empty()
                     || instruction.result_type != NativeType::GcRef
                     || !instruction.effects.may_allocate
                     || !instruction.effects.may_gc
