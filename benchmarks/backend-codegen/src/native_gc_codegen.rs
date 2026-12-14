@@ -712,6 +712,7 @@ fn llvm_helper_type<'ctx>(
 
 fn call_llvm_helper<'ctx>(
     builder: &inkwell::builder::Builder<'ctx>,
+    context: &'ctx Context,
     function: inkwell::values::FunctionValue<'ctx>,
     arguments: &[BasicMetadataValueEnum<'ctx>],
     aggregate: inkwell::values::IntValue<'ctx>,
@@ -727,8 +728,8 @@ fn call_llvm_helper<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| anyhow!("LLVM helper {name} has no containing function"))?;
-    let success_block = caller.append_basic_block(&format!("{name}_success"));
-    let failure_block = caller.append_basic_block(&format!("{name}_failure"));
+    let success_block = context.append_basic_block(caller, &format!("{name}_success"));
+    let failure_block = context.append_basic_block(caller, &format!("{name}_failure"));
     let succeeded = builder.build_int_compare(
         IntPredicate::EQ,
         value,
@@ -894,6 +895,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
 
     aggregate = call_llvm_helper(
         &builder,
+        &context,
         enter,
         &[
             runtime.into(),
@@ -912,6 +914,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
         NativeGcOperationKind::Copy => {
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root0_handle.into()],
                 aggregate,
@@ -919,6 +922,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 retain,
                 &[
                     runtime.into(),
@@ -932,6 +936,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 safepoint,
                 &[
                     runtime.into(),
@@ -947,6 +952,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root0_handle.into()],
                 aggregate,
@@ -954,6 +960,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 retain,
                 &[
                     runtime.into(),
@@ -967,6 +974,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 safepoint,
                 &[
                     runtime.into(),
@@ -982,6 +990,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root1_handle.into()],
                 aggregate,
@@ -989,6 +998,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 retain,
                 &[
                     runtime.into(),
@@ -1002,6 +1012,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 safepoint,
                 &[
                     runtime.into(),
@@ -1019,6 +1030,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 retain,
                 &[
                     runtime.into(),
@@ -1032,6 +1044,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root1_handle.into()],
                 aggregate,
@@ -1041,6 +1054,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
         NativeGcOperationKind::ObjectCreate => {
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root0_handle.into()],
                 aggregate,
@@ -1048,6 +1062,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 retain,
                 &[
                     runtime.into(),
@@ -1061,6 +1076,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 safepoint,
                 &[
                     runtime.into(),
@@ -1076,6 +1092,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 create_object,
                 &[runtime.into(), context_handle.into(), root1_handle.into()],
                 aggregate,
@@ -1083,6 +1100,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 safepoint,
                 &[
                     runtime.into(),
@@ -1098,6 +1116,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root0_handle.into()],
                 aggregate,
@@ -1105,6 +1124,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 safepoint,
                 &[
                     runtime.into(),
@@ -1122,6 +1142,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 retain,
                 &[
                     runtime.into(),
@@ -1135,6 +1156,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
             aggregate = call_llvm_helper(
                 &builder,
+                &context,
                 release,
                 &[runtime.into(), context_handle.into(), root1_handle.into()],
                 aggregate,
@@ -1145,6 +1167,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
 
     aggregate = call_llvm_helper(
         &builder,
+        &context,
         safepoint,
         &[
             runtime.into(),
@@ -1160,6 +1183,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
     )?;
     aggregate = call_llvm_helper(
         &builder,
+        &context,
         leave,
         &[runtime.into(), context_handle.into(), frame_out.into()],
         aggregate,
