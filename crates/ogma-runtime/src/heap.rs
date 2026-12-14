@@ -321,9 +321,9 @@ impl NativeFrameDescriptor {
     }
 
     fn charged_metadata_bytes(&self) -> Result<usize, HeapError> {
-        // The safepoints Vec allocation already accounts for every
-        // NativeSafepointMap element. Charge only each map's nested slot Vec
-        // here, otherwise the inline map records are counted twice.
+        // The NativeFrameDescriptor header is inline in NativeRootFrame and is
+        // already charged through the native_frames Vec capacity. The safepoint
+        // records and nested live-slot buffers are separate allocations.
         let live_slot_storage = self.safepoints.iter().try_fold(0_usize, |total, map| {
             total
                 .checked_add(
@@ -334,13 +334,9 @@ impl NativeFrameDescriptor {
                 )
                 .ok_or(HeapError::SizeOverflow)
         })?;
-        std::mem::size_of::<Self>()
-            .checked_add(
-                self.safepoints
-                    .capacity()
-                    .checked_mul(std::mem::size_of::<NativeSafepointMap>())
-                    .ok_or(HeapError::SizeOverflow)?,
-            )
+        self.safepoints
+            .capacity()
+            .checked_mul(std::mem::size_of::<NativeSafepointMap>())
             .and_then(|bytes| bytes.checked_add(live_slot_storage))
             .ok_or(HeapError::SizeOverflow)
     }
@@ -2429,8 +2425,9 @@ mod tests {
             root_slot_count: 2,
             safepoints,
         };
-        let expected = std::mem::size_of::<NativeFrameDescriptor>()
-            + descriptor.safepoints.capacity() * std::mem::size_of::<NativeSafepointMap>()
+        // The descriptor header is inline in NativeRootFrame and accounted for
+        // by the native_frames Vec capacity, not by this allocation-only helper.
+        let expected = descriptor.safepoints.capacity() * std::mem::size_of::<NativeSafepointMap>()
             + descriptor.safepoints[0].live_slots.capacity() * std::mem::size_of::<u32>();
         assert_eq!(descriptor.charged_metadata_bytes().unwrap(), expected);
     }
