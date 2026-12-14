@@ -154,7 +154,7 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
 fn validate_linked_cfg_metadata(function: &NativeFunction) -> Result<NativeGcCfgMetadataV1> {
     // SAFETY: the linked CFG object defines this immutable, aligned data symbol.
     let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_cfg_gc_metadata)) };
-    ensure!(value.magic == *b"OGMGC01\\0", "linked CFG object has no OGMGC01 metadata");
+    ensure!(value.magic == *b"OGMGC01\0", "linked CFG object has no OGMGC01 metadata");
     ensure!(
         value.struct_size as usize == size_of::<NativeGcCfgMetadataV1>(),
         "CFG native GC metadata size mismatch: {}",
@@ -562,9 +562,16 @@ pub fn run(backend: &str) -> Result<()> {
     let function = lower_native_gc_function()?;
     let metadata = validate_linked_metadata(&function)?;
     let descriptor = RuntimeFrameDescriptor::new(&function)?;
+    let cfg_function = lower_native_gc_join_function()?;
+    let cfg_metadata = validate_linked_cfg_metadata(&cfg_function)?;
+    let _cfg_descriptor = RuntimeFrameDescriptor::new(&cfg_function)?;
     ensure!(
         size_of::<NativeGcMetadataV1>() == 152,
-        "host/native metadata layout changed unexpectedly"
+        "host/native allocation metadata layout changed unexpectedly"
+    );
+    ensure!(
+        size_of::<NativeGcCfgMetadataV1>() == 272,
+        "host/native CFG-join metadata layout changed unexpectedly"
     );
 
     let engine = Engine::new(EngineConfig::default())
