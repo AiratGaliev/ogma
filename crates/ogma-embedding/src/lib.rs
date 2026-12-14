@@ -2972,6 +2972,23 @@ struct ActiveNativeFrame {
     token: NativeFrameToken,
 }
 
+/// Distinguish an invalid frame handle from a valid outer frame blocked by LIFO order.
+fn require_top_native_frame(
+    runtime: &OgmaRuntime,
+    frame: OgmaNativeFrameHandle,
+) -> Result<(), OgmaStatus> {
+    let stacks = runtime.native_frame_stacks.borrow();
+    let stack = stacks.last().ok_or(OgmaStatus::BUSY)?;
+    if stack.last() == Some(&frame) {
+        return Ok(());
+    }
+    if stack.contains(&frame) {
+        Err(OgmaStatus::BUSY)
+    } else {
+        Err(OgmaStatus::STALE_HANDLE)
+    }
+}
+
 const MAX_NATIVE_FRAME_MAP_ENTRIES: usize = MAX_NATIVE_SAFEPOINTS;
 /// Native safepoint flag requesting an immediate full Runtime collection.
 pub const NATIVE_SAFEPOINT_COLLECT: u32 = 1 << 0;
@@ -3524,15 +3541,7 @@ pub unsafe extern "C" fn ogma_native_frame_safepoint(
         }
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
-        let is_top = runtime
-            .native_frame_stacks
-            .borrow()
-            .last()
-            .and_then(|stack| stack.last())
-            .is_some_and(|current| *current == frame);
-        if !is_top {
-            return Err(OgmaStatus::STALE_HANDLE);
-        }
+        require_top_native_frame(runtime, frame)?;
         let state = runtime
             .active_native_frames
             .borrow()
@@ -3592,15 +3601,7 @@ pub unsafe extern "C" fn ogma_native_frame_leave(
         let frame = unsafe { *frame };
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
-        let is_top = runtime
-            .native_frame_stacks
-            .borrow()
-            .last()
-            .and_then(|stack| stack.last())
-            .is_some_and(|current| *current == frame);
-        if !is_top {
-            return Err(OgmaStatus::STALE_HANDLE);
-        }
+        require_top_native_frame(runtime, frame)?;
         let state = runtime
             .active_native_frames
             .borrow()
@@ -3701,15 +3702,7 @@ pub unsafe extern "C" fn ogma_native_frame_retain_root(
         let frame = unsafe { *frame };
         // SAFETY: supplied by the active callback.
         let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
-        let is_top = runtime
-            .native_frame_stacks
-            .borrow()
-            .last()
-            .and_then(|stack| stack.last())
-            .is_some_and(|current| *current == frame);
-        if !is_top {
-            return Err(OgmaStatus::STALE_HANDLE);
-        }
+        require_top_native_frame(runtime, frame)?;
         let state = runtime
             .active_native_frames
             .borrow()
@@ -6879,6 +6872,43 @@ mod tests {
             generic_callback: Some(generic_callback),
             user_data,
         }
+    }
+
+    #[test]
+    fn nested_native_frames_report_busy_for_a_valid_non_top_frame() {
+        let runtime = OgmaRuntime::new(0x6500);
+        let outer = OgmaNativeFrameHandle {
+            opaque: [1, 2, 3, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        let inner = OgmaNativeFrameHandle {
+            opaque: [1, 2, 4, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        let foreign = OgmaNativeFrameHandle {
+            opaque: [1, 2, 99, 1, NATIVE_ROOT_PROTOCOL_VERSION as u64],
+        };
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .push(vec![outer, inner]);
+
+        assert_eq!(
+            require_top_native_frame(&runtime, outer),
+            Err(OgmaStatus::BUSY),
+            "an active outer frame is blocked by the nested frame, not stale"
+        );
+        assert_eq!(require_top_native_frame(&runtime, inner), Ok(()));
+        assert_eq!(
+            require_top_native_frame(&runtime, foreign),
+            Err(OgmaStatus::STALE_HANDLE)
+        );
+
+        runtime
+            .native_frame_stacks
+            .borrow_mut()
+            .last_mut()
+            .expect("callback frame stack")
+            .pop();
+        assert_eq!(require_top_native_frame(&runtime, outer), Ok(()));
     }
 
     #[test]
