@@ -1092,6 +1092,7 @@ mod tests {
             vec!["local_edge_value".to_owned(), "throw_arg".to_owned()]
         );
         assert!(before.requires_exception_handoff);
+        assert_eq!(before.exception_target.as_deref(), Some("handler"));
         assert_eq!(before.exception_transfers.len(), 2);
         for (source, destination) in [
             ("throw_arg", "handler_arg"),
@@ -1138,6 +1139,8 @@ mod tests {
             .expect("rethrow safepoint");
         assert_eq!(rethrow.live_values, vec!["caught".to_owned()]);
         assert_eq!(rethrow.live_slots.len(), 1);
+        assert!(rethrow.requires_exception_handoff);
+        assert_eq!(rethrow.exception_target, None);
 
         let throwing_call = plan
             .instruction_safepoint("add", NativeGcSafepointKind::InstructionBefore)
