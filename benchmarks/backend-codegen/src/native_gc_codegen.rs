@@ -330,11 +330,11 @@ pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGc
             && condition.result_type == NativeType::I1
             && condition.operands == ["left", "right"]
             && matches!(
-                condition.operation,
+                &condition.operation,
                 NativeOperation::Compare {
-                    comparison: NativeComparison::NumberLessThan,
-                    ref left,
-                    ref right
+                    comparison: NativeComparison::NumberEqual,
+                    left,
+                    right
                 } if left == "left" && right == "right"
             ),
         "CFG condition must be a native Number/F64 less-than comparison"
@@ -1617,7 +1617,7 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
             slot_entries[plan.argument_slot as usize], one_root,
         ]);
 
-        let branch_condition = builder.ins().fcmp(FloatCC::LessThan, left_number, right_number);
+        let branch_condition = builder.ins().fcmp(FloatCC::Equal, left_number, right_number);
         builder.ins().brif(branch_condition, left_block, &[], right_block, &[]);
 
         // Left predecessor: arg -> left_ref -> merged_ref.
@@ -1851,7 +1851,7 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
         i32_type.const_int(plan.entry.id as u64, false).into(), collect.into(),
         slot_entries[plan.argument_slot as usize].into(), one_root.into(),
     ], "cfg_entry_collection")?;
-    let condition = builder.build_float_compare(FloatPredicate::OLT, left_number, right_number, "take_left")?;
+    let condition = builder.build_float_compare(FloatPredicate::OEQ, left_number, right_number, "take_left")?;
     builder.build_conditional_branch(condition, left_block, right_block)?;
 
     builder.position_at_end(left_block);
