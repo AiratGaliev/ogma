@@ -1969,10 +1969,14 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         .gc_frame
         .safepoints
         .iter()
-        .any(|map| map.requires_exception_handoff || map.requires_continuation_transfer)
+        .any(|map| {
+            map.exception_target.is_some()
+                || map.requires_exception_handoff
+                || map.requires_continuation_transfer
+        })
     {
         bail!(
-            "native verifier: exception handoff or suspension roots require a dedicated runtime continuation adapter"
+            "native verifier: exceptional control flow, completion handoff or suspension roots require a dedicated Runtime continuation adapter"
         );
     }
     if function.gc_frame.source_function_id != function.id {
