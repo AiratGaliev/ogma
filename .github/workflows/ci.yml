@@ -1633,6 +1633,28 @@ jobs:
           loop_profile_artifact = json.loads((artifact_dir / "ogm62-loop-shaped-source-profile.json").read_text(encoding="utf-8"))
           assert loop_profile_artifact == loop_profile
           assert loop_profile["source_path"] == "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts"
+          assert loop_profile["decision"] == "portable_ogmb_interpreter"
+          assert loop_profile["native_comparison"].startswith("not_run")
+          assert any(reason["code"] == "native.entry_signature_fallback" for reason in loop_profile["fallback_reasons"])
+          synthetic_loop = report["synthetic_core_ir_loop_profile"]
+          synthetic_loop_artifact = json.loads((artifact_dir / "ogm62-synthetic-core-ir-loop-profile.json").read_text(encoding="utf-8"))
+          assert synthetic_loop_artifact == synthetic_loop
+          assert synthetic_loop["decision"] == "native_loop_profile_measured"
+          assert synthetic_loop["workload_kind"] == "synthetic_typed_canonical_core_ir_loop"
+          assert synthetic_loop["loop_backedge_present"] is True
+          assert synthetic_loop["same_verified_native_plan_for_both_candidates"] is True
+          assert len([item for item in synthetic_loop["correctness"] if item.get("matches_interpreter_exactly")]) == 8
+          synthetic_candidates = {item["name"]: item for item in synthetic_loop["candidates"]}
+          assert set(synthetic_candidates) == {"cranelift_scalar_loop", "llvm_o2_loop"}
+          for item in synthetic_candidates.values():
+              timing = item["runtime_ns_per_call"]
+              assert timing["sample_count"] == 101 and len(timing["raw_samples_ns_per_call"]) == 101
+              assert timing["p50"] > 0 and timing["p95"] > 0 and timing["p99"] > 0
+          synthetic_llvm_ir = synthetic_candidates["llvm_o2_loop"]["llvm_ir_artifacts"]
+          assert synthetic_llvm_ir["pre_optimization_bytes"] > 0 and synthetic_llvm_ir["optimized_bytes"] > 0
+          for key in ("pre_optimization", "optimized"):
+              ir_file = artifact_dir / synthetic_llvm_ir[key]
+              assert ir_file.is_file() and ir_file.stat().st_size > 0, key
           assert loop_profile["source_frontend_and_compiler_used"] is True
           assert loop_profile["function"] == "sumFiveMapped"
           assert loop_profile["frontend_document_count"] >= 1

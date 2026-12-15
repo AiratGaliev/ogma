@@ -730,6 +730,201 @@ fn run_loop_shaped_profile(
     }))
 }
 
+fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> {
+    const FIXTURE_PATH: &str = "tests/core-ir/fixtures/positive-loop-carried-values.json";
+    const FUNCTION_NAME: &str = "loop_carried_number";
+    let source = include_str!("../../../../tests/core-ir/fixtures/positive-loop-carried-values.json");
+    let document = parse_and_verify(source).map_err(|diagnostics| {
+        anyhow!("synthetic numeric loop Core IR fixture failed verification: {diagnostics:?}")
+    })?;
+    if document.function.name != FUNCTION_NAME {
+        bail!(
+            "synthetic numeric loop fixture function name changed: expected {FUNCTION_NAME}, got {}",
+            document.function.name
+        );
+    }
+    let has_backedge = document
+        .function
+        .blocks
+        .iter()
+        .enumerate()
+        .any(|(index, block)| {
+            if let Terminator::Jump { target, .. } = &block.terminator {
+                document
+                    .function
+                    .blocks
+                    .iter()
+                    .position(|candidate| candidate.id == *target)
+                    .is_some_and(|target_index| target_index <= index)
+            } else {
+                false
+            }
+        });
+    if !has_backedge {
+        bail!("the canonical synthetic loop fixture does not contain a CFG backedge");
+    }
+
+    let function = match lower_function(&document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => {
+            return Ok(json!({
+                "decision": "portable_ogmb_interpreter",
+                "source_path": FIXTURE_PATH,
+                "function": FUNCTION_NAME,
+                "loop_backedge_present": has_backedge,
+                "fallback_reasons": reasons,
+                "native_comparison": "not_run because the OGM-63 native eligibility verifier retained the synthetic loop on the portable path"
+            }));
+        }
+    };
+    if function.parameters.len() != 3
+        || function.return_type != core_ir_lowering::NativeType::F64
+        || function.gc_frame.root_slot_count != 0
+    {
+        bail!("synthetic loop native plan has an unexpected Number/F64 ABI or GC-root profile");
+    }
+
+    let cases: Vec<[f64; 3]> = vec![
+        [0.0, 5.0, 1.0],
+        [10.0, 0.0, -2.0],
+        [-4.0, 2.0, 1.5],
+        [3.0, 3.0, 0.25],
+    ];
+    let cranelift_object = artifact_dir.join("ogm62-synthetic-loop-cranelift-scalar.o");
+    let llvm_object = artifact_dir.join("ogm62-synthetic-loop-llvm-o2.o");
+    let cranelift_shared = artifact_dir.join("libogm62-synthetic-loop-cranelift-scalar.so");
+    let llvm_shared = artifact_dir.join("libogm62-synthetic-loop-llvm-o2.so");
+    let cranelift_compile_ns = compile_cranelift(&function, &cranelift_object)?;
+    let llvm_compile_ns = compile_llvm_with_passes(&function, &llvm_object, Some("default<O2>"))?;
+    let cranelift_link_ns = link_shared(&[&cranelift_object], &cranelift_shared)?;
+    let llvm_link_ns = link_shared(&[&llvm_object], &llvm_shared)?;
+    let candidates = [
+        (
+            "cranelift_scalar_loop",
+            &cranelift_object,
+            &cranelift_shared,
+            cranelift_compile_ns,
+            cranelift_link_ns,
+        ),
+        (
+            "llvm_o2_loop",
+            &llvm_object,
+            &llvm_shared,
+            llvm_compile_ns,
+            llvm_link_ns,
+        ),
+    ];
+    let loaded = [
+        LoadedNative3::load(&cranelift_shared, &function.symbol)?,
+        LoadedNative3::load(&llvm_shared, &function.symbol)?,
+    ];
+
+    let mut correctness = Vec::new();
+    for (case, arguments) in cases.iter().enumerate() {
+        let expected = loop_interpreter_result(
+            std::slice::from_ref(&document),
+            FUNCTION_NAME,
+            arguments,
+        )?;
+        for (index, native) in loaded.iter().enumerate() {
+            let actual = native.invoke(arguments);
+            if actual.to_bits() != expected.to_bits() {
+                bail!(
+                    "synthetic Core IR loop candidate {} diverged from the production interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
+                    candidates[index].0,
+                    expected.to_bits(),
+                    actual.to_bits()
+                );
+            }
+            correctness.push(json!({
+                "candidate": candidates[index].0,
+                "case": case,
+                "result_bits": format!("0x{:016x}", actual.to_bits()),
+                "matches_interpreter_exactly": true
+            }));
+        }
+    }
+
+    const WARMUPS: usize = 5;
+    const SAMPLES: usize = 101;
+    const ITERATIONS_PER_SAMPLE: usize = 10_000;
+    for native in &loaded {
+        for _ in 0..WARMUPS {
+            black_box(native.invoke(&cases[0]));
+        }
+    }
+    let mut timings = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
+    for sample in 0..SAMPLES {
+        for offset in 0..2 {
+            let index = (sample + offset) % 2;
+            let arguments = &cases[sample % cases.len()];
+            timings[index].push(benchmark_loop_variant(
+                &loaded[index],
+                arguments,
+                ITERATIONS_PER_SAMPLE,
+            ));
+        }
+    }
+
+    let llvm_preopt_ir = llvm_object.with_extension("preopt.ll");
+    let llvm_optimized_ir = llvm_object.with_extension("optimized.ll");
+    let mut candidate_reports = Vec::new();
+    for index in 0..2 {
+        let assembly = disassemble(candidates[index].1)?;
+        candidate_reports.push(json!({
+            "name": candidates[index].0,
+            "compile_time_ns": candidates[index].3,
+            "link_time_ns": candidates[index].4,
+            "object_bytes": fs::metadata(candidates[index].1)?.len(),
+            "shared_library_bytes": fs::metadata(candidates[index].2)?.len(),
+            "llvm_ir_artifacts": if index == 1 {
+                json!({
+                    "pre_optimization": llvm_preopt_ir.file_name().context("synthetic loop LLVM preopt IR filename missing")?.to_string_lossy().to_string(),
+                    "optimized": llvm_optimized_ir.file_name().context("synthetic loop LLVM optimized IR filename missing")?.to_string_lossy().to_string(),
+                    "pre_optimization_bytes": fs::metadata(&llvm_preopt_ir)?.len(),
+                    "optimized_bytes": fs::metadata(&llvm_optimized_ir)?.len()
+                })
+            } else {
+                JsonValue::Null
+            },
+            "runtime_ns_per_call": {
+                "p50": percentile(&timings[index], 0.50)?,
+                "p95": percentile(&timings[index], 0.95)?,
+                "p99": percentile(&timings[index], 0.99)?,
+                "sample_count": SAMPLES,
+                "iterations_per_sample": ITERATIONS_PER_SAMPLE,
+                "raw_samples_ns_per_call": timings[index]
+            },
+            "machine_code": {
+                "vector_fp_instructions_observed": has_vector_fp_instructions(&assembly),
+                "vector_fp_width_bits_observed": vector_fp_width_bits(&assembly),
+                "vector_fp_instruction_lines": vector_fp_instruction_lines(&assembly),
+                "scalar_fp_instructions_observed": has_scalar_fp_instructions(&assembly),
+                "stack_memory_reference_count": stack_memory_reference_count(&assembly),
+                "stack_memory_reference_scope": "includes ABI stack arguments and frame references; not classified as compiler spills without target-specific register-allocation metadata",
+                "disassembly": assembly
+            },
+            "exact_interpreter_equivalence": true
+        }));
+    }
+    Ok(json!({
+        "decision": "native_loop_profile_measured",
+        "workload_kind": "synthetic_typed_canonical_core_ir_loop",
+        "source_path": FIXTURE_PATH,
+        "function": FUNCTION_NAME,
+        "native_symbol": function.symbol,
+        "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
+        "loop_backedge_present": has_backedge,
+        "core_ir_operation_count": document.function.blocks.iter().map(|block| block.instructions.len()).sum::<usize>(),
+        "native_plan_source_map_entries": function.source_map.len(),
+        "same_verified_native_plan_for_both_candidates": true,
+        "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
+        "correctness": correctness,
+        "candidates": candidate_reports,
+        "simd_interpretation": "This is a loop-carried Number/control-flow workload, not an independent-lane SIMD kernel. Its recurrence is preserved and no reassociation is assumed."
+    }))
+}
+
 fn git_blob_sha1(source: &[u8]) -> Result<String> {
     let mut child = Command::new("git")
         .args(["hash-object", "--stdin"])
@@ -1313,6 +1508,13 @@ fn main() -> Result<()> {
         &loop_profile_path,
         serde_json::to_vec_pretty(&loop_shaped_source_profile)?,
     )?;
+    let synthetic_core_ir_loop_profile = run_synthetic_core_ir_loop_profile(&artifact_dir)?;
+    let synthetic_loop_profile_path =
+        artifact_dir.join("ogm62-synthetic-core-ir-loop-profile.json");
+    fs::write(
+        &synthetic_loop_profile_path,
+        serde_json::to_vec_pretty(&synthetic_core_ir_loop_profile)?,
+    )?;
     let brick_breaker_aot_eligibility = assess_brick_breaker_eligibility()?;
     let function = native_plan(&document)?;
     let (source_file_id, source_line, source_column) = debug_source_location(&function)?;
@@ -1580,6 +1782,7 @@ fn main() -> Result<()> {
             "cranelift_explicit_vector_lowering_is_separately_observed": candidate_reports[1]["machine_code"]["vector_fp_instructions_observed"]
         },
         "loop_shaped_production_source_profile": loop_shaped_source_profile,
+        "synthetic_core_ir_loop_profile": synthetic_core_ir_loop_profile,
         "pinned_brick_breaker_aot_eligibility": brick_breaker_aot_eligibility,
         "debug_metadata_feasibility": {
             "candidate_backend_debug_objects": [

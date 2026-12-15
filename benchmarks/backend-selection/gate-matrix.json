@@ -753,14 +753,17 @@
         "minimal DIE/entry line only, not production debug integration"
       ],
       "loop_workload": {
-        "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
-        "frontend_compiler": "Ogma TypeScript frontend -> Core IR compiler",
+        "source": "tests/core-ir/fixtures/positive-loop-carried-values.json",
+        "frontend_typescript_source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
+        "frontend_profile": "portable_ogmb_interpreter; four interpreter cases compared bitwise with the unrolled scalar Core IR form; Dynamic/Boxed entry and lexical environment fallbacks preserved",
+        "synthetic_native_profile": "synthetic typed canonical Core IR loop-carried CFG with a real backedge",
         "native_candidates": [
           "cranelift_scalar_loop",
-          "llvm_o2_auto_vectorizer_loop"
+          "llvm_o2_loop"
         ],
-        "semantics": "per-iteration independent Number mapping followed by left-to-right Number reduction",
-        "vectorization": "actual instruction family and width recorded; not assumed"
+        "semantics": "loop-carried Number/F64 current value and step, relational exit, typed increment path, exact interpreter oracle",
+        "vectorization": "actual instruction family and width recorded; not assumed",
+        "synthetic_fixture_is_not_the_frontend_ts_function": true
       },
       "loop_unrolled_semantics": {
         "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
@@ -793,6 +796,33 @@
         "formula": "r[i] = a[i] * scale - b[i]; result = ((((initial_sum-r[0])-r[1])-r[2])-r[3])-r[4]",
         "tail": "one scalar element after two F64X2 pairs",
         "canonical_core_ir_simd_types_or_opcodes": false
+      },
+      "synthetic_core_ir_loop": {
+        "fixture": "tests/core-ir/fixtures/positive-loop-carried-values.json",
+        "profile": "ogm62-synthetic-core-ir-loop-profile.json",
+        "kind": "synthetic typed Number/F64 loop-carried CFG",
+        "function": "loop_carried_number",
+        "candidates": [
+          "cranelift_scalar_loop",
+          "llvm_o2_loop"
+        ],
+        "semantic_oracle": "production OGMB/interpreter/Runtime Heap",
+        "correctness_cases": 4,
+        "required_proof": [
+          "verified typed NativeFunction",
+          "actual CFG backedge",
+          "bitwise interpreter equality for both backends",
+          "raw interleaved samples",
+          "LLVM pre/post default<O2> IR"
+        ],
+        "separate_from_frontend_typescript_loop": true
+      },
+      "frontend_typescript_loop": {
+        "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
+        "decision": "portable_ogmb_interpreter",
+        "reason": "production frontend output retains Dynamic/Boxed entry facts and env.load/env.store; TypeScript annotations are not runtime guards",
+        "equivalence": "four bitwise interpreter comparisons against the unrolled fixed-five scalar Core IR workload",
+        "native_comparison": "not_run"
       }
     },
     "supply_chain": {
