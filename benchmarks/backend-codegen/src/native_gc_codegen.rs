@@ -1674,7 +1674,7 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
         let completion = args[9];
         let entry_safepoint = builder.ins().iconst(types::I32, 0);
         let collect = builder.ins().iconst(types::I32, i64::from(COLLECT_FLAG));
-        let root_count = builder.ins().iconst(types::I64, 2);
+        let root_count = builder.ins().iconst(types::I64, 3);
 
         let call_status = |builder: &mut FunctionBuilder<'_>,
                            module: &mut ObjectModule,
@@ -1873,7 +1873,7 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
     let call_arguments: BasicMetadataValueEnum<'_> = args[7].into();
     let arguments_len: BasicMetadataValueEnum<'_> = args[8].into();
     let completion: BasicMetadataValueEnum<'_> = args[9].into();
-    let root_count = i64_type.const_int(2, false);
+    let root_count = i64_type.const_int(3, false);
     let entry_safepoint = i32_type.const_zero();
     let collect = i32_type.const_int(u64::from(COLLECT_FLAG), false);
     let mut aggregate = i32_type.const_zero();
