@@ -1605,6 +1605,9 @@ jobs:
           assert explicit["vector_fp_width_bits_observed"] == 128
           assert explicit["stack_memory_reference_count"] >= 0
           assert "not classified as compiler spills" in explicit["stack_memory_reference_scope"]
+          assert candidates["cranelift_explicit_f64x2"]["debug_companion_bytes"] == 0
+          assert candidates["cranelift_scalar"]["debug_companion_bytes"] > 0
+          assert candidates["llvm_o2_auto_vectorizer"]["debug_companion_bytes"] > 0
           llvm_ir_artifacts = candidates["llvm_o2_auto_vectorizer"]["llvm_ir_artifacts"]
           assert llvm_ir_artifacts["pre_optimization_bytes"] > 0
           assert llvm_ir_artifacts["optimized_bytes"] > 0

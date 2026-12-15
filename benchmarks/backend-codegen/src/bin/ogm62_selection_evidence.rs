@@ -37,8 +37,9 @@ use serde_json::{Value as JsonValue, json};
 use std::{
     fs,
     hint::black_box,
+    io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Instant,
 };
 
@@ -729,12 +730,53 @@ fn run_loop_shaped_profile(
     }))
 }
 
+fn git_blob_sha1(source: &[u8]) -> Result<String> {
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start git hash-object for the pinned Brick Breaker TypeScript source")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("open git hash-object stdin")?;
+    stdin
+        .write_all(source)
+        .context("write pinned source bytes to git hash-object")?;
+    drop(stdin);
+    let output = child
+        .wait_with_output()
+        .context("wait for git hash-object")?;
+    if !output.status.success() {
+        bail!(
+            "git hash-object failed for pinned source: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let hash = String::from_utf8(output.stdout)
+        .context("git hash-object returned non-UTF-8 output")?
+        .trim()
+        .to_owned();
+    if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("git hash-object returned an invalid SHA-1 blob id: {hash:?}");
+    }
+    Ok(hash)
+}
+
 fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
     const SOURCE_PATH: &str =
         "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
     const SOURCE_COMMIT: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
     const SOURCE_BLOB: &str = "404916d5416077528920d9dbbf5a4769f5c8a502";
     let source_text = include_str!("../../sources/cge-experiments-brick-breaker-game.ts");
+    let actual_source_blob = git_blob_sha1(source_text.as_bytes())?;
+    if actual_source_blob != SOURCE_BLOB {
+        bail!(
+            "pinned Brick Breaker TypeScript source blob mismatch: expected {SOURCE_BLOB}, got {actual_source_blob}"
+        );
+    }
     let documents =
         compile_frontend_source("ogm62-pinned-brick-breaker", SOURCE_PATH, source_text)?;
     let mut aot_eligible = Vec::new();
@@ -763,6 +805,8 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
             "application": "rust-brick-breaker",
             "typescript_source": "scripts/game.ts",
             "source_blob": SOURCE_BLOB,
+            "actual_source_blob_sha1": actual_source_blob,
+            "source_blob_hash_verification": "git hash-object --stdin",
             "verified_copy_in_ogma_repo": SOURCE_PATH,
             "source_bytes_match_pinned_baseline": true
         },
@@ -1319,10 +1363,7 @@ fn main() -> Result<()> {
     )?;
 
     let cranelift_link_ns = link_shared(&[&cranelift_object, &cranelift_debug], &cranelift_shared)?;
-    let cranelift_simd_link_ns = link_shared(
-        &[&cranelift_simd_object, &cranelift_debug],
-        &cranelift_simd_shared,
-    )?;
+    let cranelift_simd_link_ns = link_shared(&[&cranelift_simd_object], &cranelift_simd_shared)?;
     let llvm_link_ns = link_shared(&[&llvm_object, &llvm_debug], &llvm_shared)?;
 
     let candidates = [
@@ -1407,12 +1448,17 @@ fn main() -> Result<()> {
         let p99 = percentile(&timings[index], 0.99)?;
         let llvm_preopt_ir = llvm_object.with_extension("preopt.ll");
         let llvm_optimized_ir = llvm_object.with_extension("optimized.ll");
+        let debug_companion_bytes = match index {
+            0 => fs::metadata(&cranelift_debug)?.len(),
+            2 => fs::metadata(&llvm_debug)?.len(),
+            _ => 0,
+        };
         candidate_reports.push(json!({
             "name": name,
             "compile_time_ns": compile_ns,
             "link_time_ns": link_ns,
             "object_bytes": fs::metadata(object_path)?.len(),
-            "debug_companion_bytes": fs::metadata(if index == 2 { &llvm_debug } else { &cranelift_debug })?.len(),
+            "debug_companion_bytes": debug_companion_bytes,
             "shared_library_bytes": fs::metadata(candidates[index].1)?.len(),
             "llvm_ir_artifacts": if index == 2 {
                 json!({
