@@ -185,10 +185,19 @@ fn report(cfg: &Config, measurements: &[Measurement]) -> String {
         } else {
             ","
         };
-        let _ = writeln!(out,
+        let _ = writeln!(
+            out,
             "    {{\"name\": \"{}\", \"unit\": \"ns/call\", \"items_per_call\": {}, \"min\": {:.3}, \"median\": {:.3}, \"p95\": {:.3}, \"p99\": {:.3}, \"max\": {:.3}, \"calls_per_second_at_median\": {:.3}}}{}",
-            m.name, m.items_per_call, m.min_ns, m.median_ns, m.p95_ns, m.p99_ns, m.max_ns,
-            1_000_000_000.0 / m.median_ns.max(f64::MIN_POSITIVE), comma);
+            m.name,
+            m.items_per_call,
+            m.min_ns,
+            m.median_ns,
+            m.p95_ns,
+            m.p99_ns,
+            m.max_ns,
+            1_000_000_000.0 / m.median_ns.max(f64::MIN_POSITIVE),
+            comma
+        );
     }
     let _ = writeln!(out, "  ],");
     let _ = writeln!(out, "  \"limitations\": [");
