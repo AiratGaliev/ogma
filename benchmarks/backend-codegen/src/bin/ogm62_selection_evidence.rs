@@ -738,10 +738,7 @@ fn git_blob_sha1(source: &[u8]) -> Result<String> {
         .stderr(Stdio::piped())
         .spawn()
         .context("start git hash-object for the pinned Brick Breaker TypeScript source")?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("open git hash-object stdin")?;
+    let mut stdin = child.stdin.take().context("open git hash-object stdin")?;
     stdin
         .write_all(source)
         .context("write pinned source bytes to git hash-object")?;
