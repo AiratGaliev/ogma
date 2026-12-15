@@ -165,11 +165,43 @@ pub struct InstructionLocation {
     pub variable_locations: Vec<JsonValue>,
 }
 
+/// Kind of activation in a mixed interpreter/native execution chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionFrameKind {
+    /// Portable register-interpreter activation.
+    Interpreter,
+    /// Host callback entered from JavaScript.
+    HostCallback,
+    /// Native AOT activation registered through the shadow-frame ABI.
+    Native,
+}
+
+/// Immutable entry in the mixed execution stack captured at a thrown completion.
+#[derive(Clone, Debug)]
+pub struct ExecutionFrameSnapshot {
+    /// Kind of executing activation.
+    pub kind: ExecutionFrameKind,
+    /// Stable function or host capability identity.
+    pub function_id: String,
+    /// Human-readable function or callback name.
+    pub function_name: String,
+    /// Static lexical environment identity for an interpreter closure, when known.
+    pub closure_context: Option<String>,
+    /// Source location when the backend can provide one.
+    pub location: Option<InstructionLocation>,
+}
+
+/// Opaque token for one active entry in the mixed execution stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecutionFrameToken(u64);
+
 /// Completion and deterministic accounting for one execution.
 #[derive(Clone, Debug)]
 pub struct ExecutionReport {
     /// Normal, thrown or interrupted completion.
     pub completion: ExecutionCompletion,
+    /// Mixed interpreter/native stack, populated when a throw escapes execution.
+    pub stack_trace: Vec<ExecutionFrameSnapshot>,
     /// Number of dispatched VM instructions.
     pub instructions_executed: u64,
     /// Remaining instruction fuel.
@@ -238,6 +270,44 @@ pub trait Host {
         Err(HostError::Denied)
     }
 
+    /// Creates a host dispatcher that shares the same callback registry for reentrant calls.
+    ///
+    /// The default denies reentry. Implementations must return an independent
+    /// dispatcher handle, not a second registry or a borrowed mutable alias.
+    fn clone_for_reentrant_execution(&self) -> Option<Box<dyn Host>> {
+        None
+    }
+
+    /// Finds the verified module that owns a JavaScript Function value.
+    ///
+    /// Embedders with multiple loaded modules override this to preserve the
+    /// function's original code and closure environment during reentrant calls.
+    fn module_for_callable(
+        &self,
+        _heap: &Heap,
+        _callee: Value,
+    ) -> Result<Option<Rc<ExecutableModule>>, InterpreterError> {
+        Ok(None)
+    }
+
+    /// Reports whether a registered host function explicitly declares re-entry.
+    fn registered_function_may_reenter(&self, _function: HostFunctionToken) -> bool {
+        false
+    }
+
+    /// Returns stable identity and name metadata for one registered callback.
+    fn registered_function_frame_info(
+        &self,
+        _function: HostFunctionToken,
+    ) -> Option<(String, String)> {
+        None
+    }
+
+    /// Reports whether a named host capability explicitly declares re-entry.
+    fn capability_may_reenter(&self, _capability: &str) -> bool {
+        false
+    }
+
     /// Queues a settled Promise reaction as a host-driven ECMAScript PromiseJob.
     ///
     /// Embedders that implement the PromiseJobs contract override this method.
@@ -274,7 +344,11 @@ pub struct HostCallContext<'a> {
     options: &'a ExecutionOptions,
     parent_depth: u32,
     this_value: Value,
+    module: Option<&'a ExecutableModule>,
+    reentrant_host: Option<Box<dyn Host>>,
+    reentrant_allowed: bool,
     call_site: Option<(&'a FunctionImage, u32)>,
+    call_site_location: Option<InstructionLocation>,
     call_site_cache: OnceCell<Option<InstructionLocation>>,
 }
 
@@ -442,11 +516,14 @@ impl HostCallContext<'_> {
     /// execution, including asynchronous completion contexts.
     #[must_use]
     pub fn call_site(&self) -> Option<&InstructionLocation> {
-        self.call_site.as_ref().and_then(|(image, offset)| {
-            self.call_site_cache
-                .get_or_init(|| image.location(*offset))
-                .as_ref()
-        })
+        self.call_site_cache
+            .get_or_init(|| {
+                self.call_site_location.clone().or_else(|| {
+                    self.call_site
+                        .and_then(|(image, offset)| image.location(offset))
+                })
+            })
+            .as_ref()
     }
 
     /// Runs a short-lived owner-thread conversion context for an asynchronous host completion.
@@ -471,7 +548,11 @@ impl HostCallContext<'_> {
             options: &options,
             parent_depth: 0,
             this_value: Value::undefined(),
+            module: None,
+            reentrant_host: None,
+            reentrant_allowed: false,
             call_site: None,
+            call_site_location: None,
             call_site_cache: OnceCell::new(),
         };
         operation(&mut context)
@@ -695,6 +776,43 @@ impl HostCallContext<'_> {
     pub const fn this_value(&self) -> Value {
         self.this_value
     }
+
+    /// Pushes a native activation into the shared mixed execution stack.
+    ///
+    /// The returned token must be removed in LIFO order before the native frame
+    /// is left. Native source locations remain absent until native debug maps
+    /// are supplied by the owning backend.
+    pub fn push_native_execution_frame(
+        &mut self,
+        function_id: u64,
+    ) -> Result<ExecutionFrameToken, InterpreterError> {
+        self.state.push_frame(ExecutionFrameSnapshot {
+            kind: ExecutionFrameKind::Native,
+            function_id: format!("native:{function_id}"),
+            function_name: format!("native function {function_id}"),
+            closure_context: None,
+            location: self.call_site().cloned(),
+        })
+    }
+
+    /// Verifies that a native activation is the current mixed-stack top.
+    ///
+    /// The embedding boundary uses this preflight before releasing the
+    /// corresponding GC shadow-root frame, preventing a partial LIFO leave.
+    pub fn validate_native_execution_frame(
+        &self,
+        token: ExecutionFrameToken,
+    ) -> Result<(), InterpreterError> {
+        self.state.validate_top_frame(token)
+    }
+
+    /// Removes a native activation previously pushed by this callback.
+    pub fn pop_native_execution_frame(
+        &mut self,
+        token: ExecutionFrameToken,
+    ) -> Result<(), InterpreterError> {
+        self.state.pop_frame(token)
+    }
     /// Allocates a JavaScript String in the active Runtime.
     ///
     /// The returned Value is transient. Retain it with `retain_value` before
@@ -816,6 +934,75 @@ impl HostCallContext<'_> {
         )
     }
 
+    /// Invokes a JavaScript Function value in the active module and Runtime.
+    ///
+    /// This is the reentrant counterpart of the ordinary VM Call operation.
+    /// It preserves the closure environment, explicit receiver, shared host
+    /// registry, instruction budget, cancellation token and execution stack.
+    pub fn call_function(
+        &mut self,
+        callee: Value,
+        this_value: Value,
+        arguments: &[Value],
+    ) -> Result<ExecutionCompletion, InterpreterError> {
+        if !self.reentrant_allowed {
+            return Err(InterpreterError::ReentrantCallUnavailable);
+        }
+        let host = self
+            .reentrant_host
+            .as_deref_mut()
+            .ok_or(InterpreterError::ReentrantCallUnavailable)?;
+        let module = if self.heap.host_function_token(callee)?.is_some() {
+            self.module
+                .ok_or(InterpreterError::ReentrantCallUnavailable)?
+        } else {
+            let current = self
+                .module
+                .ok_or(InterpreterError::ReentrantCallUnavailable)?;
+            if current.contains_callable(self.heap, callee)? {
+                current
+            } else {
+                // The registry resolver keeps closures tied to the module that
+                // created them, even when they are passed across loaded modules.
+                let resolved = host.module_for_callable(self.heap, callee)?.ok_or(
+                    InterpreterError::MissingFunction(
+                        "no loaded module owns the reentrant Function".to_owned(),
+                    ),
+                )?;
+                return resolved.execute_callable_with_state(
+                    self.heap,
+                    callee,
+                    this_value,
+                    arguments,
+                    host,
+                    self.options,
+                    self.state,
+                    self.parent_depth.checked_add(1).ok_or(
+                        InterpreterError::CallDepthExceeded {
+                            limit: self.options.max_call_depth,
+                        },
+                    )?,
+                );
+            }
+        };
+        let entry_depth =
+            self.parent_depth
+                .checked_add(1)
+                .ok_or(InterpreterError::CallDepthExceeded {
+                    limit: self.options.max_call_depth,
+                })?;
+        module.execute_callable_with_state(
+            self.heap,
+            callee,
+            this_value,
+            arguments,
+            host,
+            self.options,
+            self.state,
+            entry_depth,
+        )
+    }
+
     /// Returns the host-selected execution options shared by nested calls.
     #[must_use]
     pub const fn options(&self) -> &ExecutionOptions {
@@ -876,6 +1063,10 @@ pub enum InterpreterError {
     HostCallbackFailed,
     /// A C host callback returned an invalid completion record.
     InvalidHostCompletion,
+    /// The active host boundary has no module/dispatcher that supports reentrant JS calls.
+    ReentrantCallUnavailable,
+    /// An internal execution-frame token was popped out of LIFO order.
+    InvalidExecutionFrame,
     /// Invalid register or internal register category.
     InvalidRegister(u16),
     /// Missing constant-pool item.
@@ -1384,6 +1575,209 @@ impl ExecutableModule {
         completion.map(|completion| state.report(completion))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_callable_with_state<H: Host + ?Sized>(
+        &self,
+        heap: &mut Heap,
+        callee: Value,
+        this_value: Value,
+        arguments: &[Value],
+        host: &mut H,
+        options: &ExecutionOptions,
+        state: &mut ExecutionState,
+        entry_depth: u32,
+    ) -> Result<ExecutionCompletion, InterpreterError> {
+        if entry_depth > options.max_call_depth {
+            return Err(InterpreterError::CallDepthExceeded {
+                limit: options.max_call_depth,
+            });
+        }
+        if let Some(token) = heap.host_function_token(callee)? {
+            let scope = heap.open_scope()?;
+            let setup = (|| {
+                heap.scope_root(scope, callee)?;
+                heap.scope_root(scope, this_value)?;
+                for argument in arguments {
+                    heap.scope_root(scope, *argument)?;
+                }
+                Ok::<(), HeapError>(())
+            })();
+            if let Err(error) = setup {
+                let _ = heap.close_scope(scope);
+                return Err(error.into());
+            }
+            if let Some(reason) = state.poll(true) {
+                heap.close_scope(scope)?;
+                return Ok(ExecutionCompletion::Interrupted(reason));
+            }
+            let (function_id, function_name) = host
+                .registered_function_frame_info(token)
+                .unwrap_or_else(|| {
+                    (
+                        "registered-host-function".to_owned(),
+                        "registered host function".to_owned(),
+                    )
+                });
+            let trace_token = match state.push_frame(ExecutionFrameSnapshot {
+                kind: ExecutionFrameKind::HostCallback,
+                function_id,
+                function_name,
+                closure_context: None,
+                location: state.last_location(),
+            }) {
+                Ok(token) => token,
+                Err(error) => {
+                    let cleanup = heap.close_scope(scope);
+                    return match cleanup {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(InterpreterError::Runtime(cleanup)),
+                    };
+                }
+            };
+            let reentrant_allowed = host.registered_function_may_reenter(token);
+            let reentrant_host = reentrant_allowed
+                .then(|| host.clone_for_reentrant_execution())
+                .flatten();
+            let call_site_location = state.last_location();
+            let mut call_context = HostCallContext {
+                heap,
+                state,
+                options,
+                parent_depth: entry_depth,
+                this_value,
+                module: Some(self),
+                reentrant_host,
+                reentrant_allowed,
+                call_site: None,
+                call_site_location,
+                call_site_cache: OnceCell::new(),
+            };
+            let execution =
+                match host.call_registered_with_context(&mut call_context, token, arguments) {
+                    Ok(HostCallCompletion::Normal(value)) => call_context
+                        .heap
+                        .scope_root(scope, value)
+                        .map(|()| {
+                            call_context.state.clear_exception_stack();
+                            ExecutionCompletion::Return(value)
+                        })
+                        .map_err(InterpreterError::Runtime),
+                    Ok(HostCallCompletion::Throw(value)) | Err(HostError::Throw(value)) => {
+                        call_context
+                            .heap
+                            .scope_root(scope, value)
+                            .map(|()| {
+                                call_context.state.capture_exception_stack();
+                                ExecutionCompletion::Throw(value)
+                            })
+                            .map_err(InterpreterError::Runtime)
+                    }
+                    Ok(HostCallCompletion::Interrupted(reason)) => {
+                        call_context.state.clear_exception_stack();
+                        Ok(ExecutionCompletion::Interrupted(reason))
+                    }
+                    Err(HostError::Denied) => Err(InterpreterError::HostCapabilityDenied(
+                        "registered host function".to_owned(),
+                    )),
+                    Err(HostError::WrongRuntime) => Err(InterpreterError::HostRuntimeMismatch),
+                    Err(HostError::Runtime(error)) => Err(InterpreterError::Runtime(error)),
+                    Err(HostError::Panicked) => Err(InterpreterError::HostCallbackPanicked),
+                    Err(HostError::CallbackFailed) => Err(InterpreterError::HostCallbackFailed),
+                    Err(HostError::InvalidCompletion) => {
+                        Err(InterpreterError::InvalidHostCompletion)
+                    }
+                };
+            let pop = call_context.state.pop_frame(trace_token);
+            drop(call_context);
+            let cleanup = heap.close_scope(scope);
+            let completion = match (pop, execution, cleanup) {
+                (Err(error), _, _) => Err(error),
+                (_, Err(error), _) => Err(error),
+                (_, _, Err(error)) => Err(InterpreterError::Runtime(error)),
+                (Ok(()), Ok(completion), Ok(())) => Ok(completion),
+            }?;
+            if !matches!(completion, ExecutionCompletion::Interrupted(_))
+                && let Some(reason) = state.poll(true)
+            {
+                state.clear_exception_stack();
+                return Ok(ExecutionCompletion::Interrupted(reason));
+            }
+            return Ok(completion);
+        }
+
+        let function_id = heap.function_id(callee)?;
+        let entry_id = self.runtime_functions.get(&function_id.0).ok_or_else(|| {
+            InterpreterError::MissingFunction(format!("runtime function {}", function_id.0))
+        })?;
+        let image = self
+            .functions
+            .get(entry_id)
+            .cloned()
+            .ok_or_else(|| InterpreterError::MissingFunction(entry_id.clone()))?;
+        let depth_limit = options.max_call_depth.min(image.max_call_depth);
+        if entry_depth > depth_limit {
+            return Err(InterpreterError::CallDepthExceeded { limit: depth_limit });
+        }
+        let base_stack_bytes = state.active_stack_bytes;
+        let frame_stack_bytes = VmFrame::estimated_stack_bytes(&image);
+        let requested_stack_bytes = base_stack_bytes.saturating_add(frame_stack_bytes);
+        if requested_stack_bytes > options.max_stack_bytes {
+            return Err(InterpreterError::StackQuotaExceeded {
+                limit_bytes: options.max_stack_bytes,
+                requested_bytes: requested_stack_bytes,
+            });
+        }
+
+        let scope = heap.open_scope()?;
+        let setup = (|| {
+            heap.scope_root(scope, callee)?;
+            heap.scope_root(scope, this_value)?;
+            for argument in arguments {
+                heap.scope_root(scope, *argument)?;
+            }
+            heap.scope_root(scope, options.global_this)?;
+            heap.enter_function_call(
+                callee,
+                &image.definition,
+                this_value,
+                arguments,
+                options.global_this,
+            )
+        })();
+        let activation = match setup {
+            Ok(activation) => activation,
+            Err(error) => {
+                let _ = heap.close_scope(scope);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = heap.close_scope(scope) {
+            let _ = heap.leave_function_call(activation);
+            return Err(error.into());
+        }
+        let root_frame = match VmFrame::new(
+            heap,
+            image,
+            activation,
+            callee,
+            arguments,
+            entry_depth,
+            depth_limit,
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                let _ = heap.leave_function_call(activation);
+                return Err(error);
+            }
+        };
+        state.max_call_depth_reached = state.max_call_depth_reached.max(entry_depth);
+        state.active_stack_bytes = requested_stack_bytes;
+        state.max_stack_bytes_reached = state.max_stack_bytes_reached.max(requested_stack_bytes);
+        let completion = self.run_loop(heap, host, options, state, None, vec![root_frame]);
+        state.active_stack_bytes = base_stack_bytes;
+        completion
+    }
+
     fn execute_registered_host_callable<H: Host>(
         heap: &mut Heap,
         callee: Value,
@@ -1418,7 +1812,11 @@ impl ExecutableModule {
                 options: &options,
                 parent_depth: 1,
                 this_value: Value::undefined(),
+                module: None,
+                reentrant_host: None,
+                reentrant_allowed: false,
                 call_site: None,
+                call_site_location: None,
                 call_site_cache: OnceCell::new(),
             };
             match host.call_registered_with_context(&mut call_context, token, arguments) {
@@ -1778,7 +2176,40 @@ impl ExecutableModule {
         self.execute(heap, entry_function, arguments, &mut NoHost, options)
     }
 
-    fn run_loop<H: Host>(
+    fn run_loop<H: Host + ?Sized>(
+        &self,
+        heap: &mut Heap,
+        host: &mut H,
+        options: &ExecutionOptions,
+        state: &mut ExecutionState,
+        debugger: Option<&mut DebuggerSession>,
+        mut frames: Vec<VmFrame>,
+    ) -> Result<ExecutionCompletion, InterpreterError> {
+        let trace_base = state.call_stack.len();
+        if state.call_stack.try_reserve(frames.len()).is_err() {
+            let cleanup = self.unwind_frames(heap, &mut frames);
+            cleanup?;
+            return Err(InterpreterError::Runtime(HeapError::AllocationFailed));
+        }
+        for frame in &frames {
+            if let Err(error) = state.push_frame(ExecutionFrameSnapshot {
+                kind: ExecutionFrameKind::Interpreter,
+                function_id: frame.image.id.clone(),
+                function_name: frame.image.name.clone(),
+                closure_context: Some(frame.image.environment_id.clone()),
+                location: None,
+            }) {
+                state.truncate_frames(trace_base);
+                self.unwind_frames(heap, &mut frames)?;
+                return Err(error);
+            }
+        }
+        let result = self.run_loop_inner(heap, host, options, state, debugger, frames);
+        state.truncate_frames(trace_base);
+        result
+    }
+
+    fn run_loop_inner<H: Host + ?Sized>(
         &self,
         heap: &mut Heap,
         host: &mut H,
@@ -1822,6 +2253,7 @@ impl ExecutableModule {
                 }
             };
             state.last_location = Some((Rc::clone(&frame.image), instruction.offset));
+            state.update_interpreter_location(&frame.image, instruction.offset);
             let force_poll = operation_needs_interrupt(&instruction.operation)
                 || state.instructions_executed == 0
                 || state
@@ -1914,10 +2346,34 @@ impl ExecutableModule {
                     state.active_stack_bytes = requested_stack_bytes;
                     state.max_stack_bytes_reached =
                         state.max_stack_bytes_reached.max(requested_stack_bytes);
+                    let child = *child;
+                    if let Err(error) = state.push_frame(ExecutionFrameSnapshot {
+                        kind: ExecutionFrameKind::Interpreter,
+                        function_id: child.image.id.clone(),
+                        function_name: child.image.name.clone(),
+                        closure_context: Some(child.image.environment_id.clone()),
+                        location: None,
+                    }) {
+                        let mut cleanup_error = heap
+                            .close_scope(child.root_scope)
+                            .err()
+                            .map(InterpreterError::Runtime);
+                        if let Err(cleanup) = heap.leave_function_call(child.activation) {
+                            cleanup_error.get_or_insert(InterpreterError::Runtime(cleanup));
+                        }
+                        frames.push(frame);
+                        if let Err(cleanup) = self.unwind_frames(heap, &mut frames) {
+                            cleanup_error.get_or_insert(cleanup);
+                        }
+                        return Err(cleanup_error.unwrap_or(error));
+                    }
                     frames.push(frame);
-                    frames.push(*child);
+                    frames.push(child);
                 }
                 Ok(Step::Complete(completion)) => {
+                    if matches!(completion, ExecutionCompletion::Throw(_)) {
+                        state.capture_exception_stack();
+                    }
                     // Function exit is the return side of a call boundary.
                     // Observe cancellation/deadline before releasing the
                     // child's roots and publishing its completion to the
@@ -1944,6 +2400,15 @@ impl ExecutableModule {
                     }
                     state.active_stack_bytes =
                         state.active_stack_bytes.saturating_sub(frame.stack_bytes);
+                    if state.call_stack.last().is_some_and(|entry| {
+                        entry.snapshot.kind == ExecutionFrameKind::Interpreter
+                            && entry.snapshot.function_id == frame.image.id
+                    }) {
+                        state.call_stack.pop();
+                    } else {
+                        self.unwind_frames(heap, &mut frames)?;
+                        return Err(InterpreterError::InvalidExecutionFrame);
+                    }
                     match completion {
                         ExecutionCompletion::Return(value) => {
                             let Some(mut caller) = frames.pop() else {
@@ -2001,7 +2466,7 @@ impl ExecutableModule {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch<H: Host>(
+    fn dispatch<H: Host + ?Sized>(
         &self,
         heap: &mut Heap,
         host: &mut H,
@@ -2189,7 +2654,7 @@ impl ExecutableModule {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_call<H: Host>(
+    fn dispatch_call<H: Host + ?Sized>(
         &self,
         heap: &mut Heap,
         host: &mut H,
@@ -2290,16 +2755,30 @@ impl ExecutableModule {
                     .map(|register| read_value(frame, *register))
                     .collect::<Result<Vec<_>, _>>()?;
                 if let Some(token) = heap.host_function_token(callee)? {
+                    let reentrant_host = if host.registered_function_may_reenter(token) {
+                        host.clone_for_reentrant_execution()
+                    } else {
+                        None
+                    };
                     let mut call_context = HostCallContext {
                         heap,
                         state,
                         options,
                         parent_depth: frame.depth,
                         this_value: this_arg,
+                        module: Some(self),
+                        reentrant_host,
+                        reentrant_allowed: false,
                         call_site: Some((frame.image.as_ref(), offset)),
+                        call_site_location: None,
                         call_site_cache: OnceCell::new(),
                     };
-                    match host.call_registered_with_context(&mut call_context, token, &arguments) {
+                    match invoke_registered_host_callback(
+                        host,
+                        &mut call_context,
+                        token,
+                        &arguments,
+                    ) {
                         Ok(HostCallCompletion::Normal(value)) => {
                             call_context.heap.scope_root(scope, value)?;
                             write_register(heap, frame, destination, RegisterValue::Value(value))?;
@@ -2365,16 +2844,30 @@ impl ExecutableModule {
                     return Err(InterpreterError::Runtime(HeapError::PrototypeCycle));
                 }
                 if let Some(token) = heap.host_function_token(constructor)? {
+                    let reentrant_host = if host.registered_function_may_reenter(token) {
+                        host.clone_for_reentrant_execution()
+                    } else {
+                        None
+                    };
                     let mut call_context = HostCallContext {
                         heap,
                         state,
                         options,
                         parent_depth: frame.depth,
                         this_value: instance,
+                        module: Some(self),
+                        reentrant_host,
+                        reentrant_allowed: false,
                         call_site: Some((frame.image.as_ref(), offset)),
+                        call_site_location: None,
                         call_site_cache: OnceCell::new(),
                     };
-                    match host.call_registered_with_context(&mut call_context, token, &arguments) {
+                    match invoke_registered_host_callback(
+                        host,
+                        &mut call_context,
+                        token,
+                        &arguments,
+                    ) {
                         Ok(HostCallCompletion::Normal(value)) => {
                             let result = if matches!(
                                 value.value_type(),
@@ -2440,10 +2933,18 @@ impl ExecutableModule {
                     options,
                     parent_depth: frame.depth,
                     this_value: Value::undefined(),
+                    module: Some(self),
+                    reentrant_host: if host.capability_may_reenter(&capability) {
+                        host.clone_for_reentrant_execution()
+                    } else {
+                        None
+                    },
+                    reentrant_allowed: false,
                     call_site: Some((frame.image.as_ref(), offset)),
+                    call_site_location: None,
                     call_site_cache: OnceCell::new(),
                 };
-                match host.call_with_context(&mut call_context, &capability, &arguments) {
+                match invoke_host_capability(host, &mut call_context, &capability, &arguments) {
                     Ok(HostCallCompletion::Normal(value)) => {
                         call_context.heap.scope_root(scope, value)?;
                         write_register(heap, frame, destination, RegisterValue::Value(value))?;
@@ -2787,11 +3288,16 @@ impl ExecutableModule {
         heap: &mut Heap,
         frames: &mut Vec<VmFrame>,
     ) -> Result<(), InterpreterError> {
+        let mut first_error = None;
         while let Some(frame) = frames.pop() {
-            heap.close_scope(frame.root_scope)?;
-            heap.leave_function_call(frame.activation)?;
+            if let Err(error) = heap.close_scope(frame.root_scope) {
+                first_error.get_or_insert(InterpreterError::Runtime(error));
+            }
+            if let Err(error) = heap.leave_function_call(frame.activation) {
+                first_error.get_or_insert(InterpreterError::Runtime(error));
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -3163,6 +3669,7 @@ struct FunctionImage {
     artifact: VerifiedArtifact,
     id: String,
     name: String,
+    environment_id: String,
     parameter_count: usize,
     register_count: usize,
     max_call_depth: u32,
@@ -3292,6 +3799,7 @@ impl FunctionImage {
             artifact: raw.artifact,
             id: raw.id,
             name: raw.name,
+            environment_id: raw.environment_id,
             parameter_count: raw.parameter_count,
             register_count: raw.register_count,
             max_call_depth: raw.max_call_depth,
@@ -3426,9 +3934,33 @@ struct ExecutionState {
     capture_last_location: bool,
     active_stack_bytes: usize,
     max_stack_bytes_reached: usize,
+    call_stack: Vec<ActiveExecutionFrame>,
+    next_frame_id: u64,
+    exception_stack: Option<Vec<ExecutionFrameSnapshot>>,
+}
+
+struct ActiveExecutionFrame {
+    id: u64,
+    snapshot: ExecutionFrameSnapshot,
+    interpreter_location: Option<(Rc<FunctionImage>, u32)>,
 }
 
 impl ExecutionState {
+    fn push_host_callback_frame(
+        &mut self,
+        function_id: String,
+        function_name: String,
+        location: Option<InstructionLocation>,
+    ) -> Result<ExecutionFrameToken, InterpreterError> {
+        self.push_frame(ExecutionFrameSnapshot {
+            kind: ExecutionFrameKind::HostCallback,
+            function_id,
+            function_name,
+            closure_context: None,
+            location,
+        })
+    }
+
     fn new(options: &ExecutionOptions) -> Result<Self, InterpreterError> {
         let relative_deadline = match options.time_budget {
             Some(budget) => Some(Instant::now().checked_add(budget).ok_or(
@@ -3453,7 +3985,79 @@ impl ExecutionState {
             capture_last_location: options.capture_last_location,
             active_stack_bytes: 0,
             max_stack_bytes_reached: 0,
+            call_stack: Vec::new(),
+            next_frame_id: 1,
+            exception_stack: None,
         })
+    }
+
+    fn push_frame(
+        &mut self,
+        snapshot: ExecutionFrameSnapshot,
+    ) -> Result<ExecutionFrameToken, InterpreterError> {
+        self.call_stack
+            .try_reserve(1)
+            .map_err(|_| InterpreterError::Runtime(HeapError::AllocationFailed))?;
+        let id = self.next_frame_id;
+        self.next_frame_id = self
+            .next_frame_id
+            .checked_add(1)
+            .ok_or(InterpreterError::IdentitySpaceExceeded)?;
+        self.call_stack.push(ActiveExecutionFrame {
+            id,
+            snapshot,
+            interpreter_location: None,
+        });
+        Ok(ExecutionFrameToken(id))
+    }
+
+    fn validate_top_frame(&self, token: ExecutionFrameToken) -> Result<(), InterpreterError> {
+        if self.call_stack.last().map(|frame| frame.id) != Some(token.0) {
+            return Err(InterpreterError::InvalidExecutionFrame);
+        }
+        Ok(())
+    }
+
+    fn pop_frame(&mut self, token: ExecutionFrameToken) -> Result<(), InterpreterError> {
+        self.validate_top_frame(token)?;
+        self.call_stack.pop();
+        Ok(())
+    }
+
+    fn truncate_frames(&mut self, length: usize) {
+        self.call_stack.truncate(length);
+    }
+
+    fn update_interpreter_location(&mut self, image: &Rc<FunctionImage>, offset: u32) {
+        if let Some(frame) = self.call_stack.last_mut()
+            && frame.snapshot.kind == ExecutionFrameKind::Interpreter
+        {
+            // Keep the hot dispatch path to one cheap Rc clone and an offset
+            // write. Materialize full source/lexical metadata only if a Throw
+            // captures the mixed stack.
+            frame.interpreter_location = Some((Rc::clone(image), offset));
+        }
+    }
+
+    fn capture_exception_stack(&mut self) {
+        if self.exception_stack.is_none() {
+            self.exception_stack = Some(
+                self.call_stack
+                    .iter()
+                    .map(|frame| {
+                        let mut snapshot = frame.snapshot.clone();
+                        if let Some((image, offset)) = &frame.interpreter_location {
+                            snapshot.location = image.location(*offset);
+                        }
+                        snapshot
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    fn clear_exception_stack(&mut self) {
+        self.exception_stack = None;
     }
 
     fn poll(&self, force: bool) -> Option<ExecutionInterruption> {
@@ -3489,6 +4093,7 @@ impl ExecutionState {
     fn report(&self, completion: ExecutionCompletion) -> ExecutionReport {
         ExecutionReport {
             completion,
+            stack_trace: self.exception_stack.clone().unwrap_or_default(),
             instructions_executed: self.instructions_executed,
             fuel_remaining: self.fuel_remaining,
             max_call_depth_reached: self.max_call_depth_reached,
@@ -3692,6 +4297,78 @@ enum Step {
         destination: u16,
     },
     Complete(ExecutionCompletion),
+}
+
+fn invoke_registered_host_callback<H: Host + ?Sized>(
+    host: &mut H,
+    context: &mut HostCallContext<'_>,
+    token: HostFunctionToken,
+    arguments: &[Value],
+) -> Result<HostCallCompletion, HostError> {
+    let (function_id, function_name) =
+        host.registered_function_frame_info(token)
+            .unwrap_or_else(|| {
+                (
+                    "registered-host-function".to_owned(),
+                    "registered host callback".to_owned(),
+                )
+            });
+    let trace = context
+        .state
+        .push_host_callback_frame(function_id, function_name, context.call_site().cloned())
+        .map_err(|_| HostError::CallbackFailed)?;
+    let previous_reentrant = context.reentrant_allowed;
+    context.reentrant_allowed = host.registered_function_may_reenter(token);
+    let result = host.call_registered_with_context(context, token, arguments);
+    context.reentrant_allowed = previous_reentrant;
+    match result {
+        Ok(HostCallCompletion::Throw(_)) | Err(HostError::Throw(_)) => {
+            context.state.capture_exception_stack();
+        }
+        Ok(HostCallCompletion::Normal(_)) | Ok(HostCallCompletion::Interrupted(_)) => {
+            context.state.clear_exception_stack();
+        }
+        Err(_) => {}
+    }
+    context
+        .state
+        .pop_frame(trace)
+        .map_err(|_| HostError::InvalidCompletion)?;
+    result
+}
+
+fn invoke_host_capability<H: Host + ?Sized>(
+    host: &mut H,
+    context: &mut HostCallContext<'_>,
+    capability: &str,
+    arguments: &[Value],
+) -> Result<HostCallCompletion, HostError> {
+    let trace = context
+        .state
+        .push_host_callback_frame(
+            format!("host:{capability}"),
+            capability.to_owned(),
+            context.call_site().cloned(),
+        )
+        .map_err(|_| HostError::CallbackFailed)?;
+    let previous_reentrant = context.reentrant_allowed;
+    context.reentrant_allowed = host.capability_may_reenter(capability);
+    let result = host.call_with_context(context, capability, arguments);
+    context.reentrant_allowed = previous_reentrant;
+    match result {
+        Ok(HostCallCompletion::Throw(_)) | Err(HostError::Throw(_)) => {
+            context.state.capture_exception_stack();
+        }
+        Ok(HostCallCompletion::Normal(_)) | Ok(HostCallCompletion::Interrupted(_)) => {
+            context.state.clear_exception_stack();
+        }
+        Err(_) => {}
+    }
+    context
+        .state
+        .pop_frame(trace)
+        .map_err(|_| HostError::InvalidCompletion)?;
+    result
 }
 
 fn read_register(frame: &VmFrame, register: u16) -> Result<&RegisterValue, InterpreterError> {

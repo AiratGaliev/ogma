@@ -53,9 +53,10 @@ use jobs::{JobScheduler, PendingJob};
 
 pub use ogma_interpreter::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
-    ExecutionInterruption, ExecutionReport, Host, HostCallCompletion, HostCallContext,
-    HostCallRoot, HostError, InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport,
-    ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
+    ExecutionFrameKind, ExecutionFrameSnapshot, ExecutionFrameToken, ExecutionInterruption,
+    ExecutionReport, Host, HostCallCompletion, HostCallContext, HostCallRoot, HostError,
+    InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport, ModuleExportKind,
+    ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
 };
 
 #[cfg(any(debug_assertions, feature = "debugger"))]
@@ -79,7 +80,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 1;
+pub const ABI_MINOR: u16 = 2;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -95,6 +96,8 @@ pub const FEATURE_CALLBACKS: u64 = 1 << 3;
 pub const FEATURE_COMPLETIONS: u64 = 1 << 4;
 /// Feature bit for precise native shadow-root frames and safepoints.
 pub const FEATURE_NATIVE_ROOT_FRAMES: u64 = 1 << 5;
+/// Feature bit for reentrant native-to-interpreter Function calls.
+pub const FEATURE_EXECUTION_CALLS: u64 = 1 << 6;
 
 /// All production ABI-v1 features implemented by the embedding boundary.
 pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
@@ -102,7 +105,8 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_PERSISTENT_HANDLES
     | FEATURE_CALLBACKS
     | FEATURE_COMPLETIONS
-    | FEATURE_NATIVE_ROOT_FRAMES;
+    | FEATURE_NATIVE_ROOT_FRAMES
+    | FEATURE_EXECUTION_CALLS;
 
 const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
@@ -2970,6 +2974,7 @@ pub struct OgmaNativeRootSlotV1 {
 #[derive(Clone, Copy)]
 struct ActiveNativeFrame {
     token: NativeFrameToken,
+    execution_frame: ExecutionFrameToken,
 }
 
 /// Distinguish an invalid frame handle from a valid outer frame blocked by LIFO order.
@@ -3015,6 +3020,36 @@ pub struct OgmaCompletion {
     /// Opaque completion value.
     pub value: OgmaHandle,
 }
+
+/// Result of a reentrant native-to-interpreter call (ABI 1.2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OgmaExecutionCompletionV1 {
+    /// Must equal the exact fixed size of this record.
+    pub struct_size: u32,
+    /// Return, Throw or Interrupted completion kind.
+    pub kind: u32,
+    /// Interruption reason; zero for Return and Throw.
+    pub interruption: u32,
+    /// Reserved; must be zero.
+    pub reserved: u32,
+    /// Callback-scoped completion value; undefined for Interrupted.
+    pub value: OgmaHandle,
+}
+
+/// Native execution call returned a normal JavaScript value.
+pub const EXECUTION_COMPLETION_RETURN: u32 = 0;
+/// Native execution call returned a JavaScript Throw completion.
+pub const EXECUTION_COMPLETION_THROW: u32 = 1;
+/// Native execution call was interrupted by the shared budget or cancellation.
+pub const EXECUTION_COMPLETION_INTERRUPTED: u32 = 2;
+
+/// Shared instruction fuel was exhausted.
+pub const EXECUTION_INTERRUPTION_FUEL_EXHAUSTED: u32 = 1;
+/// The shared cancellation token was cancelled.
+pub const EXECUTION_INTERRUPTION_CANCELLED: u32 = 2;
+/// The shared execution deadline expired.
+pub const EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED: u32 = 3;
 
 /// Generic host callback from the canonical ABI-v1 host-call contract.
 pub type OgmaHostCallback = unsafe extern "C-unwind" fn(
@@ -3257,7 +3292,13 @@ impl Drop for ActiveCContextGuard {
                     .borrow_mut()
                     .remove(&frame_handle);
                 if let Some(frame) = frame {
+                    let execution_top = host_context
+                        .validate_native_execution_frame(frame.execution_frame)
+                        .is_ok();
                     let _ = host_context.leave_native_frame(frame.token);
+                    if execution_top {
+                        let _ = host_context.pop_native_execution_frame(frame.execution_frame);
+                    }
                 }
             }
             let mut roots = self.runtime.active_handles.borrow_mut();
@@ -3489,13 +3530,24 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
                 NATIVE_ROOT_PROTOCOL_VERSION as u64,
             ],
         };
+        let function_id = descriptor.function_id;
         let token = host_context
             .enter_native_frame(descriptor, entry_safepoint, &values)
             .map_err(native_heap_status)?;
-        runtime
-            .active_native_frames
-            .borrow_mut()
-            .insert(handle, ActiveNativeFrame { token });
+        let execution_frame = match host_context.push_native_execution_frame(function_id) {
+            Ok(frame) => frame,
+            Err(_) => {
+                let _ = host_context.leave_native_frame(token);
+                return Err(OgmaStatus::INTERNAL_ERROR);
+            }
+        };
+        runtime.active_native_frames.borrow_mut().insert(
+            handle,
+            ActiveNativeFrame {
+                token,
+                execution_frame,
+            },
+        );
         runtime
             .native_frame_stacks
             .borrow_mut()
@@ -3609,8 +3661,14 @@ pub unsafe extern "C" fn ogma_native_frame_leave(
             .copied()
             .ok_or(OgmaStatus::STALE_HANDLE)?;
         host_context
+            .validate_native_execution_frame(state.execution_frame)
+            .map_err(|_| OgmaStatus::BUSY)?;
+        host_context
             .leave_native_frame(state.token)
             .map_err(native_heap_status)?;
+        host_context
+            .pop_native_execution_frame(state.execution_frame)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         runtime.active_native_frames.borrow_mut().remove(&frame);
         runtime
             .native_frame_stacks
@@ -3717,6 +3775,173 @@ pub unsafe extern "C" fn ogma_native_frame_retain_root(
             .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         // SAFETY: caller provided writable output storage.
         unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Converts an interpreter boundary failure to its transport status.
+///
+/// JavaScript Throw completions are deliberately not accepted here: they are
+/// returned through OgmaExecutionCompletionV1 with OGMA_STATUS_OK.
+fn interpreter_error_to_status(error: InterpreterError) -> OgmaStatus {
+    match error {
+        InterpreterError::ReentrantCallUnavailable | InterpreterError::CallDepthExceeded { .. } => {
+            OgmaStatus::REENTRANCY_LIMIT
+        }
+        InterpreterError::HostRuntimeMismatch => OgmaStatus::STALE_HANDLE,
+        InterpreterError::HostCallbackPanicked => OgmaStatus::PANIC,
+        InterpreterError::HostCallbackFailed => OgmaStatus::CALLBACK_ERROR,
+        InterpreterError::InvalidHostCompletion => OgmaStatus::INVALID_COMPLETION,
+        _ => OgmaStatus::INTERNAL_ERROR,
+    }
+}
+
+fn host_error_to_status(error: HostError) -> OgmaStatus {
+    match error {
+        HostError::Denied | HostError::WrongRuntime => OgmaStatus::STALE_HANDLE,
+        HostError::Panicked => OgmaStatus::PANIC,
+        HostError::CallbackFailed => OgmaStatus::CALLBACK_ERROR,
+        HostError::InvalidCompletion => OgmaStatus::INVALID_COMPLETION,
+        HostError::Runtime(_) => OgmaStatus::INTERNAL_ERROR,
+        HostError::Throw(_) => OgmaStatus::INVALID_COMPLETION,
+    }
+}
+
+/// Returns the receiver supplied to the currently executing host callback.
+///
+/// The result is a callback-scoped opaque handle. It must be copied to a
+/// native shadow-root frame before any later operation that may collect.
+///
+/// # Safety
+/// runtime/context identify the active callback; out_value must be writable
+/// and aligned for one OgmaHandle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_get_this_value(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if out_value.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: supplied by the active host callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let value = host_context.this_value();
+        let handle = runtime
+            .create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Calls a JavaScript Function from an active Rust/C host callback.
+///
+/// The callee, receiver and arguments are callback-scoped opaque handles from
+/// this Runtime. The operation reuses the active module, host registry, Heap,
+/// instruction fuel, cancellation/deadline and call-depth accounting. The
+/// output is a separate completion record: JavaScript Throw is returned with
+/// OGMA_STATUS_OK and must not be interpreted as an ABI transport failure.
+///
+/// Returned/throw values are callback-scoped handles. Native callers must
+/// publish retained managed values into their active native shadow-root frame
+/// before another allocation, collection or reentrant call.
+///
+/// # Safety
+/// runtime/context identify the active callback. arguments is readable for
+/// arguments_len handles (or null when the length is zero), and out_completion
+/// is writable and aligned for one OgmaExecutionCompletionV1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_call(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    callee: OgmaHandle,
+    this_value: OgmaHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if out_completion.is_null()
+        || arguments_len > MAX_C_CALLBACK_HANDLES
+        || (arguments_len != 0 && arguments.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: supplied by the active host callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let callee = runtime
+            .resolve_temp_handle(host_context, context, callee)
+            .map_err(host_error_to_status)?;
+        if callee.value_type() != ValueType::Function {
+            return Err(OgmaStatus::TYPE_MISMATCH);
+        }
+        let this_value = runtime
+            .resolve_temp_handle(host_context, context, this_value)
+            .map_err(host_error_to_status)?;
+        let handles: &[OgmaHandle] = if arguments_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees this pointer is readable for the length.
+            unsafe { std::slice::from_raw_parts(arguments, arguments_len) }
+        };
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(arguments_len)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        for handle in handles {
+            values.push(
+                runtime
+                    .resolve_temp_handle(host_context, context, *handle)
+                    .map_err(host_error_to_status)?,
+            );
+        }
+
+        let completion = host_context
+            .call_function(callee, this_value, &values)
+            .map_err(interpreter_error_to_status)?;
+        let mut result = OgmaExecutionCompletionV1 {
+            struct_size: std::mem::size_of::<OgmaExecutionCompletionV1>() as u32,
+            ..OgmaExecutionCompletionV1::default()
+        };
+        match completion {
+            ExecutionCompletion::Return(value) => {
+                result.kind = EXECUTION_COMPLETION_RETURN;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            ExecutionCompletion::Throw(value) => {
+                result.kind = EXECUTION_COMPLETION_THROW;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            ExecutionCompletion::Interrupted(reason) => {
+                result.kind = EXECUTION_COMPLETION_INTERRUPTED;
+                result.interruption = match reason {
+                    ExecutionInterruption::FuelExhausted => EXECUTION_INTERRUPTION_FUEL_EXHAUSTED,
+                    ExecutionInterruption::Cancelled => EXECUTION_INTERRUPTION_CANCELLED,
+                    ExecutionInterruption::DeadlineExceeded => {
+                        EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED
+                    }
+                };
+            }
+        }
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_completion.write(result) };
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -4371,6 +4596,7 @@ impl HostFunctionRegistry {
             || descriptor.name_len == 0
             || usize::from(descriptor.name_len) > descriptor.name.len()
             || descriptor.effects & !KNOWN_EFFECTS != 0
+            || (descriptor.effects & EFFECT_MAY_REENTER != 0 && descriptor.abi_minor < 2)
             || descriptor.effects & EFFECT_MAY_SUSPEND != 0
             || descriptor.generic_callback.is_none()
         {
@@ -4709,6 +4935,45 @@ impl Drop for DispatchGuard {
 }
 
 impl Host for HostFunctionRegistry {
+    fn clone_for_reentrant_execution(&self) -> Option<Box<dyn Host>> {
+        Some(Box::new(self.clone()))
+    }
+
+    fn module_for_callable(
+        &self,
+        heap: &Heap,
+        callee: Value,
+    ) -> Result<Option<Rc<ExecutableModule>>, InterpreterError> {
+        let owners = self.module_owners.borrow();
+        for module in owners.iter().rev() {
+            if module.contains_callable(heap, callee)? {
+                return Ok(Some(Rc::clone(module)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn registered_function_may_reenter(&self, function: HostFunctionToken) -> bool {
+        self.snapshot_token(function)
+            .is_ok_and(|entry| entry.descriptor.effects & EFFECT_MAY_REENTER != 0)
+    }
+
+    fn registered_function_frame_info(
+        &self,
+        function: HostFunctionToken,
+    ) -> Option<(String, String)> {
+        let entry = self.snapshot_token(function).ok()?;
+        Some((
+            format!("host:{}", entry.descriptor.function_id),
+            entry.descriptor.name,
+        ))
+    }
+
+    fn capability_may_reenter(&self, capability: &str) -> bool {
+        self.snapshot(capability)
+            .is_ok_and(|entry| entry.descriptor.effects & EFFECT_MAY_REENTER != 0)
+    }
+
     fn enqueue_promise_job(
         &mut self,
         heap: &mut Heap,
@@ -6112,8 +6377,23 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_ROOT_FRAMES,
             0
         );
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_EXECUTION_CALLS,
+            0
+        );
+        assert_eq!(OgmaAbiVersion::current().minor, 2);
         assert_eq!(
-            negotiate_abi(1, 0, FEATURE_NATIVE_ROOT_FRAMES),
+            negotiate_abi(1, 0, FEATURE_NATIVE_ROOT_FRAMES | FEATURE_EXECUTION_CALLS),
+            Ok(OgmaAbiVersion::current())
+        );
+        // A 1.0/1.1 consumer remains compatible as long as it does not require
+        // the newly introduced ABI 1.2 execution-call feature.
+        assert_eq!(
+            negotiate_abi(1, 1, FEATURE_NATIVE_ROOT_FRAMES),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 1, FEATURE_EXECUTION_CALLS),
             Ok(OgmaAbiVersion::current())
         );
         assert_eq!(
@@ -6121,7 +6401,11 @@ mod tests {
             Err(AbiNegotiationError::IncompatibleVersion)
         );
         assert_eq!(
-            negotiate_abi(1, 2, 0),
+            negotiate_abi(1, 2, FEATURE_EXECUTION_CALLS),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 3, 0),
             Err(AbiNegotiationError::IncompatibleVersion)
         );
         assert_eq!(
@@ -6737,6 +7021,194 @@ mod tests {
         OgmaStatus::OK
     }
 
+    static NATIVE_CALLBACK_ERROR_MODE: u8 = 1;
+    static NATIVE_CALLBACK_PANIC_MODE: u8 = 2;
+
+    #[derive(Default)]
+    struct CNativeReentrantCapture {
+        completion: Option<OgmaExecutionCompletionV1>,
+    }
+
+    unsafe extern "C-unwind" fn c_native_reentrant_call(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments.is_null() || out_completion.is_null() || arguments_len != 2 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: the registry supplies a callback-scoped slice with two entries.
+        let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
+        let mut this_value = OgmaHandle::default();
+        // SAFETY: the active JavaScript host call owns the receiver for this callback.
+        let this_status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
+        if this_status != OgmaStatus::OK {
+            return this_status;
+        }
+        // Primitive Number arguments remain in callback-scoped handles and
+        // are not GC-managed roots. Only the Function and receiver occupy slots.
+        let live_entry = [0_u32, 1_u32];
+        let safepoints = [OgmaNativeSafepointMapV1 {
+            struct_size: std::mem::size_of::<OgmaNativeSafepointMapV1>() as u32,
+            safepoint_id: 0,
+            live_slot_count: 2,
+            reserved: 0,
+            live_slots: live_entry.as_ptr(),
+        }];
+        let descriptor = OgmaNativeFrameDescriptorV1 {
+            struct_size: std::mem::size_of::<OgmaNativeFrameDescriptorV1>() as u32,
+            protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
+            function_id: 0x6601,
+            root_slot_count: 2,
+            safepoint_count: 1,
+            safepoints: safepoints.as_ptr(),
+        };
+        let roots = [
+            OgmaNativeRootSlotV1 {
+                slot: 0,
+                reserved: 0,
+                value: arguments[0],
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 1,
+                reserved: 0,
+                value: this_value,
+            },
+        ];
+        let mut frame = OgmaNativeFrameHandle::default();
+        // SAFETY: all descriptor, map and root arrays outlive each ABI call.
+        let enter = unsafe {
+            ogma_native_frame_enter(
+                runtime,
+                &context,
+                &descriptor,
+                0,
+                roots.as_ptr(),
+                roots.len(),
+                &mut frame,
+            )
+        };
+        if enter != OgmaStatus::OK {
+            return enter;
+        }
+
+        // Force a real Runtime collection while both the callee and receiver
+        // are live only through callback handles and the published native map.
+        // SAFETY: frame and roots belong to this active callback.
+        let collected = unsafe {
+            ogma_native_frame_safepoint(
+                runtime,
+                &context,
+                &frame,
+                0,
+                NATIVE_SAFEPOINT_COLLECT,
+                roots.as_ptr(),
+                roots.len(),
+            )
+        };
+        if collected != OgmaStatus::OK {
+            return collected;
+        }
+        if user_data
+            == std::ptr::addr_of!(NATIVE_CALLBACK_ERROR_MODE)
+                .cast_mut()
+                .cast::<c_void>()
+        {
+            // Leave the native frame registered: ActiveCContextGuard must remove
+            // the GC root frame and its mixed execution-stack entry on transport error.
+            return OgmaStatus::CALLBACK_ERROR;
+        }
+        if user_data
+            == std::ptr::addr_of!(NATIVE_CALLBACK_PANIC_MODE)
+                .cast_mut()
+                .cast::<c_void>()
+        {
+            // The C-unwind callback boundary must catch this panic and run the
+            // same reverse-order native-frame cleanup before returning to the VM.
+            panic!("intentional native callback panic while native frame is active");
+        }
+
+        let mut nested = OgmaExecutionCompletionV1::default();
+        let call_status = if collected == OgmaStatus::OK {
+            // SAFETY: callee and receiver are rooted in the active native frame.
+            unsafe {
+                ogma_context_call(
+                    runtime,
+                    context,
+                    arguments[0],
+                    this_value,
+                    std::ptr::addr_of!(arguments[1]),
+                    1,
+                    &mut nested,
+                )
+            }
+        } else {
+            collected
+        };
+
+        // The completion handle remains callback-rooted independently of the
+        // native frame and is transferred to the outer callback completion.
+        // SAFETY: this frame was entered above and is still the top frame.
+        let leave = unsafe { ogma_native_frame_leave(runtime, &context, &frame) };
+        if call_status != OgmaStatus::OK {
+            return call_status;
+        }
+        if leave != OgmaStatus::OK {
+            return leave;
+        }
+
+        if nested.struct_size as usize != std::mem::size_of::<OgmaExecutionCompletionV1>()
+            || nested.reserved != 0
+        {
+            return OgmaStatus::INVALID_COMPLETION;
+        }
+        let capture = if user_data.is_null() {
+            None
+        } else {
+            // SAFETY: this test callback is registered with a live mutable
+            // CNativeReentrantCapture owned by the synchronous test scope.
+            let capture = unsafe { &mut *user_data.cast::<CNativeReentrantCapture>() };
+            capture.completion = Some(nested);
+            Some(capture)
+        };
+        if nested.kind == EXECUTION_COMPLETION_INTERRUPTED {
+            let Some(_capture) = capture else {
+                return OgmaStatus::REENTRANCY_LIMIT;
+            };
+            // The C host callback completion record has only Normal/Throw.
+            // Preserve the interruption record for the native caller, return a
+            // borrowed callback value, and let the parent execution poll its
+            // shared cancellation/deadline token after callback return.
+            // SAFETY: the dispatcher provides writable completion storage and
+            // arguments[1] remains callback-rooted until this function returns.
+            unsafe {
+                out_completion.write(OgmaCompletion {
+                    kind: COMPLETION_NORMAL,
+                    reserved: 0,
+                    value: arguments[1],
+                })
+            };
+            return OgmaStatus::OK;
+        }
+        let kind = match nested.kind {
+            EXECUTION_COMPLETION_RETURN => COMPLETION_NORMAL,
+            EXECUTION_COMPLETION_THROW => COMPLETION_THROW,
+            _ => return OgmaStatus::INVALID_COMPLETION,
+        };
+        // SAFETY: the host dispatcher provides writable completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind,
+                reserved: 0,
+                value: nested.value,
+            })
+        };
+        OgmaStatus::OK
+    }
+
     unsafe extern "C-unwind" fn c_generic_two_args_unexpected(
         _runtime: *const OgmaRuntime,
         _context: OgmaContextHandle,
@@ -6931,6 +7403,458 @@ mod tests {
     }
 
     #[test]
+    fn native_to_interpreter_call_preserves_receiver_closure_roots_and_mixed_throw_stack() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+
+        context
+            .load_module(compile_source(
+                "function maker() { const offset = 7; return function(x) { return this.base + x + offset; }; } function throwingMaker() { return function(x) { throw this.base + x; }; }",
+            ))
+            .expect("closure owner module verifies");
+        let owner_functions = context.functions().expect("closure functions");
+        let maker = owner_functions
+            .iter()
+            .find(|function| function.name == "maker")
+            .expect("maker entry")
+            .id
+            .clone();
+        let throwing_maker = owner_functions
+            .iter()
+            .find(|function| function.name == "throwingMaker")
+            .expect("throwingMaker entry")
+            .id
+            .clone();
+
+        let target = match context
+            .execute(&maker, &[], ExecutionRequest::default())
+            .expect("maker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => context
+                .persist_function(value)
+                .expect("persist returned JavaScript closure"),
+            completion => panic!("expected closure return, got {completion:?}"),
+        };
+        let throwing_target = match context
+            .execute(&throwing_maker, &[], ExecutionRequest::default())
+            .expect("throwingMaker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => context
+                .persist_function(value)
+                .expect("persist throwing JavaScript closure"),
+            completion => panic!("expected throwing closure return, got {completion:?}"),
+        };
+
+        context
+            .load_module(compile_source(
+                "function caller(target) { const receiver = { base: 35 }; receiver.native = globalThis.nativeBridge; return receiver.native(target, 5); } function throwingCaller(target) { const receiver = { base: 35 }; receiver.native = globalThis.nativeBridge; return receiver.native(target, 5); }",
+            ))
+            .expect("interpreter caller module verifies");
+        let caller_functions = context.functions().expect("caller functions");
+        let caller = caller_functions
+            .iter()
+            .find(|function| function.name == "caller")
+            .expect("caller entry")
+            .id
+            .clone();
+        let throwing_caller = caller_functions
+            .iter()
+            .find(|function| function.name == "throwingCaller")
+            .expect("throwingCaller entry")
+            .id
+            .clone();
+
+        let mut descriptor = c_host_descriptor(
+            b"ogma.native.reenter",
+            0x6601,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_call,
+            std::ptr::null_mut(),
+        );
+        descriptor.effects = EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW;
+        // Re-entry without the declared effect must fail closed.
+        // SAFETY: the static callback and null user_data outlive the registration.
+        let denied_slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("register callback without re-entry permission")
+        };
+        let denied_bridge = context
+            .create_host_function(denied_slot)
+            .expect("create denied native Function");
+        let global = context.global_this().expect("globalThis");
+        let denied_bridge_value = context
+            .resolve(denied_bridge)
+            .expect("resolve denied bridge");
+        context
+            .define_own_data_property(global, "nativeBridge", denied_bridge_value)
+            .expect("install denied bridge");
+        let target_value = context
+            .resolve_function(target)
+            .expect("resolve target closure");
+        let denied = context.execute(&caller, &[target_value], ExecutionRequest::default());
+        assert!(
+            matches!(
+                denied,
+                Err(ContextError::Interpreter(
+                    InterpreterError::HostCallbackFailed
+                ))
+            ),
+            "re-entry without EFFECT_MAY_REENTER must fail closed: {denied:?}"
+        );
+        context
+            .unregister_host_function(denied_slot)
+            .expect("unregister denied native callback");
+        context
+            .release(denied_bridge)
+            .expect("release denied bridge root");
+
+        descriptor.effects |= EFFECT_MAY_REENTER;
+        // SAFETY: the callback has static lifetime and user_data is null.
+        let slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("register callback with re-entry permission")
+        };
+        let bridge = context
+            .create_host_function(slot)
+            .expect("create native Function");
+        let bridge_value = context.resolve(bridge).expect("resolve native bridge");
+        context
+            .define_own_data_property(global, "nativeBridge", bridge_value)
+            .expect("replace global native bridge");
+
+        let target_value = context
+            .resolve_function(target)
+            .expect("resolve target closure");
+        let returned = context
+            .execute(&caller, &[target_value], ExecutionRequest::default())
+            .expect("interpreter -> native callback -> foreign-module JS closure");
+        assert!(matches!(
+            returned.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(47.0)
+        ));
+        assert!(returned.stack_trace.is_empty());
+
+        let throwing_value = context
+            .resolve_function(throwing_target)
+            .expect("resolve throwing closure");
+        let thrown = context
+            .execute(
+                &throwing_caller,
+                &[throwing_value],
+                ExecutionRequest::default(),
+            )
+            .expect("nested JavaScript Throw remains a script completion");
+        assert!(matches!(
+            thrown.completion,
+            ExecutionCompletion::Throw(value) if value.as_number() == Some(40.0)
+        ));
+        assert_eq!(
+            thrown
+                .stack_trace
+                .iter()
+                .map(|frame| frame.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                ExecutionFrameKind::Interpreter,
+                ExecutionFrameKind::HostCallback,
+                ExecutionFrameKind::Native,
+                ExecutionFrameKind::Interpreter,
+            ],
+            "throw must retain the complete mixed interpreter/native call chain"
+        );
+        assert_eq!(thrown.stack_trace[1].function_id, "host:26113");
+        assert_eq!(thrown.stack_trace[1].function_name, "ogma.native.reenter");
+        assert!(
+            thrown.stack_trace[1]
+                .location
+                .as_ref()
+                .and_then(|location| location.source.as_ref())
+                .is_some(),
+            "the native callback frame must retain its source call site"
+        );
+        assert_eq!(thrown.stack_trace[2].function_id, "native:26113");
+        assert!(
+            thrown.stack_trace[2]
+                .location
+                .as_ref()
+                .and_then(|location| location.source.as_ref())
+                .is_some(),
+            "the native frame must retain the call-site source metadata"
+        );
+        assert!(
+            thrown
+                .stack_trace
+                .last()
+                .is_some_and(|frame| frame.closure_context.is_some()),
+            "the nested closure environment identity must remain in the trace"
+        );
+
+        // A C transport error after native entry must still unwind both the
+        // Runtime shadow-root frame and the mixed execution-journal entry.
+        let mut error_descriptor = c_host_descriptor(
+            b"ogma.native.transport-error",
+            0x6602,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_call,
+            std::ptr::addr_of!(NATIVE_CALLBACK_ERROR_MODE)
+                .cast_mut()
+                .cast(),
+        );
+        error_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: callback and static mode marker outlive the registration.
+        let error_slot = unsafe {
+            context
+                .register_c_host_function(&error_descriptor)
+                .expect("register native transport-error callback")
+        };
+        let error_bridge = context
+            .create_host_function(error_slot)
+            .expect("create native transport-error Function");
+        let error_bridge_value = context
+            .resolve(error_bridge)
+            .expect("resolve native transport-error Function");
+        context
+            .define_own_data_property(global, "nativeBridge", error_bridge_value)
+            .expect("install native transport-error Function");
+        let target_value = context
+            .resolve_function(target)
+            .expect("resolve target for native transport error");
+        let transport_error =
+            context.execute(&caller, &[target_value], ExecutionRequest::default());
+        assert!(
+            matches!(
+                transport_error,
+                Err(ContextError::Interpreter(
+                    InterpreterError::HostCallbackFailed
+                ))
+            ),
+            "native callback transport error must remain distinct from JS Throw: {transport_error:?}"
+        );
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
+        context
+            .collect()
+            .expect("collect after native transport-error cleanup");
+        context
+            .unregister_host_function(error_slot)
+            .expect("unregister native transport-error callback");
+        context
+            .release(error_bridge)
+            .expect("release native transport-error Function");
+
+        // A C-unwind panic after the same native-frame/GC path must be caught
+        // and must run identical cleanup before the interpreter regains control.
+        let mut panic_descriptor = c_host_descriptor(
+            b"ogma.native.panic",
+            0x6603,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_call,
+            std::ptr::addr_of!(NATIVE_CALLBACK_PANIC_MODE)
+                .cast_mut()
+                .cast(),
+        );
+        panic_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: callback and static mode marker outlive the registration.
+        let panic_slot = unsafe {
+            context
+                .register_c_host_function(&panic_descriptor)
+                .expect("register native panic callback")
+        };
+        let panic_bridge = context
+            .create_host_function(panic_slot)
+            .expect("create native panic Function");
+        let panic_bridge_value = context
+            .resolve(panic_bridge)
+            .expect("resolve native panic Function");
+        context
+            .define_own_data_property(global, "nativeBridge", panic_bridge_value)
+            .expect("install native panic Function");
+        let target_value = context
+            .resolve_function(target)
+            .expect("resolve target for native callback panic");
+        let panic_result = context.execute(&caller, &[target_value], ExecutionRequest::default());
+        assert!(
+            matches!(
+                panic_result,
+                Err(ContextError::Interpreter(
+                    InterpreterError::HostCallbackPanicked
+                ))
+            ),
+            "C-unwind panic must be contained as HostCallbackPanicked: {panic_result:?}"
+        );
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
+        context
+            .collect()
+            .expect("collect after native panic cleanup");
+        context
+            .unregister_host_function(panic_slot)
+            .expect("unregister native panic callback");
+        context
+            .release(panic_bridge)
+            .expect("release native panic Function");
+
+        // Exercise the C ABI completion record independently of the outer
+        // two-tag host callback record. The nested JavaScript closure invokes
+        // a Rust host service that cancels the shared token while the native
+        // frame is active; ogma_context_call must return Interrupted(Cancelled).
+        context
+            .load_module(compile_source(
+                "function cancelMaker() { return function(x) { globalThis.cancelInner(); return this.base + x; }; } function cancelCaller(target) { const receiver = { base: 35 }; receiver.native = globalThis.nativeBridge; return receiver.native(target, 5); }",
+            ))
+            .expect("cancellation transition module verifies");
+        let cancel_functions = context.functions().expect("cancellation functions");
+        let cancel_maker = cancel_functions
+            .iter()
+            .find(|function| function.name == "cancelMaker")
+            .expect("cancelMaker entry")
+            .id
+            .clone();
+        let cancel_caller = cancel_functions
+            .iter()
+            .find(|function| function.name == "cancelCaller")
+            .expect("cancelCaller entry")
+            .id
+            .clone();
+        let cancel_target = match context
+            .execute(&cancel_maker, &[], ExecutionRequest::default())
+            .expect("cancelMaker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => context
+                .persist_function(value)
+                .expect("persist cancellation closure"),
+            completion => panic!("expected cancellation closure, got {completion:?}"),
+        };
+        let cancellation = CancellationToken::new();
+        let inner_cancellation = cancellation.clone();
+        let inner_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6604, "native.rust.cancel-inner"),
+                move |_call, _arguments| {
+                    inner_cancellation.cancel();
+                    Ok(HostCallCompletion::Normal(Value::undefined()))
+                },
+            )
+            .expect("register nested cancellation service");
+        let inner_bridge = context
+            .create_host_function(inner_slot)
+            .expect("create nested cancellation Function");
+        let inner_bridge_value = context
+            .resolve(inner_bridge)
+            .expect("resolve nested cancellation Function");
+        context
+            .define_own_data_property(global, "cancelInner", inner_bridge_value)
+            .expect("install nested cancellation Function");
+        let mut cancellation_capture = CNativeReentrantCapture::default();
+        let mut cancellation_descriptor = c_host_descriptor(
+            b"ogma.native.reenter-cancel",
+            0x6605,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_call,
+            std::ptr::addr_of_mut!(cancellation_capture).cast::<c_void>(),
+        );
+        cancellation_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: callback and capture storage remain alive until unregistration.
+        let cancellation_slot = unsafe {
+            context
+                .register_c_host_function(&cancellation_descriptor)
+                .expect("register cancellation-aware C bridge")
+        };
+        let cancellation_bridge = context
+            .create_host_function(cancellation_slot)
+            .expect("create cancellation-aware bridge Function");
+        let cancellation_bridge_value = context
+            .resolve(cancellation_bridge)
+            .expect("resolve cancellation-aware bridge Function");
+        context
+            .define_own_data_property(global, "nativeBridge", cancellation_bridge_value)
+            .expect("install cancellation-aware bridge");
+        let cancel_target_value = context
+            .resolve_function(cancel_target)
+            .expect("resolve cancellation closure");
+        let cancelled = context
+            .execute(
+                &cancel_caller,
+                &[cancel_target_value],
+                ExecutionRequest {
+                    cancellation: Some(cancellation.clone()),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("nested cancellation is an execution completion");
+        assert!(matches!(
+            cancelled.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        let nested_completion = cancellation_capture
+            .completion
+            .expect("C ABI recorded the nested completion");
+        assert_eq!(
+            nested_completion.struct_size as usize,
+            std::mem::size_of::<OgmaExecutionCompletionV1>()
+        );
+        assert_eq!(nested_completion.kind, EXECUTION_COMPLETION_INTERRUPTED);
+        assert_eq!(
+            nested_completion.interruption,
+            EXECUTION_INTERRUPTION_CANCELLED
+        );
+        assert_eq!(nested_completion.reserved, 0);
+        assert_eq!(nested_completion.value, OgmaHandle::default());
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
+        context
+            .unregister_host_function(cancellation_slot)
+            .expect("unregister cancellation bridge");
+        context
+            .release(cancellation_bridge)
+            .expect("release cancellation bridge");
+        context
+            .unregister_host_function(inner_slot)
+            .expect("unregister nested cancellation service");
+        context
+            .release(inner_bridge)
+            .expect("release nested cancellation Function");
+        context
+            .release_function(cancel_target)
+            .expect("release cancellation closure root");
+
+        context
+            .unregister_host_function(slot)
+            .expect("unregister native callback");
+        context.release(bridge).expect("release native bridge root");
+        context
+            .release_function(target)
+            .expect("release target root");
+        context
+            .release_function(throwing_target)
+            .expect("release throwing target root");
+    }
+
+    #[test]
     fn canonical_c_abi_layouts_match_the_m0_contract() {
         assert_eq!(std::mem::size_of::<OgmaAbiVersion>(), 24);
         assert_eq!(std::mem::size_of::<OgmaContextHandle>(), 40);
@@ -6939,6 +7863,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<OgmaPersistentHandle>(), 40);
         assert_eq!(std::mem::size_of::<OgmaCallbackHandle>(), 40);
         assert_eq!(std::mem::size_of::<OgmaCompletion>(), 48);
+        assert_eq!(std::mem::size_of::<OgmaExecutionCompletionV1>(), 56);
         assert_eq!(std::mem::size_of::<OgmaHostFunctionDescriptor>(), 216);
         assert_eq!(std::mem::size_of::<HostFunctionSlot>(), 24);
 
@@ -7189,6 +8114,26 @@ mod tests {
             unsafe { context.register_c_host_function(&descriptor) },
             Err(HostRegistrationError::InvalidDescriptor)
         );
+        descriptor.reserved_effects = 0;
+        descriptor.effects = EFFECT_MAY_REENTER;
+        descriptor.abi_minor = 1;
+        // ABI 1.1 did not define the re-entry effect bit; older descriptors
+        // must not acquire ABI 1.2 semantics by setting a formerly reserved bit.
+        // SAFETY: the descriptor's callback and inline name remain valid.
+        assert_eq!(
+            unsafe { context.register_c_host_function(&descriptor) },
+            Err(HostRegistrationError::InvalidDescriptor)
+        );
+        descriptor.abi_minor = ABI_MINOR;
+        // SAFETY: the descriptor's callback and inline name remain valid.
+        let slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("ABI 1.2 descriptor may declare re-entry")
+        };
+        context
+            .unregister_host_function(slot)
+            .expect("unregister descriptor");
     }
 
     #[test]
@@ -7507,6 +8452,384 @@ mod tests {
             "callback root survives GC"
         );
         context.release(handle).expect("release result root");
+    }
+
+    #[test]
+    fn rust_host_callback_reenters_a_foreign_module_function_with_shared_receiver_and_budget() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+
+        context
+            .load_module(compile_source(
+                "function maker() { const offset = 7; return function(x) { return this.base + x + offset; }; } function throwingMaker() { return function(x) { throw this.base + x; }; }",
+            ))
+            .expect("closure module verifies");
+        let maker = context
+            .functions()
+            .expect("closure function metadata")
+            .into_iter()
+            .find(|function| function.name == "maker")
+            .expect("maker function")
+            .id;
+        let maker_functions = context.functions().expect("maker metadata");
+        let throwing_maker = maker_functions
+            .iter()
+            .find(|function| function.name == "throwingMaker")
+            .expect("throwing maker function")
+            .id
+            .clone();
+        let target = match context
+            .execute(&maker, &[], ExecutionRequest::default())
+            .expect("maker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => {
+                context.persist_function(value).expect("persist closure")
+            }
+            completion => panic!("expected closure, got {completion:?}"),
+        };
+        let throwing_target = match context
+            .execute(&throwing_maker, &[], ExecutionRequest::default())
+            .expect("throwing maker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => context
+                .persist_function(value)
+                .expect("persist throwing closure"),
+            completion => panic!("expected throwing closure, got {completion:?}"),
+        };
+
+        context
+            .load_module(compile_source(
+                "function caller(target) { const receiver = { base: 35 }; return globalThis.rustBridge(target, receiver, 5); } function throwingCaller(target) { const receiver = { base: 35 }; return globalThis.rustBridge(target, receiver, 5); }",
+            ))
+            .expect("caller module verifies");
+        let caller_functions = context.functions().expect("caller metadata");
+        let caller = caller_functions
+            .iter()
+            .find(|function| function.name == "caller")
+            .expect("caller function")
+            .id
+            .clone();
+        let throwing_caller = caller_functions
+            .iter()
+            .find(|function| function.name == "throwingCaller")
+            .expect("throwingCaller function")
+            .id
+            .clone();
+        let global = context.global_this().expect("globalThis");
+
+        let callback = |call: &mut HostCallContext<'_>, arguments: &[Value]| {
+            let callee = *arguments.first().ok_or(HostError::CallbackFailed)?;
+            let this_value = *arguments.get(1).ok_or(HostError::CallbackFailed)?;
+            let argument = *arguments.get(2).ok_or(HostError::CallbackFailed)?;
+            let nested = call
+                .call_function(callee, this_value, &[argument])
+                .map_err(|_| HostError::CallbackFailed)?;
+            match nested {
+                ExecutionCompletion::Return(value) => Ok(HostCallCompletion::Normal(value)),
+                ExecutionCompletion::Throw(value) => Ok(HostCallCompletion::Throw(value)),
+                ExecutionCompletion::Interrupted(reason) => {
+                    Ok(HostCallCompletion::Interrupted(reason))
+                }
+            }
+        };
+
+        let denied_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6610, "native.rust.reenter"),
+                callback,
+            )
+            .expect("register Rust callback without re-entry effect");
+        let denied_bridge = context
+            .create_host_function(denied_slot)
+            .expect("create denied bridge");
+        let denied_value = context
+            .resolve(denied_bridge)
+            .expect("resolve denied bridge");
+        context
+            .define_own_data_property(global, "rustBridge", denied_value)
+            .expect("install denied bridge");
+        let denied = context.execute(
+            &caller,
+            &[context.resolve_function(target).expect("resolve target")],
+            ExecutionRequest::default(),
+        );
+        assert!(
+            matches!(
+                denied,
+                Err(ContextError::Interpreter(
+                    InterpreterError::HostCallbackFailed
+                ))
+            ),
+            "Rust callbacks must not re-enter unless EFFECT_MAY_REENTER is declared: {denied:?}"
+        );
+        context
+            .unregister_host_function(denied_slot)
+            .expect("unregister denied callback");
+        context
+            .release(denied_bridge)
+            .expect("release denied bridge root");
+
+        let slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6611, "native.rust.reenter").with_effects(
+                    EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER,
+                ),
+                callback,
+            )
+            .expect("register reentrant Rust callback");
+        let bridge = context
+            .create_host_function(slot)
+            .expect("create Rust bridge");
+        let bridge_value = context.resolve(bridge).expect("resolve Rust bridge");
+        context
+            .define_own_data_property(global, "rustBridge", bridge_value)
+            .expect("install Rust bridge");
+
+        let report = context
+            .execute(
+                &caller,
+                &[context.resolve_function(target).expect("resolve target")],
+                ExecutionRequest::default(),
+            )
+            .expect("Rust callback re-enters the foreign closure module");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(47.0)
+        ));
+        assert_eq!(
+            report
+                .stack_trace
+                .iter()
+                .map(|frame| frame.kind)
+                .collect::<Vec<_>>(),
+            Vec::<ExecutionFrameKind>::new()
+        );
+
+        let throwing_target_value = context
+            .resolve_function(throwing_target)
+            .expect("resolve throwing closure");
+        let thrown = context
+            .execute(
+                &throwing_caller,
+                &[throwing_target_value],
+                ExecutionRequest::default(),
+            )
+            .expect("Rust callback preserves the nested Throw completion");
+        assert!(matches!(
+            thrown.completion,
+            ExecutionCompletion::Throw(value) if value.as_number() == Some(40.0)
+        ));
+        assert_eq!(
+            thrown
+                .stack_trace
+                .iter()
+                .map(|frame| frame.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                ExecutionFrameKind::Interpreter,
+                ExecutionFrameKind::HostCallback,
+                ExecutionFrameKind::Interpreter,
+            ]
+        );
+        assert_eq!(thrown.stack_trace[1].function_id, "host:26129");
+        assert_eq!(thrown.stack_trace[1].function_name, "native.rust.reenter");
+        assert!(
+            thrown
+                .stack_trace
+                .last()
+                .is_some_and(|frame| frame.closure_context.is_some())
+        );
+
+        context
+            .unregister_host_function(slot)
+            .expect("unregister Rust callback");
+        context.release(bridge).expect("release Rust bridge root");
+        context
+            .release_function(target)
+            .expect("release closure root");
+        context
+            .release_function(throwing_target)
+            .expect("release throwing closure root");
+    }
+
+    #[test]
+    fn rust_reentrant_call_observes_cancellation_after_nested_host_callback() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function caller() { return globalThis.cancelBridge(); }",
+            ))
+            .expect("cancellation fixture verifies");
+        let caller = context
+            .functions()
+            .expect("fixture functions")
+            .into_iter()
+            .find(|function| function.name == "caller")
+            .expect("caller")
+            .id;
+        let global = context.global_this().expect("globalThis");
+        let cancellation = CancellationToken::new();
+        let callback_cancellation = cancellation.clone();
+        let inner_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6613, "native.rust.cancel-inner"),
+                move |_call, _arguments| {
+                    callback_cancellation.cancel();
+                    Ok(HostCallCompletion::Normal(Value::number(42.0)))
+                },
+            )
+            .expect("register nested callback that cancels the parent execution");
+        let inner_bridge = context
+            .create_host_function(inner_slot)
+            .expect("create nested cancellation callback");
+        let inner_value = context
+            .resolve(inner_bridge)
+            .expect("resolve nested cancellation callback");
+        let outer_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6612, "native.rust.cancel-outer")
+                    .with_effects(EFFECT_MAY_REENTER),
+                move |call, _arguments| {
+                    let nested = call
+                        .call_function(inner_value, Value::undefined(), &[])
+                        .map_err(|_| HostError::CallbackFailed)?;
+                    match nested {
+                        ExecutionCompletion::Return(value) => Ok(HostCallCompletion::Normal(value)),
+                        ExecutionCompletion::Throw(value) => Ok(HostCallCompletion::Throw(value)),
+                        ExecutionCompletion::Interrupted(reason) => {
+                            Ok(HostCallCompletion::Interrupted(reason))
+                        }
+                    }
+                },
+            )
+            .expect("register reentrant outer callback");
+        let outer_bridge = context
+            .create_host_function(outer_slot)
+            .expect("create outer cancellation bridge");
+        let outer_value = context
+            .resolve(outer_bridge)
+            .expect("resolve outer cancellation bridge");
+        context
+            .define_own_data_property(global, "cancelBridge", outer_value)
+            .expect("install outer cancellation bridge");
+        let report = context
+            .execute(
+                &caller,
+                &[],
+                ExecutionRequest {
+                    cancellation: Some(cancellation),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("nested callback cancellation is an execution completion");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        assert!(
+            report.instructions_executed > 0,
+            "the parent executes the call site before the nested callback cancels it"
+        );
+        context
+            .unregister_host_function(outer_slot)
+            .expect("unregister outer callback");
+        context
+            .unregister_host_function(inner_slot)
+            .expect("unregister inner callback");
+        context.release(outer_bridge).expect("release outer bridge");
+        context.release(inner_bridge).expect("release inner bridge");
+    }
+
+    #[test]
+    fn reentrant_registered_host_completion_observes_cancellation_after_nested_callback() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function caller() { return globalThis.outerBridge(); }",
+            ))
+            .expect("caller module verifies");
+        let caller = context
+            .functions()
+            .expect("caller metadata")
+            .into_iter()
+            .find(|function| function.name == "caller")
+            .expect("caller function")
+            .id;
+        let global = context.global_this().expect("globalThis");
+        let cancellation = CancellationToken::new();
+        let inner_cancellation = cancellation.clone();
+        let inner_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6613, "native.rust.inner-cancel"),
+                move |_call, _arguments| {
+                    inner_cancellation.cancel();
+                    Ok(HostCallCompletion::Normal(Value::number(17.0)))
+                },
+            )
+            .expect("register nested host callback");
+        let inner_bridge = context
+            .create_host_function(inner_slot)
+            .expect("create nested host Function");
+        let inner_value = context
+            .resolve(inner_bridge)
+            .expect("resolve nested Function");
+        let outer_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x6614, "native.rust.outer")
+                    .with_effects(EFFECT_MAY_REENTER),
+                move |call, _arguments| match call
+                    .call_function(inner_value, Value::undefined(), &[])
+                    .map_err(|_| HostError::CallbackFailed)?
+                {
+                    ExecutionCompletion::Return(value) => Ok(HostCallCompletion::Normal(value)),
+                    ExecutionCompletion::Throw(value) => Ok(HostCallCompletion::Throw(value)),
+                    ExecutionCompletion::Interrupted(reason) => {
+                        Ok(HostCallCompletion::Interrupted(reason))
+                    }
+                },
+            )
+            .expect("register reentrant host callback");
+        let outer_bridge = context
+            .create_host_function(outer_slot)
+            .expect("create outer host Function");
+        let outer_value = context
+            .resolve(outer_bridge)
+            .expect("resolve outer Function");
+        context
+            .define_own_data_property(global, "outerBridge", outer_value)
+            .expect("install outer host Function");
+
+        let report = context
+            .execute(
+                &caller,
+                &[],
+                ExecutionRequest {
+                    cancellation: Some(cancellation),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("cancellation is an execution completion, not transport failure");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        assert!(report.instructions_executed > 0);
+
+        context
+            .unregister_host_function(outer_slot)
+            .expect("unregister outer callback");
+        context
+            .unregister_host_function(inner_slot)
+            .expect("unregister inner callback");
+        context.release(outer_bridge).expect("release outer bridge");
+        context.release(inner_bridge).expect("release inner bridge");
     }
 
     #[test]

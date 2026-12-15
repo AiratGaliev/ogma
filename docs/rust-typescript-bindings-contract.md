@@ -76,14 +76,18 @@ The host callback boundary already catches Rust panics before they can unwind th
 - Borrowed Rust return values, `&str` adapter arguments, arbitrary references, raw pointers, generics, aliases, collections and arbitrary user coercions are not supported.
 - BigInt and the full 64-bit integer range are not supported until a Runtime BigInt value exists.
 - Async exports, cross-thread task scheduling and Promise/host scheduler integration remain in OGM-58.
-- The generic M1 Runtime ABI and object model are unchanged.
+- Reentrant execution does not alter the Rust value-mapping contract or shared object model.
 
 ## Determinism and compatibility
 
 The export-metadata schema is **1.2** (EXPORT_METADATA_ABI_MAJOR = 1,
-EXPORT_METADATA_ABI_MINOR = 2). The Runtime embedding ABI remains **1.0**
-(ABI_VERSION = 1, ABI_MINOR = 0); this change adds mapping behavior and typed
-wrappers without changing the fixed-layout Runtime ABI records.
+EXPORT_METADATA_ABI_MINOR = 2). The Runtime embedding ABI is **1.2**
+(ABI_VERSION = 1, ABI_MINOR = 2). ABI 1.2 adds the optional reentrant
+execution-call feature and a separate fixed-layout completion record; it does
+not change the existing ABI 1.0/1.1 records, their sizes or their ownership and
+lifetime rules. Consumers that require the new feature negotiate its feature
+bit explicitly; consumers that only require ABI 1.1 or earlier remain
+compatible.
 
 Registration requires an exact metadata and Runtime ABI major version and rejects
 a descriptor whose minor version is newer than the consumer. Older minor

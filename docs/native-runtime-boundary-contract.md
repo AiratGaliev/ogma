@@ -170,3 +170,94 @@ The current proof does not establish native lowering for arbitrary closures/call
 | Generated backend metadata | Cranelift/LLVM object entry and `OGMGC01` data symbol |
 | Real object link/runtime interaction | `ogma-ogm65-native-gc-link` and its linked Engine/Runtime/Context hosts |
 | Debugger pause and general Core IR liveness | Not established by this proof; requires a later real debugger/AOT lowering integration |
+
+
+## OGM-66 M1 Runtime integration — reentrant execution transitions
+
+The production interpreter and embedding boundary now compose the shared
+activation/completion contract with the OGM-65 Runtime shadow-root protocol.
+This is an additive integration over the existing Heap, GC, verified OGMB
+interpreter and HostFunctionRegistry; it does not add another Runtime, heap,
+collector, callback registry or object identity.
+
+- `HostCallContext::call_function` is the Rust callback entry into a JavaScript
+  Function. `ogma_context_call` is the equivalent ABI 1.2 C/native entry. Both
+  accept an explicit receiver and arguments and preserve the active module
+  owner, closure environment, Heap, cancellation/deadline, instruction fuel,
+  call-depth and stack quotas.
+- `HostFunctionRegistry` resolves the module that owns a Function before
+  dispatch. This supports closures passed between separately loaded modules
+  without executing them through an unrelated active module. The shared
+  registry clone is a dispatch handle over the same slots, generations,
+  capabilities and module-owner set.
+- Node-compatible builtin metadata remains in `ogma-node-compat`; it is not a
+  host implementation and does not grant capabilities. OGM-66 adds no Node
+  facade or alternate Node ABI. The Node adapters owned by OGM-101/96/98 must
+  register through the same Context/HostFunctionRegistry descriptors and
+  capability path; a callback that needs JS re-entry declares
+  `EFFECT_MAY_REENTER` and uses `HostCallContext::call_function`. Those
+  facade implementations and their package-level behavior remain separately
+  scoped and are not claimed by this transition proof.
+- Re-entry is gated by the registered descriptor's `EFFECT_MAY_REENTER`.
+  The capability check and token validation remain in the existing dispatch
+  path. A callback that attempts re-entry without the effect fails closed;
+  an ordinary JavaScript Throw remains a script completion.
+- `ogma_context_get_this_value` returns the active callback receiver as a
+  callback-scoped opaque handle. `ogma_context_call` returns
+  `OgmaExecutionCompletionV1`, a separate ABI 1.2 record for Return, Throw or
+  Interrupted. Interruption reasons distinguish instruction fuel exhaustion,
+  cancellation and deadline expiry. Existing ABI records retain their layout.
+- The interpreter maintains one mixed LIFO journal for Interpreter,
+  HostCallback and Native entries. Interpreter entries retain function/source
+  metadata and lexical environment identity. Callback entries retain the
+  registered function ID/name and source call site. Native entries are linked
+  to their OGM-65 GC frame and retain the stable native function ID and source
+  call site when available. A Throw snapshots this chain before unwinding and
+  keeps the snapshot attached to the outer execution report.
+- Explicit native leave and callback-guard cleanup remove both the GC frame
+  and execution-journal entry. Callback teardown runs native cleanup in reverse
+  order before callback handles are released. Nested interpreter calls return
+  before a native frame can leave; suspension is not supported across this
+  synchronous boundary.
+
+The production regression tests compile JavaScript closures in one module,
+pass them to a host callback in another module, preserve the receiver and
+captured environment through a forced collection, and verify both Return and
+Throw propagation through Interpreter → HostCallback → Native → Interpreter.
+A separate Rust callback test exercises the same Function-call contract,
+verifies Return and nested Throw propagation through
+Interpreter → HostCallback → Interpreter, and checks that the parent
+cancellation token interrupts a nested call. Negative cases prove that
+`EFFECT_MAY_REENTER` is required for both callback types.
+
+This is a runtime/ABI transition integration, not a general native backend
+implementation. OGM-62 explicitly left production backend selection at NO-GO;
+therefore these APIs do not claim that arbitrary Core IR functions are already
+lowered to production AOT machine code. A bounded generated-object proof is
+wired into the existing OGM-65 Linux evidence runner: both Cranelift and LLVM
+candidate emitters produce an OGM66R01 entry that registers a three-slot native
+frame, forces GC with callee/receiver/argument roots published, and calls the
+public ogma_context_call ABI 1.2 adapter. The generated object is linked into
+the real Engine → Runtime → Context host and executes a closure with an
+explicit receiver, captured environment and nested Rust host call; it also
+verifies a nested JavaScript Throw payload and that cancellation in a nested
+Rust callback remains an Interrupted completion rather than a host transport
+error. The host checks native frames and root snapshots are released after
+Return, Throw and Interrupted, and object re-emission is byte-identical. This proof is bounded to x86_64-unknown-linux-gnu; it is
+generated candidate evidence, not general Core IR lowering or production
+backend selection. Fast CI runs this task-scoped linked proof on OGM-65/66
+topic branches. Native budget polling, debugger pause/resume, async continuation
+roots and general handler routing remain separate work.
+
+### OGM-66 evidence map
+
+| Contract | Production implementation / evidence |
+|---|---|
+| Interpreter → native/host call | Ordinary JavaScript Function dispatch to the existing generation-checked Rust/C HostFunctionRegistry |
+| Native callback → interpreter Function | `ogma_context_call` ABI 1.2 and `HostCallContext::call_function`; linked generated Cranelift/LLVM OGM-66 object smoke |
+| Receiver, arguments and closure ownership | Callback tests invoke a foreign-module closure with explicit `this`, arguments and captured lexical state |
+| Shared heap roots and GC | Native Function/receiver published in OGM-65 shadow roots; forced collection before nested call |
+| Return/Throw/Interrupted separation | ABI `OgmaExecutionCompletionV1`; generated native entry and C/Rust callback tests assert Return/Throw payloads and Fuel/Cancel/Deadline completion tags |
+| Mixed stack/source metadata | Interpreter, callback and native frame journal captured before Throw unwind |
+| Rust callback re-entry and cancellation | Dedicated Rust and generated Cranelift/LLVM native-entry tests exercise effect-gating, nested cancellation and shared CancellationToken |
+| Teardown | Native leave plus ActiveCContextGuard reverse cleanup; existing callback error/unwind root tests |

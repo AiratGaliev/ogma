@@ -232,3 +232,66 @@ The C header contains fixed layout assertions for these new records on the suppo
 Every active callback has a native-frame stack. The embedding guard unregisters frames in reverse order on callback return, transport error or Rust unwind, then releases callback-scoped value handles. Rust panic is caught at the existing C-unwind boundary; it must not unwind through a C caller. Native frames are synchronous activations and must not cross a suspension boundary.
 
 The generated-object evidence for this additive feature is described in the OGM-65 section of `native-runtime-boundary-contract.md`. That proof executes a backend-emitted helper-call object against the real embedding Runtime on `x86_64-unknown-linux-gnu`. It does not establish general Core IR managed-value liveness or production backend selection.
+
+## Production ABI 1.2 — reentrant native/interpreter calls (OGM-66)
+
+The production embedding ABI now advertises **1.2.0** and the optional
+`FEATURE_EXECUTION_CALLS` bit. ABI 1.0/1.1 consumers remain compatible when
+they do not require the new feature. No existing ABI-v1 record was extended or
+reinterpreted. The new `OgmaExecutionCompletionV1` is a separate fixed 56-byte
+record; the C header asserts its layout.
+
+`ogma_context_get_this_value` returns the receiver of the active host callback
+as a callback-scoped `OgmaHandle`. `ogma_context_call` invokes a
+generation-checked JavaScript Function handle from that callback, with an
+explicit receiver and a bounded pointer/length argument array. It reuses the
+active Runtime heap, verified module ownership, host registry, instruction
+budget, cancellation/deadline, call-depth ceiling and stack quota. It is
+owner-thread-only and valid only during the active callback; it does not create
+another Runtime or extend any handle lifetime.
+
+The output `OgmaExecutionCompletionV1` has three tags: Return, Throw and
+Interrupted. Interrupted carries one of FuelExhausted, Cancelled or
+DeadlineExceeded. A JavaScript Throw is returned with `OGMA_STATUS_OK`; it is
+not an ABI transport failure. Interruption preserves the shared fuel,
+cancellation and deadline reason. When a C host callback adapts an Interrupted
+nested call to its older Return/Throw-only `OgmaCompletion`, it returns a
+callback-scoped neutral value; the active VM then polls the shared execution
+state and propagates the original Interrupted completion. It must not map
+ordinary cancellation/deadline to reentrancy or callback transport errors.
+Malformed pointers, stale/foreign handles, wrong value kinds, unavailable
+re-entry, callback transport failures and caught Rust panics remain non-OK
+`OgmaStatus` values. Callback-scoped Return
+and Throw handles must be copied to a persistent root or a published native
+shadow-root slot before another operation that may allocate or collect.
+
+Re-entry is explicit, not implicit. A registered callback can call
+`HostCallContext::call_function` / `ogma_context_call` only when its
+descriptor declares `EFFECT_MAY_REENTER`. For the C descriptor this effect is
+defined only from ABI minor 2 onward; registering it on an ABI 1.0/1.1
+descriptor is rejected so an older consumer cannot reinterpret a formerly
+reserved bit. The existing host registry performs the same generation,
+Runtime identity, capability and callback-lifecycle checks for both Rust and
+C registrations. A cloned dispatcher shares that
+registry and its module-owner table; it does not create a second source of
+truth. The module owner is resolved for each JavaScript Function, so a closure
+passed from another loaded module keeps its original code and lexical
+environment. The receiver and arguments are rooted during the nested call.
+
+The interpreter maintains a shared LIFO execution journal with Interpreter,
+HostCallback and Native frame kinds. Interpreter frames retain their source
+location and lexical environment identity. Host callback frames retain the
+registered function identity/name and call-site source metadata. A native
+frame is linked to the existing OGM-65 GC shadow-root frame and carries its
+stable function ID and current source call site when available. On a Throw, the
+journal is snapshotted before the throwing activation is removed; the snapshot
+survives completion propagation and native-frame cleanup. Native frame teardown
+removes both the GC root record and the mixed execution entry, including
+reverse-order cleanup after callback error or Rust unwind.
+
+This ABI is a backend-neutral boundary and does not select a production AOT
+backend. It makes the interpreter/host transition executable from a C/Rust
+native callback and lets future native entries use the same contract. General
+native lowering, native instruction budget polling, debugger integration,
+async continuations and production backend selection remain separately scoped;
+native frames must not cross suspension.

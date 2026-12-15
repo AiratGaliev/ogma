@@ -157,10 +157,25 @@ fn cfg_join_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<St
     )
 }
 
+fn reentrant_call_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+    object_inventory_with_symbols(
+        path,
+        BTreeSet::from([
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_safepoint".to_owned(),
+            "ogma_ogm66_context_call_adapter".to_owned(),
+        ]),
+        native_gc_codegen::REENTRANT_CALL_ENTRY_SYMBOL,
+        native_gc_codegen::REENTRANT_CALL_METADATA_SYMBOL,
+    )
+}
+
 fn link_and_run_host(
     backend: &str,
     allocation_object: &Path,
     cfg_join_object: &Path,
+    transition_object: &Path,
     root: &Path,
 ) -> Result<(PathBuf, String)> {
     let binary_name = match backend {
@@ -183,7 +198,9 @@ fn link_and_run_host(
         .arg("-C")
         .arg(format!("link-arg={}", allocation_object.display()))
         .arg("-C")
-        .arg(format!("link-arg={}", cfg_join_object.display()));
+        .arg(format!("link-arg={}", cfg_join_object.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", transition_object.display()));
     let build = command
         .current_dir(root)
         .output()
@@ -216,7 +233,9 @@ fn link_and_run_host(
     let stdout = String::from_utf8_lossy(&execution.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&execution.stderr).trim().to_owned();
     ensure!(
-        execution.status.success() && stdout.contains("OGM65_NATIVE_GC_OK"),
+        execution.status.success()
+            && stdout.contains("OGM65_NATIVE_GC_OK")
+            && stdout.contains("OGM66_NATIVE_INTERPRETER_OK"),
         "{backend} linked Runtime host failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     Ok((executable, stdout))
@@ -235,6 +254,8 @@ fn emit_candidate(
     let repeated_path = backend_dir.join("ogma-native-gc-repeat.o");
     let cfg_object_path = backend_dir.join("ogma-native-gc-cfg-join.o");
     let cfg_repeated_path = backend_dir.join("ogma-native-gc-cfg-join-repeat.o");
+    let transition_object_path = backend_dir.join("ogma-native-interpreter-transition.o");
+    let transition_repeated_path = backend_dir.join("ogma-native-interpreter-transition-repeat.o");
     let cfg_function = lower_native_gc_join_fixture()?;
 
     match backend {
@@ -247,6 +268,10 @@ fn emit_candidate(
                 .context("emit Cranelift OGM-65 CFG-join object")?;
             native_gc_codegen::emit_cfg_join_cranelift(&cfg_function, &cfg_repeated_path)
                 .context("repeat Cranelift OGM-65 CFG-join object emission")?;
+            native_gc_codegen::emit_reentrant_call_cranelift(&transition_object_path)
+                .context("emit Cranelift OGM-66 native interpreter transition object")?;
+            native_gc_codegen::emit_reentrant_call_cranelift(&transition_repeated_path)
+                .context("repeat Cranelift OGM-66 native interpreter transition emission")?;
         }
         "llvm" => {
             native_gc_codegen::emit_llvm(function, &object_path)
@@ -257,6 +282,10 @@ fn emit_candidate(
                 .context("emit LLVM OGM-65 CFG-join object")?;
             native_gc_codegen::emit_cfg_join_llvm(&cfg_function, &cfg_repeated_path)
                 .context("repeat LLVM OGM-65 CFG-join object emission")?;
+            native_gc_codegen::emit_reentrant_call_llvm(&transition_object_path)
+                .context("emit LLVM OGM-66 native interpreter transition object")?;
+            native_gc_codegen::emit_reentrant_call_llvm(&transition_repeated_path)
+                .context("repeat LLVM OGM-66 native interpreter transition emission")?;
         }
         _ => anyhow::bail!("unknown native backend {backend}"),
     }
@@ -273,6 +302,12 @@ fn emit_candidate(
         cfg_object_bytes == cfg_repeated_bytes,
         "{backend} OGM-65 CFG-join object emission is not deterministic"
     );
+    let transition_object_bytes = fs::read(&transition_object_path)?;
+    let transition_repeated_bytes = fs::read(&transition_repeated_path)?;
+    ensure!(
+        transition_object_bytes == transition_repeated_bytes,
+        "{backend} OGM-66 native interpreter transition object emission is not deterministic"
+    );
 
     let object_crc32 = format!("{:08x}", crc32fast::hash(&object_bytes));
     let (sections, symbols, relocations, required_symbols) =
@@ -280,6 +315,13 @@ fn emit_candidate(
     let cfg_object_crc32 = format!("{:08x}", crc32fast::hash(&cfg_object_bytes));
     let (cfg_sections, cfg_symbols, cfg_relocations, cfg_required_symbols) =
         cfg_join_object_inventory(&cfg_object_path)?;
+    let transition_object_crc32 = format!("{:08x}", crc32fast::hash(&transition_object_bytes));
+    let (
+        transition_sections,
+        transition_symbols,
+        transition_relocations,
+        transition_required_symbols,
+    ) = reentrant_call_object_inventory(&transition_object_path)?;
 
     let codegen_plan = native_gc_codegen::build_codegen_plan(function)?;
     let metadata_size = native_gc_codegen::metadata_bytes(&codegen_plan)?.len();
@@ -330,9 +372,16 @@ fn emit_candidate(
         })
         .collect::<Vec<_>>();
 
-    let (host, host_stdout) = link_and_run_host(backend, &object_path, &cfg_object_path, root)?;
+    let (host, host_stdout) = link_and_run_host(
+        backend,
+        &object_path,
+        &cfg_object_path,
+        &transition_object_path,
+        root,
+    )?;
     fs::remove_file(&repeated_path).ok();
     fs::remove_file(&cfg_repeated_path).ok();
+    fs::remove_file(&transition_repeated_path).ok();
     Ok(json!({
         "backend": backend,
         "target": target_lexicon::HOST.to_string(),
@@ -360,6 +409,18 @@ fn emit_candidate(
         "cfg_join_function_id": cfg_plan.function_id,
         "cfg_join_root_slot_count": cfg_plan.root_slot_count,
         "cfg_join_safepoints": cfg_safepoints,
+        "ogm66_transition_object_file": transition_object_path.display().to_string(),
+        "ogm66_transition_object_size_bytes": transition_object_bytes.len(),
+        "ogm66_transition_object_crc32": transition_object_crc32,
+        "ogm66_transition_object_sections": transition_sections,
+        "ogm66_transition_object_symbols": transition_symbols,
+        "ogm66_transition_object_relocations": transition_relocations,
+        "ogm66_transition_required_runtime_symbols": transition_required_symbols,
+        "ogm66_transition_deterministic_reemission": true,
+        "ogm66_transition_metadata_bytes": native_gc_codegen::reentrant_call_metadata_bytes()?.len(),
+        "ogm66_transition_function_id": native_gc_codegen::REENTRANT_CALL_FUNCTION_ID,
+        "ogm66_transition_live_root_slots": [0, 1, 2],
+        "ogm66_transition_runtime_execution": "passed",
         "host_executable": host.display().to_string(),
         "link_and_execution": "passed",
         "host_stdout": host_stdout
@@ -385,7 +446,8 @@ fn main() -> Result<()> {
     let report = json!({
         "task": "OGM-65",
         "result": "passed",
-        "proof_scope": "generated host-native objects linked into the real Engine -> Runtime -> Context embedding host; x86_64-unknown-linux-gnu only",
+        "proof_scope": "generated host-native objects linked into the real Engine -> Runtime -> Context embedding host; OGM-66 transition included; x86_64-unknown-linux-gnu only",
+        "ogm66_transition_proof_scope": "bounded generated Cranelift/LLVM entry calls the public Runtime ABI 1.2 interpreter-call adapter while a precise native shadow-root frame is active; general Core IR js.call/host.call lowering remains fail-closed and out of scope",
         "production_backend_selected": false,
         "target": target,
         "runtime_abi": {"major": abi.major, "minor": abi.minor, "patch": abi.patch},

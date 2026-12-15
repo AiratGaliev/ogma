@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OGMA_ABI_MAJOR 1u
-#define OGMA_ABI_MINOR 1u
+#define OGMA_ABI_MINOR 2u
 #define OGMA_ABI_PATCH 0u
 #define OGMA_HOST_DESCRIPTOR_VERSION 1u
 
@@ -19,6 +19,7 @@ extern "C" {
 #define OGMA_FEATURE_CALLBACKS           (UINT64_C(1) << 3)
 #define OGMA_FEATURE_COMPLETIONS         (UINT64_C(1) << 4)
 #define OGMA_FEATURE_NATIVE_ROOT_FRAMES   (UINT64_C(1) << 5)
+#define OGMA_FEATURE_EXECUTION_CALLS      (UINT64_C(1) << 6)
 #define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
 #define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
 
@@ -55,6 +56,7 @@ extern "C" {
 #define OGMA_HOST_EFFECT_MAY_GC       (1u << 1)
 #define OGMA_HOST_EFFECT_MAY_THROW    (1u << 2)
 #define OGMA_HOST_EFFECT_MAY_SUSPEND  (1u << 3)
+/* ABI 1.2: this callback may invoke ogma_context_call from its active scope. */
 #define OGMA_HOST_EFFECT_MAY_REENTER  (1u << 4)
 
 typedef uint32_t OgmaStatus;
@@ -110,6 +112,23 @@ typedef struct OgmaCompletion {
     uint32_t reserved;
     OgmaHandle value;
 } OgmaCompletion;
+
+/* Additive ABI 1.2 record: script completion remains separate from status. */
+#define OGMA_EXECUTION_COMPLETION_RETURN       0u
+#define OGMA_EXECUTION_COMPLETION_THROW        1u
+#define OGMA_EXECUTION_COMPLETION_INTERRUPTED  2u
+
+#define OGMA_EXECUTION_INTERRUPTION_FUEL_EXHAUSTED 1u
+#define OGMA_EXECUTION_INTERRUPTION_CANCELLED      2u
+#define OGMA_EXECUTION_INTERRUPTION_DEADLINE       3u
+
+typedef struct OgmaExecutionCompletionV1 {
+    uint32_t struct_size;
+    uint32_t kind;
+    uint32_t interruption;
+    uint32_t reserved;
+    OgmaHandle value;
+} OgmaExecutionCompletionV1;
 
 /* Callback argument handles are borrowed and valid only during the callback. */
 typedef OgmaStatus (*OgmaHostCallback)(
@@ -167,6 +186,18 @@ typedef struct OgmaHostFunctionSlot {
 } OgmaHostFunctionSlot;
 
 /* Active-callback-only helpers. All handles expire when their callback ends. */
+OgmaStatus ogma_context_get_this_value(
+    const OgmaRuntime *runtime,
+    OgmaContextHandle context,
+    OgmaHandle *out_value);
+OgmaStatus ogma_context_call(
+    const OgmaRuntime *runtime,
+    OgmaContextHandle context,
+    OgmaHandle callee,
+    OgmaHandle this_value,
+    const OgmaHandle *arguments,
+    size_t arguments_len,
+    OgmaExecutionCompletionV1 *out_completion);
 OgmaStatus ogma_context_collect_unrooted(
     const OgmaRuntime *runtime,
     OgmaContextHandle context);
@@ -253,6 +284,7 @@ static_assert(sizeof(OgmaRootScopeHandle) == 40, "OgmaRootScopeHandle ABI layout
 static_assert(sizeof(OgmaPersistentHandle) == 40, "OgmaPersistentHandle ABI layout mismatch");
 static_assert(sizeof(OgmaCallbackHandle) == 40, "OgmaCallbackHandle ABI layout mismatch");
 static_assert(sizeof(OgmaCompletion) == 48, "OgmaCompletion ABI layout mismatch");
+static_assert(sizeof(OgmaExecutionCompletionV1) == 56, "OgmaExecutionCompletionV1 ABI layout mismatch");
 static_assert(sizeof(OgmaHostFunctionDescriptor) == 216, "OgmaHostFunctionDescriptor ABI layout mismatch");
 static_assert(sizeof(OgmaHostFunctionSlot) == 24, "OgmaHostFunctionSlot ABI layout mismatch");
 static_assert(sizeof(OgmaNativeFrameHandle) == 40, "OgmaNativeFrameHandle ABI layout mismatch");
@@ -267,6 +299,7 @@ _Static_assert(sizeof(OgmaRootScopeHandle) == 40, "OgmaRootScopeHandle ABI layou
 _Static_assert(sizeof(OgmaPersistentHandle) == 40, "OgmaPersistentHandle ABI layout mismatch");
 _Static_assert(sizeof(OgmaCallbackHandle) == 40, "OgmaCallbackHandle ABI layout mismatch");
 _Static_assert(sizeof(OgmaCompletion) == 48, "OgmaCompletion ABI layout mismatch");
+_Static_assert(sizeof(OgmaExecutionCompletionV1) == 56, "OgmaExecutionCompletionV1 ABI layout mismatch");
 _Static_assert(sizeof(OgmaHostFunctionDescriptor) == 216, "OgmaHostFunctionDescriptor ABI layout mismatch");
 _Static_assert(sizeof(OgmaHostFunctionSlot) == 24, "OgmaHostFunctionSlot ABI layout mismatch");
 _Static_assert(sizeof(OgmaNativeFrameHandle) == 40, "OgmaNativeFrameHandle ABI layout mismatch");
