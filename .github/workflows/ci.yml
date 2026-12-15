@@ -1659,6 +1659,9 @@ jobs:
           loop_profile = report["loop_shaped_production_source_profile"]
           assert loop_profile["source_path"] == "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts"
           assert loop_profile["source_frontend_and_compiler_used"] is True
+          assert loop_profile["function"] == "sumFiveMapped"
+          assert loop_profile["frontend_document_count"] >= 1
+          assert "sumFiveMapped" in loop_profile["frontend_document_names"]
           equivalent_loop = loop_profile["loop_to_unrolled_core_ir_equivalence"]
           assert len(equivalent_loop) == 4
           assert all(item["matches_bitwise"] is True for item in equivalent_loop)

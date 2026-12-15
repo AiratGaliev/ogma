@@ -768,7 +768,8 @@
         "unrolled": "a0..a4 map to indices 0..4; b0..b4 map to bias; scale and initial_sum are shared",
         "cases": 4,
         "parity": "bitwise equality of production TypeScript loop interpreter result with unrolled canonical scalar Core IR interpreter result",
-        "explicit_simd": "Cranelift F64X2 backend-private lowering uses the same 12-parameter scalar NativeFunction as Cranelift scalar and LLVM O2"
+        "explicit_simd": "Cranelift F64X2 backend-private lowering uses the same 12-parameter scalar NativeFunction as Cranelift scalar and LLVM O2",
+        "frontend_document_selection": "select exactly one FunctionDocument named sumFiveMapped; preserve/report all other frontend-produced documents including the top-level wrapper instead of assuming source file emits a single document"
       },
       "machine_code_stack_reference_note": "Stack memory references are reported, but they are not classified as register spills because the task-scoped machine-code audit has no per-instruction allocator metadata.",
       "llvm_ir": {

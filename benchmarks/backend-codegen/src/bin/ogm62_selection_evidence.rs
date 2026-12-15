@@ -492,13 +492,26 @@ fn run_loop_shaped_profile(
     let source_text = include_str!("../../sources/ogm62-independent-loop.ts");
     let documents =
         compile_frontend_source("ogm62-independent-loop-source", SOURCE_PATH, source_text)?;
-    if documents.len() != 1 {
+    let function_documents = documents
+        .iter()
+        .filter(|document| document.function.name == "sumFiveMapped")
+        .collect::<Vec<_>>();
+    if function_documents.len() != 1 {
+        let available = documents
+            .iter()
+            .map(|document| document.function.name.as_str())
+            .collect::<Vec<_>>();
         bail!(
-            "expected one frontend-produced independent loop function from {SOURCE_PATH}, got {}",
+            "expected exactly one frontend-produced sumFiveMapped function from {SOURCE_PATH}; found {} matching document(s), total documents {}, names={available:?}",
+            function_documents.len(),
             documents.len()
         );
     }
-    let document = &documents[0];
+    let document = function_documents[0];
+    let frontend_document_names = documents
+        .iter()
+        .map(|item| item.function.name.as_str())
+        .collect::<Vec<_>>();
     let has_backedge = document
         .function
         .blocks
@@ -556,6 +569,8 @@ fn run_loop_shaped_profile(
                 "decision": "portable_ogmb_interpreter",
                 "source_path": SOURCE_PATH,
                 "source_frontend_and_compiler_used": true,
+                "frontend_document_count": documents.len(),
+                "frontend_document_names": frontend_document_names,
                 "function": document.function.name,
                 "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
                 "loop_backedge_present": has_backedge,
@@ -693,6 +708,8 @@ fn run_loop_shaped_profile(
         "decision": "native_loop_profile_measured",
         "source_path": SOURCE_PATH,
         "source_frontend_and_compiler_used": true,
+        "frontend_document_count": documents.len(),
+        "frontend_document_names": frontend_document_names,
         "function": document.function.name,
         "native_symbol": function.symbol,
         "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
