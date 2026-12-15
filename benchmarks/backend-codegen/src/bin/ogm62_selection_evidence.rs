@@ -907,7 +907,7 @@ fn emit_debug_companion(
             }
         }
         Ok(())
-    });
+    })?;
     if !invalid_relocations.is_empty() {
         bail!("invalid DWARF relocation inventory: {invalid_relocations:?}");
     }
