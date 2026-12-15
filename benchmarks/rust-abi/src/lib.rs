@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1232,7 +1232,7 @@ pub unsafe extern "C" fn ogma_context_call(
                 let callback_id = match c.read_value(r.id, function) {
                     Ok(MockValue::Function(id)) => id,
                     Ok(MockValue::Number(_) | MockValue::Boolean(_)) => {
-                        return OgmaStatus::TYPE_MISMATCH
+                        return OgmaStatus::TYPE_MISMATCH;
                     }
                     Err(e) => return e,
                 };

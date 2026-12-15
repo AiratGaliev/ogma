@@ -14,6 +14,7 @@ cranelift-module = "=0.137.2"
 cranelift-native = "=0.137.2"
 cranelift-object = "=0.137.2"
 inkwell = { version = "=0.11.0", features = ["llvm18-1-prefer-dynamic"] }
+gimli = { version = "=0.33.0", features = ["write"] }
 libloading = "=0.9.1"
 object = "=0.40.0"
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -37,6 +38,10 @@ oxc_allocator = "=0.158.0"
 [[bin]]
 name = "ogma-ogm63-core-ir-lowering"
 path = "src/bin/ogm63_core_ir_lowering.rs"
+
+[[bin]]
+name = "ogma-ogm62-selection-evidence"
+path = "src/bin/ogm62_selection_evidence.rs"
 
 [[bin]]
 name = "ogma-ogm64-native-object-link"

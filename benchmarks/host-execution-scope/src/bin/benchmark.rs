@@ -554,9 +554,7 @@ fn build_report(
     let _ = writeln!(
         output,
         "  \"timing_instrumentation\": {{\"method\":\"each single workload iteration is bracketed by two Instant reads; measured values are raw and timer overhead is not subtracted\",\"instant_pair_overhead_ns\":{{\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3}}}}},",
-        timer_overhead.p50_ns,
-        timer_overhead.p95_ns,
-        timer_overhead.p99_ns
+        timer_overhead.p50_ns, timer_overhead.p95_ns, timer_overhead.p99_ns
     );
     let _ = writeln!(
         output,
@@ -633,10 +631,22 @@ fn build_report(
         output,
         "    \"mock host dispatch only; no ECMAScript parser, interpreter or production Runtime\","
     );
-    let _ = writeln!(output, "    \"the binding-library reference is a source audit of the exact rquickjs 0.14.0 CGE profile; no rquickjs execution timings are included in the mock measurements\",");
-    let _ = writeln!(output, "    \"the single-owner benchmark is serialized by design; cross-thread contention is reported separately for the shared-lock baseline\",");
-    let _ = writeln!(output, "    \"allocation sample buffers are preallocated before measurement; process-wide counters still include any unrelated process activity during the interval\",");
-    let _ = writeln!(output, "    \"single-iteration latency percentiles include Instant timing overhead; an independent timer-pair baseline is reported and not subtracted\",");
+    let _ = writeln!(
+        output,
+        "    \"the binding-library reference is a source audit of the exact rquickjs 0.14.0 CGE profile; no rquickjs execution timings are included in the mock measurements\","
+    );
+    let _ = writeln!(
+        output,
+        "    \"the single-owner benchmark is serialized by design; cross-thread contention is reported separately for the shared-lock baseline\","
+    );
+    let _ = writeln!(
+        output,
+        "    \"allocation sample buffers are preallocated before measurement; process-wide counters still include any unrelated process activity during the interval\","
+    );
+    let _ = writeln!(
+        output,
+        "    \"single-iteration latency percentiles include Instant timing overhead; an independent timer-pair baseline is reported and not subtracted\","
+    );
     let _ = writeln!(
         output,
         "    \"timings have no machine-independent pass/fail threshold\""

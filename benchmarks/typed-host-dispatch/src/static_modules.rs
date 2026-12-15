@@ -1356,12 +1356,12 @@ fn sort_diagnostics(diagnostics: &mut Vec<ModuleDiagnostic>) {
 mod tests {
     use super::*;
     use crate::{
-        DispatchValue, HostFunctionId, JsCallable, OrdinaryHostObject, PropertyReceiver,
-        EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW,
+        DispatchValue, EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW,
+        HostFunctionId, JsCallable, OrdinaryHostObject, PropertyReceiver,
     };
     use ogma_host_execution_scope_proof::{HostExecutionContext, LibrarySyncMode};
     use ogma_rust_abi_proof::{
-        OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaRuntime, OgmaStatus, COMPLETION_NORMAL,
+        COMPLETION_NORMAL, OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaRuntime, OgmaStatus,
     };
     use std::ffi::c_void;
     use std::ptr;
@@ -1746,14 +1746,18 @@ mod tests {
         let first = modules.build_profile(&no_feature).unwrap_err();
         let second = modules.build_profile(&no_feature).unwrap_err();
         assert_eq!(first, second);
-        assert!(first
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::MissingFeature
-                && item.subject == "graphics.v2"));
-        assert!(first
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::CapabilityDenied
-                && item.subject == "render.read"));
+        assert!(
+            first
+                .iter()
+                .any(|item| item.code == ModuleDiagnosticCode::MissingFeature
+                    && item.subject == "graphics.v2")
+        );
+        assert!(
+            first
+                .iter()
+                .any(|item| item.code == ModuleDiagnosticCode::CapabilityDenied
+                    && item.subject == "render.read")
+        );
         assert!(first.windows(2).all(|pair| pair[0] <= pair[1]));
 
         let mut granted = profile(&["ogma:math"]);
@@ -1860,12 +1864,16 @@ mod tests {
         let first = modules.build_profile(&selected).unwrap_err();
         let second = modules.build_profile(&selected).unwrap_err();
         assert_eq!(first, second);
-        assert!(first
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::RuntimeImportModuleStripped));
-        assert!(first
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::NativeModuleDependencyStripped));
+        assert!(
+            first
+                .iter()
+                .any(|item| item.code == ModuleDiagnosticCode::RuntimeImportModuleStripped)
+        );
+        assert!(
+            first
+                .iter()
+                .any(|item| item.code == ModuleDiagnosticCode::NativeModuleDependencyStripped)
+        );
     }
 
     #[test]
@@ -1897,9 +1905,10 @@ mod tests {
         let plan = modules
             .build_profile(&profile(&["ogma:physics"]))
             .unwrap_err();
-        assert!(plan
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::MissingNativeDependency));
+        assert!(
+            plan.iter()
+                .any(|item| item.code == ModuleDiagnosticCode::MissingNativeDependency)
+        );
 
         let mut enabled = profile(&["ogma:physics"]);
         enabled
@@ -1967,9 +1976,11 @@ mod tests {
             .build_profile(&profile(&["ogma:alpha"]))
             .unwrap_err();
         assert_eq!(first, second);
-        assert!(first
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::DependencyCycle));
+        assert!(
+            first
+                .iter()
+                .any(|item| item.code == ModuleDiagnosticCode::DependencyCycle)
+        );
     }
 
     #[test]
@@ -1998,9 +2009,11 @@ mod tests {
         let errors = modules
             .build_profile(&profile(&["ogma:physics"]))
             .unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|item| item.code == ModuleDiagnosticCode::MissingDependency
-                && item.subject == "ogma:missing"));
+        assert!(
+            errors
+                .iter()
+                .any(|item| item.code == ModuleDiagnosticCode::MissingDependency
+                    && item.subject == "ogma:missing")
+        );
     }
 }

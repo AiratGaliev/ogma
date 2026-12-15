@@ -1,0 +1,33 @@
+OGM-62 synthetic canonical Core IR SIMD/vectorization selection fixture
+
+Source file identity: ogm62_simd_scalar_source
+Source language: synthetic
+Source path: benchmarks/backend-codegen/fixtures/ogm62-simd-scalar-kernel.coreir
+
+Function: ogm62_simd_scalar_kernel
+Parameters (all Number/F64): a0, a1, a2, a3, a4, b0, b1, b2, b3, b4, scale, initial_sum
+
+Scalar operations (15):
+  m0 = js.multiply(a0, scale)
+  m1 = js.multiply(a1, scale)
+  m2 = js.multiply(a2, scale)
+  m3 = js.multiply(a3, scale)
+  m4 = js.multiply(a4, scale)
+  r0 = js.subtract(m0, b0)
+  r1 = js.subtract(m1, b1)
+  r2 = js.subtract(m2, b2)
+  r3 = js.subtract(m3, b3)
+  r4 = js.subtract(m4, b4)
+  sum0 = js.subtract(initial_sum, r0)
+  sum1 = js.subtract(sum0, r1)
+  sum2 = js.subtract(sum1, r2)
+  sum3 = js.subtract(sum2, r3)
+  sum4 = js.subtract(sum3, r4)
+
+Return: sum4
+
+The canonical Core IR contract contains only ECMAScript Number/F64 arithmetic and
+ordinary scalar parameters/results. It has no SIMD/vector types or opcodes. Cranelift
+F64X2 lowering is a backend-private specialization of this verified scalar function:
+two complete two-lane groups plus one scalar tail. LLVM uses its ordinary O2
+auto-vectorizer. The observable reduction order is left-to-right and is preserved.

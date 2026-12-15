@@ -4,9 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GcRef {
@@ -1867,9 +1867,11 @@ mod tests {
             assert_eq!(meter.spent(), 20);
             assert_eq!(meter.poll_trace().len(), 4);
             assert_eq!(meter.poll_trace()[0], PollSite::FunctionEntry);
-            assert!(meter.poll_trace()[1..]
-                .iter()
-                .all(|site| *site == PollSite::BuiltinChunk(kind)));
+            assert!(
+                meter.poll_trace()[1..]
+                    .iter()
+                    .all(|site| *site == PollSite::BuiltinChunk(kind))
+            );
         }
     }
 

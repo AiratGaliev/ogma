@@ -25,6 +25,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use inkwell::{
     FloatPredicate, IntPredicate, OptimizationLevel,
     context::Context,
+    passes::PassBuilderOptions,
     targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
     types::BasicType,
     values::{BasicValueEnum, PhiValue},
@@ -1975,9 +1976,10 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if function.gc_frame.safepoints.iter().any(|map| {
         map.exception_target.is_some()
             || (map.requires_exception_handoff
-                && !map.instruction_id.as_deref().is_some_and(|id| {
-                    exception_flow_elided.contains(id)
-                }))
+                && !map
+                    .instruction_id
+                    .as_deref()
+                    .is_some_and(|id| exception_flow_elided.contains(id)))
             || map.requires_continuation_transfer
     }) {
         bail!(
@@ -2402,14 +2404,13 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                 );
             }
 
-            let runtime_effects_preserved =
-                matches!(
-                    (
-                        instruction.core_ir_operation.as_str(),
-                        &instruction.operation,
-                    ),
-                    ("js.object_create", NativeOperation::ObjectCreate)
-                );
+            let runtime_effects_preserved = matches!(
+                (
+                    instruction.core_ir_operation.as_str(),
+                    &instruction.operation,
+                ),
+                ("js.object_create", NativeOperation::ObjectCreate)
+            );
             let expected_elided_effects = if runtime_effects_preserved {
                 Vec::new()
             } else {
@@ -2464,66 +2465,66 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             if has_observable_effect_metadata {
                 let proof_allowed = runtime_effects_preserved
                     || matches!(
-                    (
-                        instruction.core_ir_operation.as_str(),
-                        &instruction.operation,
-                    ),
-                    ("js.to_number", NativeOperation::Copy { .. })
-                        | ("js.copy", NativeOperation::Copy { .. })
-                        | ("js.to_number", NativeOperation::ToNumberBoolean { .. })
-                        | (
-                            "js.to_number",
-                            NativeOperation::Constant {
-                                constant: NativeConstant::F64 { .. },
-                            },
-                        )
-                        | ("js.to_boolean", NativeOperation::ToBoolean { .. })
-                        | (
-                            "js.to_boolean",
-                            NativeOperation::Constant {
-                                constant: NativeConstant::I1 { .. },
-                            },
-                        )
-                        | (
-                            "js.less_than",
-                            NativeOperation::Compare {
-                                comparison: NativeComparison::NumberLessThan,
-                                ..
-                            } | NativeOperation::Constant {
-                                constant: NativeConstant::I1 { .. },
-                            }
-                        )
-                        | (
-                            "js.greater_than",
-                            NativeOperation::Compare {
-                                comparison: NativeComparison::NumberGreaterThan,
-                                ..
-                            } | NativeOperation::Constant {
-                                constant: NativeConstant::I1 { .. },
-                            }
-                        )
-                        | (
-                            "js.add",
-                            NativeOperation::Arithmetic {
-                                arithmetic: NativeArithmetic::Add,
-                                ..
-                            }
-                        )
-                        | (
-                            "js.subtract",
-                            NativeOperation::Arithmetic {
-                                arithmetic: NativeArithmetic::Subtract,
-                                ..
-                            }
-                        )
-                        | (
-                            "js.multiply",
-                            NativeOperation::Arithmetic {
-                                arithmetic: NativeArithmetic::Multiply,
-                                ..
-                            }
-                        )
-                );
+                        (
+                            instruction.core_ir_operation.as_str(),
+                            &instruction.operation,
+                        ),
+                        ("js.to_number", NativeOperation::Copy { .. })
+                            | ("js.copy", NativeOperation::Copy { .. })
+                            | ("js.to_number", NativeOperation::ToNumberBoolean { .. })
+                            | (
+                                "js.to_number",
+                                NativeOperation::Constant {
+                                    constant: NativeConstant::F64 { .. },
+                                },
+                            )
+                            | ("js.to_boolean", NativeOperation::ToBoolean { .. })
+                            | (
+                                "js.to_boolean",
+                                NativeOperation::Constant {
+                                    constant: NativeConstant::I1 { .. },
+                                },
+                            )
+                            | (
+                                "js.less_than",
+                                NativeOperation::Compare {
+                                    comparison: NativeComparison::NumberLessThan,
+                                    ..
+                                } | NativeOperation::Constant {
+                                    constant: NativeConstant::I1 { .. },
+                                }
+                            )
+                            | (
+                                "js.greater_than",
+                                NativeOperation::Compare {
+                                    comparison: NativeComparison::NumberGreaterThan,
+                                    ..
+                                } | NativeOperation::Constant {
+                                    constant: NativeConstant::I1 { .. },
+                                }
+                            )
+                            | (
+                                "js.add",
+                                NativeOperation::Arithmetic {
+                                    arithmetic: NativeArithmetic::Add,
+                                    ..
+                                }
+                            )
+                            | (
+                                "js.subtract",
+                                NativeOperation::Arithmetic {
+                                    arithmetic: NativeArithmetic::Subtract,
+                                    ..
+                                }
+                            )
+                            | (
+                                "js.multiply",
+                                NativeOperation::Arithmetic {
+                                    arithmetic: NativeArithmetic::Multiply,
+                                    ..
+                                }
+                            )
+                    );
                 if !proof_allowed {
                     bail!(
                         "native verifier: {} has effects/exception metadata without a proven primitive operation",
@@ -3048,7 +3049,209 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
 }
 
 /// Compile one shared native plan into an LLVM PIC object.
+pub fn compile_cranelift_f64x2_selection_kernel(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    verify_native_function(function)?;
+    if function.gc_frame.root_slot_count != 0 {
+        bail!("SIMD selection kernel unexpectedly requires GC roots");
+    }
+    if function.parameters.len() != 12 || function.return_type != NativeType::F64 {
+        bail!("SIMD selection kernel requires the canonical twelve-Number signature");
+    }
+    let expected_parameters = [
+        "a0",
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "b0",
+        "b1",
+        "b2",
+        "b3",
+        "b4",
+        "scale",
+        "initial_sum",
+    ];
+    if function
+        .parameters
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>()
+        != expected_parameters
+        || function.blocks.len() != 2
+        || function.blocks[0].id != "entry"
+        || function.blocks[1].id != "return_block"
+        || function.blocks[0].instructions.len() != 15
+        || !function.blocks[1].instructions.is_empty()
+    {
+        bail!("SIMD selection kernel received a different Core IR profile");
+    }
+    if !matches!(
+        &function.blocks[0].terminator,
+        NativeTerminator::Jump { target, arguments, .. }
+            if target == "return_block" && arguments.len() == 1 && arguments[0] == "sum4"
+    ) {
+        bail!("SIMD selection kernel entry does not forward the canonical scalar reduction");
+    }
+    if function.blocks[1].parameters.len() != 1
+        || function.blocks[1].parameters[0].id != "return_value"
+        || function.blocks[1].parameters[0].value_type != NativeType::F64
+        || !matches!(
+            &function.blocks[1].terminator,
+            NativeTerminator::Return { value, .. } if value == "return_value"
+        )
+    {
+        bail!("SIMD selection kernel has an unexpected canonical return block");
+    }
+    for (index, item) in function.blocks[0].instructions.iter().enumerate() {
+        let (
+            expected_operation,
+            expected_arithmetic,
+            expected_left,
+            expected_right,
+            expected_result,
+        ) = if index < 5 {
+            (
+                "js.multiply",
+                NativeArithmetic::Multiply,
+                format!("a{index}"),
+                "scale".to_owned(),
+                format!("m{index}"),
+            )
+        } else if index < 10 {
+            let lane = index - 5;
+            (
+                "js.subtract",
+                NativeArithmetic::Subtract,
+                format!("m{lane}"),
+                format!("b{lane}"),
+                format!("r{lane}"),
+            )
+        } else {
+            let lane = index - 10;
+            let previous = if lane == 0 {
+                "initial_sum".to_owned()
+            } else {
+                format!("sum{}", lane - 1)
+            };
+            (
+                "js.subtract",
+                NativeArithmetic::Subtract,
+                previous,
+                format!("r{lane}"),
+                format!("sum{lane}"),
+            )
+        };
+        if item.core_ir_operation != expected_operation
+            || item.result != expected_result
+            || !matches!(&item.operation, NativeOperation::Arithmetic { .. })
+        {
+            bail!(
+                "SIMD selection kernel instruction {index} does not match the expected scalar operation and SSA result"
+            );
+        }
+        match &item.operation {
+            NativeOperation::Arithmetic {
+                arithmetic,
+                left,
+                right,
+            } if *arithmetic == expected_arithmetic
+                && left == &expected_left
+                && right == &expected_right => {}
+            _ => bail!(
+                "SIMD selection kernel operands differ from the verified scalar Core IR at {}",
+                item.id
+            ),
+        }
+    }
+    if !function
+        .source_map
+        .iter()
+        .any(|entry| entry.id == "reduce_4" && matches!(&entry.source, Source::User { .. }))
+    {
+        bail!("SIMD selection kernel source map does not retain the final scalar reduction");
+    }
+
+    let started = Instant::now();
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed")?;
+    flag_builder.set("is_pic", "true")?;
+    let flags = settings::Flags::new(flag_builder);
+    let isa = cranelift_native::builder()
+        .map_err(|error| anyhow!(error))?
+        .finish(flags)?;
+    let mut module = ObjectModule::new(ObjectBuilder::new(
+        isa,
+        "ogma-62-simd-f64x2",
+        default_libcall_names(),
+    )?);
+    let mut signature = module.make_signature();
+    for _ in 0..12 {
+        signature.params.push(AbiParam::new(types::F64));
+    }
+    signature.returns.push(AbiParam::new(types::F64));
+    let function_id = module.declare_function(&function.symbol, Linkage::Export, &signature)?;
+    let mut context = module.make_context();
+    context.func.name = UserFuncName::user(0, function_id.as_u32());
+    context.func.signature = signature;
+    let mut builder_context = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let params = builder.block_params(entry).to_vec();
+        let a = &params[0..5];
+        let b = &params[5..10];
+        let scale = params[10];
+        let initial_sum = params[11];
+
+        // Two complete F64X2 vectors cover lanes 0..3.
+        let scale_vector = builder.ins().splat(types::F64X2, scale);
+        let mut vector_results = Vec::with_capacity(4);
+        for pair in 0..2 {
+            let first = pair * 2;
+            let a_vector = builder.ins().splat(types::F64X2, a[first]);
+            let a_vector = builder.ins().insertlane(a_vector, a[first + 1], 1);
+            let b_vector = builder.ins().splat(types::F64X2, b[first]);
+            let b_vector = builder.ins().insertlane(b_vector, b[first + 1], 1);
+            let products = builder.ins().fmul(a_vector, scale_vector);
+            let transformed = builder.ins().fsub(products, b_vector);
+            vector_results.push(builder.ins().extractlane(transformed, 0));
+            vector_results.push(builder.ins().extractlane(transformed, 1));
+        }
+
+        // Explicit scalar tail for lane 4. The observable Number reduction is
+        // identical to the verified scalar Core IR plan: ((((initial - r0) - r1)
+        // - r2) - r3) - r4.
+        let tail_product = builder.ins().fmul(a[4], scale);
+        let tail = builder.ins().fsub(tail_product, b[4]);
+        let sum0 = builder.ins().fsub(initial_sum, vector_results[0]);
+        let sum1 = builder.ins().fsub(sum0, vector_results[1]);
+        let sum2 = builder.ins().fsub(sum1, vector_results[2]);
+        let sum3 = builder.ins().fsub(sum2, vector_results[3]);
+        let sum = builder.ins().fsub(sum3, tail);
+        builder.ins().return_(&[sum]);
+        builder.seal_all_blocks();
+        builder.finalize(module.target_config());
+    }
+    module.define_function(function_id, &mut context)?;
+    module.clear_context(&mut context);
+    fs::write(path, module.finish().emit()?)?;
+    Ok(started.elapsed().as_nanos() as u64)
+}
+
 pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
+    compile_llvm_with_passes(function, path, None)
+}
+
+pub fn compile_llvm_with_passes(
+    function: &NativeFunction,
+    path: &Path,
+    pass_pipeline: Option<&str>,
+) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
         bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
@@ -3319,6 +3522,33 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
     module
         .verify()
         .map_err(|error| anyhow!("LLVM verification failed: {error}"))?;
+    if let Some(pipeline) = pass_pipeline {
+        let options = PassBuilderOptions::create();
+        options.set_verify_each(true);
+        options.set_loop_vectorization(true);
+        options.set_loop_slp_vectorization(true);
+        options.set_loop_unrolling(true);
+        let preopt_ir = path.with_extension("preopt.ll");
+        module.print_to_file(&preopt_ir).map_err(|error| {
+            anyhow!(
+                "write pre-optimization LLVM IR {}: {error}",
+                preopt_ir.display()
+            )
+        })?;
+        module
+            .run_passes(pipeline, &machine, options)
+            .map_err(|error| anyhow!("LLVM pass pipeline {pipeline:?} failed: {error}"))?;
+        module
+            .verify()
+            .map_err(|error| anyhow!("LLVM verification after {pipeline:?} failed: {error}"))?;
+        let optimized_ir = path.with_extension("optimized.ll");
+        module.print_to_file(&optimized_ir).map_err(|error| {
+            anyhow!(
+                "write optimized LLVM IR {}: {error}",
+                optimized_ir.display()
+            )
+        })?;
+    }
     machine
         .write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("LLVM object emission failed: {error}"))?;
@@ -4652,9 +4882,8 @@ mod tests {
     #[test]
     fn object_create_preserves_runtime_effects_and_publishes_exact_allocation_roots() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source =
-            fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-allocation.json"))
-                .expect("read OGM-65 object-allocation Core IR fixture");
+        let source = fs::read_to_string(manifest.join("fixtures/ogm65-native-gc-allocation.json"))
+            .expect("read OGM-65 object-allocation Core IR fixture");
         let document = ogma_core_ir::parse_and_verify(&source)
             .expect("OGM-65 object-allocation fixture must verify");
         let decision = lower_function(&document).expect("lower Runtime object allocation");
@@ -4697,7 +4926,11 @@ mod tests {
                 .gc_frame
                 .safepoints
                 .iter()
-                .map(|map| (map.kind, map.instruction_id.as_deref(), map.live_slots.clone()))
+                .map(|map| (
+                    map.kind,
+                    map.instruction_id.as_deref(),
+                    map.live_slots.clone()
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 (

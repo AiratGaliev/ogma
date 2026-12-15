@@ -3,16 +3,16 @@
 
 use ogma_host_execution_scope_proof::{HostError, HostExecutionScope};
 use ogma_rust_abi_proof::{
+    COMPLETION_NORMAL, COMPLETION_THROW, FEATURE_CALLBACKS, FEATURE_COMPLETIONS,
+    FEATURE_MOCK_PROOF, FEATURE_OPAQUE_HANDLES, FEATURE_PERSISTENT_HANDLES, FEATURE_ROOT_SCOPES,
+    OgmaAbiVersion, OgmaCallbackHandle, OgmaCompletion, OgmaContextHandle, OgmaHandle,
+    OgmaHostCallback, OgmaPersistentHandle, OgmaRootScopeHandle, OgmaRuntime, OgmaStatus,
     ogma_abi_negotiate, ogma_abi_version, ogma_callback_register, ogma_callback_unregister,
     ogma_context_call, ogma_context_collect_unrooted, ogma_context_create,
     ogma_context_create_boolean, ogma_context_create_number, ogma_context_destroy,
     ogma_context_get_boolean, ogma_context_get_number, ogma_mock_function_create,
     ogma_persistent_create, ogma_persistent_release, ogma_root_scope_add, ogma_root_scope_close,
-    ogma_root_scope_open, ogma_runtime_create, ogma_runtime_destroy, OgmaAbiVersion,
-    OgmaCallbackHandle, OgmaCompletion, OgmaContextHandle, OgmaHandle, OgmaHostCallback,
-    OgmaPersistentHandle, OgmaRootScopeHandle, OgmaRuntime, OgmaStatus, COMPLETION_NORMAL,
-    COMPLETION_THROW, FEATURE_CALLBACKS, FEATURE_COMPLETIONS, FEATURE_MOCK_PROOF,
-    FEATURE_OPAQUE_HANDLES, FEATURE_PERSISTENT_HANDLES, FEATURE_ROOT_SCOPES,
+    ogma_root_scope_open, ogma_runtime_create, ogma_runtime_destroy,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

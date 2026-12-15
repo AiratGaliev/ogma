@@ -13,9 +13,7 @@ use crate::core_ir_lowering::{
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cranelift_codegen::{
-    ir::{
-        AbiParam, InstBuilder, UserFuncName, condcodes::FloatCC, types,
-    },
+    ir::{AbiParam, InstBuilder, UserFuncName, condcodes::FloatCC, types},
     settings::{self, Configurable},
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -117,70 +115,70 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         "GC proof currently supports one basic block"
     );
     let block = &function.blocks[0];
-    let (operation_kind, operation_id, source_value, destination_value) =
-        match block.instructions.as_slice() {
-            [instruction] => {
-                let NativeOperation::Copy { value } = &instruction.operation else {
-                    anyhow::bail!("GC copy proof requires NativeOperation::Copy");
-                };
-                ensure!(
-                    instruction.core_ir_operation == "js.copy"
-                        && instruction.operands.len() == 1
-                        && instruction.operands[0] == *value
-                        && instruction.result_type == function.return_type,
-                    "lowered operation is not a representation-preserving GC reference copy"
-                );
-                ensure!(
-                    matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &instruction.result),
-                    "GC copy proof expects the copied reference to be returned"
-                );
-                (
-                    NativeGcOperationKind::Copy,
-                    instruction.id.clone(),
-                    value.clone(),
-                    instruction.result.clone(),
-                )
-            }
-            [allocation, keep_input_live] => {
-                ensure!(
-                    matches!(&allocation.operation, NativeOperation::ObjectCreate)
-                        && allocation.core_ir_operation == "js.object_create"
-                        && allocation.operands.is_empty()
-                        && allocation.result_type == NativeType::GcRef
-                        && allocation.effects.may_allocate
-                        && allocation.effects.may_gc,
-                    "allocation proof requires a GC-capable Runtime object-create helper"
-                );
-                let NativeOperation::Copy { value } = &keep_input_live.operation else {
-                    anyhow::bail!("allocation proof requires a post-allocation input copy");
-                };
-                ensure!(
-                    keep_input_live.core_ir_operation == "js.copy"
-                        && keep_input_live.operands == vec![function.parameters[0].id.clone()]
-                        && value == &function.parameters[0].id
-                        && keep_input_live.result_type == NativeType::GcRef
-                        && !keep_input_live.effects.is_effectful(),
-                    "allocation proof must keep its managed argument live through the allocation"
-                );
-                ensure!(
-                    matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &allocation.result),
-                    "allocation proof must return the Runtime-created object"
-                );
-                (
-                    NativeGcOperationKind::ObjectCreate,
-                    allocation.id.clone(),
-                    function.parameters[0].id.clone(),
-                    allocation.result.clone(),
-                )
-            }
-            _ => anyhow::bail!("GC proof accepts a copy or allocation-plus-live-input profile"),
-        };
+    let (operation_kind, operation_id, source_value, destination_value) = match block
+        .instructions
+        .as_slice()
+    {
+        [instruction] => {
+            let NativeOperation::Copy { value } = &instruction.operation else {
+                anyhow::bail!("GC copy proof requires NativeOperation::Copy");
+            };
+            ensure!(
+                instruction.core_ir_operation == "js.copy"
+                    && instruction.operands.len() == 1
+                    && instruction.operands[0] == *value
+                    && instruction.result_type == function.return_type,
+                "lowered operation is not a representation-preserving GC reference copy"
+            );
+            ensure!(
+                matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &instruction.result),
+                "GC copy proof expects the copied reference to be returned"
+            );
+            (
+                NativeGcOperationKind::Copy,
+                instruction.id.clone(),
+                value.clone(),
+                instruction.result.clone(),
+            )
+        }
+        [allocation, keep_input_live] => {
+            ensure!(
+                matches!(&allocation.operation, NativeOperation::ObjectCreate)
+                    && allocation.core_ir_operation == "js.object_create"
+                    && allocation.operands.is_empty()
+                    && allocation.result_type == NativeType::GcRef
+                    && allocation.effects.may_allocate
+                    && allocation.effects.may_gc,
+                "allocation proof requires a GC-capable Runtime object-create helper"
+            );
+            let NativeOperation::Copy { value } = &keep_input_live.operation else {
+                anyhow::bail!("allocation proof requires a post-allocation input copy");
+            };
+            ensure!(
+                keep_input_live.core_ir_operation == "js.copy"
+                    && keep_input_live.operands == vec![function.parameters[0].id.clone()]
+                    && value == &function.parameters[0].id
+                    && keep_input_live.result_type == NativeType::GcRef
+                    && !keep_input_live.effects.is_effectful(),
+                "allocation proof must keep its managed argument live through the allocation"
+            );
+            ensure!(
+                matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &allocation.result),
+                "allocation proof must return the Runtime-created object"
+            );
+            (
+                NativeGcOperationKind::ObjectCreate,
+                allocation.id.clone(),
+                function.parameters[0].id.clone(),
+                allocation.result.clone(),
+            )
+        }
+        _ => anyhow::bail!("GC proof accepts a copy or allocation-plus-live-input profile"),
+    };
 
     let entry = map_by_kind(function, "FunctionEntry", None)?;
-    let before_operation =
-        map_by_kind(function, "InstructionBefore", Some(&operation_id))?;
-    let after_operation =
-        map_by_kind(function, "InstructionAfter", Some(&operation_id))?;
+    let before_operation = map_by_kind(function, "InstructionBefore", Some(&operation_id))?;
+    let after_operation = map_by_kind(function, "InstructionAfter", Some(&operation_id))?;
     let function_return = map_by_kind(function, "FunctionReturn", None)?;
     let cleanup = map_by_kind(function, "FrameCleanup", None)?;
 
@@ -301,7 +299,10 @@ fn map_by_location(
 /// and one shared join block. Every edge/block map is sourced from Core IR liveness.
 pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGcCfgJoinPlan> {
     verify_native_function(function).context("verify CFG-join native function")?;
-    ensure!(function.parameters.len() == 3, "CFG join expects ObjectRef + two Number/F64 parameters");
+    ensure!(
+        function.parameters.len() == 3,
+        "CFG join expects ObjectRef + two Number/F64 parameters"
+    );
     ensure!(
         function.parameters[0].id == "arg"
             && function.parameters[0].value_type == NativeType::GcRef
@@ -312,7 +313,10 @@ pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGc
         "CFG join entry parameters do not match its managed-reference/number ABI"
     );
     ensure!(function.return_type == NativeType::GcRef);
-    ensure!(function.blocks.len() == 4, "CFG join expects entry/left/right/join blocks");
+    ensure!(
+        function.blocks.len() == 4,
+        "CFG join expects entry/left/right/join blocks"
+    );
     let blocks = function
         .blocks
         .iter()
@@ -323,7 +327,10 @@ pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGc
     let right = *blocks.get("right").context("missing right block")?;
     let join = *blocks.get("join").context("missing join block")?;
 
-    ensure!(entry.instructions.len() == 1, "CFG entry expects one native branch-condition instruction");
+    ensure!(
+        entry.instructions.len() == 1,
+        "CFG entry expects one native branch-condition instruction"
+    );
     let condition = &entry.instructions[0];
     ensure!(
         condition.id == "branch_condition"
@@ -391,7 +398,9 @@ pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGc
         "join must return its merged managed-reference block parameter"
     );
     ensure!(
-        left.instructions.is_empty() && right.instructions.is_empty() && join.instructions.is_empty(),
+        left.instructions.is_empty()
+            && right.instructions.is_empty()
+            && join.instructions.is_empty(),
         "CFG proof limits predecessor and join blocks to root transfers"
     );
 
@@ -419,7 +428,8 @@ pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGc
 
     let entry_map = map_by_location(function, "FunctionEntry", Some("entry"), None)?;
     let entry_to_left = map_by_location(function, "ControlFlowEdge", Some("entry"), Some("left"))?;
-    let entry_to_right = map_by_location(function, "ControlFlowEdge", Some("entry"), Some("right"))?;
+    let entry_to_right =
+        map_by_location(function, "ControlFlowEdge", Some("entry"), Some("right"))?;
     let left_entry = map_by_location(function, "BlockEntry", Some("left"), None)?;
     let left_to_join = map_by_location(function, "ControlFlowEdge", Some("left"), Some("join"))?;
     let right_entry = map_by_location(function, "BlockEntry", Some("right"), None)?;
@@ -437,38 +447,64 @@ pub fn build_cfg_join_codegen_plan(function: &NativeFunction) -> Result<NativeGc
         (&right_entry, vec![right_parameter_slot], "right entry"),
         (&right_to_join, vec![right_parameter_slot], "right->join"),
         (&join_entry, vec![merged_parameter_slot], "join entry"),
-        (&function_return, vec![merged_parameter_slot], "function return"),
+        (
+            &function_return,
+            vec![merged_parameter_slot],
+            "function return",
+        ),
         (&cleanup, vec![], "frame cleanup"),
     ] {
-        ensure!(map.live_slots == slots, "{label} map does not match its exact Core IR live roots");
-    }
-    let expect_transfer = |map: &NativeGcMetadataMap, source: &str, destination: &str| -> Result<()> {
-        let original = function.gc_frame.safepoints.iter().find(|candidate| candidate.id == map.id)
-            .context("missing Core IR safepoint for edge transfer")?;
         ensure!(
-            original.edge_transfers.len() == 1
-                && original.edge_transfers[0].source_value_id == source
-                && original.edge_transfers[0].destination_value_id == destination
-                && original.edge_transfers[0].source_slot
-                    != original.edge_transfers[0].destination_slot,
-            "CFG edge {} -> {} does not carry the expected distinct root-slot transfer",
-            source,
-            destination
+            map.live_slots == slots,
+            "{label} map does not match its exact Core IR live roots"
         );
-        Ok(())
-    };
+    }
+    let expect_transfer =
+        |map: &NativeGcMetadataMap, source: &str, destination: &str| -> Result<()> {
+            let original = function
+                .gc_frame
+                .safepoints
+                .iter()
+                .find(|candidate| candidate.id == map.id)
+                .context("missing Core IR safepoint for edge transfer")?;
+            ensure!(
+                original.edge_transfers.len() == 1
+                    && original.edge_transfers[0].source_value_id == source
+                    && original.edge_transfers[0].destination_value_id == destination
+                    && original.edge_transfers[0].source_slot
+                        != original.edge_transfers[0].destination_slot,
+                "CFG edge {} -> {} does not carry the expected distinct root-slot transfer",
+                source,
+                destination
+            );
+            Ok(())
+        };
     expect_transfer(&entry_to_left, "arg", "left_ref")?;
     expect_transfer(&entry_to_right, "arg", "right_ref")?;
     expect_transfer(&left_to_join, "left_ref", "merged_ref")?;
     expect_transfer(&right_to_join, "right_ref", "merged_ref")?;
 
-    let ordered_safepoints = function.gc_frame.safepoints.iter().map(|map| NativeGcMetadataMap {
-        id: map.id,
-        live_slots: map.live_slots.clone(),
-    }).collect::<Vec<_>>();
-    ensure!(ordered_safepoints.len() == 10, "CFG join proof expects ten distinct root maps");
-    let unique = ordered_safepoints.iter().map(|map| map.id).collect::<std::collections::HashSet<_>>();
-    ensure!(unique.len() == ordered_safepoints.len(), "CFG join safepoint IDs are not unique");
+    let ordered_safepoints = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .map(|map| NativeGcMetadataMap {
+            id: map.id,
+            live_slots: map.live_slots.clone(),
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        ordered_safepoints.len() == 10,
+        "CFG join proof expects ten distinct root maps"
+    );
+    let unique = ordered_safepoints
+        .iter()
+        .map(|map| map.id)
+        .collect::<std::collections::HashSet<_>>();
+    ensure!(
+        unique.len() == ordered_safepoints.len(),
+        "CFG join safepoint IDs are not unique"
+    );
 
     Ok(NativeGcCfgJoinPlan {
         function_id: function.gc_frame.function_id,
@@ -498,7 +534,11 @@ pub fn cfg_join_metadata_bytes(plan: &NativeGcCfgJoinPlan) -> Result<Vec<u8>> {
     for map in maps {
         ensure!(map.live_slots.len() <= plan.root_slot_count as usize);
         ensure!(map.live_slots.windows(2).all(|pair| pair[0] < pair[1]));
-        ensure!(map.live_slots.iter().all(|slot| *slot < plan.root_slot_count));
+        ensure!(
+            map.live_slots
+                .iter()
+                .all(|slot| *slot < plan.root_slot_count)
+        );
     }
     let total_size = METADATA_HEADER_BYTES
         .checked_add(INLINE_MAP_BYTES * maps.len() as u32)
@@ -511,12 +551,21 @@ pub fn cfg_join_metadata_bytes(plan: &NativeGcCfgJoinPlan) -> Result<Vec<u8>> {
     bytes.extend_from_slice(&plan.root_slot_count.to_le_bytes());
     bytes.extend_from_slice(&(maps.len() as u32).to_le_bytes());
     for map in maps {
-        ensure!(map.live_slots.len() <= 1, "CFG join proof expects at most one live root slot per map");
+        ensure!(
+            map.live_slots.len() <= 1,
+            "CFG join proof expects at most one live root slot per map"
+        );
         bytes.extend_from_slice(&INLINE_MAP_BYTES.to_le_bytes());
         bytes.extend_from_slice(&map.id.to_le_bytes());
         bytes.extend_from_slice(&(map.live_slots.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&0_u32.to_le_bytes());
-        bytes.extend_from_slice(&map.live_slots.first().copied().unwrap_or_default().to_le_bytes());
+        bytes.extend_from_slice(
+            &map.live_slots
+                .first()
+                .copied()
+                .unwrap_or_default()
+                .to_le_bytes(),
+        );
         bytes.extend_from_slice(&0_u32.to_le_bytes());
     }
     ensure!(bytes.len() == total_size as usize);
@@ -686,11 +735,15 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let no_roots = builder.ins().iconst(types::I64, 0);
         let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
         let entry_safepoint = builder.ins().iconst(types::I32, plan.entry.id as i64);
-        let before_safepoint =
-            builder.ins().iconst(types::I32, plan.before_operation.id as i64);
-        let after_safepoint = builder.ins().iconst(types::I32, plan.after_operation.id as i64);
-        let return_safepoint =
-            builder.ins().iconst(types::I32, plan.function_return.id as i64);
+        let before_safepoint = builder
+            .ins()
+            .iconst(types::I32, plan.before_operation.id as i64);
+        let after_safepoint = builder
+            .ins()
+            .iconst(types::I32, plan.after_operation.id as i64);
+        let return_safepoint = builder
+            .ins()
+            .iconst(types::I32, plan.function_return.id as i64);
         let cleanup_safepoint = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
         let slot_zero = builder.ins().iconst(types::I32, 0);
         let slot_one = builder.ins().iconst(types::I32, 1);
@@ -704,11 +757,10 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
             let reference = module.declare_func_in_func(helper, builder.func);
             let call = builder.ins().call(reference, arguments);
             let status = builder.inst_results(call)[0];
-            let succeeded = builder.ins().icmp_imm_u(
-                cranelift_codegen::ir::condcodes::IntCC::Equal,
-                status,
-                0,
-            );
+            let succeeded =
+                builder
+                    .ins()
+                    .icmp_imm_u(cranelift_codegen::ir::condcodes::IntCC::Equal, status, 0);
             let success_block = builder.create_block();
             let failure_block = builder.create_block();
             builder
@@ -1225,7 +1277,9 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
                     runtime.into(),
                     context_handle.into(),
                     frame_out.into(),
-                    i32_type.const_int(plan.before_operation.id as u64, false).into(),
+                    i32_type
+                        .const_int(plan.before_operation.id as u64, false)
+                        .into(),
                     collect.into(),
                     roots.into(),
                     one_root.into(),
@@ -1263,7 +1317,9 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
                     runtime.into(),
                     context_handle.into(),
                     frame_out.into(),
-                    i32_type.const_int(plan.after_operation.id as u64, false).into(),
+                    i32_type
+                        .const_int(plan.after_operation.id as u64, false)
+                        .into(),
                     collect.into(),
                     root1_entry.into(),
                     one_root.into(),
@@ -1365,7 +1421,9 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
                     runtime.into(),
                     context_handle.into(),
                     frame_out.into(),
-                    i32_type.const_int(plan.before_operation.id as u64, false).into(),
+                    i32_type
+                        .const_int(plan.before_operation.id as u64, false)
+                        .into(),
                     collect.into(),
                     roots.into(),
                     one_root.into(),
@@ -1389,7 +1447,9 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
                     runtime.into(),
                     context_handle.into(),
                     frame_out.into(),
-                    i32_type.const_int(plan.after_operation.id as u64, false).into(),
+                    i32_type
+                        .const_int(plan.after_operation.id as u64, false)
+                        .into(),
                     collect.into(),
                     roots.into(),
                     two_roots.into(),
@@ -1519,23 +1579,50 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
     signature.params.push(AbiParam::new(types::F64));
     signature.params.push(AbiParam::new(types::F64));
     signature.returns.push(AbiParam::new(types::I32));
-    let function_id = module.declare_function(CFG_JOIN_ENTRY_SYMBOL, Linkage::Export, &signature)?;
+    let function_id =
+        module.declare_function(CFG_JOIN_ENTRY_SYMBOL, Linkage::Export, &signature)?;
 
-    let enter = imported_signature(&mut module, "ogma_native_frame_enter", &[
-        types::I64, types::I64, types::I64, types::I32, types::I64, types::I64, types::I64,
-    ])?;
-    let release = imported_signature(&mut module, "ogma_context_release_value", &[
-        types::I64, types::I64, types::I64,
-    ])?;
-    let retain = imported_signature(&mut module, "ogma_native_frame_retain_root", &[
-        types::I64, types::I64, types::I64, types::I32, types::I64,
-    ])?;
-    let safepoint = imported_signature(&mut module, "ogma_native_frame_safepoint", &[
-        types::I64, types::I64, types::I64, types::I32, types::I32, types::I64, types::I64,
-    ])?;
-    let leave = imported_signature(&mut module, "ogma_native_frame_leave", &[
-        types::I64, types::I64, types::I64,
-    ])?;
+    let enter = imported_signature(
+        &mut module,
+        "ogma_native_frame_enter",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let release = imported_signature(
+        &mut module,
+        "ogma_context_release_value",
+        &[types::I64, types::I64, types::I64],
+    )?;
+    let retain = imported_signature(
+        &mut module,
+        "ogma_native_frame_retain_root",
+        &[types::I64, types::I64, types::I64, types::I32, types::I64],
+    )?;
+    let safepoint = imported_signature(
+        &mut module,
+        "ogma_native_frame_safepoint",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let leave = imported_signature(
+        &mut module,
+        "ogma_native_frame_leave",
+        &[types::I64, types::I64, types::I64],
+    )?;
 
     let mut context = module.make_context();
     context.func.name = UserFuncName::user(0, function_id.as_u32());
@@ -1560,31 +1647,49 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
         let right_number = params[7];
 
         let slot_entries = (0..4)
-            .map(|slot| builder.ins().iadd_imm_u(roots, i64::from(slot) * ROOT_SLOT_BYTES))
+            .map(|slot| {
+                builder
+                    .ins()
+                    .iadd_imm_u(roots, i64::from(slot) * ROOT_SLOT_BYTES)
+            })
             .collect::<Vec<_>>();
-        let slot_handles = slot_entries.iter()
+        let slot_handles = slot_entries
+            .iter()
             .map(|entry| builder.ins().iadd_imm_u(*entry, ROOT_VALUE_OFFSET))
             .collect::<Vec<_>>();
         let one_root = builder.ins().iconst(types::I64, 1);
         let no_roots = builder.ins().iconst(types::I64, 0);
         let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
         let entry_id = builder.ins().iconst(types::I32, plan.entry.id as i64);
-        let entry_left_id = builder.ins().iconst(types::I32, plan.entry_to_left.id as i64);
-        let entry_right_id = builder.ins().iconst(types::I32, plan.entry_to_right.id as i64);
+        let entry_left_id = builder
+            .ins()
+            .iconst(types::I32, plan.entry_to_left.id as i64);
+        let entry_right_id = builder
+            .ins()
+            .iconst(types::I32, plan.entry_to_right.id as i64);
         let left_entry_id = builder.ins().iconst(types::I32, plan.left_entry.id as i64);
-        let left_join_id = builder.ins().iconst(types::I32, plan.left_to_join.id as i64);
+        let left_join_id = builder
+            .ins()
+            .iconst(types::I32, plan.left_to_join.id as i64);
         let right_entry_id = builder.ins().iconst(types::I32, plan.right_entry.id as i64);
-        let right_join_id = builder.ins().iconst(types::I32, plan.right_to_join.id as i64);
+        let right_join_id = builder
+            .ins()
+            .iconst(types::I32, plan.right_to_join.id as i64);
         let join_entry_id = builder.ins().iconst(types::I32, plan.join_entry.id as i64);
-        let return_id = builder.ins().iconst(types::I32, plan.function_return.id as i64);
+        let return_id = builder
+            .ins()
+            .iconst(types::I32, plan.function_return.id as i64);
         let cleanup_id = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
         let argument_slot = builder.ins().iconst(types::I32, plan.argument_slot as i64);
-        let left_parameter_slot =
-            builder.ins().iconst(types::I32, plan.left_parameter_slot as i64);
-        let right_parameter_slot =
-            builder.ins().iconst(types::I32, plan.right_parameter_slot as i64);
-        let merged_parameter_slot =
-            builder.ins().iconst(types::I32, plan.merged_parameter_slot as i64);
+        let left_parameter_slot = builder
+            .ins()
+            .iconst(types::I32, plan.left_parameter_slot as i64);
+        let right_parameter_slot = builder
+            .ins()
+            .iconst(types::I32, plan.right_parameter_slot as i64);
+        let merged_parameter_slot = builder
+            .ins()
+            .iconst(types::I32, plan.merged_parameter_slot as i64);
         let success_status = builder.ins().iconst(types::I32, 0);
 
         let call_helper = |builder: &mut FunctionBuilder<'_>,
@@ -1594,14 +1699,15 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
             let reference = module.declare_func_in_func(helper, builder.func);
             let call = builder.ins().call(reference, arguments);
             let status = builder.inst_results(call)[0];
-            let succeeded = builder.ins().icmp_imm_u(
-                cranelift_codegen::ir::condcodes::IntCC::Equal,
-                status,
-                0,
-            );
+            let succeeded =
+                builder
+                    .ins()
+                    .icmp_imm_u(cranelift_codegen::ir::condcodes::IntCC::Equal, status, 0);
             let success_block = builder.create_block();
             let failure_block = builder.create_block();
-            builder.ins().brif(succeeded, success_block, &[], failure_block, &[]);
+            builder
+                .ins()
+                .brif(succeeded, success_block, &[], failure_block, &[]);
             builder.switch_to_block(failure_block);
             // Never execute another allocation/GC helper after a failed root-map publication.
             // The active callback guard unwinds the native frame on this return path.
@@ -1609,124 +1715,352 @@ pub fn emit_cfg_join_cranelift(function: &NativeFunction, path: &Path) -> Result
             builder.switch_to_block(success_block);
         };
 
-        call_helper(&mut builder, &mut module, enter, &[
-            runtime, context_handle, descriptor, entry_id, slot_entries[plan.argument_slot as usize],
-            one_root, frame_out,
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, entry_id, collect,
-            slot_entries[plan.argument_slot as usize], one_root,
-        ]);
+        call_helper(
+            &mut builder,
+            &mut module,
+            enter,
+            &[
+                runtime,
+                context_handle,
+                descriptor,
+                entry_id,
+                slot_entries[plan.argument_slot as usize],
+                one_root,
+                frame_out,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                entry_id,
+                collect,
+                slot_entries[plan.argument_slot as usize],
+                one_root,
+            ],
+        );
 
-        let branch_condition = builder.ins().fcmp(FloatCC::Equal, left_number, right_number);
-        builder.ins().brif(branch_condition, left_block, &[], right_block, &[]);
+        let branch_condition = builder
+            .ins()
+            .fcmp(FloatCC::Equal, left_number, right_number);
+        builder
+            .ins()
+            .brif(branch_condition, left_block, &[], right_block, &[]);
 
         // Left predecessor: arg -> left_ref -> merged_ref.
         builder.switch_to_block(left_block);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, entry_left_id, collect,
-            slot_entries[plan.argument_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.argument_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            argument_slot,
-            slot_handles[plan.left_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, left_entry_id, collect,
-            slot_entries[plan.left_parameter_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.left_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            left_parameter_slot,
-            slot_handles[plan.left_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, left_join_id, collect,
-            slot_entries[plan.left_parameter_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.left_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            left_parameter_slot,
-            slot_handles[plan.merged_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, join_entry_id, collect,
-            slot_entries[plan.merged_parameter_slot as usize], one_root,
-        ]);
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                entry_left_id,
+                collect,
+                slot_entries[plan.argument_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.argument_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                argument_slot,
+                slot_handles[plan.left_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                left_entry_id,
+                collect,
+                slot_entries[plan.left_parameter_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.left_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                left_parameter_slot,
+                slot_handles[plan.left_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                left_join_id,
+                collect,
+                slot_entries[plan.left_parameter_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.left_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                left_parameter_slot,
+                slot_handles[plan.merged_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                join_entry_id,
+                collect,
+                slot_entries[plan.merged_parameter_slot as usize],
+                one_root,
+            ],
+        );
         builder.ins().jump(join_block, &[]);
 
         // Right predecessor: arg -> right_ref -> the same merged_ref join slot.
         builder.switch_to_block(right_block);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, entry_right_id, collect,
-            slot_entries[plan.argument_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.argument_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            argument_slot,
-            slot_handles[plan.right_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, right_entry_id, collect,
-            slot_entries[plan.right_parameter_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.right_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            right_parameter_slot,
-            slot_handles[plan.right_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, right_join_id, collect,
-            slot_entries[plan.right_parameter_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.right_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            right_parameter_slot,
-            slot_handles[plan.merged_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, join_entry_id, collect,
-            slot_entries[plan.merged_parameter_slot as usize], one_root,
-        ]);
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                entry_right_id,
+                collect,
+                slot_entries[plan.argument_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.argument_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                argument_slot,
+                slot_handles[plan.right_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                right_entry_id,
+                collect,
+                slot_entries[plan.right_parameter_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.right_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                right_parameter_slot,
+                slot_handles[plan.right_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                right_join_id,
+                collect,
+                slot_entries[plan.right_parameter_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.right_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                right_parameter_slot,
+                slot_handles[plan.merged_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                join_entry_id,
+                collect,
+                slot_entries[plan.merged_parameter_slot as usize],
+                one_root,
+            ],
+        );
         builder.ins().jump(join_block, &[]);
 
         // Both CFG predecessors arrive with the same merged_ref slot active.
         builder.switch_to_block(join_block);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, return_id, collect,
-            slot_entries[plan.merged_parameter_slot as usize], one_root,
-        ]);
-        call_helper(&mut builder, &mut module, release, &[
-            runtime, context_handle, slot_handles[plan.merged_parameter_slot as usize],
-        ]);
-        call_helper(&mut builder, &mut module, retain, &[
-            runtime, context_handle, frame_out,
-            merged_parameter_slot,
-            result_handle,
-        ]);
-        call_helper(&mut builder, &mut module, safepoint, &[
-            runtime, context_handle, frame_out, cleanup_id, collect, roots, no_roots,
-        ]);
-        call_helper(&mut builder, &mut module, leave, &[runtime, context_handle, frame_out]);
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                return_id,
+                collect,
+                slot_entries[plan.merged_parameter_slot as usize],
+                one_root,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            release,
+            &[
+                runtime,
+                context_handle,
+                slot_handles[plan.merged_parameter_slot as usize],
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            retain,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                merged_parameter_slot,
+                result_handle,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                cleanup_id,
+                collect,
+                roots,
+                no_roots,
+            ],
+        );
+        call_helper(
+            &mut builder,
+            &mut module,
+            leave,
+            &[runtime, context_handle, frame_out],
+        );
         builder.ins().return_(&[success_status]);
         builder.seal_all_blocks();
         builder.finalize(frontend_config);
@@ -1752,14 +2086,18 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
     let cpu = TargetMachine::get_host_cpu_name();
     let features = TargetMachine::get_host_cpu_features();
-    let machine = target.create_target_machine(
-        &triple,
-        cpu.to_str().context("LLVM host CPU name is not UTF-8")?,
-        features.to_str().context("LLVM CPU features are not UTF-8")?,
-        OptimizationLevel::Default,
-        RelocMode::PIC,
-        CodeModel::Default,
-    ).context("create LLVM CFG-join target machine")?;
+    let machine = target
+        .create_target_machine(
+            &triple,
+            cpu.to_str().context("LLVM host CPU name is not UTF-8")?,
+            features
+                .to_str()
+                .context("LLVM CPU features are not UTF-8")?,
+            OptimizationLevel::Default,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .context("create LLVM CFG-join target machine")?;
     let context = Context::create();
     let module = context.create_module("ogma_ogm65_native_gc_cfg_join");
     module.set_triple(&triple);
@@ -1770,29 +2108,76 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     let i64_type = context.i64_type();
     let f64_type = context.f64_type();
     let parameters = vec![
-        pointer.into(), pointer.into(), pointer.into(), pointer.into(), pointer.into(), pointer.into(),
-        f64_type.into(), f64_type.into(),
+        pointer.into(),
+        pointer.into(),
+        pointer.into(),
+        pointer.into(),
+        pointer.into(),
+        pointer.into(),
+        f64_type.into(),
+        f64_type.into(),
     ];
     let native = module.add_function(
         CFG_JOIN_ENTRY_SYMBOL,
         i32_type.fn_type(&parameters, false),
         None,
     );
-    let enter = module.add_function("ogma_native_frame_enter", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type, i64_type.into(), pointer_type,
-    ]), None);
-    let release = module.add_function("ogma_context_release_value", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type,
-    ]), None);
-    let retain = module.add_function("ogma_native_frame_retain_root", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), pointer_type,
-    ]), None);
-    let safepoint = module.add_function("ogma_native_frame_safepoint", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type, i32_type.into(), i32_type.into(), pointer_type, i64_type.into(),
-    ]), None);
-    let leave = module.add_function("ogma_native_frame_leave", llvm_helper_type(&context, &[
-        pointer_type, pointer_type, pointer_type,
-    ]), None);
+    let enter = module.add_function(
+        "ogma_native_frame_enter",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let release = module.add_function(
+        "ogma_context_release_value",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
+    let retain = module.add_function(
+        "ogma_native_frame_retain_root",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let safepoint = module.add_function(
+        "ogma_native_frame_safepoint",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+            ],
+        ),
+        None,
+    );
+    let leave = module.add_function(
+        "ogma_native_frame_leave",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
 
     let builder = context.create_builder();
     let entry_block = context.append_basic_block(native, "entry");
@@ -1800,7 +2185,9 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
     let right_block = context.append_basic_block(native, "right");
     let join_block = context.append_basic_block(native, "join");
     builder.position_at_end(entry_block);
-    let args = (0..8).map(|index| native.get_nth_param(index).expect("native CFG argument")).collect::<Vec<_>>();
+    let args = (0..8)
+        .map(|index| native.get_nth_param(index).expect("native CFG argument"))
+        .collect::<Vec<_>>();
     let runtime = args[0].into_pointer_value();
     let context_handle = args[1].into_pointer_value();
     let descriptor = args[2].into_pointer_value();
@@ -1848,133 +2235,361 @@ pub fn emit_cfg_join_llvm(function: &NativeFunction, path: &Path) -> Result<()> 
         };
     }
 
-    helper!(enter, &[
-        runtime.into(), context_handle.into(), descriptor.into(),
-        i32_type.const_int(plan.entry.id as u64, false).into(),
-        slot_entries[plan.argument_slot as usize].into(), one_root.into(), frame_out.into(),
-    ], "cfg_enter")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.entry.id as u64, false).into(), collect.into(),
-        slot_entries[plan.argument_slot as usize].into(), one_root.into(),
-    ], "cfg_entry_collection")?;
-    let condition = builder.build_float_compare(FloatPredicate::OEQ, left_number, right_number, "take_left")?;
+    helper!(
+        enter,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            descriptor.into(),
+            i32_type.const_int(plan.entry.id as u64, false).into(),
+            slot_entries[plan.argument_slot as usize].into(),
+            one_root.into(),
+            frame_out.into(),
+        ],
+        "cfg_enter"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.entry.id as u64, false).into(),
+            collect.into(),
+            slot_entries[plan.argument_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_entry_collection"
+    )?;
+    let condition =
+        builder.build_float_compare(FloatPredicate::OEQ, left_number, right_number, "take_left")?;
     builder.build_conditional_branch(condition, left_block, right_block)?;
 
     builder.position_at_end(left_block);
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.entry_to_left.id as u64, false).into(), collect.into(),
-        slot_entries[plan.argument_slot as usize].into(), one_root.into(),
-    ], "cfg_entry_to_left")?;
-    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.argument_slot as usize].into()], "cfg_release_arg_left")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.argument_slot as u64, false).into(),
-        slot_handles[plan.left_parameter_slot as usize].into(),
-    ], "cfg_retain_left_parameter")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.left_entry.id as u64, false).into(), collect.into(),
-        slot_entries[plan.left_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_left_block_entry")?;
-    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.left_parameter_slot as usize].into()], "cfg_release_left_parameter")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.left_parameter_slot as u64, false).into(),
-        slot_handles[plan.left_parameter_slot as usize].into(),
-    ], "cfg_retain_left_edge")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.left_to_join.id as u64, false).into(), collect.into(),
-        slot_entries[plan.left_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_left_to_join")?;
-    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.left_parameter_slot as usize].into()], "cfg_release_left_edge")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.left_parameter_slot as u64, false).into(),
-        slot_handles[plan.merged_parameter_slot as usize].into(),
-    ], "cfg_retain_merged_left")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.join_entry.id as u64, false).into(), collect.into(),
-        slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_join_entry_left")?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.entry_to_left.id as u64, false)
+                .into(),
+            collect.into(),
+            slot_entries[plan.argument_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_entry_to_left"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.argument_slot as usize].into()
+        ],
+        "cfg_release_arg_left"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.argument_slot as u64, false).into(),
+            slot_handles[plan.left_parameter_slot as usize].into(),
+        ],
+        "cfg_retain_left_parameter"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.left_entry.id as u64, false).into(),
+            collect.into(),
+            slot_entries[plan.left_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_left_block_entry"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.left_parameter_slot as usize].into()
+        ],
+        "cfg_release_left_parameter"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.left_parameter_slot as u64, false)
+                .into(),
+            slot_handles[plan.left_parameter_slot as usize].into(),
+        ],
+        "cfg_retain_left_edge"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.left_to_join.id as u64, false)
+                .into(),
+            collect.into(),
+            slot_entries[plan.left_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_left_to_join"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.left_parameter_slot as usize].into()
+        ],
+        "cfg_release_left_edge"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.left_parameter_slot as u64, false)
+                .into(),
+            slot_handles[plan.merged_parameter_slot as usize].into(),
+        ],
+        "cfg_retain_merged_left"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.join_entry.id as u64, false).into(),
+            collect.into(),
+            slot_entries[plan.merged_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_join_entry_left"
+    )?;
     builder.build_unconditional_branch(join_block)?;
 
     builder.position_at_end(right_block);
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.entry_to_right.id as u64, false).into(), collect.into(),
-        slot_entries[plan.argument_slot as usize].into(), one_root.into(),
-    ], "cfg_entry_to_right")?;
-    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.argument_slot as usize].into()], "cfg_release_arg_right")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.argument_slot as u64, false).into(),
-        slot_handles[plan.right_parameter_slot as usize].into(),
-    ], "cfg_retain_right_parameter")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.right_entry.id as u64, false).into(), collect.into(),
-        slot_entries[plan.right_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_right_block_entry")?;
-    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.right_parameter_slot as usize].into()], "cfg_release_right_parameter")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.right_parameter_slot as u64, false).into(),
-        slot_handles[plan.right_parameter_slot as usize].into(),
-    ], "cfg_retain_right_edge")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.right_to_join.id as u64, false).into(), collect.into(),
-        slot_entries[plan.right_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_right_to_join")?;
-    helper!(release, &[runtime.into(), context_handle.into(), slot_handles[plan.right_parameter_slot as usize].into()], "cfg_release_right_edge")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.right_parameter_slot as u64, false).into(),
-        slot_handles[plan.merged_parameter_slot as usize].into(),
-    ], "cfg_retain_merged_right")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.join_entry.id as u64, false).into(), collect.into(),
-        slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_join_entry_right")?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.entry_to_right.id as u64, false)
+                .into(),
+            collect.into(),
+            slot_entries[plan.argument_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_entry_to_right"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.argument_slot as usize].into()
+        ],
+        "cfg_release_arg_right"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.argument_slot as u64, false).into(),
+            slot_handles[plan.right_parameter_slot as usize].into(),
+        ],
+        "cfg_retain_right_parameter"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.right_entry.id as u64, false).into(),
+            collect.into(),
+            slot_entries[plan.right_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_right_block_entry"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.right_parameter_slot as usize].into()
+        ],
+        "cfg_release_right_parameter"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.right_parameter_slot as u64, false)
+                .into(),
+            slot_handles[plan.right_parameter_slot as usize].into(),
+        ],
+        "cfg_retain_right_edge"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.right_to_join.id as u64, false)
+                .into(),
+            collect.into(),
+            slot_entries[plan.right_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_right_to_join"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.right_parameter_slot as usize].into()
+        ],
+        "cfg_release_right_edge"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.right_parameter_slot as u64, false)
+                .into(),
+            slot_handles[plan.merged_parameter_slot as usize].into(),
+        ],
+        "cfg_retain_merged_right"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.join_entry.id as u64, false).into(),
+            collect.into(),
+            slot_entries[plan.merged_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_join_entry_right"
+    )?;
     builder.build_unconditional_branch(join_block)?;
 
     builder.position_at_end(join_block);
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.function_return.id as u64, false).into(), collect.into(),
-        slot_entries[plan.merged_parameter_slot as usize].into(), one_root.into(),
-    ], "cfg_function_return")?;
-    helper!(release, &[
-        runtime.into(), context_handle.into(),
-        slot_handles[plan.merged_parameter_slot as usize].into(),
-    ], "cfg_release_merged_return")?;
-    helper!(retain, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.merged_parameter_slot as u64, false).into(),
-        result_handle.into(),
-    ], "cfg_transfer_return")?;
-    helper!(safepoint, &[
-        runtime.into(), context_handle.into(), frame_out.into(),
-        i32_type.const_int(plan.cleanup.id as u64, false).into(), collect.into(), roots.into(), no_roots.into(),
-    ], "cfg_frame_cleanup")?;
-    helper!(leave, &[runtime.into(), context_handle.into(), frame_out.into()], "cfg_frame_leave")?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.function_return.id as u64, false)
+                .into(),
+            collect.into(),
+            slot_entries[plan.merged_parameter_slot as usize].into(),
+            one_root.into(),
+        ],
+        "cfg_function_return"
+    )?;
+    helper!(
+        release,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            slot_handles[plan.merged_parameter_slot as usize].into(),
+        ],
+        "cfg_release_merged_return"
+    )?;
+    helper!(
+        retain,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type
+                .const_int(plan.merged_parameter_slot as u64, false)
+                .into(),
+            result_handle.into(),
+        ],
+        "cfg_transfer_return"
+    )?;
+    helper!(
+        safepoint,
+        &[
+            runtime.into(),
+            context_handle.into(),
+            frame_out.into(),
+            i32_type.const_int(plan.cleanup.id as u64, false).into(),
+            collect.into(),
+            roots.into(),
+            no_roots.into(),
+        ],
+        "cfg_frame_cleanup"
+    )?;
+    helper!(
+        leave,
+        &[runtime.into(), context_handle.into(), frame_out.into()],
+        "cfg_frame_leave"
+    )?;
     builder.build_return(Some(&i32_type.const_zero()))?;
-    module.verify().map_err(|error| anyhow!("LLVM OGM-65 CFG-join verification failed: {error}"))?;
+    module
+        .verify()
+        .map_err(|error| anyhow!("LLVM OGM-65 CFG-join verification failed: {error}"))?;
 
     let array_type = context.i8_type().array_type(metadata_bytes.len() as u32);
     let metadata = module.add_global(array_type, None, CFG_JOIN_METADATA_SYMBOL);
-    let constants = metadata_bytes.iter().map(|byte| context.i8_type().const_int(u64::from(*byte), false)).collect::<Vec<_>>();
+    let constants = metadata_bytes
+        .iter()
+        .map(|byte| context.i8_type().const_int(u64::from(*byte), false))
+        .collect::<Vec<_>>();
     metadata.set_initializer(&context.i8_type().const_array(&constants));
     metadata.set_constant(true);
     metadata.set_linkage(LlvmLinkage::External);
     metadata.set_alignment(8);
-    machine.write_to_file(&module, FileType::Object, path)
-        .map_err(|error| anyhow!("write LLVM OGM-65 CFG-join object {}: {error}", path.display()))?;
+    machine
+        .write_to_file(&module, FileType::Object, path)
+        .map_err(|error| {
+            anyhow!(
+                "write LLVM OGM-65 CFG-join object {}: {error}",
+                path.display()
+            )
+        })?;
     Ok(())
 }
 
@@ -2000,8 +2615,7 @@ mod tests {
 
     #[test]
     fn allocation_codegen_plan_preserves_the_exact_runtime_safepoint_maps() {
-        let function =
-            lower_fixture(include_str!("../fixtures/ogm65-native-gc-allocation.json"));
+        let function = lower_fixture(include_str!("../fixtures/ogm65-native-gc-allocation.json"));
         let plan = build_codegen_plan(&function).unwrap();
         assert_eq!(plan.operation_kind, NativeGcOperationKind::ObjectCreate);
         assert_eq!(plan.operation_id, "allocate_object");
@@ -2044,9 +2658,7 @@ mod tests {
 
     #[test]
     fn cfg_join_codegen_plan_preserves_each_predecessor_root_transfer() {
-        let function = lower_fixture(include_str!(
-            "../fixtures/ogm65-native-gc-join-native.json"
-        ));
+        let function = lower_fixture(include_str!("../fixtures/ogm65-native-gc-join-native.json"));
         let plan = build_cfg_join_codegen_plan(&function).unwrap();
         assert_eq!(plan.root_slot_count, 4);
         assert_eq!(plan.argument_slot, 0);
