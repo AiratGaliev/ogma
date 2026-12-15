@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "task": "OGM-62",
+  "assessment_date": "2026-12-14",
+  "baseline_dev_revision": "8c256479cfde5aa6e03f9c5748098e771657dbe6",
+  "decision": "NO_GO",
+  "evidence": {
+    "ogm63": {
+      "pr": 68,
+      "head": "0ea7c6a6acdffd7a30bae63dc44a427b55f46b9f",
+      "merge_commit": "bffb4a37c5d817303f48fdb622657e4d9a426c98",
+      "workflow_run": 48962775055,
+      "artifacts": [
+        16612176580,
+        16612410713
+      ],
+      "scope": "8 native profiles, 12 explicit portable fallbacks, exact Cranelift/LLVM/interpreter checksum parity, bounded helper probes.",
+      "limits": "Unsupported dynamic/call/closure/host/async/exception forms retain fallback."
+    },
+    "ogm64": {
+      "pr": 69,
+      "head": "b2d782bcaf894073e948334490b954f7e3fc0a08",
+      "merge_commit": "4fb25d937b88f3a472076600af6900a8e1e66bf9",
+      "workflow_run": 49117848283,
+      "artifact": 16677622434,
+      "target": "x86_64-unknown-linux-gnu",
+      "scope": "Both backends emitted deterministic objects, validated manifests, linked Rust hosts, executed via Engine -> Runtime -> Context; results 7,5; ABI 1.0.0.",
+      "limits": "No platform targets beyond x86_64 Linux are proven."
+    },
+    "ogm65": {
+      "pr": 70,
+      "head": "118c14457f9373b8068e74b5b201e2f8bb783598",
+      "merge_commit": "8c256479cfde5aa6e03f9c5748098e771657dbe6",
+      "workflow_run": 49366079988,
+      "artifact": 16796577735,
+      "target": "x86_64-unknown-linux-gnu",
+      "runtime_abi": "1.1",
+      "root_protocol_version": 1,
+      "scope": "Production Runtime native shadow roots/frame lifecycle; allocation and CFG-join proof; 5 allocation safepoints, 10 CFG maps, 4 root transfers, 24 collections, 74 reclaimed objects.",
+      "limits": "Two synchronous profiles; no arbitrary CFG, async suspension or general native exception/continuation adapters."
+    }
+  },
+  "remaining_hard_gates": [
+    "Product native target matrix not ratified; only x86_64 Linux object/link/execute evidence.",
+    "General native/interpreter calls and exception/reentrancy routing pending OGM-66.",
+    "Interpreter/AOT equivalence and target CI pending OGM-71/81.",
+    "Brick Breaker host lifecycle and per-function AOT eligibility not assessed.",
+    "SIMD comparison is not over equivalent scalar Core IR.",
+    "No whole-consumer latency, memory/GC/helper/boxing/package cost model.",
+    "Native debug metadata and debugger integration pending OGM-69/70."
+  ],
+  "conclusion": "The explicit OGM-64 + OGM-65 reopening condition is met, and OGM-63 adds bounded common-lowering evidence. Hard correctness, target, hybrid-transition, consumer and cost-model gates remain incomplete. Preserve NO-GO; add no production backend dependency or codegen crate."
+}
