@@ -851,10 +851,6 @@
     "low_mid_range_physical_arm64": "not measured; not claimed supported",
     "target_lookup_only": [
       {
-        "triple": "x86_64-unknown-linux-gnu",
-        "status": "target lookup plus OGM-64/65 object/link/execute evidence"
-      },
-      {
         "triple": "aarch64-unknown-linux-gnu",
         "status": "target lookup only; no object/link/execute"
       },
