@@ -1,11 +1,11 @@
 {
-  "schema_version": 6,
+  "schema_version": 7,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "866bfb74fb2f112830a0b10b45ef00cc40402253",
-  "final_verified_head": "866bfb74fb2f112830a0b10b45ef00cc40402253",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/48757105392",
+  "audited_revision": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
+  "final_verified_head": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -848,6 +848,179 @@
         ],
         "equal_companion_method": "same Gimli DWARF5 compile-unit/function/entry-line companion linked into each direct-kernel shared object",
         "validation": "llvm-dwarfdump-18 version/source/function inspection for all three linked variants"
+      },
+      "latest_exact_head_run": {
+        "tested_revision": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
+        "workflow_run_id": 49548903077,
+        "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077",
+        "conclusion": "success",
+        "jobs": {
+          "fast_checks": "success",
+          "ogm30": "success",
+          "ogm31": "success",
+          "ogm62": "success"
+        },
+        "artifacts": [
+          {
+            "name": "ogm30-backend-comparison-evidence",
+            "id": 16884227349,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884227349",
+            "retention_days": 90
+          },
+          {
+            "name": "ogm31-dual-backend-execution-proof",
+            "id": 16885260259,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16885260259",
+            "retention_days": 90
+          },
+          {
+            "name": "ogm62-native-selection-evidence",
+            "id": 16884870547,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884870547",
+            "retention_days": 90
+          }
+        ]
+      },
+      "exact_head_measurement": {
+        "report_schema": "ogma.native-backend-selection-evidence",
+        "report_version": 1,
+        "source_revision": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
+        "decision": "NO_GO",
+        "target": "x86_64-unknown-linux-gnu",
+        "host_cpu": "Intel(R) Xeon(R) 6975P-C",
+        "rust": "1.100.0",
+        "llvm": "18.1.3",
+        "sampling": {
+          "warmups": 5,
+          "samples_per_candidate": 101,
+          "iterations_per_sample": 10000,
+          "order": "interleaved; candidate order rotates per sample"
+        },
+        "independent_scalar_core_ir_kernel": {
+          "description": "Five independent scale/subtract values in a verified, unrolled scalar Core IR plan; same plan consumed by Cranelift scalar, Cranelift explicit F64X2 and LLVM default<O2>. Register-only; not TypedArray or a memory/alias-guard benchmark.",
+          "interpreter_correctness_cases": 15,
+          "all_candidates_bitwise_equal": true,
+          "candidates": [
+            {
+              "name": "cranelift_scalar",
+              "p50_ns_per_call": 2.3804,
+              "p95_ns_per_call": 2.5893,
+              "p99_ns_per_call": 3.7599,
+              "compile_ns": 323952,
+              "link_ns": 7013198,
+              "object_bytes": 720,
+              "shared_library_bytes": 15720,
+              "packed_fp_width_bits": 0
+            },
+            {
+              "name": "cranelift_explicit_f64x2",
+              "p50_ns_per_call": 2.7434,
+              "p95_ns_per_call": 3.0977,
+              "p99_ns_per_call": 3.1601,
+              "compile_ns": 166443,
+              "link_ns": 6318290,
+              "object_bytes": 768,
+              "shared_library_bytes": 15728,
+              "packed_fp_width_bits": 128
+            },
+            {
+              "name": "llvm_o2_auto_vectorizer",
+              "p50_ns_per_call": 2.2759,
+              "p95_ns_per_call": 2.7677,
+              "p99_ns_per_call": 3.3735,
+              "compile_ns": 6665911,
+              "link_ns": 6127130,
+              "object_bytes": 624,
+              "shared_library_bytes": 15720,
+              "packed_fp_width_bits": 0
+            }
+          ],
+          "interpretation": "Cranelift explicit F64X2 emitted packed instructions but had a higher p50 than scalar Cranelift; LLVM O2 emitted no packed FP instructions for this scalar IR fixture. These register-only microkernel measurements do not establish production SIMD benefit."
+        },
+        "synthetic_typed_loop_carried_core_ir": {
+          "real_cfg_backedge": true,
+          "same_verified_native_plan_for_both_candidates": true,
+          "interpreter_parity_cases": 8,
+          "candidates": [
+            {
+              "name": "cranelift_scalar_loop",
+              "p50_ns_per_call": 3.8497,
+              "p95_ns_per_call": 4.7447,
+              "p99_ns_per_call": 5.0954,
+              "compile_ns": 404190,
+              "link_ns": 7835887,
+              "object_bytes": 664,
+              "shared_library_bytes": 14936,
+              "packed_fp_width_bits": 0
+            },
+            {
+              "name": "llvm_o2_loop",
+              "p50_ns_per_call": 4.8847,
+              "p95_ns_per_call": 5.7907,
+              "p99_ns_per_call": 6.2341,
+              "compile_ns": 88306760,
+              "link_ns": 6459046,
+              "object_bytes": 568,
+              "shared_library_bytes": 14944,
+              "packed_fp_width_bits": 0
+            }
+          ],
+          "limitation": "Loop-carried recurrence; not an independent-lane SIMD workload."
+        },
+        "production_typescript_loop": {
+          "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
+          "function": "sumFiveMapped",
+          "frontend_and_compiler_used": true,
+          "decision": "portable_ogmb_interpreter",
+          "native_comparison": "not_run",
+          "interpreter_equivalence_cases": 4,
+          "fallback_reason_codes": [
+            "native.dynamic_add_fallback",
+            "native.dynamic_relational_fallback",
+            "native.entry_signature_fallback",
+            "native.lexical_environment_fallback",
+            "native.numeric_arithmetic_guard_fallback",
+            "native.return_signature_fallback",
+            "native.unsupported_scalar_representation"
+          ],
+          "interpretation": "TypeScript annotations do not establish runtime Number guards; the fail-closed lowerer preserves portable semantics."
+        },
+        "brick_breaker": {
+          "upstream_repository": "AiratGaliev/cge-experiments",
+          "source_commit": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+          "source_blob": "404916d5416077528920d9dbbf5a4769f5c8a502",
+          "function_count": 16,
+          "aot_eligible_count": 0,
+          "portable_fallback_count": 16,
+          "native_consumer_execution_performed": false
+        },
+        "dwarf5": {
+          "candidates": [
+            "cranelift_scalar",
+            "cranelift_explicit_f64x2",
+            "llvm_o2_auto_vectorizer"
+          ],
+          "linked_companion_objects": 3,
+          "relocations_per_object": 7,
+          "verified_with": "llvm-dwarfdump-18",
+          "limitations": [
+            "minimal CU/subprogram/entry-line probe only",
+            "no variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping"
+          ]
+        },
+        "target_matrix": {
+          "initial_production_native_target_matrix": [],
+          "only_proof_target": "x86_64-unknown-linux-gnu",
+          "minimum_cpu_baselines": "not_ratified",
+          "unverified_targets": [
+            "aarch64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin"
+          ],
+          "physical_low_mid_range_arm64": "not tested; not claimed supported",
+          "portable_interpreter_support_is_separate": true
+        }
       }
     },
     "supply_chain": {
@@ -915,9 +1088,9 @@
     },
     {
       "id": "brick-breaker-consumer-source-and-fallback",
-      "status": "pinned TypeScript source recompiled and per-function native eligibility audit added; exact-head report pending",
+      "status": "per-function eligibility audit complete: 0/16 eligible; native consumer lifecycle not run",
       "required_for_go": true,
-      "reason": "The new OGM-62 task runner recompiles the pinned TypeScript source and classifies each FunctionDocument with the OGM-63 lowerer, preserving fallbacks. The historical OGM-100 eligibility field remains not_assessed; native EngineApi/Runtime lifecycle has not run."
+      "reason": "The task runner recompiles the pinned byte-identical TypeScript source through the production frontend/compiler and classifies all 16 FunctionDocuments with the OGM-63 fail-closed lowerer. It found 0 AOT-eligible and 16 portable fallbacks. This is a result for the current bounded lowerer subset, not a claim that the game is inherently non-AOT-capable; the EngineApi/Runtime/native game lifecycle is not executed."
     },
     {
       "id": "calls-dynamic-operations-exceptions-effects",
@@ -927,9 +1100,9 @@
     },
     {
       "id": "simd-vectorization",
-      "status": "task-scoped identical scalar Core IR probe implemented; exact-head report pending",
+      "status": "partial — identical scalar Core IR and bounded typed-loop probes measured; production SIMD path not proven",
       "required_for_go": true,
-      "reason": "Identical scalar Core IR flows into Cranelift scalar, Cranelift explicit F64X2 and LLVM O2. All three final shared objects carry equal-method DWARF5 companions, LLVM pre/post IR is retained, and each 101-sample distribution now includes raw samples, sample standard deviation and a 95% Student-t mean interval."
+      "reason": "Exact-head run 49548903077: the same verified unrolled scalar Core IR plan passed 15 interpreter checks across Cranelift scalar, explicit 128-bit F64X2 and LLVM O2. Cranelift F64X2 emitted packed FP instructions but its p50 was 2.7434 ns/call versus 2.3804 scalar; LLVM O2 emitted no packed FP instructions (p50 2.2759). A separate typed loop-carried CFG passed 8 interpreter parity checks but neither backend vectorized it. The production TypeScript independent loop remained portable due Dynamic/Boxed entry and lexical-environment/dynamic operations. TypedArray/memory alias, bounds and runtime guard costs, an independent-lane native loop, and broader target evidence remain open."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -975,9 +1148,9 @@
     },
     {
       "id": "native-debug-metadata",
-      "status": "task-scoped DWARF5 companion/link/dwarfdump probe implemented; exact-head report pending",
+      "status": "partial — minimal DWARF5 companions linked and verified; production debug integration open",
       "required_for_go": true,
-      "reason": "Minimal Gimli DWARF5 companion objects are emitted for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2, linked into all three candidate shared objects and inspected by llvm-dwarfdump. This remains object/line feasibility only, not native-emitter variable locations, inline info, CFI or debugger stepping."
+      "reason": "The exact-head task probe emitted and linked Gimli DWARF5 companions for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2; each had 7 relocations and .debug_info/.debug_abbrev/.debug_line sections and passed llvm-dwarfdump-18 inspection. This does not prove backend-emitted variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping; OGM-69/70 remain owners."
     },
     {
       "id": "ratified-product-native-target-matrix",
@@ -997,21 +1170,20 @@
     },
     {
       "id": "brick-breaker-aot-eligibility-per-function",
-      "status": "task-scoped TypeScript frontend/compiler + OGM-63 lowerer audit implemented; exact-head report pending",
-      "reason": "The pinned cge-experiments source is compiled and each Core IR function is classified as a native profile or a portable fallback with original fallback diagnostics. This does not run an eligible profile in the native consumer host."
+      "status": "assessed: 0/16 AOT-eligible; 16/16 portable fallback; no native consumer execution",
+      "reason": "Byte-identical source pinned to cge-experiments commit 91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c / blob 404916d5416077528920d9dbbf5a4769f5c8a502 was recompiled with the production frontend/compiler. All 16 FunctionDocuments were classified by the OGM-63 lowerer. No EngineApi/Runtime native consumer execution was performed."
     }
   ],
   "reopen_when": [
     "Ratify the product native target matrix and obtain object emission, relocation, linking and execution for every claimed target; low-/mid-range ARM64 remains conditional until physical-device evidence exists.",
-    "Complete OGM-66 native/interpreter transitions, closure/environment lifetime, reentrant callbacks and exception/completion propagation.",
+    "Complete OGM-66 native/interpreter transitions, closure/environment lifetime, reentrant callbacks, exception/completion propagation and continuation handling.",
     "Complete OGM-71/81 interpreter/AOT semantic equivalence, negative coverage and target-specific CI.",
-    "Run the pinned Brick Breaker lifecycle through its host-backed EngineApi and assess each function's native eligibility; unsupported functions remain portable.",
-    "Compare LLVM auto-vectorization and Cranelift vector lowering over identical scalar Core IR kernels with machine-code, numerical, tail and alias/type-guard evidence.",
+    "Identify at least one pinned Brick Breaker function that is legitimately AOT-eligible under an agreed lowering/runtime subset, then execute it through the actual EngineApi/Runtime/host lifecycle with interpreter equivalence and whole-consumer cost evidence.",
+    "Extend the identical scalar Core IR comparison to a genuinely loop-shaped independent-lane workload and production-relevant memory/TypedArray paths with proven type, bounds and alias guards; assess both LLVM auto-vectorization and Cranelift lowering rather than inferring vectorization from the backend.",
     "Measure whole-consumer native latency, compile/link time, peak RSS/heap/GC/helper/boxing costs and shipped package footprint on ratified targets.",
-    "Complete native debug metadata feasibility (OGM-69) and document toolchain, licensing, MSRV and maintenance risk.",
-    "AOT eligibility is assessed and at least one pinned Brick Breaker source function runs through the real native Runtime/host lifecycle with paired interpreter equivalence, latency, memory and helper/GC costs.",
-    "The initial product OS/ABI/architecture/minimum-CPU matrix is ratified; every claimed native target has real object emission, relocation, link and execution evidence.",
-    "General native/interpreter exception, reentrancy, equivalence and target CI gates (OGM-66/71/81) clear without weakening the canonical Core IR or portable interpreter contract."
+    "Complete production native debug metadata and debugger integration under OGM-69/70, including variable locations, inline information, CFI/unwind and source stepping.",
+    "Complete the full transitive dependency license/MSRV and toolchain maintenance review before adding any production codegen dependency.",
+    "Re-evaluate backend selection only after all mandatory runtime, consumer, SIMD, debug, target and cost gates have reproducible evidence in one reviewable run."
   ],
   "target_matrix": {
     "production_support_claimed": false,
@@ -1070,7 +1242,7 @@
         ],
         "object_link_execute": true,
         "selection_probe": true,
-        "representative_consumer": "eligibility_inventory_pending_exact_head"
+        "representative_consumer": "per-function OGM-63 eligibility audit completed (0/16 AOT-eligible); EngineApi/Runtime native lifecycle not executed"
       },
       {
         "target": "aarch64-unknown-linux-gnu",
@@ -1100,7 +1272,7 @@
     "reason": "Only x86_64-unknown-linux-gnu has bounded object/link/execute evidence for the two candidates. The NO-GO decision claims no production native target."
   },
   "assessment": {
-    "assessment_date": "2026-12-14",
+    "assessment_date": "2026-12-15",
     "baseline_dev_revision": "8c256479cfde5aa6e03f9c5748098e771657dbe6",
     "decision": "NO_GO",
     "reopening_condition": "Met: OGM-64 object/link evidence and OGM-65 native GC-root/safepoint evidence are complete and merged; OGM-63 bounded common Core IR lowering proof is also complete.",
@@ -1143,13 +1315,14 @@
       }
     ],
     "remaining_hard_gates": [
-      "Native target matrix not ratified; only x86_64 Linux object/link/execute proof.",
-      "General native/interpreter transitions and exception/reentrancy routing pending OGM-66.",
-      "Interpreter/AOT equivalence and target-specific CI pending OGM-71/81.",
-      "Brick Breaker EngineApi lifecycle and per-function native eligibility not assessed.",
-      "SIMD evidence is not an equivalent scalar Core IR comparison.",
-      "Whole-consumer runtime, heap/GC/helper/boxing and shipped package cost model absent.",
-      "Native debug metadata and debugger integration pending OGM-69/70."
+      "Ratified product native target matrix and object/link/execute proof for every claimed OS/ABI/architecture/minimum-CPU combination; only x86_64-unknown-linux-gnu has bounded evidence.",
+      "General native/interpreter transitions, closure/environment lifetime across tiers, reentrant callbacks, exception/completion propagation and continuation routing remain with OGM-66.",
+      "Full interpreter/AOT semantic equivalence, negative coverage and target-specific CI remain with OGM-71/81.",
+      "Brick Breaker eligibility inventory is complete for the current OGM-63 lowerer (0/16 eligible), but no source function has run through a native EngineApi/Runtime consumer lifecycle; a suitable native-eligible consumer profile and its end-to-end costs are still absent.",
+      "Production SIMD remains unproven: the same scalar Core IR probe is unrolled and register-only; Cranelift explicit F64X2 was slower than scalar, LLVM O2 emitted no packed instructions, the production TypeScript loop remained portable, and TypedArray memory/alias/type/bounds guards plus an independent-lane native loop are not measured.",
+      "Whole-consumer native latency, compile/link costs, peak RSS/heap/GC/helper/boxing costs and shipped package footprint remain unmeasured on ratified product targets.",
+      "Production native debug metadata and debugger integration (variable locations, inline info, CFI/unwind, frame reconstruction and source stepping) remain with OGM-69/70; the current DWARF5 companion is a feasibility probe only.",
+      "Full transitive licensing/MSRV audit and long-term toolchain maintenance assessment remain incomplete."
     ]
   }
 }

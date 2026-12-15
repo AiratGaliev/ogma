@@ -406,3 +406,29 @@ The report also revalidates the cge-experiments Brick Breaker source against bas
 ### Measurement confidence and equal debug payload
 
 The task-specific report now emits sample mean, sample standard deviation, coefficient of variation, standard error and a two-sided 95% Student-t interval for the arithmetic mean (101 samples, 100 degrees of freedom), together with raw samples and p50/p95/p99. The interval describes the observed runner only; it is not a confidence interval for the median or a claim about a different host. The direct-kernel shared-library size comparison includes a same-method DWARF5 companion in Cranelift scalar, Cranelift F64X2 and LLVM O2 outputs, and all three linked images are verified by `llvm-dwarfdump-18`.
+
+### Exact-head task-scoped evidence — 2026-12-15
+
+The exact PR head `8ece6b11887842eb7fb78632bc95faf08ede36ed` completed [CI Fast run 49548903077](https://github.com/AiratGaliev/ogma/actions/runs/49548903077) successfully. All four relevant jobs passed: `fast-checks`, OGM-30, OGM-31 and OGM-62. Raw evidence artifacts (90-day retention): [OGM-30](https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884227349), [OGM-31](https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16885260259), [OGM-62](https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884870547).
+
+Environment: Rust 1.100.0, LLVM/Clang 18.1.3, `x86_64-unknown-linux-gnu`, Intel Xeon 6975P-C. The OGM-62 selection probe used 5 warmups, 101 interleaved samples and 10,000 calls per sample.
+
+**Identical independent-value scalar Core IR kernel.** The verified, unrolled five-value plan was executed by all three candidates and passed 15 bitwise interpreter checks. p50/p95/p99 are ns/call:
+
+| Candidate | p50 | p95 | p99 | Packed FP | Object / shared library |
+|---|---:|---:|---:|---|---:|
+| Cranelift scalar | 2.3804 | 2.5893 | 3.7599 | none | 720 B / 15,720 B |
+| Cranelift explicit F64X2 | 2.7434 | 3.0977 | 3.1601 | 128-bit | 768 B / 15,728 B |
+| LLVM O2 | 2.2759 | 2.7677 | 3.3735 | none observed | 624 B / 15,720 B |
+
+The explicit Cranelift vector path emitted packed instructions but was slower at p50 than its scalar candidate on this register-only microkernel. LLVM O2 did not emit packed FP instructions for this fixture. This is not a TypedArray, memory-throughput, alias-guard or production SIMD result.
+
+**Synthetic typed loop-carried Core IR.** Both candidates consumed the same verified CFG plan with a real backedge and passed 8 bitwise interpreter parity checks. p50/p95/p99: Cranelift scalar 3.8497/4.7447/5.0954 ns/call; LLVM O2 4.8847/5.7907/6.2341 ns/call. Neither emitted packed FP instructions. This is a recurrence, not an independent-lane vectorizable loop.
+
+**Production TypeScript loop.** `sumFiveMapped` was parsed and compiled by the production frontend/compiler but correctly remained on portable OGMB. Its Dynamic/Boxed entry, lexical-environment operations and dynamic comparisons/arithmetic fail the current native eligibility checks. Four interpreter cases matched the equivalent unrolled scalar Core IR interpreter bit-for-bit; no native Cranelift/LLVM comparison was run for this source function.
+
+**Pinned Brick Breaker.** The exact upstream source at cge-experiments commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` (blob `404916d5416077528920d9dbbf5a4769f5c8a502`) was recompiled; all 16 FunctionDocuments were classified through the OGM-63 lowerer: 0 AOT-eligible, 16 portable fallbacks. The game’s native EngineApi/Runtime lifecycle was not executed; this is a current-subset eligibility result, not an assertion that the application can never be AOT compiled.
+
+**Debug and targets.** Three candidate shared libraries carried linked Gimli DWARF5 companion objects; each passed `llvm-dwarfdump-18` inspection and had 7 relocations with `.debug_info`, `.debug_abbrev` and `.debug_line`. This does not prove variable locations, CFI/unwind or debugger stepping. The product native target matrix remains empty; only x86-64 Linux has bounded candidate object/link/execute evidence. Windows, macOS, AArch64 and physical low-/mid-range ARM64 remain unverified.
+
+The decision remains **NO-GO**. No production backend is selected and no production codegen crate/dependency is added. The complete machine report, raw samples, object files, shared libraries and LLVM IR are in the OGM-62 artifact linked above; the source runner and reproduction commands are committed.
