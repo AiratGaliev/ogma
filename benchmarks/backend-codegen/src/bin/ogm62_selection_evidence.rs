@@ -879,7 +879,7 @@ fn emit_debug_companion(
     // fallible-format callback. This DWARF5 probe intentionally supports one external
     // code symbol and section-to-section references only.
     let mut invalid_relocations = Vec::new();
-    sections.for_each(|_, section| {
+    sections.for_each(|_, section| -> object::write::Result<()> {
         if !section.relocations.is_empty() && section.object_section.is_none() {
             invalid_relocations.push("relocations on an omitted DWARF section".to_owned());
         }
