@@ -1462,7 +1462,10 @@ fn sample_statistics(samples: &[f64]) -> Result<JsonValue> {
             samples.len()
         );
     }
-    if samples.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+    if samples
+        .iter()
+        .any(|value| !value.is_finite() || *value <= 0.0)
+    {
         bail!("OGM-62 timing samples must be finite and positive");
     }
     let count = samples.len() as f64;
@@ -1663,8 +1666,10 @@ fn main() -> Result<()> {
     )?;
 
     let cranelift_link_ns = link_shared(&[&cranelift_object, &cranelift_debug], &cranelift_shared)?;
-    let cranelift_simd_link_ns =
-        link_shared(&[&cranelift_simd_object, &cranelift_simd_debug], &cranelift_simd_shared)?;
+    let cranelift_simd_link_ns = link_shared(
+        &[&cranelift_simd_object, &cranelift_simd_debug],
+        &cranelift_simd_shared,
+    )?;
     let llvm_link_ns = link_shared(&[&llvm_object, &llvm_debug], &llvm_shared)?;
 
     let candidates = [
@@ -1797,8 +1802,7 @@ fn main() -> Result<()> {
     let llvm_p50 = percentile(&timings[2], 0.50)?;
 
     let cranelift_dump = run_debug_dump(&cranelift_shared, source_path, &function.name)?;
-    let cranelift_simd_dump =
-        run_debug_dump(&cranelift_simd_shared, source_path, &function.name)?;
+    let cranelift_simd_dump = run_debug_dump(&cranelift_simd_shared, source_path, &function.name)?;
     let llvm_dump = run_debug_dump(&llvm_shared, source_path, &function.name)?;
     let cranelift_dwarf5 = cranelift_dump.contains("version = 0x0005")
         || cranelift_dump.contains("Version:               5")
