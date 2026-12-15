@@ -3061,7 +3061,18 @@ pub fn compile_cranelift_f64x2_selection_kernel(
         bail!("SIMD selection kernel requires the canonical twelve-Number signature");
     }
     let expected_parameters = [
-        "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4", "scale", "initial_sum",
+        "a0",
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "b0",
+        "b1",
+        "b2",
+        "b3",
+        "b4",
+        "scale",
+        "initial_sum",
     ];
     if function
         .parameters

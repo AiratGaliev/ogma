@@ -71,9 +71,8 @@ impl LoadedNative3 {
     }
 }
 
-type NativeFn12 = unsafe extern "C" fn(
-    f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64,
-) -> f64;
+type NativeFn12 =
+    unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64;
 
 const SOURCE_FILE_ID: &str = "ogm62_simd_scalar_source";
 
@@ -188,7 +187,18 @@ fn scalar_core_ir_document() -> Result<FunctionDocument> {
     }];
     function.parameters.clear();
     let names = [
-        "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4", "scale", "initial_sum",
+        "a0",
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "b0",
+        "b1",
+        "b2",
+        "b3",
+        "b4",
+        "scale",
+        "initial_sum",
     ];
     let mut bindings = Vec::with_capacity(names.len());
     for (index, name) in names.iter().enumerate() {
@@ -1045,9 +1055,11 @@ fn has_vector_fp_instructions(assembly: &str) -> bool {
 
 fn has_scalar_fp_instructions(assembly: &str) -> bool {
     let assembly = assembly.to_ascii_lowercase();
-    ["mulsd", "addsd", "subsd", "vmulsd", "vaddsd", "vsubsd", "fmaddsd", "fmsubsd"]
-        .iter()
-        .any(|mnemonic| assembly.contains(mnemonic))
+    [
+        "mulsd", "addsd", "subsd", "vmulsd", "vaddsd", "vsubsd", "fmaddsd", "fmsubsd",
+    ]
+    .iter()
+    .any(|mnemonic| assembly.contains(mnemonic))
 }
 
 fn benchmark_variant(native: &LoadedNative, arguments: &[f64; 12], iterations: usize) -> f64 {
@@ -1223,11 +1235,15 @@ fn main() -> Result<()> {
         .context("Core IR source file metadata is missing")?;
 
     let cases: Vec<[f64; 12]> = vec![
-        [1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 2.0, 100.0],
+        [
+            1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 2.0, 100.0,
+        ],
         [
             -3.0, 7.0, -11.0, 5.0, 13.0, 0.5, -1.5, 2.25, -4.0, 0.125, 0.75, -2.5,
         ],
-        [-0.0, 0.0, -1.0, 1.0, 2.0, 0.0, -0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
+        [
+            -0.0, 0.0, -1.0, 1.0, 2.0, 0.0, -0.0, 1.0, -1.0, 0.0, 1.0, 0.0,
+        ],
         [
             1.0e-120, 1.0e-80, 1.0e-40, 1.0e-20, 1.0e-10, 2.0e-120, 2.0e-80, 2.0e-40, 2.0e-20,
             2.0e-10, 0.5, 1.0e-10,
