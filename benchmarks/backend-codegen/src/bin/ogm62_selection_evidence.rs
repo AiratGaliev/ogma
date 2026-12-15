@@ -731,7 +731,8 @@ fn run_loop_shaped_profile(
 }
 
 fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> {
-    const FIXTURE_PATH: &str = "benchmarks/backend-codegen/fixtures/ogm62-loop-carried-number.coreir";
+    const FIXTURE_PATH: &str =
+        "benchmarks/backend-codegen/fixtures/ogm62-loop-carried-number.coreir";
     const FUNCTION_NAME: &str = "ogm62_loop_carried_number";
     let source = include_str!("../../fixtures/ogm62-loop-carried-number.coreir");
     let document = parse_and_verify(source).map_err(|diagnostics| {
