@@ -768,7 +768,7 @@ fn emit_debug_companion(
     );
     object.add_file_symbol(source_path.as_bytes().into());
     let code_symbol = object.add_symbol(object::write::Symbol {
-        name: symbol_name.as_bytes().to_vec().into(),
+        name: symbol_name.as_bytes().to_vec(),
         value: 0,
         size: 0,
         kind: object::SymbolKind::Text,
