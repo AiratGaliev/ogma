@@ -57,7 +57,7 @@ The installed LLVM/Clang build-toolchain packages total 446,670 KiB on the measu
 
 ## SIMD/vectorization feasibility
 
-The throughput job runs an isolated C scale/add microkernel, dst[i] = a[i] * scale + b[i]. It is not canonical Core IR, JavaScript or TypedArray semantics. LLVM's auto-vectorizer emits eight f64 lanes (512 bit, interleave count 4); Cranelift uses explicit F64X2 (two lanes, 128 bit). Cranelift automatic vectorization is not assessed in this microkernel.
+The throughput job runs an isolated C scale/add microkernel, dst[i] = a[i] * scale + b[i]. It is not canonical Core IR, JavaScript or TypedArray semantics. LLVM's auto-vectorizer emits four f64 lanes (256 bit) in the measured C microkernel; Cranelift uses explicit F64X2 (two lanes, 128 bit). Cranelift automatic vectorization is not assessed in this microkernel.
 
 | Variant | Vector width | p50 ns/element | Bandwidth |
 |---|---:|---:|---:|
