@@ -1651,9 +1651,14 @@ jobs:
           loop_profile_artifact = json.loads((artifact_dir / "ogm62-loop-shaped-source-profile.json").read_text(encoding="utf-8"))
           assert loop_profile_artifact == loop_profile
           assert loop_profile["source_path"] == "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts"
-          assert loop_profile["decision"] == "portable_ogmb_interpreter"
-          assert loop_profile["native_comparison"].startswith("not_run")
-          assert any(reason["code"] == "native.entry_signature_fallback" for reason in loop_profile["fallback_reasons"])
+          assert loop_profile["decision"] in ("portable_ogmb_interpreter", "native_loop_profile_measured")
+          if loop_profile["decision"] == "portable_ogmb_interpreter":
+              assert loop_profile["native_comparison"].startswith("not_run")
+              assert loop_profile["fallback_reasons"]
+              assert any(reason["code"] == "native.entry_signature_fallback" for reason in loop_profile["fallback_reasons"])
+          else:
+              assert loop_profile["loop_backedge_present"] is True
+              assert loop_profile["same_verified_native_plan_for_both_candidates"] is True
           synthetic_loop = report["synthetic_core_ir_loop_profile"]
           synthetic_loop_artifact = json.loads((artifact_dir / "ogm62-synthetic-core-ir-loop-profile.json").read_text(encoding="utf-8"))
           assert synthetic_loop_artifact == synthetic_loop
