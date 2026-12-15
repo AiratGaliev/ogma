@@ -1231,15 +1231,27 @@ fn emit_debug_companion(
     let code_symbol = debug_file
         .symbol_by_name(symbol_name)
         .context("DWARF companion object lost its undefined native code symbol")?;
+    // In an ELF ET_REL object, object 0.40 intentionally reports SymbolScope::Unknown
+    // for undefined symbols before considering st_bind/st_visibility. Inspect the raw
+    // ELF binding and visibility fields instead: a relocatable undefined reference must
+    // be global and STV_DEFAULT so the final linker can resolve it outside this object.
+    let has_default_visible_external_elf_binding = match code_symbol.flags() {
+        object::SymbolFlags::Elf { st_info, st_other } => {
+            st_info.st_bind() == object::elf::STB_GLOBAL
+                && st_other.visibility() == object::elf::STV_DEFAULT
+        }
+        _ => false,
+    };
     if !code_symbol.is_undefined()
         || !code_symbol.is_global()
-        || code_symbol.scope() != object::SymbolScope::Dynamic
+        || !has_default_visible_external_elf_binding
     {
         bail!(
-            "DWARF companion native code relocation must be an undefined, dynamically visible symbol; got undefined={}, global={}, scope={:?}",
+            "DWARF companion native code relocation must be an undefined ELF STB_GLOBAL/STV_DEFAULT symbol; got undefined={}, global={}, scope={:?}, raw_flags={:?}",
             code_symbol.is_undefined(),
             code_symbol.is_global(),
-            code_symbol.scope()
+            code_symbol.scope(),
+            code_symbol.flags()
         );
     }
     let section_names = debug_file
@@ -1273,6 +1285,14 @@ fn emit_debug_companion(
         "sections": section_names,
         "relocation_count": relocation_count,
         "linked_debug_info": true,
+        "code_symbol_visibility": {
+            "undefined": code_symbol.is_undefined(),
+            "global": code_symbol.is_global(),
+            "elf_binding": "STB_GLOBAL",
+            "elf_visibility": "STV_DEFAULT",
+            "object_crate_scope": format!("{:?}", code_symbol.scope()),
+            "scope_note": "object 0.40 reports Unknown for undefined ET_REL symbols; raw ELF binding/visibility fields are checked directly"
+        },
         "scope": "bounded function DIE and entry source-line row; not variable locations, inline call sites, CFI/unwind, or debugger integration"
     }))
 }
