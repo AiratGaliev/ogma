@@ -12,18 +12,18 @@ mod core_ir_lowering;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_ir_lowering::{
-    LoweringDecision, NativeFunction,
-    compile_cranelift, compile_cranelift_f64x2_selection_kernel, compile_llvm_with_passes,
-    lower_function,
+    LoweringDecision, NativeFunction, compile_cranelift, compile_cranelift_f64x2_selection_kernel,
+    compile_llvm_with_passes, lower_function,
 };
 use gimli::{
     Encoding, Format, LineEncoding, LittleEndian,
     write::{
-        Address, AttributeValue, DwarfUnit, EndianVec, LineProgram, LineString,
-        RelocateWriter, Relocation, RelocationTarget, Sections, Writer,
+        Address, AttributeValue, DwarfUnit, EndianVec, LineProgram, LineString, RelocateWriter,
+        Relocation, RelocationTarget, Sections, Writer,
     },
 };
 use libloading::Library;
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use ogma_core_ir::{
     BasicBlock, Binding, BindingKind, BlockParameter, EffectDefinition, Effects, ExceptionFlow,
     FunctionDocument, FunctionParameter, Representation, ReturnSignature, SemanticType, Source,
@@ -31,9 +31,8 @@ use ogma_core_ir::{
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile as FrontendSourceFile, parse_typescript};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
-use oxc_allocator::Allocator;
 use ogma_runtime::{Heap, HeapConfig, Value};
-use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+use oxc_allocator::Allocator;
 use serde_json::{Value as JsonValue, json};
 use std::{
     fs,
@@ -61,7 +60,10 @@ impl LoadedNative2 {
                 .get::<NativeFn2>(&symbol_name)
                 .with_context(|| format!("resolve loop native function {symbol}"))?
         };
-        Ok(Self { _library: library, entry })
+        Ok(Self {
+            _library: library,
+            entry,
+        })
     }
 
     fn invoke(&self, arguments: &[f64; 2]) -> f64 {
@@ -69,11 +71,8 @@ impl LoadedNative2 {
     }
 }
 
-type NativeFn11 = unsafe extern "C" fn(
-    f64, f64, f64, f64, f64,
-    f64, f64, f64, f64, f64,
-    f64,
-) -> f64;
+type NativeFn11 =
+    unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64;
 
 const SOURCE_FILE_ID: &str = "ogm62_simd_scalar_source";
 
@@ -104,8 +103,16 @@ impl LoadedNative {
         // independently checked against the portable interpreter before benchmarking.
         unsafe {
             (self.entry)(
-                arguments[0], arguments[1], arguments[2], arguments[3], arguments[4],
-                arguments[5], arguments[6], arguments[7], arguments[8], arguments[9],
+                arguments[0],
+                arguments[1],
+                arguments[2],
+                arguments[3],
+                arguments[4],
+                arguments[5],
+                arguments[6],
+                arguments[7],
+                arguments[8],
+                arguments[9],
                 arguments[10],
             )
         }
@@ -178,7 +185,9 @@ fn scalar_core_ir_document() -> Result<FunctionDocument> {
         sha256: None,
     }];
     function.parameters.clear();
-    let names = ["a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4", "scale"];
+    let names = [
+        "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4", "scale",
+    ];
     let mut bindings = Vec::with_capacity(names.len());
     for (index, name) in names.iter().enumerate() {
         let binding_id = format!("bind_{name}");
@@ -374,7 +383,11 @@ fn interpreter_result(document: &FunctionDocument, arguments: &[f64; 11]) -> Res
         .map(|item| item.id)
         .context("OGMB module did not expose the SIMD selection function")?;
     let mut heap = Heap::new(HeapConfig::default()).context("create interpreter Runtime heap")?;
-    let values = arguments.iter().copied().map(Value::number).collect::<Vec<_>>();
+    let values = arguments
+        .iter()
+        .copied()
+        .map(Value::number)
+        .collect::<Vec<_>>();
     let report = module
         .execute_without_host(
             &mut heap,
@@ -409,10 +422,7 @@ fn compile_frontend_source(
     Ok(compiled.functions)
 }
 
-fn loop_interpreter_result(
-    document: &FunctionDocument,
-    arguments: &[f64; 2],
-) -> Result<f64> {
+fn loop_interpreter_result(document: &FunctionDocument, arguments: &[f64; 2]) -> Result<f64> {
     let compiled = ogma_compiler::bytecode::compile_functions(std::slice::from_ref(document))
         .map_err(|errors| anyhow!("loop Core IR to OGMB compilation failed: {errors:?}"))?;
     let artifacts = compiled
@@ -428,7 +438,11 @@ fn loop_interpreter_result(
         .map(|item| item.id)
         .context("portable loop module omitted the source function")?;
     let mut heap = Heap::new(HeapConfig::default()).context("create loop Runtime heap")?;
-    let values = arguments.iter().copied().map(Value::number).collect::<Vec<_>>();
+    let values = arguments
+        .iter()
+        .copied()
+        .map(Value::number)
+        .collect::<Vec<_>>();
     let report = module
         .execute_without_host(
             &mut heap,
@@ -448,11 +462,7 @@ fn loop_interpreter_result(
     }
 }
 
-fn benchmark_loop_variant(
-    native: &LoadedNative2,
-    arguments: &[f64; 2],
-    iterations: usize,
-) -> f64 {
+fn benchmark_loop_variant(native: &LoadedNative2, arguments: &[f64; 2], iterations: usize) -> f64 {
     let started = Instant::now();
     let mut checksum = 0.0_f64;
     for _ in 0..iterations {
@@ -468,25 +478,33 @@ fn run_loop_shaped_profile(
 ) -> Result<JsonValue> {
     const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts";
     let source_text = include_str!("../../sources/ogm62-independent-loop.ts");
-    let documents = compile_frontend_source("ogm62-independent-loop-source", SOURCE_PATH, source_text)?;
+    let documents =
+        compile_frontend_source("ogm62-independent-loop-source", SOURCE_PATH, source_text)?;
     if documents.len() != 1 {
-        bail!("expected one frontend-produced independent loop function from {SOURCE_PATH}, got {}", documents.len());
+        bail!(
+            "expected one frontend-produced independent loop function from {SOURCE_PATH}, got {}",
+            documents.len()
+        );
     }
     let document = &documents[0];
-    let has_backedge = document.function.blocks.iter().enumerate().any(|(index, block)| {
-        if let Terminator::Jump { target, .. } = &block.terminator {
-            document.function.blocks.iter().position(|candidate| &candidate.id == target)
-                .is_some_and(|target_index| target_index <= index)
-        } else {
-            false
-        }
-    });
-    let cases: Vec<[f64; 2]> = vec![
-        [0.5, 1.0],
-        [-2.0, 0.125],
-        [2.0, -0.75],
-        [-0.0, 1.0],
-    ];
+    let has_backedge = document
+        .function
+        .blocks
+        .iter()
+        .enumerate()
+        .any(|(index, block)| {
+            if let Terminator::Jump { target, .. } = &block.terminator {
+                document
+                    .function
+                    .blocks
+                    .iter()
+                    .position(|candidate| &candidate.id == target)
+                    .is_some_and(|target_index| target_index <= index)
+            } else {
+                false
+            }
+        });
+    let cases: Vec<[f64; 2]> = vec![[0.5, 1.0], [-2.0, 0.125], [2.0, -0.75], [-0.0, 1.0]];
     let mut unrolled_equivalence = Vec::new();
     for (case, arguments) in cases.iter().enumerate() {
         let loop_expected = loop_interpreter_result(document, arguments)?;
@@ -553,8 +571,20 @@ fn run_loop_shaped_profile(
     let cranelift_link_ns = link_shared(&[&cranelift_object], &cranelift_shared)?;
     let llvm_link_ns = link_shared(&[&llvm_object], &llvm_shared)?;
     let candidates = [
-        ("cranelift_scalar_loop", &cranelift_object, &cranelift_shared, cranelift_compile_ns, cranelift_link_ns),
-        ("llvm_o2_auto_vectorizer_loop", &llvm_object, &llvm_shared, llvm_compile_ns, llvm_link_ns),
+        (
+            "cranelift_scalar_loop",
+            &cranelift_object,
+            &cranelift_shared,
+            cranelift_compile_ns,
+            cranelift_link_ns,
+        ),
+        (
+            "llvm_o2_auto_vectorizer_loop",
+            &llvm_object,
+            &llvm_shared,
+            llvm_compile_ns,
+            llvm_link_ns,
+        ),
     ];
     let loaded = [
         LoadedNative2::load(&cranelift_shared, &function.symbol)?,
@@ -593,7 +623,11 @@ fn run_loop_shaped_profile(
         for offset in 0..2 {
             let index = (sample + offset) % 2;
             let arguments = &cases[sample % cases.len()];
-            timings[index].push(benchmark_loop_variant(&loaded[index], arguments, ITERATIONS_PER_SAMPLE));
+            timings[index].push(benchmark_loop_variant(
+                &loaded[index],
+                arguments,
+                ITERATIONS_PER_SAMPLE,
+            ));
         }
     }
     let llvm_preopt_ir = llvm_object.with_extension("preopt.ll");
@@ -655,13 +689,14 @@ fn run_loop_shaped_profile(
     }))
 }
 
-
 fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
-    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
+    const SOURCE_PATH: &str =
+        "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
     const SOURCE_COMMIT: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
     const SOURCE_BLOB: &str = "404916d5416077528920d9dbbf5a4769f5c8a502";
     let source_text = include_str!("../../sources/cge-experiments-brick-breaker-game.ts");
-    let documents = compile_frontend_source("ogm62-pinned-brick-breaker", SOURCE_PATH, source_text)?;
+    let documents =
+        compile_frontend_source("ogm62-pinned-brick-breaker", SOURCE_PATH, source_text)?;
     let mut aot_eligible = Vec::new();
     let mut portable_fallback = Vec::new();
     for document in &documents {
@@ -861,16 +896,14 @@ fn emit_debug_companion(
                     ));
                 }
                 RelocationTarget::Symbol(index) if index != 0 => {
-                    invalid_relocations.push(format!(
-                        "unexpected DWARF symbol relocation index {index}"
-                    ));
+                    invalid_relocations
+                        .push(format!("unexpected DWARF symbol relocation index {index}"));
                 }
                 _ => {}
             }
             if relocation.eh_pe.is_some() {
-                invalid_relocations.push(
-                    "unexpected PE unwind relocation in DWARF5 feasibility probe".to_owned(),
-                );
+                invalid_relocations
+                    .push("unexpected PE unwind relocation in DWARF5 feasibility probe".to_owned());
             }
         }
     });
@@ -894,9 +927,7 @@ fn emit_debug_companion(
                         object::RelocationKind::Absolute,
                     )
                 }
-                RelocationTarget::Symbol(_) => {
-                    (code_symbol, object::RelocationKind::Absolute)
-                }
+                RelocationTarget::Symbol(_) => (code_symbol, object::RelocationKind::Absolute),
             };
             object.add_relocation(
                 section_id,
@@ -962,7 +993,9 @@ fn link_shared(objects: &[&Path], output: &Path) -> Result<u64> {
     for object in objects {
         command.arg(object);
     }
-    let result = command.output().context("invoke system linker for selection probe")?;
+    let result = command
+        .output()
+        .context("invoke system linker for selection probe")?;
     if !result.status.success() {
         bail!(
             "selection probe linker failed: {}",
@@ -1008,11 +1041,7 @@ fn has_scalar_fp_instructions(assembly: &str) -> bool {
         .any(|mnemonic| assembly.contains(mnemonic))
 }
 
-fn benchmark_variant(
-    native: &LoadedNative,
-    arguments: &[f64; 11],
-    iterations: usize,
-) -> f64 {
+fn benchmark_variant(native: &LoadedNative, arguments: &[f64; 11], iterations: usize) -> f64 {
     let started = Instant::now();
     let mut checksum = 0.0_f64;
     for _ in 0..iterations {
@@ -1056,15 +1085,29 @@ fn vector_fp_instruction_lines(assembly: &str) -> Vec<String> {
 }
 
 fn host_cpu_details() -> Result<JsonValue> {
-    let cpuinfo = fs::read_to_string("/proc/cpuinfo")
-        .context("read Linux host CPU metadata")?;
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("read Linux host CPU metadata")?;
     let model = cpuinfo
         .lines()
-        .find_map(|line| line.strip_prefix("model name").and_then(|value| value.split_once(':').map(|(_, value)| value.trim().to_owned())))
+        .find_map(|line| {
+            line.strip_prefix("model name").and_then(|value| {
+                value
+                    .split_once(':')
+                    .map(|(_, value)| value.trim().to_owned())
+            })
+        })
         .context("Linux /proc/cpuinfo has no model name")?;
     let flags = cpuinfo
         .lines()
-        .find_map(|line| line.strip_prefix("flags").and_then(|value| value.split_once(':').map(|(_, value)| value.split_whitespace().map(str::to_owned).collect::<Vec<_>>())))
+        .find_map(|line| {
+            line.strip_prefix("flags").and_then(|value| {
+                value.split_once(':').map(|(_, value)| {
+                    value
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+            })
+        })
         .context("Linux /proc/cpuinfo has no CPU flags")?;
     Ok(json!({
         "model": model,
@@ -1086,12 +1129,21 @@ fn percentile(samples: &[f64], percentile: f64) -> Result<f64> {
 }
 
 fn version(command: &str, args: &[&str]) -> Result<String> {
-    let output = Command::new(command).args(args).output()
+    let output = Command::new(command)
+        .args(args)
+        .output()
         .with_context(|| format!("run {command} to record benchmark toolchain"))?;
     if !output.status.success() {
-        bail!("{command} --version failed: {}", String::from_utf8_lossy(&output.stderr));
+        bail!(
+            "{command} --version failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default().to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned())
 }
 
 fn debug_source_location(function: &NativeFunction) -> Result<(String, u32, u32)> {
@@ -1100,12 +1152,10 @@ fn debug_source_location(function: &NativeFunction) -> Result<(String, u32, u32)
         .first()
         .context("native lowering emitted no source provenance")?;
     match &entry.source {
-        Source::User { file, start, .. } => Ok((
-            file.clone(),
-            start.line,
-            start.column,
-        )),
-        Source::Generated { .. } => bail!("selection kernel unexpectedly has generated-only provenance"),
+        Source::User { file, start, .. } => Ok((file.clone(), start.line, start.column)),
+        Source::Generated { .. } => {
+            bail!("selection kernel unexpectedly has generated-only provenance")
+        }
     }
 }
 
@@ -1141,7 +1191,9 @@ fn main() -> Result<()> {
             .join("ogm62-selection-artifacts")
     });
     if std::env::consts::ARCH != "x86_64" || !cfg!(target_os = "linux") {
-        bail!("this bounded selection proof is currently defined only for x86_64-unknown-linux-gnu");
+        bail!(
+            "this bounded selection proof is currently defined only for x86_64-unknown-linux-gnu"
+        );
     }
     fs::create_dir_all(&artifact_dir)?;
     if let Some(parent) = output_path.parent() {
@@ -1163,10 +1215,18 @@ fn main() -> Result<()> {
 
     let cases: Vec<[f64; 11]> = vec![
         [1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 2.0],
-        [-3.0, 7.0, -11.0, 5.0, 13.0, 0.5, -1.5, 2.25, -4.0, 0.125, 0.75],
+        [
+            -3.0, 7.0, -11.0, 5.0, 13.0, 0.5, -1.5, 2.25, -4.0, 0.125, 0.75,
+        ],
         [-0.0, 0.0, -1.0, 1.0, 2.0, 0.0, -0.0, 1.0, -1.0, 0.0, 1.0],
-        [1.0e-120, 1.0e-80, 1.0e-40, 1.0e-20, 1.0e-10, 2.0e-120, 2.0e-80, 2.0e-40, 2.0e-20, 2.0e-10, 0.5],
-        [1.0e120, -1.0e100, 1.0e80, -1.0e60, 1.0e40, -2.0e120, 2.0e100, -2.0e80, 2.0e60, -2.0e40, 0.25],
+        [
+            1.0e-120, 1.0e-80, 1.0e-40, 1.0e-20, 1.0e-10, 2.0e-120, 2.0e-80, 2.0e-40, 2.0e-20,
+            2.0e-10, 0.5,
+        ],
+        [
+            1.0e120, -1.0e100, 1.0e80, -1.0e60, 1.0e40, -2.0e120, 2.0e100, -2.0e80, 2.0e60,
+            -2.0e40, 0.25,
+        ],
     ];
     let mut interpreter_observations = Vec::new();
     for (index, arguments) in cases.iter().enumerate() {
@@ -1190,8 +1250,7 @@ fn main() -> Result<()> {
     let cranelift_compile_ns = compile_cranelift(&function, &cranelift_object)?;
     let cranelift_simd_compile_ns =
         compile_cranelift_f64x2_selection_kernel(&function, &cranelift_simd_object)?;
-    let llvm_compile_ns =
-        compile_llvm_with_passes(&function, &llvm_object, Some("default<O2>"))?;
+    let llvm_compile_ns = compile_llvm_with_passes(&function, &llvm_object, Some("default<O2>"))?;
 
     let cranelift_debug_report = emit_debug_companion(
         &cranelift_object,
@@ -1213,8 +1272,10 @@ fn main() -> Result<()> {
     )?;
 
     let cranelift_link_ns = link_shared(&[&cranelift_object, &cranelift_debug], &cranelift_shared)?;
-    let cranelift_simd_link_ns =
-        link_shared(&[&cranelift_simd_object, &cranelift_debug], &cranelift_simd_shared)?;
+    let cranelift_simd_link_ns = link_shared(
+        &[&cranelift_simd_object, &cranelift_debug],
+        &cranelift_simd_shared,
+    )?;
     let llvm_link_ns = link_shared(&[&llvm_object, &llvm_debug], &llvm_shared)?;
 
     let candidates = [
@@ -1243,8 +1304,7 @@ fn main() -> Result<()> {
     let loaded = candidates
         .iter()
         .map(|(name, shared, _, _, _)| {
-            LoadedNative::load(shared, &function.symbol)
-                .map(|entry| (*name, entry))
+            LoadedNative::load(shared, &function.symbol).map(|entry| (*name, entry))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -1349,7 +1409,9 @@ fn main() -> Result<()> {
         || llvm_dump.contains("Version:               5")
         || llvm_dump.contains("Version: 5");
     if !cranelift_dwarf5 || !llvm_dwarf5 {
-        bail!("DWARF dump did not confirm version 5 for both candidates (Cranelift={cranelift_dwarf5}, LLVM={llvm_dwarf5})");
+        bail!(
+            "DWARF dump did not confirm version 5 for both candidates (Cranelift={cranelift_dwarf5}, LLVM={llvm_dwarf5})"
+        );
     }
     let host_cpu = host_cpu_details()?;
     let report = json!({

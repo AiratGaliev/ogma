@@ -194,15 +194,16 @@ impl NativeGcFramePlan {
                     );
                 }
             }
-            if map.kind != NativeGcSafepointKind::ControlFlowEdge
-                && !map.edge_transfers.is_empty()
+            if map.kind != NativeGcSafepointKind::ControlFlowEdge && !map.edge_transfers.is_empty()
             {
                 bail!("native GC edge transfers are only valid on ControlFlowEdge maps");
             }
             if map.kind != NativeGcSafepointKind::InstructionBefore
                 && (map.exception_target.is_some() || !map.exception_transfers.is_empty())
             {
-                bail!("native GC exception targets and transfers are only valid on InstructionBefore maps");
+                bail!(
+                    "native GC exception targets and transfers are only valid on InstructionBefore maps"
+                );
             }
             if !map.exception_transfers.is_empty()
                 && (!map.requires_exception_handoff || map.exception_target.is_none())
@@ -214,18 +215,31 @@ impl NativeGcFramePlan {
                 let source = self
                     .roots
                     .get(transfer.source_slot as usize)
-                    .ok_or_else(|| anyhow::anyhow!("native GC source slot {} is out of bounds", transfer.source_slot))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "native GC source slot {} is out of bounds",
+                            transfer.source_slot
+                        )
+                    })?;
                 let destination = self
                     .roots
                     .get(transfer.destination_slot as usize)
-                    .ok_or_else(|| anyhow::anyhow!("native GC destination slot {} is out of bounds", transfer.destination_slot))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "native GC destination slot {} is out of bounds",
+                            transfer.destination_slot
+                        )
+                    })?;
                 if source.value_id != transfer.source_value_id
                     || destination.value_id != transfer.destination_value_id
                     || !map.live_values.contains(&transfer.source_value_id)
                     || transfer.source_slot == transfer.destination_slot
                     || !transfer_destinations.insert(transfer.destination_value_id.as_str())
                 {
-                    bail!("native GC safepoint {} contains an invalid root transfer", map.id);
+                    bail!(
+                        "native GC safepoint {} contains an invalid root transfer",
+                        map.id
+                    );
                 }
             }
         }
@@ -370,9 +384,7 @@ fn edge_live_values(
         }
         add_gc_value(document, &mut live, value);
     }
-    transfers.sort_by(|left, right| {
-        left.destination_value_id.cmp(&right.destination_value_id)
-    });
+    transfers.sort_by(|left, right| left.destination_value_id.cmp(&right.destination_value_id));
     Ok((live, requires_exception_handoff, transfers))
 }
 
@@ -445,11 +457,21 @@ fn resolve_root_transfers(
             let source_slot = slots_by_value
                 .get(transfer.source_value_id.as_str())
                 .copied()
-                .ok_or_else(|| anyhow::anyhow!("no native slot for root-transfer source {}", transfer.source_value_id))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no native slot for root-transfer source {}",
+                        transfer.source_value_id
+                    )
+                })?;
             let destination_slot = slots_by_value
                 .get(transfer.destination_value_id.as_str())
                 .copied()
-                .ok_or_else(|| anyhow::anyhow!("no native slot for root-transfer destination {}", transfer.destination_value_id))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no native slot for root-transfer destination {}",
+                        transfer.destination_value_id
+                    )
+                })?;
             Ok(NativeGcRootTransfer {
                 source_value_id: transfer.source_value_id,
                 destination_value_id: transfer.destination_value_id,
@@ -1070,7 +1092,10 @@ mod tests {
         let entry_to_loop = edge("entry", "loop");
         assert_eq!(entry_to_loop.live_values, vec!["created".to_owned()]);
         assert_eq!(entry_to_loop.edge_transfers.len(), 1);
-        assert_eq!(entry_to_loop.edge_transfers[0].destination_value_id, "loop_ref");
+        assert_eq!(
+            entry_to_loop.edge_transfers[0].destination_value_id,
+            "loop_ref"
+        );
 
         let back_edge = edge("loop", "loop");
         assert_eq!(back_edge.live_values, vec!["loop_ref".to_owned()]);
@@ -1079,7 +1104,10 @@ mod tests {
         let loop_to_exit = edge("loop", "exit");
         assert_eq!(loop_to_exit.live_values, vec!["loop_ref".to_owned()]);
         assert_eq!(loop_to_exit.edge_transfers.len(), 1);
-        assert_eq!(loop_to_exit.edge_transfers[0].destination_value_id, "final_ref");
+        assert_eq!(
+            loop_to_exit.edge_transfers[0].destination_value_id,
+            "final_ref"
+        );
     }
 
     #[test]
@@ -1125,7 +1153,9 @@ mod tests {
             .expect("throwing block entry map");
         assert_eq!(throwing_entry.live_values, vec!["throw_arg".to_owned()]);
         assert!(
-            !throwing_entry.live_values.contains(&"local_edge_value".to_owned()),
+            !throwing_entry
+                .live_values
+                .contains(&"local_edge_value".to_owned()),
             "an SSA value defined inside the throwing block must not leak into its entry map"
         );
 

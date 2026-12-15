@@ -25,8 +25,10 @@ fn repository_root() -> Result<PathBuf> {
 }
 
 fn lower_native_gc_fixture() -> Result<NativeFunction> {
-    let document = parse_and_verify(include_str!("../../fixtures/ogm65-native-gc-allocation.json"))
-        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}"))?;
+    let document = parse_and_verify(include_str!(
+        "../../fixtures/ogm65-native-gc-allocation.json"
+    ))
+    .map_err(|diagnostics| anyhow::anyhow!("verify OGM-65 Core IR fixture: {diagnostics:?}"))?;
     match lower_function(&document)? {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
@@ -98,8 +100,14 @@ fn object_inventory_with_symbols(
     let has_metadata = object.symbols().any(|symbol| {
         !symbol.is_undefined() && symbol.name().is_ok_and(|name| name == metadata_symbol)
     });
-    ensure!(has_entry, "native object does not export its generated entry point");
-    ensure!(has_metadata, "native object does not export generated root-map metadata");
+    ensure!(
+        has_entry,
+        "native object does not export its generated entry point"
+    );
+    ensure!(
+        has_metadata,
+        "native object does not export generated root-map metadata"
+    );
     let section_count = object.sections().count();
     let symbol_count = object.symbols().count();
     let relocation_count = object
@@ -322,8 +330,7 @@ fn emit_candidate(
         })
         .collect::<Vec<_>>();
 
-    let (host, host_stdout) =
-        link_and_run_host(backend, &object_path, &cfg_object_path, root)?;
+    let (host, host_stdout) = link_and_run_host(backend, &object_path, &cfg_object_path, root)?;
     fs::remove_file(&repeated_path).ok();
     fs::remove_file(&cfg_repeated_path).ok();
     Ok(json!({
