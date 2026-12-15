@@ -57,7 +57,7 @@ impl LoadedNative2 {
         symbol_name.push(0);
         let entry = unsafe {
             *library
-                .get::<NativeFn2>(&symbol_name)
+                .get::<NativeFn2>(symbol_name.as_slice())
                 .with_context(|| format!("resolve loop native function {symbol}"))?
         };
         Ok(Self {
@@ -89,7 +89,7 @@ impl LoadedNative {
         symbol_name.push(0);
         let entry = unsafe {
             *library
-                .get::<NativeFn11>(&symbol_name)
+                .get::<NativeFn11>(symbol_name.as_slice())
                 .with_context(|| format!("resolve native function {symbol}"))?
         };
         Ok(Self {
@@ -644,7 +644,7 @@ fn run_loop_shaped_profile(
             "llvm_ir_artifacts": if index == 1 {
                 json!({
                     "pre_optimization": llvm_preopt_ir.file_name().context("LLVM preopt IR filename missing")?.to_string_lossy().to_string(),
-                    "optimized": llvm_optimized_ir.file_name().context("LLVM optimized IR filename missing")?.to_string(),
+                    "optimized": llvm_optimized_ir.file_name().context("LLVM optimized IR filename missing")?.to_string_lossy().to_string(),
                     "pre_optimization_bytes": fs::metadata(&llvm_preopt_ir)?.len(),
                     "optimized_bytes": fs::metadata(&llvm_optimized_ir)?.len()
                 })
@@ -906,6 +906,7 @@ fn emit_debug_companion(
                     .push("unexpected PE unwind relocation in DWARF5 feasibility probe".to_owned());
             }
         }
+        Ok(())
     });
     if !invalid_relocations.is_empty() {
         bail!("invalid DWARF relocation inventory: {invalid_relocations:?}");
@@ -1370,7 +1371,7 @@ fn main() -> Result<()> {
             "llvm_ir_artifacts": if index == 2 {
                 json!({
                     "pre_optimization": llvm_preopt_ir.file_name().context("LLVM preopt IR filename missing")?.to_string_lossy().to_string(),
-                    "optimized": llvm_optimized_ir.file_name().context("LLVM optimized IR filename missing")?.to_string(),
+                    "optimized": llvm_optimized_ir.file_name().context("LLVM optimized IR filename missing")?.to_string_lossy().to_string(),
                     "pre_optimization_bytes": fs::metadata(&llvm_preopt_ir)?.len(),
                     "optimized_bytes": fs::metadata(&llvm_optimized_ir)?.len()
                 })
