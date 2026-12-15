@@ -753,7 +753,7 @@
         "minimal DIE/entry line only, not production debug integration"
       ],
       "loop_workload": {
-        "source": "tests/core-ir/fixtures/positive-loop-carried-values.json",
+        "source": "benchmarks/backend-codegen/fixtures/ogm62-loop-carried-number.coreir",
         "frontend_typescript_source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
         "frontend_profile": "portable_ogmb_interpreter; four interpreter cases compared bitwise with the unrolled scalar Core IR form; Dynamic/Boxed entry and lexical environment fallbacks preserved",
         "synthetic_native_profile": "synthetic typed canonical Core IR loop-carried CFG with a real backedge",
@@ -761,9 +761,11 @@
           "cranelift_scalar_loop",
           "llvm_o2_loop"
         ],
-        "semantics": "loop-carried Number/F64 current value and step, relational exit, typed increment path, exact interpreter oracle",
+        "semantics": "loop-carried Number/F64 current value; exact strict-equality exit; body computes current - step; fixtures choose step sign to reach the Number/F64 limit",
         "vectorization": "actual instruction family and width recorded; not assumed",
-        "synthetic_fixture_is_not_the_frontend_ts_function": true
+        "synthetic_fixture_is_not_the_frontend_ts_function": true,
+        "synthetic_fixture": "benchmarks/backend-codegen/fixtures/ogm62-loop-carried-number.coreir",
+        "native_profile": "synthetic typed Core IR only; 3 Number/F64 parameters, return Number/F64, zero GC roots, 4 bitwise interpreter parity cases for each backend"
       },
       "loop_unrolled_semantics": {
         "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
@@ -783,7 +785,7 @@
         "pipeline": "default<O2>",
         "loop_vectorization_enabled": true,
         "slp_vectorization_enabled": true,
-        "captures": "pre- and post-optimization IR for the unrolled scalar Core IR profile and the TypeScript-generated loop"
+        "captures": "pre- and post-optimization IR for the unrolled independent-value scalar Core IR kernel and the separate synthetic typed loop-carried Core IR fixture. The production TypeScript loop is portable fallback and does not emit LLVM IR."
       },
       "simd_workload": {
         "parameters": 12,
@@ -816,7 +818,7 @@
           "LLVM pre/post default<O2> IR"
         ],
         "separate_from_frontend_typescript_loop": true,
-        "update_operation": "js.subtract (current - step); test cases choose step sign to reach the Number/F64 limit"
+        "update_operation": "js.subtract (current - step); conservative effects elided only after proof"
       },
       "frontend_typescript_loop": {
         "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
@@ -905,7 +907,7 @@
       "id": "simd-vectorization",
       "status": "task-scoped identical scalar Core IR probe implemented; exact-head report pending",
       "required_for_go": true,
-      "reason": "The new probe sends one verified scalar Core IR plan to Cranelift scalar, explicit F64X2 and LLVM O2, and separately compares a frontend-produced TypeScript loop with the fixed-five unrolled Core IR form. Exact-head vector instruction/width and raw sample report is pending."
+      "reason": "The task probe compares one canonical scalar plan through Cranelift scalar, explicit F64X2 and LLVM O2. The real TypeScript loop is compiled and measured through the production interpreter, then retains portable fallback because its generated Core IR contains Dynamic/Boxed entry facts and lexical-environment operations; it is not treated as a native profile. A separate synthetic typed Core IR loop-carried fixture with a real backedge, subtraction recurrence and zero GC roots is measured by both native candidates with interpreter parity. Exact-head reports contain instruction widths, raw samples and LLVM IR."
     },
     {
       "id": "matched-throughput-and-size-profiles",
