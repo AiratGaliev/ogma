@@ -1294,6 +1294,11 @@ fn main() -> Result<()> {
 
     let document = scalar_core_ir_document()?;
     let loop_shaped_source_profile = run_loop_shaped_profile(&artifact_dir, &document)?;
+    let loop_profile_path = artifact_dir.join("ogm62-loop-shaped-source-profile.json");
+    fs::write(
+        &loop_profile_path,
+        serde_json::to_vec_pretty(&loop_shaped_source_profile)?,
+    )?;
     let brick_breaker_aot_eligibility = assess_brick_breaker_eligibility()?;
     let function = native_plan(&document)?;
     let (source_file_id, source_line, source_column) = debug_source_location(&function)?;
