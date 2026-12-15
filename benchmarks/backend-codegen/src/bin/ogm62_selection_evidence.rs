@@ -434,9 +434,13 @@ fn compile_frontend_source(
     Ok(compiled.functions)
 }
 
-fn loop_interpreter_result(document: &FunctionDocument, arguments: &[f64; 3]) -> Result<f64> {
-    let compiled = ogma_compiler::bytecode::compile_functions(std::slice::from_ref(document))
-        .map_err(|errors| anyhow!("loop Core IR to OGMB compilation failed: {errors:?}"))?;
+fn loop_interpreter_result(
+    documents: &[FunctionDocument],
+    function_name: &str,
+    arguments: &[f64; 3],
+) -> Result<f64> {
+    let compiled = ogma_compiler::bytecode::compile_functions(documents)
+        .map_err(|errors| anyhow!("loop compilation unit Core IR to OGMB compilation failed: {errors:?}"))?;
     let artifacts = compiled
         .iter()
         .map(|function| function.artifact.bytes.as_slice())
@@ -446,9 +450,9 @@ fn loop_interpreter_result(document: &FunctionDocument, arguments: &[f64; 3]) ->
     let function_id = module
         .functions()
         .into_iter()
-        .find(|item| item.name == document.function.name)
+        .find(|item| item.name == function_name)
         .map(|item| item.id)
-        .context("portable loop module omitted the source function")?;
+        .with_context(|| format!("portable loop module omitted source function {function_name}"))?;
     let mut heap = Heap::new(HeapConfig::default()).context("create loop Runtime heap")?;
     let values = arguments
         .iter()
@@ -537,7 +541,7 @@ fn run_loop_shaped_profile(
     ];
     let mut unrolled_equivalence = Vec::new();
     for (case, arguments) in cases.iter().enumerate() {
-        let loop_expected = loop_interpreter_result(document, arguments)?;
+        let loop_expected = loop_interpreter_result(&documents, "sumFiveMapped", arguments)?;
         let mut unrolled_arguments = [0.0_f64; 12];
         for index in 0..5 {
             unrolled_arguments[index] = index as f64;
@@ -588,7 +592,7 @@ fn run_loop_shaped_profile(
     }
     let mut correctness = Vec::new();
     for (case, arguments) in cases.iter().enumerate() {
-        let expected = loop_interpreter_result(document, arguments)?;
+        let expected = loop_interpreter_result(&documents, "sumFiveMapped", arguments)?;
         correctness.push(json!({
             "case": case,
             "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
@@ -624,7 +628,7 @@ fn run_loop_shaped_profile(
         LoadedNative3::load(&llvm_shared, &function.symbol)?,
     ];
     for (case, arguments) in cases.iter().enumerate() {
-        let expected = loop_interpreter_result(document, arguments)?;
+        let expected = loop_interpreter_result(&documents, "sumFiveMapped", arguments)?;
         for (index, native) in loaded.iter().enumerate() {
             let actual = native.invoke(arguments);
             if actual.to_bits() != expected.to_bits() {
