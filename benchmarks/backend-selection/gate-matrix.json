@@ -798,10 +798,10 @@
         "canonical_core_ir_simd_types_or_opcodes": false
       },
       "synthetic_core_ir_loop": {
-        "fixture": "tests/core-ir/fixtures/positive-loop-carried-values.json",
+        "fixture": "benchmarks/backend-codegen/fixtures/ogm62-loop-carried-number.coreir",
         "profile": "ogm62-synthetic-core-ir-loop-profile.json",
-        "kind": "synthetic typed Number/F64 loop-carried CFG",
-        "function": "loop_carried_number",
+        "kind": "synthetic typed Number/F64 loop-carried CFG with conservative effects and zero GC roots",
+        "function": "ogm62_loop_carried_number",
         "candidates": [
           "cranelift_scalar_loop",
           "llvm_o2_loop"
@@ -815,7 +815,8 @@
           "raw interleaved samples",
           "LLVM pre/post default<O2> IR"
         ],
-        "separate_from_frontend_typescript_loop": true
+        "separate_from_frontend_typescript_loop": true,
+        "update_operation": "js.subtract (current - step); test cases choose step sign to reach the Number/F64 limit"
       },
       "frontend_typescript_loop": {
         "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",

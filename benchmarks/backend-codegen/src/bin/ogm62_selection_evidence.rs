@@ -731,10 +731,9 @@ fn run_loop_shaped_profile(
 }
 
 fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> {
-    const FIXTURE_PATH: &str = "tests/core-ir/fixtures/positive-loop-carried-values.json";
-    const FUNCTION_NAME: &str = "loop_carried_number";
-    let source =
-        include_str!("../../../../tests/core-ir/fixtures/positive-loop-carried-values.json");
+    const FIXTURE_PATH: &str = "benchmarks/backend-codegen/fixtures/ogm62-loop-carried-number.coreir";
+    const FUNCTION_NAME: &str = "ogm62_loop_carried_number";
+    let source = include_str!("../../fixtures/ogm62-loop-carried-number.coreir");
     let document = parse_and_verify(source).map_err(|diagnostics| {
         anyhow!("synthetic numeric loop Core IR fixture failed verification: {diagnostics:?}")
     })?;
@@ -785,11 +784,13 @@ fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> 
         bail!("synthetic loop native plan has an unexpected Number/F64 ABI or GC-root profile");
     }
 
+    // The fixture advances with current - step, so negative steps move upward
+    // and positive steps move downward toward the exact Number/F64 limit.
     let cases: Vec<[f64; 3]> = vec![
-        [0.0, 5.0, 1.0],
-        [10.0, 0.0, -2.0],
-        [-4.0, 2.0, 1.5],
-        [3.0, 3.0, 0.25],
+        [0.0, 5.0, -1.0],
+        [10.0, 0.0, 2.0],
+        [-4.0, 2.0, -1.5],
+        [3.0, 3.0, -0.25],
     ];
     let cranelift_object = artifact_dir.join("ogm62-synthetic-loop-cranelift-scalar.o");
     let llvm_object = artifact_dir.join("ogm62-synthetic-loop-llvm-o2.o");
