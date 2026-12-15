@@ -2,10 +2,10 @@
   "schema_version": 7,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
-  "final_verified_head": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077",
+  "audited_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
+  "final_verified_head": "c567deac152623799ee7527c6f658b2a7072f92e",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -850,9 +850,9 @@
         "validation": "llvm-dwarfdump-18 version/source/function inspection for all three linked variants"
       },
       "latest_exact_head_run": {
-        "tested_revision": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
-        "workflow_run_id": 49548903077,
-        "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077",
+        "tested_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
+        "workflow_run_id": 49551357340,
+        "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
         "conclusion": "success",
         "jobs": {
           "fast_checks": "success",
@@ -863,20 +863,20 @@
         "artifacts": [
           {
             "name": "ogm30-backend-comparison-evidence",
-            "id": 16884227349,
-            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884227349",
+            "id": 16884459300,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884459300",
             "retention_days": 90
           },
           {
             "name": "ogm31-dual-backend-execution-proof",
-            "id": 16885260259,
-            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16885260259",
+            "id": 16883858720,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16883858720",
             "retention_days": 90
           },
           {
             "name": "ogm62-native-selection-evidence",
-            "id": 16884870547,
-            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884870547",
+            "id": 16884308041,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884308041",
             "retention_days": 90
           }
         ]
@@ -884,10 +884,10 @@
       "exact_head_measurement": {
         "report_schema": "ogma.native-backend-selection-evidence",
         "report_version": 1,
-        "source_revision": "8ece6b11887842eb7fb78632bc95faf08ede36ed",
+        "source_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
         "decision": "NO_GO",
         "target": "x86_64-unknown-linux-gnu",
-        "host_cpu": "Intel(R) Xeon(R) 6975P-C",
+        "host_cpu": "AMD EPYC 9V45 96-Core Processor",
         "rust": "1.100.0",
         "llvm": "18.1.3",
         "sampling": {
@@ -903,39 +903,39 @@
           "candidates": [
             {
               "name": "cranelift_scalar",
-              "p50_ns_per_call": 2.3804,
-              "p95_ns_per_call": 2.5893,
-              "p99_ns_per_call": 3.7599,
-              "compile_ns": 323952,
-              "link_ns": 7013198,
+              "p50_ns_per_call": 2.7912,
+              "p95_ns_per_call": 2.7952,
+              "p99_ns_per_call": 2.9855,
+              "compile_ns": 350370,
+              "link_ns": 8925460,
               "object_bytes": 720,
               "shared_library_bytes": 15720,
               "packed_fp_width_bits": 0
             },
             {
               "name": "cranelift_explicit_f64x2",
-              "p50_ns_per_call": 2.7434,
-              "p95_ns_per_call": 3.0977,
-              "p99_ns_per_call": 3.1601,
-              "compile_ns": 166443,
-              "link_ns": 6318290,
+              "p50_ns_per_call": 2.7922,
+              "p95_ns_per_call": 2.7963,
+              "p99_ns_per_call": 3.7857,
+              "compile_ns": 122055,
+              "link_ns": 8107623,
               "object_bytes": 768,
               "shared_library_bytes": 15728,
               "packed_fp_width_bits": 128
             },
             {
               "name": "llvm_o2_auto_vectorizer",
-              "p50_ns_per_call": 2.2759,
-              "p95_ns_per_call": 2.7677,
-              "p99_ns_per_call": 3.3735,
-              "compile_ns": 6665911,
-              "link_ns": 6127130,
+              "p50_ns_per_call": 2.7902,
+              "p95_ns_per_call": 2.7932,
+              "p99_ns_per_call": 5.0597,
+              "compile_ns": 23811537,
+              "link_ns": 7907370,
               "object_bytes": 624,
               "shared_library_bytes": 15720,
               "packed_fp_width_bits": 0
             }
           ],
-          "interpretation": "Cranelift explicit F64X2 emitted packed instructions but had a higher p50 than scalar Cranelift; LLVM O2 emitted no packed FP instructions for this scalar IR fixture. These register-only microkernel measurements do not establish production SIMD benefit."
+          "interpretation": "Cranelift explicit F64X2 emitted 128-bit packed instructions but showed no measurable p50 improvement over scalar Cranelift on this register-only fixture; LLVM O2 emitted no packed FP instructions. These are not production SIMD performance results."
         },
         "synthetic_typed_loop_carried_core_ir": {
           "real_cfg_backedge": true,
@@ -944,22 +944,22 @@
           "candidates": [
             {
               "name": "cranelift_scalar_loop",
-              "p50_ns_per_call": 3.8497,
-              "p95_ns_per_call": 4.7447,
-              "p99_ns_per_call": 5.0954,
-              "compile_ns": 404190,
-              "link_ns": 7835887,
+              "p50_ns_per_call": 3.0316,
+              "p95_ns_per_call": 3.1608,
+              "p99_ns_per_call": 3.6686,
+              "compile_ns": 477853,
+              "link_ns": 8541900,
               "object_bytes": 664,
               "shared_library_bytes": 14936,
               "packed_fp_width_bits": 0
             },
             {
               "name": "llvm_o2_loop",
-              "p50_ns_per_call": 4.8847,
-              "p95_ns_per_call": 5.7907,
-              "p99_ns_per_call": 6.2341,
-              "compile_ns": 88306760,
-              "link_ns": 6459046,
+              "p50_ns_per_call": 3.2659,
+              "p95_ns_per_call": 3.279,
+              "p99_ns_per_call": 3.8378,
+              "compile_ns": 708453033,
+              "link_ns": 7625283,
               "object_bytes": 568,
               "shared_library_bytes": 14944,
               "packed_fp_width_bits": 0
@@ -1065,6 +1065,38 @@
       "source_copy": "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts",
       "method": "byte-identical pinned upstream TypeScript source -> production frontend/compiler -> 16 FunctionDocuments -> OGM-63 lower_function per function -> reports candidate native profiles and fail-closed portable fallback diagnostics; no native consumer execution",
       "native_consumer_execution": "not performed; host/Runtime dispatch lifecycle not established"
+    },
+    "latest_exact_head_run": {
+      "tested_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
+      "workflow_run_id": 49551357340,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
+      "conclusion": "success",
+      "jobs": {
+        "fast_checks": "success",
+        "ogm30": "success",
+        "ogm31": "success",
+        "ogm62": "success"
+      },
+      "artifacts": [
+        {
+          "name": "ogm30-backend-comparison-evidence",
+          "id": 16884459300,
+          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884459300",
+          "retention_days": 90
+        },
+        {
+          "name": "ogm31-dual-backend-execution-proof",
+          "id": 16883858720,
+          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16883858720",
+          "retention_days": 90
+        },
+        {
+          "name": "ogm62-native-selection-evidence",
+          "id": 16884308041,
+          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884308041",
+          "retention_days": 90
+        }
+      ]
     }
   },
   "gates": [
@@ -1072,7 +1104,7 @@
       "id": "m0-evidence-review",
       "status": "verified",
       "required_for_go": true,
-      "reason": "Historical OGM-30/31 caveats preserved. Latest full-head run 48757105392 and artifacts 16507504360/16506158599 linked; Fast CI, OGM-30 and OGM-31 all pass."
+      "reason": "Historical OGM-30/31 caveats remain explicit. Current exact-head Fast CI run 49551357340 and artifacts 16884459300/16883858720/16884308041 are linked; fast-checks, OGM-30, OGM-31 and OGM-62 all passed on c567deac."
     },
     {
       "id": "production-source-core-ir",
@@ -1102,7 +1134,7 @@
       "id": "simd-vectorization",
       "status": "partial — identical scalar Core IR and bounded typed-loop probes measured; production SIMD path not proven",
       "required_for_go": true,
-      "reason": "Exact-head run 49548903077: the same verified unrolled scalar Core IR plan passed 15 interpreter checks across Cranelift scalar, explicit 128-bit F64X2 and LLVM O2. Cranelift F64X2 emitted packed FP instructions but its p50 was 2.7434 ns/call versus 2.3804 scalar; LLVM O2 emitted no packed FP instructions (p50 2.2759). A separate typed loop-carried CFG passed 8 interpreter parity checks but neither backend vectorized it. The production TypeScript independent loop remained portable due Dynamic/Boxed entry and lexical-environment/dynamic operations. TypedArray/memory alias, bounds and runtime guard costs, an independent-lane native loop, and broader target evidence remain open."
+      "reason": "Exact-head run 49551357340: identical verified unrolled scalar Core IR passed 15 bitwise checks across Cranelift scalar, explicit 128-bit F64X2 and LLVM O2. On the AMD EPYC 9V45 runner, p50 was 2.7912/2.7922/2.7902 ns/call; explicit F64X2 emitted packed instructions but gave no measurable p50 improvement, LLVM O2 emitted none. A separate synthetic loop-carried CFG passed 8 parity checks but neither backend vectorized it. Production TypeScript loop stayed portable. A loop-shaped independent-lane SIMD workload, TypedArray/memory alias/type/bounds guards and runtime costs remain unmeasured; production SIMD is not proven."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -1150,7 +1182,7 @@
       "id": "native-debug-metadata",
       "status": "partial — minimal DWARF5 companions linked and verified; production debug integration open",
       "required_for_go": true,
-      "reason": "The exact-head task probe emitted and linked Gimli DWARF5 companions for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2; each had 7 relocations and .debug_info/.debug_abbrev/.debug_line sections and passed llvm-dwarfdump-18 inspection. This does not prove backend-emitted variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping; OGM-69/70 remain owners."
+      "reason": "Exact-head run 49551357340 emitted and linked Gimli DWARF5 companions for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2; each had 7 relocations with .debug_info/.debug_abbrev/.debug_line and passed llvm-dwarfdump-18 inspection. This does not prove variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping; OGM-69/70 remain owners."
     },
     {
       "id": "ratified-product-native-target-matrix",
@@ -1273,7 +1305,7 @@
   },
   "assessment": {
     "assessment_date": "2026-12-15",
-    "baseline_dev_revision": "8c256479cfde5aa6e03f9c5748098e771657dbe6",
+    "baseline_dev_revision": "cf461a96bc0f420468be84f87c29f3c4c6dcbd7e",
     "decision": "NO_GO",
     "reopening_condition": "Met: OGM-64 object/link evidence and OGM-65 native GC-root/safepoint evidence are complete and merged; OGM-63 bounded common Core IR lowering proof is also complete.",
     "no_production_backend_selected": true,

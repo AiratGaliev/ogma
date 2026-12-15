@@ -157,7 +157,26 @@ The linked size comparison includes the same minimal DWARF5 companion payload fo
 
 ## Exact-head OGM-62 evidence (2026-12-15)
 
-The task-scoped report was generated from PR head `8ece6b11887842eb7fb78632bc95faf08ede36ed` in [successful CI Fast run 49548903077](https://github.com/AiratGaliev/ogma/actions/runs/49548903077). All of `fast-checks`, OGM-30, OGM-31 and OGM-62 passed. [OGM-62 raw report and native artifacts](https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884870547) contains 101-sample arrays, correctness observations, disassembly, object/shared-library outputs and pre/post LLVM IR (90-day retention); matching OGM-30 and OGM-31 artifacts are [here](https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16884227349) and [here](https://github.com/AiratGaliev/ogma/actions/runs/49548903077/artifacts/16885260259).
+The latest exact PR head measured in CI was `c567deac152623799ee7527c6f658b2a7072f92e`, validated by [successful CI Fast run 49551357340](https://github.com/AiratGaliev/ogma/actions/runs/49551357340). The four relevant jobs passed: `fast-checks`, OGM-30, OGM-31 and OGM-62. Current 90-day artifacts: [OGM-30](https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884459300), [OGM-31](https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16883858720) and [OGM-62](https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884308041).
 
-On the Intel Xeon 6975P-C x86-64 Linux runner, the identical unrolled scalar Core IR kernel passed 15 bitwise checks. p50 was 2.3804 ns/call for Cranelift scalar, 2.7434 for explicit Cranelift F64X2 (128-bit packed instructions observed), and 2.2759 for LLVM O2 (no packed FP instructions observed). The separate synthetic typed loop-carried Core IR profile passed 8 parity checks and did not vectorize either candidate. The production TypeScript loop remained portable; the pinned Brick Breaker audit found 0/16 functions eligible under the current OGM-63 lowerer, without running the native game lifecycle. Three minimal DWARF5 companions linked and passed `llvm-dwarfdump-18` inspection. These results do not clear production SIMD, consumer-cost, debugger or cross-target gates; **NO-GO remains the decision** and the production interpreter is unchanged.
+Environment for the OGM-62 selection probe: AMD EPYC 9V45 96-Core Processor, `x86_64-unknown-linux-gnu`, Rust 1.100.0, LLVM/Clang 18.1.3; 5 warmups, 101 interleaved samples and 10,000 calls per sample. The OGM-30 job ran separately on its own hosted runner; its report records that machine and toolchain independently.
 
+**Identical independent-value scalar Core IR kernel.** The verified, unrolled five-value plan was executed by all three candidates and passed 15 bitwise interpreter checks. p50/p95/p99 are ns/call:
+
+| Candidate | p50 | p95 | p99 | Packed FP | Object / shared library |
+|---|---:|---:|---:|---|---:|
+| Cranelift scalar | 2.7912 | 2.7952 | 2.9855 | none | 720 B / 15,720 B |
+| Cranelift explicit F64X2 | 2.7922 | 2.7963 | 3.7857 | 128-bit | 768 B / 15,728 B |
+| LLVM O2 | 2.7902 | 2.7932 | 5.0597 | none observed | 624 B / 15,720 B |
+
+The explicit Cranelift vector path emitted packed instructions but showed no measurable p50 improvement over scalar Cranelift on this register-only microkernel. LLVM O2 did not emit packed FP instructions for this fixture. It is not a TypedArray, memory-throughput, alias-guard or production SIMD result.
+
+**Synthetic typed loop-carried Core IR.** Both candidates consumed the same verified CFG plan with a real backedge and passed 8 bitwise interpreter parity checks. p50/p95/p99: Cranelift scalar 3.0316/3.1608/3.6686 ns/call; LLVM O2 3.2659/3.2790/3.8378 ns/call. Neither emitted packed FP instructions. This recurrence is not an independent-lane SIMD workload; that separate loop-shaped workload remains unmeasured.
+
+**Production TypeScript loop.** `sumFiveMapped` was parsed and compiled by the production frontend/compiler but remained on portable OGMB. Dynamic/Boxed entry, lexical-environment operations and dynamic comparisons/arithmetic prevent native eligibility in the current lowerer. Four interpreter cases matched the equivalent unrolled scalar Core IR interpreter bit-for-bit; no native comparison was run for this source function.
+
+**Pinned Brick Breaker.** The exact upstream source at cge-experiments commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` (blob `404916d5416077528920d9dbbf5a4769f5c8a502`) was recompiled; all 16 FunctionDocuments were classified through the OGM-63 lowerer: 0 AOT-eligible, 16 portable fallbacks. The native EngineApi/Runtime game lifecycle was not executed.
+
+**Debug and targets.** Three candidate shared libraries carried linked Gimli DWARF5 companion objects; each passed `llvm-dwarfdump-18` inspection and had 7 relocations with `.debug_info`, `.debug_abbrev` and `.debug_line`. This does not prove variable locations, CFI/unwind or debugger stepping. The production native target matrix remains empty; only x86-64 Linux has bounded candidate object/link/execute evidence. Windows, macOS, AArch64 and physical low-/mid-range ARM64 remain unverified.
+
+The decision remains **NO-GO**. No production backend is selected and no production codegen crate/dependency is added. Besides the target/consumer/runtime gates, the independent-lane loop-shaped SIMD workload, TypedArray memory/alias/type/bounds guards and their fallback costs are still open. The complete machine report, raw samples, objects, shared libraries and LLVM IR are in the OGM-62 artifact linked above; the source runner and reproduction commands are committed.
