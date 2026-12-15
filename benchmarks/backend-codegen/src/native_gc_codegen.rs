@@ -1553,6 +1553,413 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Stable generated entry symbol for the bounded OGM-66 native→interpreter proof.
+pub const REENTRANT_CALL_ENTRY_SYMBOL: &str = "ogma_ogm66_native_call_probe";
+/// Embedded, independently checked native shadow-map metadata for the OGM-66 entry.
+pub const REENTRANT_CALL_METADATA_SYMBOL: &str = "ogma_ogm66_native_call_metadata";
+pub const REENTRANT_CALL_FUNCTION_ID: u64 = 0x6601;
+
+pub fn reentrant_call_metadata_bytes() -> Result<Vec<u8>> {
+    let total_size = 60_u32;
+    let mut bytes = Vec::with_capacity(total_size as usize);
+    bytes.extend_from_slice(b"OGM66R01");
+    bytes.extend_from_slice(&total_size.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&REENTRANT_CALL_FUNCTION_ID.to_le_bytes());
+    bytes.extend_from_slice(&3_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&28_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&3_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&2_u32.to_le_bytes());
+    ensure!(bytes.len() == total_size as usize);
+    Ok(bytes)
+}
+
+/// Emit a small generated object which enters a native root frame, forces a
+/// collection, calls the versioned interpreter-call adapter, and leaves the frame.
+///
+/// This is deliberately a focused transition proof; it does not lower general
+/// Core IR js.call/host.call operations or select a production codegen backend.
+pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
+    let metadata_bytes = reentrant_call_metadata_bytes()?;
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed")?;
+    flag_builder.set("is_pic", "true")?;
+    let isa = cranelift_native::builder()
+        .map_err(|error| anyhow!(error))?
+        .finish(settings::Flags::new(flag_builder))?;
+    let frontend_config = isa.frontend_config();
+    let mut module = ObjectModule::new(ObjectBuilder::new(
+        isa,
+        "ogma-66-native-interpreter-transition",
+        default_libcall_names(),
+    )?);
+
+    let mut signature = module.make_signature();
+    for _ in 0..10 {
+        signature.params.push(AbiParam::new(types::I64));
+    }
+    signature.returns.push(AbiParam::new(types::I32));
+    let function_id =
+        module.declare_function(REENTRANT_CALL_ENTRY_SYMBOL, Linkage::Export, &signature)?;
+
+    let enter = imported_signature(
+        &mut module,
+        "ogma_native_frame_enter",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let safepoint = imported_signature(
+        &mut module,
+        "ogma_native_frame_safepoint",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let context_call = imported_signature(
+        &mut module,
+        "ogma_ogm66_context_call_adapter",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let leave = imported_signature(
+        &mut module,
+        "ogma_native_frame_leave",
+        &[types::I64, types::I64, types::I64],
+    )?;
+
+    let mut context = module.make_context();
+    context.func.name = UserFuncName::user(0, function_id.as_u32());
+    context.func.signature = signature;
+    let mut builder_context = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let args = builder.block_params(entry).to_vec();
+        let runtime = args[0];
+        let context_handle = args[1];
+        let descriptor = args[2];
+        let roots = args[3];
+        let frame_out = args[4];
+        let callee = args[5];
+        let this_value = args[6];
+        let call_arguments = args[7];
+        let arguments_len = args[8];
+        let completion = args[9];
+        let entry_safepoint = builder.ins().iconst(types::I32, 0);
+        let collect = builder.ins().iconst(types::I32, i64::from(COLLECT_FLAG));
+        let root_count = builder.ins().iconst(types::I64, 2);
+
+        let call_status = |builder: &mut FunctionBuilder<'_>,
+                           module: &mut ObjectModule,
+                           helper: cranelift_module::FuncId,
+                           arguments: &[cranelift_codegen::ir::Value]| {
+            let reference = module.declare_func_in_func(helper, builder.func);
+            let call = builder.ins().call(reference, arguments);
+            let status = builder.inst_results(call)[0];
+            let succeeded =
+                builder
+                    .ins()
+                    .icmp_imm_u(cranelift_codegen::ir::condcodes::IntCC::Equal, status, 0);
+            let success = builder.create_block();
+            let failure = builder.create_block();
+            builder.ins().brif(succeeded, success, &[], failure, &[]);
+            builder.switch_to_block(failure);
+            builder.ins().return_(&[status]);
+            builder.switch_to_block(success);
+        };
+
+        call_status(
+            &mut builder,
+            &mut module,
+            enter,
+            &[
+                runtime,
+                context_handle,
+                descriptor,
+                entry_safepoint,
+                roots,
+                root_count,
+                frame_out,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                entry_safepoint,
+                collect,
+                roots,
+                root_count,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            context_call,
+            &[
+                runtime,
+                context_handle,
+                callee,
+                this_value,
+                call_arguments,
+                arguments_len,
+                completion,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            leave,
+            &[runtime, context_handle, frame_out],
+        );
+        let success_status = builder.ins().iconst(types::I32, 0);
+        builder.ins().return_(&[success_status]);
+        builder.seal_all_blocks();
+        builder.finalize(frontend_config);
+    }
+
+    module.define_function(function_id, &mut context)?;
+    module.clear_context(&mut context);
+    let metadata =
+        module.declare_data(REENTRANT_CALL_METADATA_SYMBOL, Linkage::Export, true, false)?;
+    let mut description = DataDescription::new();
+    description.define(metadata_bytes.into_boxed_slice());
+    description.set_align(8);
+    module.define_data(metadata, &description)?;
+    fs::write(path, module.finish().emit()?).with_context(|| {
+        format!(
+            "write Cranelift OGM-66 transition object {}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// LLVM candidate for the same bounded OGM-66 native→interpreter transition.
+pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
+    let metadata_bytes = reentrant_call_metadata_bytes()?;
+    Target::initialize_all(&InitializationConfig::default());
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
+    let cpu = TargetMachine::get_host_cpu_name();
+    let features = TargetMachine::get_host_cpu_features();
+    let machine = target
+        .create_target_machine(
+            &triple,
+            cpu.to_str().context("LLVM CPU name is not UTF-8")?,
+            features
+                .to_str()
+                .context("LLVM CPU features are not UTF-8")?,
+            OptimizationLevel::Default,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .context("create LLVM OGM-66 target machine")?;
+
+    let context = Context::create();
+    let module = context.create_module("ogma_66_native_interpreter_transition");
+    module.set_triple(&triple);
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    let pointer = context.ptr_type(AddressSpace::default());
+    let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
+    let i32_type = context.i32_type();
+    let i64_type = context.i64_type();
+    let mut parameters = vec![pointer.into(); 8];
+    parameters.push(i64_type.into());
+    parameters.push(pointer.into());
+    let native = module.add_function(
+        REENTRANT_CALL_ENTRY_SYMBOL,
+        i32_type.fn_type(&parameters, false),
+        None,
+    );
+    let enter = module.add_function(
+        "ogma_native_frame_enter",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let safepoint = module.add_function(
+        "ogma_native_frame_safepoint",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+            ],
+        ),
+        None,
+    );
+    let context_call = module.add_function(
+        "ogma_ogm66_context_call_adapter",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let leave = module.add_function(
+        "ogma_native_frame_leave",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
+
+    let builder = context.create_builder();
+    let entry = context.append_basic_block(native, "entry");
+    builder.position_at_end(entry);
+    let args = (0..10)
+        .map(|index| native.get_nth_param(index).expect("native call argument"))
+        .collect::<Vec<_>>();
+    let runtime: BasicMetadataValueEnum<'_> = args[0].into();
+    let context_handle: BasicMetadataValueEnum<'_> = args[1].into();
+    let descriptor: BasicMetadataValueEnum<'_> = args[2].into();
+    let roots: BasicMetadataValueEnum<'_> = args[3].into();
+    let frame_out: BasicMetadataValueEnum<'_> = args[4].into();
+    let callee: BasicMetadataValueEnum<'_> = args[5].into();
+    let this_value: BasicMetadataValueEnum<'_> = args[6].into();
+    let call_arguments: BasicMetadataValueEnum<'_> = args[7].into();
+    let arguments_len: BasicMetadataValueEnum<'_> = args[8].into();
+    let completion: BasicMetadataValueEnum<'_> = args[9].into();
+    let root_count = i64_type.const_int(2, false);
+    let entry_safepoint = i32_type.const_zero();
+    let collect = i32_type.const_int(u64::from(COLLECT_FLAG), false);
+    let mut aggregate = i32_type.const_zero();
+
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        enter,
+        &[
+            runtime,
+            context_handle,
+            descriptor,
+            entry_safepoint.into(),
+            roots,
+            root_count.into(),
+            frame_out,
+        ],
+        aggregate,
+        "ogm66_native_frame_enter",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        safepoint,
+        &[
+            runtime,
+            context_handle,
+            frame_out,
+            entry_safepoint.into(),
+            collect.into(),
+            roots,
+            root_count.into(),
+        ],
+        aggregate,
+        "ogm66_native_frame_safepoint",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        context_call,
+        &[
+            runtime,
+            context_handle,
+            callee,
+            this_value,
+            call_arguments,
+            arguments_len,
+            completion,
+        ],
+        aggregate,
+        "ogm66_context_call",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        leave,
+        &[runtime, context_handle, frame_out],
+        aggregate,
+        "ogm66_native_frame_leave",
+    )?;
+    builder.build_return(Some(&aggregate))?;
+    module
+        .verify()
+        .map_err(|error| anyhow!("LLVM OGM-66 module verification failed: {error}"))?;
+
+    let array_type = context.i8_type().array_type(metadata_bytes.len() as u32);
+    let metadata = module.add_global(array_type, None, REENTRANT_CALL_METADATA_SYMBOL);
+    let constants = metadata_bytes
+        .iter()
+        .map(|byte| context.i8_type().const_int(u64::from(*byte), false))
+        .collect::<Vec<_>>();
+    metadata.set_initializer(&context.i8_type().const_array(&constants));
+    metadata.set_constant(true);
+    metadata.set_linkage(LlvmLinkage::External);
+    metadata.set_alignment(8);
+    machine
+        .write_to_file(&module, FileType::Object, path)
+        .map_err(|error| {
+            anyhow!(
+                "write LLVM OGM-66 transition object {}: {error}",
+                path.display()
+            )
+        })?;
+    Ok(())
+}
+
 /// Emit a Cranelift object containing a real native branch and shared CFG join.
 /// Both predecessor paths publish the exact Core IR edge/block maps and move
 /// their managed reference into the same join parameter slot before converging.
@@ -2611,6 +3018,28 @@ mod tests {
 
     fn read_u32(bytes: &[u8], offset: usize) -> u32 {
         u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn reentrant_call_metadata_describes_the_callee_receiver_and_argument_roots() {
+        let bytes = reentrant_call_metadata_bytes().unwrap();
+        assert_eq!(bytes.len(), 60);
+        assert_eq!(&bytes[..8], b"OGM66R01");
+        assert_eq!(read_u32(&bytes, 8), 60);
+        assert_eq!(read_u32(&bytes, 12), 1);
+        assert_eq!(
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            REENTRANT_CALL_FUNCTION_ID
+        );
+        assert_eq!(read_u32(&bytes, 24), 3);
+        assert_eq!(read_u32(&bytes, 28), 1);
+        assert_eq!(read_u32(&bytes, 32), 28);
+        assert_eq!(read_u32(&bytes, 36), 0);
+        assert_eq!(read_u32(&bytes, 40), 3);
+        assert_eq!(read_u32(&bytes, 44), 0);
+        assert_eq!(read_u32(&bytes, 48), 0);
+        assert_eq!(read_u32(&bytes, 52), 1);
+        assert_eq!(read_u32(&bytes, 56), 2);
     }
 
     #[test]

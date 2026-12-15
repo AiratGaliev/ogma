@@ -2661,8 +2661,8 @@ jobs:
 
 
   ogm65-native-gc-root-proof:
-    name: OGM-65 native GC root and safepoint proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots')
+    name: OGM-65/66 native GC roots and interpreter transition proof
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -2710,7 +2710,7 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Compile the OGM-65 public C ABI header as C11 and C++
+      - name: Compile the OGM-66 public C ABI header as C11 and C++
         shell: bash
         run: |
           set -euo pipefail
@@ -2719,13 +2719,14 @@ jobs:
           printf '#include "ogma_embedding_abi.h"\n' |
             c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -x c++ -Icrates/ogma-embedding/include -
 
-      - name: Format exact OGM-65 Rust sources and export canonical contents
+      - name: Format OGM-65/66 transition sources and export canonical contents
         shell: bash
         run: |
           set -euo pipefail
           files=(
             crates/ogma-runtime/src/heap.rs
             crates/ogma-runtime/src/lib.rs
+            crates/ogma-interpreter/src/lib.rs
             crates/ogma-interpreter/src/vm.rs
             crates/ogma-embedding/src/lib.rs
             benchmarks/backend-codegen/src/lib.rs
@@ -2743,20 +2744,20 @@ jobs:
           done
           cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
-      - name: Run OGM-65 backend proof Clippy
+      - name: Run OGM-65/66 backend proof Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 
-      - name: Run OGM-65 backend proof and ABI tests
+      - name: Run OGM-65/66 backend proof and ABI tests
         run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
-      - name: Emit, validate, link and execute both native GC candidates
+      - name: Emit, validate, link and execute both native GC candidates and OGM-66 transition
         run: |
           set -euo pipefail
           cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release --locked \
             --bin ogma-ogm65-native-gc-link -- \
             --output-dir "$RUNNER_TEMP/ogm65-native-gc"
 
-      - name: Validate OGM-65 root maps, linked execution and object relocations
+      - name: Validate OGM-65/66 root maps, linked execution and object relocations
         shell: bash
         run: |
           set -euo pipefail
@@ -2771,7 +2772,9 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
-          assert report["runtime_abi"] == {"major": 1, "minor": 1, "patch": 0}
+          assert report["runtime_abi"] == {"major": 1, "minor": 2, "patch": 0}
+          assert report["ogm66_transition_proof_scope"].startswith("bounded generated Cranelift/LLVM entry")
+          assert "general Core IR js.call/host.call lowering remains fail-closed" in report["ogm66_transition_proof_scope"]
           assert report["proof_scope"].startswith("generated host-native objects linked into the real Engine")
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
@@ -2848,10 +2851,30 @@ jobs:
               assert "cfg_roots=4" in item["host_stdout"]
               assert Path(item["allocation_object_file"]).is_file()
               assert Path(item["cfg_join_object_file"]).is_file()
+              assert Path(item["ogm66_transition_object_file"]).is_file()
+              assert item["ogm66_transition_object_size_bytes"] > 0
+              assert item["ogm66_transition_object_sections"] > 0
+              assert item["ogm66_transition_object_symbols"] > 0
+              assert item["ogm66_transition_object_relocations"] >= 4
+              assert item["ogm66_transition_deterministic_reemission"] is True
+              assert item["ogm66_transition_metadata_bytes"] == 60
+              assert item["ogm66_transition_function_id"] == 0x6601
+              assert item["ogm66_transition_live_root_slots"] == [0, 1, 2]
+              assert set(item["ogm66_transition_required_runtime_symbols"]) == {
+                  "ogma_native_frame_enter",
+                  "ogma_native_frame_leave",
+                  "ogma_native_frame_safepoint",
+                  "ogma_ogm66_context_call_adapter",
+              }
+              assert item["ogm66_transition_runtime_execution"] == "passed"
+              assert "OGM66_NATIVE_INTERPRETER_OK" in item["host_stdout"]
+              assert "return=56" in item["host_stdout"]
+              assert "throw=73" in item["host_stdout"]
+              assert "cancellation=cancelled" in item["host_stdout"]
               assert Path(item["host_executable"]).is_file()
-          print("Validated Cranelift/LLVM allocation and CFG-join objects, exact root maps/transfers, relocations, deterministic re-emission and real Runtime-host execution.")
+          print("Validated Cranelift/LLVM OGM-65 root maps/CFG transfers and OGM-66 generated interpreter-call objects, relocations, deterministic re-emission and linked Runtime-host execution.")
           PY
-          for object in "$RUNNER_TEMP"/ogm65-native-gc/*/ogma-native-gc.o; do
+          for object in "$RUNNER_TEMP"/ogm65-native-gc/*/ogma-native-*.o; do
             readelf -h "$object"
             readelf -r "$object"
             readelf -s "$object"
@@ -2880,11 +2903,11 @@ jobs:
             fi
           done
 
-      - name: Upload OGM-65 object, host and report evidence
+      - name: Upload OGM-65/66 native boundary evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ogm65-native-gc-root-evidence
+          name: ogm65-ogm66-native-runtime-boundary-evidence
           path: ${{ runner.temp }}/ogm65-native-gc/
           if-no-files-found: warn
           retention-days: 90
