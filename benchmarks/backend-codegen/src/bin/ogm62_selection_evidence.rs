@@ -439,8 +439,9 @@ fn loop_interpreter_result(
     function_name: &str,
     arguments: &[f64; 3],
 ) -> Result<f64> {
-    let compiled = ogma_compiler::bytecode::compile_functions(documents)
-        .map_err(|errors| anyhow!("loop compilation unit Core IR to OGMB compilation failed: {errors:?}"))?;
+    let compiled = ogma_compiler::bytecode::compile_functions(documents).map_err(|errors| {
+        anyhow!("loop compilation unit Core IR to OGMB compilation failed: {errors:?}")
+    })?;
     let artifacts = compiled
         .iter()
         .map(|function| function.artifact.bytes.as_slice())
