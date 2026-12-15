@@ -733,7 +733,8 @@ fn run_loop_shaped_profile(
 fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> {
     const FIXTURE_PATH: &str = "tests/core-ir/fixtures/positive-loop-carried-values.json";
     const FUNCTION_NAME: &str = "loop_carried_number";
-    let source = include_str!("../../../../tests/core-ir/fixtures/positive-loop-carried-values.json");
+    let source =
+        include_str!("../../../../tests/core-ir/fixtures/positive-loop-carried-values.json");
     let document = parse_and_verify(source).map_err(|diagnostics| {
         anyhow!("synthetic numeric loop Core IR fixture failed verification: {diagnostics:?}")
     })?;
@@ -821,11 +822,8 @@ fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> 
 
     let mut correctness = Vec::new();
     for (case, arguments) in cases.iter().enumerate() {
-        let expected = loop_interpreter_result(
-            std::slice::from_ref(&document),
-            FUNCTION_NAME,
-            arguments,
-        )?;
+        let expected =
+            loop_interpreter_result(std::slice::from_ref(&document), FUNCTION_NAME, arguments)?;
         for (index, native) in loaded.iter().enumerate() {
             let actual = native.invoke(arguments);
             if actual.to_bits() != expected.to_bits() {
