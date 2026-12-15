@@ -2,10 +2,10 @@
   "schema_version": 7,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
-  "final_verified_head": "c567deac152623799ee7527c6f658b2a7072f92e",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
+  "audited_revision": "d90c34c107b5453af5da44860d72e31a6c28186c",
+  "final_verified_head": "d90c34c107b5453af5da44860d72e31a6c28186c",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -519,6 +519,70 @@
           "relocation_mode": "RelocMode::PIC"
         },
         "comparability_limit": "Both compile and execute on the same Intel Xeon 6975P-C host and Granite Rapids x86-64 baseline."
+      },
+      "latest_exact_head_run": {
+        "revision": "d90c34c107b5453af5da44860d72e31a6c28186c",
+        "workflow_run_id": 49569083140,
+        "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
+        "artifact_id": 16893933179,
+        "cpu": "AMD EPYC 9V74 80-Core Processor",
+        "target": "x86_64-unknown-linux-gnu",
+        "rust": "1.100.0",
+        "llvm": "18.1.3",
+        "samples": 101,
+        "warmups": 3,
+        "iterations_per_sample": 50000,
+        "throughput": {
+          "cranelift": {
+            "compile_p50_ns": 687287,
+            "link_p50_ns": 58979520,
+            "object_bytes": 3032,
+            "shared_library_bytes": 26536
+          },
+          "llvm": {
+            "compile_p50_ns": 6035782,
+            "link_p50_ns": 59058488,
+            "object_bytes": 3368,
+            "shared_library_bytes": 26624
+          }
+        },
+        "size": {
+          "cranelift": {
+            "compile_p50_ns": 729659,
+            "link_p50_ns": 57993037,
+            "object_bytes": 3032,
+            "shared_library_bytes": 26536
+          },
+          "llvm": {
+            "compile_p50_ns": 5689572,
+            "link_p50_ns": 57838558,
+            "object_bytes": 3368,
+            "shared_library_bytes": 26624
+          }
+        },
+        "compiler_peak_rss_kib": {
+          "throughput": {
+            "cranelift": 78368,
+            "llvm": 78464
+          },
+          "size": {
+            "cranelift": 78428,
+            "llvm": 78396
+          }
+        },
+        "simd_c_memory_loop": {
+          "llvm_auto_vector_width_lanes": 8,
+          "cranelift_explicit_vector_lanes": 2,
+          "ns_per_element_p50": {
+            "llvm_auto": 0.261232852935791,
+            "llvm_scalar": 0.3460993766784668,
+            "cranelift_explicit_f64x2": 0.41243982315063477,
+            "cranelift_scalar": 0.8233227729797363
+          },
+          "bit_exact_length_checks": 11,
+          "disjoint_buffers_are_caller_precondition": true,
+          "not_core_ir_or_js_typedarray": true
+        }
       }
     },
     "ogm31": {
@@ -850,9 +914,9 @@
         "validation": "llvm-dwarfdump-18 version/source/function inspection for all three linked variants"
       },
       "latest_exact_head_run": {
-        "tested_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
-        "workflow_run_id": 49551357340,
-        "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
+        "tested_revision": "d90c34c107b5453af5da44860d72e31a6c28186c",
+        "workflow_run_id": 49569083140,
+        "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
         "conclusion": "success",
         "jobs": {
           "fast_checks": "success",
@@ -863,20 +927,20 @@
         "artifacts": [
           {
             "name": "ogm30-backend-comparison-evidence",
-            "id": 16884459300,
-            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884459300",
+            "id": 16893933179,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16893933179",
             "retention_days": 90
           },
           {
             "name": "ogm31-dual-backend-execution-proof",
-            "id": 16883858720,
-            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16883858720",
+            "id": 16893602985,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16893602985",
             "retention_days": 90
           },
           {
             "name": "ogm62-native-selection-evidence",
-            "id": 16884308041,
-            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884308041",
+            "id": 16895731996,
+            "url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16895731996",
             "retention_days": 90
           }
         ]
@@ -884,10 +948,10 @@
       "exact_head_measurement": {
         "report_schema": "ogma.native-backend-selection-evidence",
         "report_version": 1,
-        "source_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
+        "source_revision": "d90c34c107b5453af5da44860d72e31a6c28186c",
         "decision": "NO_GO",
         "target": "x86_64-unknown-linux-gnu",
-        "host_cpu": "AMD EPYC 9V45 96-Core Processor",
+        "host_cpu": "AMD EPYC 7763 64-Core Processor",
         "rust": "1.100.0",
         "llvm": "18.1.3",
         "sampling": {
@@ -897,45 +961,45 @@
           "order": "interleaved; candidate order rotates per sample"
         },
         "independent_scalar_core_ir_kernel": {
-          "description": "Five independent scale/subtract values in a verified, unrolled scalar Core IR plan; same plan consumed by Cranelift scalar, Cranelift explicit F64X2 and LLVM default<O2>. Register-only; not TypedArray or a memory/alias-guard benchmark.",
+          "description": "Five independent scale/subtract values in a verified, unrolled scalar Core IR plan; same verified plan consumed by Cranelift scalar, Cranelift explicit F64X2 and LLVM default<O2>. Register-only; not TypedArray or a memory/alias-guard benchmark.",
           "interpreter_correctness_cases": 15,
           "all_candidates_bitwise_equal": true,
           "candidates": [
             {
               "name": "cranelift_scalar",
-              "p50_ns_per_call": 2.7912,
-              "p95_ns_per_call": 2.7952,
-              "p99_ns_per_call": 2.9855,
-              "compile_ns": 350370,
-              "link_ns": 8925460,
+              "p50_ns_per_call": 3.9974,
+              "p95_ns_per_call": 4.0476,
+              "p99_ns_per_call": 4.0996,
+              "compile_ns": 302955,
+              "link_ns": 11545215,
               "object_bytes": 720,
               "shared_library_bytes": 15720,
               "packed_fp_width_bits": 0
             },
             {
               "name": "cranelift_explicit_f64x2",
-              "p50_ns_per_call": 2.7922,
-              "p95_ns_per_call": 2.7963,
-              "p99_ns_per_call": 3.7857,
-              "compile_ns": 122055,
-              "link_ns": 8107623,
+              "p50_ns_per_call": 4.6888,
+              "p95_ns_per_call": 5.376,
+              "p99_ns_per_call": 6.431,
+              "compile_ns": 192038,
+              "link_ns": 10577669,
               "object_bytes": 768,
               "shared_library_bytes": 15728,
               "packed_fp_width_bits": 128
             },
             {
               "name": "llvm_o2_auto_vectorizer",
-              "p50_ns_per_call": 2.7902,
-              "p95_ns_per_call": 2.7932,
-              "p99_ns_per_call": 5.0597,
-              "compile_ns": 23811537,
-              "link_ns": 7907370,
+              "p50_ns_per_call": 3.9003,
+              "p95_ns_per_call": 4.5975,
+              "p99_ns_per_call": 5.7167,
+              "compile_ns": 12595085,
+              "link_ns": 10509683,
               "object_bytes": 624,
               "shared_library_bytes": 15720,
               "packed_fp_width_bits": 0
             }
           ],
-          "interpretation": "Cranelift explicit F64X2 emitted 128-bit packed instructions but showed no measurable p50 improvement over scalar Cranelift on this register-only fixture; LLVM O2 emitted no packed FP instructions. These are not production SIMD performance results."
+          "interpretation": "Cranelift explicit F64X2 emitted packed 128-bit instructions but was slower at p50 than Cranelift scalar on this register-only kernel; LLVM O2 emitted no packed FP instructions. These are not production SIMD results."
         },
         "synthetic_typed_loop_carried_core_ir": {
           "real_cfg_backedge": true,
@@ -944,28 +1008,28 @@
           "candidates": [
             {
               "name": "cranelift_scalar_loop",
-              "p50_ns_per_call": 3.0316,
-              "p95_ns_per_call": 3.1608,
-              "p99_ns_per_call": 3.6686,
-              "compile_ns": 477853,
-              "link_ns": 8541900,
+              "p50_ns_per_call": 6.4821,
+              "p95_ns_per_call": 7.3206,
+              "p99_ns_per_call": 10.9554,
+              "compile_ns": 435694,
+              "link_ns": 11515239,
               "object_bytes": 664,
               "shared_library_bytes": 14936,
               "packed_fp_width_bits": 0
             },
             {
               "name": "llvm_o2_loop",
-              "p50_ns_per_call": 3.2659,
-              "p95_ns_per_call": 3.279,
-              "p99_ns_per_call": 3.8378,
-              "compile_ns": 708453033,
-              "link_ns": 7625283,
+              "p50_ns_per_call": 6.1735,
+              "p95_ns_per_call": 6.6384,
+              "p99_ns_per_call": 8.3426,
+              "compile_ns": 203772602,
+              "link_ns": 10977445,
               "object_bytes": 568,
               "shared_library_bytes": 14944,
               "packed_fp_width_bits": 0
             }
           ],
-          "limitation": "Loop-carried recurrence; not an independent-lane SIMD workload."
+          "limitation": "Loop-carried recurrence, not an independent-lane SIMD workload."
         },
         "production_typescript_loop": {
           "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
@@ -983,7 +1047,7 @@
             "native.return_signature_fallback",
             "native.unsupported_scalar_representation"
           ],
-          "interpretation": "TypeScript annotations do not establish runtime Number guards; the fail-closed lowerer preserves portable semantics."
+          "interpretation": "TypeScript annotations do not establish runtime Number guards; the fail-closed lowerer retains portable semantics."
         },
         "brick_breaker": {
           "upstream_repository": "AiratGaliev/cge-experiments",
@@ -1067,9 +1131,9 @@
       "native_consumer_execution": "not performed; host/Runtime dispatch lifecycle not established"
     },
     "latest_exact_head_run": {
-      "tested_revision": "c567deac152623799ee7527c6f658b2a7072f92e",
-      "workflow_run_id": 49551357340,
-      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340",
+      "tested_revision": "d90c34c107b5453af5da44860d72e31a6c28186c",
+      "workflow_run_id": 49569083140,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
       "conclusion": "success",
       "jobs": {
         "fast_checks": "success",
@@ -1080,20 +1144,20 @@
       "artifacts": [
         {
           "name": "ogm30-backend-comparison-evidence",
-          "id": 16884459300,
-          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884459300",
+          "id": 16893933179,
+          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16893933179",
           "retention_days": 90
         },
         {
           "name": "ogm31-dual-backend-execution-proof",
-          "id": 16883858720,
-          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16883858720",
+          "id": 16893602985,
+          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16893602985",
           "retention_days": 90
         },
         {
           "name": "ogm62-native-selection-evidence",
-          "id": 16884308041,
-          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884308041",
+          "id": 16895731996,
+          "url": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16895731996",
           "retention_days": 90
         }
       ]
@@ -1104,7 +1168,7 @@
       "id": "m0-evidence-review",
       "status": "verified",
       "required_for_go": true,
-      "reason": "Historical OGM-30/31 caveats remain explicit. Current exact-head Fast CI run 49551357340 and artifacts 16884459300/16883858720/16884308041 are linked; fast-checks, OGM-30, OGM-31 and OGM-62 all passed on c567deac."
+      "reason": "Historical OGM-30/31 caveats remain explicit. Exact-head Fast CI run 49569083140 and artifacts 16893933179/16893602985/16895731996 are linked; fast-checks, OGM-30, OGM-31 and OGM-62 all passed on d90c34c."
     },
     {
       "id": "production-source-core-ir",
@@ -1134,19 +1198,19 @@
       "id": "simd-vectorization",
       "status": "partial — identical scalar Core IR and bounded typed-loop probes measured; production SIMD path not proven",
       "required_for_go": true,
-      "reason": "Exact-head run 49551357340: identical verified unrolled scalar Core IR passed 15 bitwise checks across Cranelift scalar, explicit 128-bit F64X2 and LLVM O2. On the AMD EPYC 9V45 runner, p50 was 2.7912/2.7922/2.7902 ns/call; explicit F64X2 emitted packed instructions but gave no measurable p50 improvement, LLVM O2 emitted none. A separate synthetic loop-carried CFG passed 8 parity checks but neither backend vectorized it. Production TypeScript loop stayed portable. A loop-shaped independent-lane SIMD workload, TypedArray/memory alias/type/bounds guards and runtime costs remain unmeasured; production SIMD is not proven."
+      "reason": "Exact-head OGM-62 run 49569083140: identical verified unrolled scalar Core IR passed 15 bitwise checks. On AMD EPYC 7763, p50 was 3.9974 ns/call Cranelift scalar, 4.6888 explicit F64X2 and 3.9003 LLVM O2; F64X2 was slower, LLVM emitted no packed FP instructions. A synthetic loop-carried CFG passed 8 parity checks but neither backend vectorized it; production TypeScript loop remained portable. OGM-30's supplemental C memory kernel vectorized to LLVM 8 lanes and used explicit Cranelift 2 lanes, with 11 exact-bit length checks; it is not canonical Core IR/JS/TypedArray and assumes disjoint buffers without runtime alias guards. Independent-lane canonical Core IR loop, JS memory/type/alias/bounds guards and fallback costs remain open; production SIMD is not proven."
     },
     {
       "id": "matched-throughput-and-size-profiles",
       "status": "verified (bounded corpus)",
       "required_for_go": true,
-      "reason": "Both PIC Release goals run with 101 samples/backend: Cranelift speed / LLVM Default and Cranelift speed_and_size / LLVM Less. Compile/link samples AB/BA interleaved. Size goal does not change object/shared-library sizes on this exact-profile corpus."
+      "reason": "Exact-head OGM-30 job in run 49569083140 passed 101-sample throughput and size profiles on AMD EPYC 9V74, using Cranelift speed/speed_and_size and LLVM Default/Less, matched x86-64 CPU feature detection and PIC. The exact report preserves compile/link distributions, object/shared-library sizes and compiler RSS separately by goal."
     },
     {
       "id": "paired-cost-model-and-rss",
       "status": "partial",
       "required_for_go": true,
-      "reason": "OGM-30 includes 101 paired compile/link samples and isolated RSS on one host; OGM-63 adds bounded native/helper evidence. Full consumer runtime/heap/GC/deploy costs and a paired OGM-64/65 performance run are absent."
+      "reason": "Exact-head run 49569083140: OGM-30 compiler p50 compile time was 0.687 ms/0.730 ms for Cranelift (throughput/size) vs 6.036 ms/5.690 ms LLVM; isolated peak RSS was 78.4 MiB across all four profiles. This remains a one-host compiler/corpus measurement; whole-consumer runtime/heap/GC/deploy cost model remains absent."
     },
     {
       "id": "target-object-link-execution",
@@ -1182,7 +1246,7 @@
       "id": "native-debug-metadata",
       "status": "partial — minimal DWARF5 companions linked and verified; production debug integration open",
       "required_for_go": true,
-      "reason": "Exact-head run 49551357340 emitted and linked Gimli DWARF5 companions for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2; each had 7 relocations with .debug_info/.debug_abbrev/.debug_line and passed llvm-dwarfdump-18 inspection. This does not prove variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping; OGM-69/70 remain owners."
+      "reason": "Exact-head OGM-62 run 49569083140 emitted and linked Gimli DWARF5 companions for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2; each had 7 relocations with .debug_info/.debug_abbrev/.debug_line and passed llvm-dwarfdump-18 inspection. This does not prove variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping; OGM-69/70 remain owners."
     },
     {
       "id": "ratified-product-native-target-matrix",

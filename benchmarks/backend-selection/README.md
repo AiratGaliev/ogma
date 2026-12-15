@@ -155,28 +155,34 @@ The pinned Brick Breaker source was revalidated byte-for-byte against cge-experi
 
 The linked size comparison includes the same minimal DWARF5 companion payload for all three direct-kernel candidate libraries (Cranelift scalar, Cranelift explicit F64X2, LLVM O2). Each companion is linked into its candidate shared object and independently inspected with `llvm-dwarfdump-18`. Per-sample timing also includes sample mean, standard deviation, coefficient of variation, standard error and a two-sided 95% Student-t interval for the mean (101 samples, 100 degrees of freedom), in addition to raw samples and p50/p95/p99. The confidence interval is for the arithmetic mean on that runner; it is not a median interval or a cross-machine guarantee.
 
-## Exact-head OGM-62 evidence (2026-12-15)
+## OGM-62 exact-head evidence snapshot — d90c34c (2026-12-15)
 
-The latest exact PR head measured in CI was `c567deac152623799ee7527c6f658b2a7072f92e`, validated by [successful CI Fast run 49551357340](https://github.com/AiratGaliev/ogma/actions/runs/49551357340). The four relevant jobs passed: `fast-checks`, OGM-30, OGM-31 and OGM-62. Current 90-day artifacts: [OGM-30](https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884459300), [OGM-31](https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16883858720) and [OGM-62](https://github.com/AiratGaliev/ogma/actions/runs/49551357340/artifacts/16884308041).
+The reference selection evidence was generated from exact PR head `d90c34c107b5453af5da44860d72e31a6c28186c` in [successful CI Fast run 49569083140](https://github.com/AiratGaliev/ogma/actions/runs/49569083140). All four relevant jobs passed: `fast-checks`, OGM-30, OGM-31 and OGM-62. Artifacts (90-day retention): [OGM-30](https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16893933179), [OGM-31](https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16893602985) and [OGM-62](https://github.com/AiratGaliev/ogma/actions/runs/49569083140/artifacts/16895731996).
 
-Environment for the OGM-62 selection probe: AMD EPYC 9V45 96-Core Processor, `x86_64-unknown-linux-gnu`, Rust 1.100.0, LLVM/Clang 18.1.3; 5 warmups, 101 interleaved samples and 10,000 calls per sample. The OGM-30 job ran separately on its own hosted runner; its report records that machine and toolchain independently.
+The OGM-62 selection probe ran on AMD EPYC 7763 64-Core Processor, `x86_64-unknown-linux-gnu`, Rust 1.100.0 and LLVM/Clang 18.1.3. Sampling: 5 warmups, 101 interleaved samples, 10,000 calls per sample.
 
-**Identical independent-value scalar Core IR kernel.** The verified, unrolled five-value plan was executed by all three candidates and passed 15 bitwise interpreter checks. p50/p95/p99 are ns/call:
+**Independent-value scalar Core IR kernel.** The verified, unrolled five-value plan passed 15 bitwise interpreter checks across Cranelift scalar, explicit Cranelift F64X2 and LLVM O2. p50/p95/p99 are ns/call:
 
 | Candidate | p50 | p95 | p99 | Packed FP | Object / shared library |
 |---|---:|---:|---:|---|---:|
-| Cranelift scalar | 2.7912 | 2.7952 | 2.9855 | none | 720 B / 15,720 B |
-| Cranelift explicit F64X2 | 2.7922 | 2.7963 | 3.7857 | 128-bit | 768 B / 15,728 B |
-| LLVM O2 | 2.7902 | 2.7932 | 5.0597 | none observed | 624 B / 15,720 B |
+| Cranelift scalar | 3.9974 | 4.0476 | 4.0996 | none | 720 B / 15,720 B |
+| Cranelift explicit F64X2 | 4.6888 | 5.3760 | 6.4310 | 128-bit | 768 B / 15,728 B |
+| LLVM O2 | 3.9003 | 4.5975 | 5.7167 | none observed | 624 B / 15,720 B |
 
-The explicit Cranelift vector path emitted packed instructions but showed no measurable p50 improvement over scalar Cranelift on this register-only microkernel. LLVM O2 did not emit packed FP instructions for this fixture. It is not a TypedArray, memory-throughput, alias-guard or production SIMD result.
+The explicit Cranelift vector path emitted packed instructions but was slower at p50 than Cranelift scalar on this register-only microkernel. LLVM O2 emitted no packed FP instructions. This is not a TypedArray, memory-throughput, alias-guard or production SIMD result.
 
-**Synthetic typed loop-carried Core IR.** Both candidates consumed the same verified CFG plan with a real backedge and passed 8 bitwise interpreter parity checks. p50/p95/p99: Cranelift scalar 3.0316/3.1608/3.6686 ns/call; LLVM O2 3.2659/3.2790/3.8378 ns/call. Neither emitted packed FP instructions. This recurrence is not an independent-lane SIMD workload; that separate loop-shaped workload remains unmeasured.
+**Synthetic typed loop-carried Core IR.** Both candidates consumed the same verified CFG plan with a real backedge and passed 8 bitwise interpreter parity checks. p50/p95/p99: Cranelift scalar 6.4821/7.3206/10.9554 ns/call; LLVM O2 6.1735/6.6384/8.3426 ns/call. Neither emitted packed FP instructions. This is a recurrence, not an independent-lane SIMD workload.
 
-**Production TypeScript loop.** `sumFiveMapped` was parsed and compiled by the production frontend/compiler but remained on portable OGMB. Dynamic/Boxed entry, lexical-environment operations and dynamic comparisons/arithmetic prevent native eligibility in the current lowerer. Four interpreter cases matched the equivalent unrolled scalar Core IR interpreter bit-for-bit; no native comparison was run for this source function.
+**Production TypeScript loop.** `sumFiveMapped` was parsed and compiled by the production frontend/compiler but remained on portable OGMB due Dynamic/Boxed entry, lexical-environment operations and dynamic arithmetic/comparison. Four interpreter cases matched the equivalent unrolled scalar Core IR interpreter bit-for-bit; no native comparison was run for this source function.
 
-**Pinned Brick Breaker.** The exact upstream source at cge-experiments commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` (blob `404916d5416077528920d9dbbf5a4769f5c8a502`) was recompiled; all 16 FunctionDocuments were classified through the OGM-63 lowerer: 0 AOT-eligible, 16 portable fallbacks. The native EngineApi/Runtime game lifecycle was not executed.
+**Pinned Brick Breaker.** The exact cge-experiments source at commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` (blob `404916d5416077528920d9dbbf5a4769f5c8a502`) was recompiled. All 16 FunctionDocuments were classified by the OGM-63 lowerer: 0 AOT-eligible and 16 portable fallbacks. The native EngineApi/Runtime game lifecycle was not executed.
 
-**Debug and targets.** Three candidate shared libraries carried linked Gimli DWARF5 companion objects; each passed `llvm-dwarfdump-18` inspection and had 7 relocations with `.debug_info`, `.debug_abbrev` and `.debug_line`. This does not prove variable locations, CFI/unwind or debugger stepping. The production native target matrix remains empty; only x86-64 Linux has bounded candidate object/link/execute evidence. Windows, macOS, AArch64 and physical low-/mid-range ARM64 remain unverified.
+**Supplemental OGM-30 C memory-loop SIMD probe.** The separate C kernel `dst[i] = a[i] * scale + b[i]` vectorized under Clang/LLVM to 8 f64 lanes (512-bit) and used explicit Cranelift F64X2 (2 lanes, 128-bit). p50 was 0.2612 ns/element for LLVM auto, 0.3461 for LLVM scalar, 0.4124 for Cranelift explicit F64X2 and 0.8233 for Cranelift scalar. All variants passed 11 bit-exact length checks. The kernel is C, not canonical Core IR or JavaScript/TypedArray semantics; disjoint buffers are a caller precondition and no runtime alias guard is measured. This does not close the production SIMD gate.
 
-The decision remains **NO-GO**. No production backend is selected and no production codegen crate/dependency is added. Besides the target/consumer/runtime gates, the independent-lane loop-shaped SIMD workload, TypedArray memory/alias/type/bounds guards and their fallback costs are still open. The complete machine report, raw samples, objects, shared libraries and LLVM IR are in the OGM-62 artifact linked above; the source runner and reproduction commands are committed.
+**Debug and target matrix.** Three Gimli DWARF5 companions were linked and inspected; each had 7 relocations and `.debug_info`, `.debug_abbrev`, `.debug_line`. This is a minimal function/entry-line feasibility probe, not variable locations, CFI/unwind or debugger stepping. The production target matrix remains empty; only x86-64 Linux has bounded evidence. Windows, macOS, AArch64 and physical low-/mid-range ARM64 remain unverified.
+
+The decision remains **NO-GO**: independent-lane loop-shaped canonical Core IR, JS memory/type/alias/bounds guards, native consumer execution, general cross-tier transitions, whole-consumer costs, production debug integration and a ratified target matrix remain open. No production backend or production codegen dependency is introduced.
+
+### Latest PR validation after the evidence snapshot
+
+The PR later received only decision-document synchronization and a CI-validator correction; no Rust lowering or benchmark implementation changed after the evidence snapshot above. The final Fast CI run for the docs/validator follow-up is recorded separately in the PR/Linear delivery report.
