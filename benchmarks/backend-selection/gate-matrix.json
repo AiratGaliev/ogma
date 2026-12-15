@@ -733,6 +733,97 @@
         "Disjoint-buffer caller precondition; no runtime alias guards.",
         "x86-64 only; no physical ARM64."
       ]
+    },
+    "selection_probe": {
+      "workflow_job": "ogm62-native-selection-evidence",
+      "binary": "ogma-ogm62-selection-evidence",
+      "fixture": "benchmarks/backend-codegen/fixtures/ogm62-simd-scalar-kernel.coreir",
+      "target": "x86_64-unknown-linux-gnu",
+      "profiles": [
+        "cranelift_scalar",
+        "cranelift_explicit_f64x2",
+        "llvm_o2_auto_vectorizer"
+      ],
+      "semantic_oracle": "production ogma-compiler -> portable OGMB -> ogma-interpreter -> production Runtime Heap",
+      "debug_metadata": "Gimli DWARF5 companion object per scalar backend; linked and inspected by llvm-dwarfdump-18",
+      "limits": [
+        "synthetic direct Core IR codegen micro-kernel, not TypedArray or production-source output",
+        "register-only inputs, no memory alias/type guards",
+        "not a whole-consumer performance or memory result",
+        "minimal DIE/entry line only, not production debug integration"
+      ],
+      "loop_workload": {
+        "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
+        "frontend_compiler": "Ogma TypeScript frontend -> Core IR compiler",
+        "native_candidates": [
+          "cranelift_scalar_loop",
+          "llvm_o2_auto_vectorizer_loop"
+        ],
+        "semantics": "per-iteration independent Number mapping followed by left-to-right Number reduction",
+        "vectorization": "actual instruction family and width recorded; not assumed"
+      },
+      "loop_unrolled_semantics": {
+        "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
+        "loop": "sumFiveMapped(scale,bias) maps index*scale+bias for indices 0..4 then left-to-right sums",
+        "unrolled": "a0..a4 map to indices 0..4; b0..b4 map to bias; scale is shared",
+        "cases": 4,
+        "parity": "bitwise equality of production TypeScript loop interpreter result with unrolled canonical scalar Core IR interpreter result",
+        "explicit_simd": "Cranelift F64X2 backend-private lowering uses the same unrolled scalar NativeFunction as Cranelift scalar and LLVM O2"
+      },
+      "machine_code_stack_reference_note": "Stack memory references are reported, but they are not classified as register spills because the task-scoped machine-code audit has no per-instruction allocator metadata.",
+      "llvm_ir": {
+        "artifacts": [
+          "preopt.ll",
+          "optimized.ll"
+        ],
+        "pipeline": "default<O2>",
+        "loop_vectorization_enabled": true,
+        "slp_vectorization_enabled": true,
+        "captures": "pre- and post-optimization IR for the unrolled scalar Core IR profile and the TypeScript-generated loop"
+      }
+    },
+    "supply_chain": {
+      "candidates": {
+        "cranelift": {
+          "version": "0.137.2",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "scope": "build-time benchmark/evidence only"
+        },
+        "llvm": {
+          "version": "18.1.3",
+          "license": "Apache-2.0 WITH LLVM-exception",
+          "scope": "host system toolchain used by evidence CI; not shipped"
+        },
+        "inkwell": {
+          "version": "0.11.0",
+          "license": "Apache-2.0",
+          "llvm_sys_dependency": "181.3.1"
+        }
+      },
+      "selection_probe_dependencies": {
+        "gimli": {
+          "version": "0.33.0",
+          "license": "MIT OR Apache-2.0",
+          "rust_version": "1.88",
+          "scope": "isolated benchmark crate only"
+        },
+        "object": {
+          "version": "0.40.0",
+          "license": "Apache-2.0 OR MIT",
+          "scope": "isolated benchmark crate only"
+        }
+      },
+      "tested_rust_toolchain": "1.100.0",
+      "msrv_status": "full transitive dependency MSRV and license audit not complete; no production backend dependency is introduced",
+      "production_runtime_dependency_change": false
+    },
+    "brick_breaker_eligibility": {
+      "repository": "AiratGaliev/cge-experiments",
+      "baseline_commit": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+      "source_blob": "404916d5416077528920d9dbbf5a4769f5c8a502",
+      "source_copy": "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts",
+      "method": "byte-identical pinned upstream TypeScript source -> production frontend/compiler -> 16 FunctionDocuments -> OGM-63 lower_function per function -> reports candidate native profiles and fail-closed portable fallback diagnostics; no native consumer execution",
+      "native_consumer_execution": "not performed; host/Runtime dispatch lifecycle not established"
     }
   },
   "gates": [
@@ -756,9 +847,9 @@
     },
     {
       "id": "brick-breaker-consumer-source-and-fallback",
-      "status": "partial",
+      "status": "pinned TypeScript source recompiled and per-function native eligibility audit added; exact-head report pending",
       "required_for_go": true,
-      "reason": "Pinned Brick Breaker still compiles to 16 Core IR/OGMB functions; all 16 remain on portable fallback with native_eligibility=not_assessed. EngineApi host lifecycle has not run."
+      "reason": "The new OGM-62 task runner recompiles the pinned TypeScript source and classifies each FunctionDocument with the OGM-63 lowerer, preserving fallbacks. The historical OGM-100 eligibility field remains not_assessed; native EngineApi/Runtime lifecycle has not run."
     },
     {
       "id": "calls-dynamic-operations-exceptions-effects",
@@ -768,9 +859,9 @@
     },
     {
       "id": "simd-vectorization",
-      "status": "partial",
+      "status": "task-scoped identical scalar Core IR probe implemented; exact-head report pending",
       "required_for_go": true,
-      "reason": "Only the isolated C microkernel is measured; no equivalent scalar Core IR/JS/TypedArray semantics, no width-matched target comparison, and Cranelift auto-vectorization remains unassessed."
+      "reason": "The new probe sends one verified scalar Core IR plan to Cranelift scalar, explicit F64X2 and LLVM O2, and separately compares a frontend-produced TypeScript loop with the fixed-five unrolled Core IR form. Exact-head vector instruction/width and raw sample report is pending."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -816,15 +907,30 @@
     },
     {
       "id": "native-debug-metadata",
-      "status": "not_met",
+      "status": "task-scoped DWARF5 companion/link/dwarfdump probe implemented; exact-head report pending",
       "required_for_go": true,
-      "reason": "OGM-69 is Backlog and OGM-70 is Todo; no candidate-native source debug metadata inspection or integrated debugger feasibility evidence is available."
+      "reason": "Minimal Gimli DWARF5 companion objects for both candidates are linked and inspected by llvm-dwarfdump in the task-scoped probe. This does not prove native emitter debug integration, variables, inline locations, CFI or debugger stepping (OGM-69/70)."
     },
     {
       "id": "ratified-product-native-target-matrix",
-      "status": "not_met",
+      "status": "explicit NO-GO validation matrix; zero production targets supported, CPU baselines not ratified",
       "required_for_go": true,
       "reason": "Architecture direction is Windows/Linux/macOS and ARM64, but exact supported OS/ABI/architecture/minimum-CPU matrix is not ratified. OGM-64/65 prove only x86_64-unknown-linux-gnu."
+    },
+    {
+      "id": "representative-consumer-native-aot-cost-model",
+      "status": "not_met",
+      "reason": "Per-function Brick Breaker eligibility inventory is added, but native EngineApi/Runtime consumer execution has not run. Whole-consumer native runtime, memory, helper/boxing, GC and package costs remain unmeasured."
+    },
+    {
+      "id": "build-time-dependency-license-msrv-maintenance",
+      "status": "partial",
+      "reason": "Pinned candidates and bounded upstream license/MSRV metadata are recorded; Rust 1.100.0 is tested. Full transitive legal/license and MSRV audit is not complete; no production backend dependency is added."
+    },
+    {
+      "id": "brick-breaker-aot-eligibility-per-function",
+      "status": "task-scoped TypeScript frontend/compiler + OGM-63 lowerer audit implemented; exact-head report pending",
+      "reason": "The pinned cge-experiments source is compiled and each Core IR function is classified as a native profile or a portable fallback with original fallback diagnostics. This does not run an eligible profile in the native consumer host."
     }
   ],
   "reopen_when": [
@@ -834,7 +940,10 @@
     "Run the pinned Brick Breaker lifecycle through its host-backed EngineApi and assess each function's native eligibility; unsupported functions remain portable.",
     "Compare LLVM auto-vectorization and Cranelift vector lowering over identical scalar Core IR kernels with machine-code, numerical, tail and alias/type-guard evidence.",
     "Measure whole-consumer native latency, compile/link time, peak RSS/heap/GC/helper/boxing costs and shipped package footprint on ratified targets.",
-    "Complete native debug metadata feasibility (OGM-69) and document toolchain, licensing, MSRV and maintenance risk."
+    "Complete native debug metadata feasibility (OGM-69) and document toolchain, licensing, MSRV and maintenance risk.",
+    "AOT eligibility is assessed and at least one pinned Brick Breaker source function runs through the real native Runtime/host lifecycle with paired interpreter equivalence, latency, memory and helper/GC costs.",
+    "The initial product OS/ABI/architecture/minimum-CPU matrix is ratified; every claimed native target has real object emission, relocation, link and execution evidence.",
+    "General native/interpreter exception, reentrancy, equivalence and target CI gates (OGM-66/71/81) clear without weakening the canonical Core IR or portable interpreter contract."
   ],
   "target_matrix": {
     "production_support_claimed": false,
@@ -846,6 +955,7 @@
     "unverified_targets": [
       "aarch64-unknown-linux-gnu",
       "x86_64-pc-windows-msvc",
+      "x86_64-apple-darwin",
       "aarch64-apple-darwin"
     ],
     "low_mid_range_physical_arm64": "not measured; not claimed supported",
@@ -861,6 +971,10 @@
       {
         "triple": "aarch64-apple-darwin",
         "status": "target lookup only; no object/link/execute"
+      },
+      {
+        "triple": "x86_64-apple-darwin",
+        "status": "unverified; no object/link/execute claim"
       }
     ],
     "product_platform_direction_from_architecture": [
@@ -869,7 +983,53 @@
       "macOS",
       "ARM64"
     ],
-    "initial_supported_native_matrix": "not_ratified"
+    "initial_supported_native_matrix": [],
+    "production_supported_targets": [],
+    "architecture_direction": [
+      "Windows",
+      "Linux",
+      "macOS",
+      "x86-64",
+      "ARM64"
+    ],
+    "validation_matrix": [
+      {
+        "target": "x86_64-unknown-linux-gnu",
+        "status": "bounded_native_proof",
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "object_link_execute": true,
+        "selection_probe": true,
+        "representative_consumer": "eligibility_inventory_pending_exact_head"
+      },
+      {
+        "target": "aarch64-unknown-linux-gnu",
+        "status": "unverified",
+        "object_link_execute": false,
+        "physical_low_mid_range_device": "not_tested"
+      },
+      {
+        "target": "x86_64-pc-windows-msvc",
+        "status": "unverified",
+        "object_link_execute": false
+      },
+      {
+        "target": "x86_64-apple-darwin",
+        "status": "unverified",
+        "object_link_execute": false
+      },
+      {
+        "target": "aarch64-apple-darwin",
+        "status": "unverified",
+        "object_link_execute": false
+      }
+    ],
+    "product_target_support_decision": "none_claimed_while_no_go",
+    "minimum_cpu_baselines": "not_ratified",
+    "physical_low_mid_range_arm64": "conditional_unsupported_until_measured",
+    "reason": "Only x86_64-unknown-linux-gnu has bounded object/link/execute evidence for the two candidates. The NO-GO decision claims no production native target."
   },
   "assessment": {
     "assessment_date": "2026-12-14",

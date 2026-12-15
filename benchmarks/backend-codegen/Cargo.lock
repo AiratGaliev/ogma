@@ -704,6 +704,7 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "crc32fast",
+ "gimli",
  "inkwell",
  "libloading",
  "object",

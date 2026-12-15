@@ -72,7 +72,7 @@ All four variants pass exact f64-bit checks for 11 lengths. Widths differ, the C
 
 - General native/interpreter execution transitions, reentrant callbacks and exception/completion propagation remain open (OGM-66). OGM-65 callback cleanup and native roots cover bounded synchronous proof profiles only.
 - The initial native target matrix is not ratified. OGM-64/65 have real object/link/execute evidence only for `x86_64-unknown-linux-gnu`; AArch64, Windows and macOS target triples remain unverified.
-- Brick Breaker still has 16 portable interpreter functions with `native_eligibility=not_assessed`; its host-backed EngineApi lifecycle has not run.
+- The historical OGM-100 report left Brick Breaker native eligibility unassessed; the OGM-62 task runner now recompiles its pinned TypeScript source and classifies each function through the OGM-63 lowerer. The native EngineApi/Runtime consumer lifecycle remains unexecuted.
 - Production SIMD evidence still needs identical scalar Core IR/JS semantics, matching candidate/target comparisons, alias/type guards and tails.
 - Whole-consumer native latency, memory/heap/GC/helper costs and shipped package footprint remain unmeasured.
 - Native debug metadata and debugger support remain with OGM-69/70; full interpreter/AOT equivalence and target CI remain with OGM-71/81.
@@ -116,3 +116,38 @@ The CI workflow runs all four isolated compiler RSS combinations (both backends 
 ## Reopening the decision
 
 Choose a production backend only after the remaining production Core IR, Runtime/GC, consumer and target hard gates are met in one reproducible evidence run. If one candidate then satisfies the constraints, add only that candidate's minimal build-time codegen crate. Keep the rejected backend as a reference adapter. Until then, retain the canonical backend-neutral Core IR, OGMB and portable interpreter as the production path.
+
+## OGM-62 task-scoped probes (2026-12-15)
+
+The separate task-scoped benchmark binary `ogma-ogm62-selection-evidence` adds two bounded evidence probes without changing production codegen or canonical Core IR:
+
+**SIMD/vectorization.** The explicit-vector fixture is an unrolled scalar Core IR form used to isolate backend-private F64X2 lowering; canonical Core IR still has no SIMD type or opcode. A separate Number-annotated TypeScript loop is compiled through the production frontend/compiler and compared through Cranelift scalar and LLVM O2. Four `scale`/`bias` cases are also checked bit-for-bit against the unrolled Core IR interpreter result after mapping indices 0..4 to `a0..a4` and repeating `bias` in `b0..b4`, tying the F64X2 kernel to the same fixed-five computation. The machine report records pre- and post-`default<O2>` LLVM IR artifacts, per-candidate vector instruction family/width, full disassembly, stack-memory references, raw 101-sample interleaved distributions, p50/p95/p99, compile/link time and object/shared-library size. LLVM loop and SLP vectorization are explicitly enabled in the pass builder; the before/after IR and final object code show what actually changed.
+
+**Debug metadata.** A Gimli DWARF5 companion object is generated for the Cranelift and LLVM candidate functions. It has a compilation unit, subprogram DIE and one relocated entry line row. The companion is linked with the candidate shared object and inspected by `llvm-dwarfdump-18`. This is only a minimal source/function metadata feasibility probe: it does not prove backend-native debug emission, variable locations, inlining, CFI/unwind, debugger-frame reconstruction, or source stepping. OGM-69/70 still own production debug support.
+
+**Initial target support.** The NO-GO support matrix is explicit and empty: no production native target is claimed. `x86_64-unknown-linux-gnu` is the sole bounded OGM-64/65 object/link/execute evidence target. AArch64 Linux, x86-64 Windows, x86-64 macOS and Apple Silicon remain unverified; minimum OS/ABI/CPU baselines are not ratified. Physical low-/mid-range ARM64 has not been tested, so low-end ARM64 stays conditional/unsupported.
+
+**Consumer-cost boundary.** The OGM-100 artifact historically leaves all 16 Brick Breaker functions with `native_eligibility=not_assessed`. The OGM-62 task runner now recompiles the byte-identical pinned TypeScript source and applies the OGM-63 lowerer to each function, reporting native candidate profiles and portable fallback diagnostics. This inventory is not a native consumer run: any candidate function still needs the real EngineApi/Runtime host lifecycle before whole-consumer native p50/p95/p99, RSS/heap, helper/boxing, GC, cold-start and package-size costs can be claimed. No such cost is fabricated; the whole-consumer gate remains NO-GO.
+
+**Build-time supply chain.** The compared versions remain build-time only: Cranelift 0.137.2, LLVM 18.1.3/Inkwell 0.11.0, object 0.40.0 and the Gimli 0.33.0 selection-probe dependency. Upstream metadata identifies Inkwell as Apache-2.0, Gimli as MIT OR Apache-2.0 (Rust 1.88 minimum), LLVM as Apache-2.0 with LLVM exceptions, and the Cranelift codegen family as Apache-2.0 with LLVM exceptions. CI uses Rust 1.100.0. This is a bounded candidate inventory, not a legal review of all transitive crates or a ratified MSRV; no production dependency or runtime package change is introduced.
+
+### Reproduction
+
+On the task-scoped x86-64 Linux CI runner with LLVM/Clang 18 and Rust 1.100.0:
+
+```sh
+cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+OGMA_SOURCE_REVISION="$GITHUB_SHA" cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-ogm62-selection-evidence --locked --release -- "$RUNNER_TEMP/ogm62-selection-evidence.json" "$RUNNER_TEMP/ogm62-selection-artifacts"
+```
+
+The task-scoped CI job validates exact interpreter parity, vector instructions, all raw samples, linked DWARF5 sections/relocations and the empty production target set, then uploads the JSON report and native objects/shared libraries.
+
+
+
+### Production-frontend loop and consumer eligibility probes
+
+A second loop-shaped workload now comes from `benchmarks/backend-codegen/sources/ogm62-independent-loop.ts`, compiled through Ogma's actual TypeScript frontend and Core IR compiler. Both Cranelift scalar and LLVM `default<O2>` receive the same verified native plan, are executed against the portable OGMB/interpreter oracle and measured with 101 interleaved samples. The loop maps each index independently (`index * scale + bias`) but accumulates results in a left-to-right Number reduction; any LLVM vector instructions are recorded empirically. The benchmark does not assume that the reduction may be reassociated.
+
+The pinned Brick Breaker source was revalidated byte-for-byte against cge-experiments baseline commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` (source blob `404916d5416077528920d9dbbf5a4769f5c8a502`). The task-specific evidence runner recompiles this exact TypeScript source through the production frontend/compiler, enumerates its Core IR functions and runs each through the native-lowering eligibility decision. The report records every AOT-eligible profile and every portable fallback with its diagnostics. This is an eligibility inventory, not a native consumer run: any eligible functions still require the real EngineApi/Runtime/host execution lifecycle before whole-consumer native cost can be claimed.
