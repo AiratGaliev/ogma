@@ -764,11 +764,11 @@
       },
       "loop_unrolled_semantics": {
         "source": "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts",
-        "loop": "sumFiveMapped(scale,bias) maps index*scale+bias for indices 0..4 then left-to-right sums",
-        "unrolled": "a0..a4 map to indices 0..4; b0..b4 map to bias; scale is shared",
+        "loop": "sumFiveMapped(scale,bias,initialSum) maps index*scale-bias for indices 0..4 then performs ordered initialSum - mapped0 - ... - mapped4",
+        "unrolled": "a0..a4 map to indices 0..4; b0..b4 map to bias; scale and initial_sum are shared",
         "cases": 4,
         "parity": "bitwise equality of production TypeScript loop interpreter result with unrolled canonical scalar Core IR interpreter result",
-        "explicit_simd": "Cranelift F64X2 backend-private lowering uses the same unrolled scalar NativeFunction as Cranelift scalar and LLVM O2"
+        "explicit_simd": "Cranelift F64X2 backend-private lowering uses the same 12-parameter scalar NativeFunction as Cranelift scalar and LLVM O2"
       },
       "machine_code_stack_reference_note": "Stack memory references are reported, but they are not classified as register spills because the task-scoped machine-code audit has no per-instruction allocator metadata.",
       "llvm_ir": {
@@ -780,6 +780,18 @@
         "loop_vectorization_enabled": true,
         "slp_vectorization_enabled": true,
         "captures": "pre- and post-optimization IR for the unrolled scalar Core IR profile and the TypeScript-generated loop"
+      },
+      "simd_workload": {
+        "parameters": 12,
+        "operations": 15,
+        "operations_by_kind": {
+          "js_multiply": 5,
+          "js_subtract": 10
+        },
+        "numeric_semantics": "verified Number/F64 only; no js.add because canonical js.add result type is Dynamic",
+        "formula": "r[i] = a[i] * scale - b[i]; result = ((((initial_sum-r[0])-r[1])-r[2])-r[3])-r[4]",
+        "tail": "one scalar element after two F64X2 pairs",
+        "canonical_core_ir_simd_types_or_opcodes": false
       }
     },
     "supply_chain": {

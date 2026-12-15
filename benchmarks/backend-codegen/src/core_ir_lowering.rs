@@ -3057,11 +3057,11 @@ pub fn compile_cranelift_f64x2_selection_kernel(
     if function.gc_frame.root_slot_count != 0 {
         bail!("SIMD selection kernel unexpectedly requires GC roots");
     }
-    if function.parameters.len() != 11 || function.return_type != NativeType::F64 {
-        bail!("SIMD selection kernel requires the canonical eleven-Number signature");
+    if function.parameters.len() != 12 || function.return_type != NativeType::F64 {
+        bail!("SIMD selection kernel requires the canonical twelve-Number signature");
     }
     let expected_parameters = [
-        "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4", "scale",
+        "a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4", "scale", "initial_sum",
     ];
     if function
         .parameters
@@ -3072,7 +3072,7 @@ pub fn compile_cranelift_f64x2_selection_kernel(
         || function.blocks.len() != 2
         || function.blocks[0].id != "entry"
         || function.blocks[1].id != "return_block"
-        || function.blocks[0].instructions.len() != 14
+        || function.blocks[0].instructions.len() != 15
         || !function.blocks[1].instructions.is_empty()
     {
         bail!("SIMD selection kernel received a different Core IR profile");
@@ -3112,22 +3112,22 @@ pub fn compile_cranelift_f64x2_selection_kernel(
         } else if index < 10 {
             let lane = index - 5;
             (
-                "js.add",
-                NativeArithmetic::Add,
+                "js.subtract",
+                NativeArithmetic::Subtract,
                 format!("m{lane}"),
                 format!("b{lane}"),
                 format!("r{lane}"),
             )
         } else {
-            let lane = index - 10 + 1;
-            let previous = if lane == 1 {
-                "r0".to_owned()
+            let lane = index - 10;
+            let previous = if lane == 0 {
+                "initial_sum".to_owned()
             } else {
                 format!("sum{}", lane - 1)
             };
             (
-                "js.add",
-                NativeArithmetic::Add,
+                "js.subtract",
+                NativeArithmetic::Subtract,
                 previous,
                 format!("r{lane}"),
                 format!("sum{lane}"),
@@ -3177,7 +3177,7 @@ pub fn compile_cranelift_f64x2_selection_kernel(
         default_libcall_names(),
     )?);
     let mut signature = module.make_signature();
-    for _ in 0..11 {
+    for _ in 0..12 {
         signature.params.push(AbiParam::new(types::F64));
     }
     signature.returns.push(AbiParam::new(types::F64));
@@ -3195,6 +3195,7 @@ pub fn compile_cranelift_f64x2_selection_kernel(
         let a = &params[0..5];
         let b = &params[5..10];
         let scale = params[10];
+        let initial_sum = params[11];
 
         // Two complete F64X2 vectors cover lanes 0..3.
         let scale_vector = builder.ins().splat(types::F64X2, scale);
@@ -3206,19 +3207,21 @@ pub fn compile_cranelift_f64x2_selection_kernel(
             let b_vector = builder.ins().splat(types::F64X2, b[first]);
             let b_vector = builder.ins().insertlane(b_vector, b[first + 1], 1);
             let products = builder.ins().fmul(a_vector, scale_vector);
-            let transformed = builder.ins().fadd(products, b_vector);
+            let transformed = builder.ins().fsub(products, b_vector);
             vector_results.push(builder.ins().extractlane(transformed, 0));
             vector_results.push(builder.ins().extractlane(transformed, 1));
         }
 
-        // Explicit scalar tail for lane 4. The observable reduction order is identical
-        // to the verified scalar Core IR plan: (((r0 + r1) + r2) + r3) + r4.
+        // Explicit scalar tail for lane 4. The observable Number reduction is
+        // identical to the verified scalar Core IR plan: ((((initial - r0) - r1)
+        // - r2) - r3) - r4.
         let tail_product = builder.ins().fmul(a[4], scale);
-        let tail = builder.ins().fadd(tail_product, b[4]);
-        let sum01 = builder.ins().fadd(vector_results[0], vector_results[1]);
-        let sum012 = builder.ins().fadd(sum01, vector_results[2]);
-        let sum0123 = builder.ins().fadd(sum012, vector_results[3]);
-        let sum = builder.ins().fadd(sum0123, tail);
+        let tail = builder.ins().fsub(tail_product, b[4]);
+        let sum0 = builder.ins().fsub(initial_sum, vector_results[0]);
+        let sum1 = builder.ins().fsub(sum0, vector_results[1]);
+        let sum2 = builder.ins().fsub(sum1, vector_results[2]);
+        let sum3 = builder.ins().fsub(sum2, vector_results[3]);
+        let sum = builder.ins().fsub(sum3, tail);
         builder.ins().return_(&[sum]);
         builder.seal_all_blocks();
         builder.finalize(module.target_config());

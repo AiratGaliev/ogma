@@ -1613,7 +1613,8 @@ jobs:
           assert report["production_codegen_dependency_added"] is False
           workload = report["workload"]
           assert workload["kind"] == "direct canonical Core IR synthetic scalar fixture"
-          assert workload["core_ir_operations"] == 14
+          assert workload["core_ir_operations"] == 15
+          assert workload["parameters"] == 12
           assert workload["canonical_core_ir_has_simd_types_or_ops"] is False
           assert workload["same_verified_native_plan_for_all_candidates"] is True
           assert workload["frontend_source_emitted"] is False
