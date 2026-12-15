@@ -1598,6 +1598,13 @@ jobs:
               assert len(timing["raw_samples_ns_per_call"]) == 101
               assert all(value > 0 for value in timing["raw_samples_ns_per_call"])
               assert 0 < timing["p50"] <= timing["p95"] <= timing["p99"]
+              stats = timing["sample_statistics"]
+              assert stats["sample_count"] == 101
+              assert stats["mean_ns_per_call"] > 0
+              assert stats["sample_stddev_ns_per_call"] >= 0
+              ci = stats["mean_95ci_ns_per_call"]
+              assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+              assert "Student-t" in stats["confidence_method"]
               assert item["exact_interpreter_equivalence"] is True
               assert item["machine_code"]["vector_fp_width_bits_observed"] in (0, 128, 256, 512)
           explicit = candidates["cranelift_explicit_f64x2"]["machine_code"]
@@ -1605,7 +1612,7 @@ jobs:
           assert explicit["vector_fp_width_bits_observed"] == 128
           assert explicit["stack_memory_reference_count"] >= 0
           assert "not classified as compiler spills" in explicit["stack_memory_reference_scope"]
-          assert candidates["cranelift_explicit_f64x2"]["debug_companion_bytes"] == 0
+          assert candidates["cranelift_explicit_f64x2"]["debug_companion_bytes"] > 0
           assert candidates["cranelift_scalar"]["debug_companion_bytes"] > 0
           assert candidates["llvm_o2_auto_vectorizer"]["debug_companion_bytes"] > 0
           llvm_ir_artifacts = candidates["llvm_o2_auto_vectorizer"]["llvm_ir_artifacts"]
@@ -1622,7 +1629,11 @@ jobs:
           host = report["toolchain"]["host_cpu"]
           assert host["model"] and host["flags"]
           debug = report["debug_metadata_feasibility"]["candidate_backend_debug_objects"]
-          assert {item["candidate"] for item in debug} == {"cranelift", "llvm"}
+          assert {item["candidate"] for item in debug} == {
+              "cranelift_scalar",
+              "cranelift_explicit_f64x2",
+              "llvm_o2_auto_vectorizer",
+          }
           for item in debug:
               assert item["dump_contains_dwarf5"] is True
               details = item["report"]
@@ -1657,6 +1668,11 @@ jobs:
               timing = item["runtime_ns_per_call"]
               assert timing["sample_count"] == 101 and len(timing["raw_samples_ns_per_call"]) == 101
               assert timing["p50"] > 0 and timing["p95"] > 0 and timing["p99"] > 0
+              stats = timing["sample_statistics"]
+              assert stats["sample_count"] == 101 and stats["sample_stddev_ns_per_call"] >= 0
+              ci = stats["mean_95ci_ns_per_call"]
+              assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+              assert "Student-t" in stats["confidence_method"]
           synthetic_llvm_ir = synthetic_candidates["llvm_o2_loop"]["llvm_ir_artifacts"]
           assert synthetic_llvm_ir["pre_optimization_bytes"] > 0 and synthetic_llvm_ir["optimized_bytes"] > 0
           for key in ("pre_optimization", "optimized"):
@@ -1679,6 +1695,11 @@ jobs:
                   assert timing["sample_count"] == 101 and timing["iterations_per_sample"] == 10000
                   assert len(timing["raw_samples_ns_per_call"]) == 101
                   assert all(value > 0 for value in timing["raw_samples_ns_per_call"])
+                  stats = timing["sample_statistics"]
+                  assert stats["sample_count"] == 101 and stats["sample_stddev_ns_per_call"] >= 0
+                  ci = stats["mean_95ci_ns_per_call"]
+                  assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+                  assert "Student-t" in stats["confidence_method"]
                   assert item["exact_interpreter_equivalence"] is True
                   assert item["machine_code"]["stack_memory_reference_count"] >= 0
                   assert "not classified as compiler spills" in item["machine_code"]["stack_memory_reference_scope"]

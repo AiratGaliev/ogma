@@ -826,6 +826,28 @@
         "reason": "production frontend output retains Dynamic/Boxed entry facts and env.load/env.store; TypeScript annotations are not runtime guards",
         "equivalence": "four bitwise interpreter comparisons against the unrolled fixed-five scalar Core IR workload",
         "native_comparison": "not_run"
+      },
+      "timing_statistics": {
+        "samples_per_candidate": 101,
+        "raw_samples_preserved": true,
+        "fields": [
+          "mean_ns_per_call",
+          "sample_stddev_ns_per_call",
+          "coefficient_of_variation",
+          "standard_error_ns_per_call",
+          "mean_95ci_ns_per_call"
+        ],
+        "confidence_method": "two-sided Student-t interval for arithmetic mean, 95%, df=100, t-critical=1.984",
+        "interpretation": "runner-specific mean interval; not a median interval or cross-machine guarantee"
+      },
+      "debug_size_comparison": {
+        "candidate_profiles": [
+          "cranelift_scalar",
+          "cranelift_explicit_f64x2",
+          "llvm_o2_auto_vectorizer"
+        ],
+        "equal_companion_method": "same Gimli DWARF5 compile-unit/function/entry-line companion linked into each direct-kernel shared object",
+        "validation": "llvm-dwarfdump-18 version/source/function inspection for all three linked variants"
       }
     },
     "supply_chain": {
@@ -907,7 +929,7 @@
       "id": "simd-vectorization",
       "status": "task-scoped identical scalar Core IR probe implemented; exact-head report pending",
       "required_for_go": true,
-      "reason": "The task probe compares one canonical scalar plan through Cranelift scalar, explicit F64X2 and LLVM O2. The real TypeScript loop is compiled and measured through the production interpreter, then retains portable fallback because its generated Core IR contains Dynamic/Boxed entry facts and lexical-environment operations; it is not treated as a native profile. A separate synthetic typed Core IR loop-carried fixture with a real backedge, subtraction recurrence and zero GC roots is measured by both native candidates with interpreter parity. Exact-head reports contain instruction widths, raw samples and LLVM IR."
+      "reason": "Identical scalar Core IR flows into Cranelift scalar, Cranelift explicit F64X2 and LLVM O2. All three final shared objects carry equal-method DWARF5 companions, LLVM pre/post IR is retained, and each 101-sample distribution now includes raw samples, sample standard deviation and a 95% Student-t mean interval."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -955,7 +977,7 @@
       "id": "native-debug-metadata",
       "status": "task-scoped DWARF5 companion/link/dwarfdump probe implemented; exact-head report pending",
       "required_for_go": true,
-      "reason": "Minimal Gimli DWARF5 companion objects for both candidates are linked and inspected by llvm-dwarfdump in the task-scoped probe. This does not prove native emitter debug integration, variables, inline locations, CFI or debugger stepping (OGM-69/70)."
+      "reason": "Minimal Gimli DWARF5 companion objects are emitted for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2, linked into all three candidate shared objects and inspected by llvm-dwarfdump. This remains object/line feasibility only, not native-emitter variable locations, inline info, CFI or debugger stepping."
     },
     {
       "id": "ratified-product-native-target-matrix",

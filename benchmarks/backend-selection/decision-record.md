@@ -401,3 +401,8 @@ The task-scoped report now includes `ogm62-independent-loop.ts`, a Number-annota
 
 The report also revalidates the cge-experiments Brick Breaker source against baseline commit `91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c` and blob `404916d5416077528920d9dbbf5a4769f5c8a502`. It compiles the exact TypeScript source through the production frontend/compiler and assesses every Core IR function using the same fail-closed OGM-63 native lowerer. The report lists native-eligible signatures and all fallback diagnostics. It does not claim native consumer execution: that requires eligible functions to pass through the actual EngineApi/Runtime/host lifecycle; OGM-64/65 bounded standalone hosts do not establish this general consumer dispatch. Therefore whole-consumer native latency, memory, helper/boxing, GC, cold-start and shipped package costs remain unmeasured and the NO-GO remains.
 
+
+
+### Measurement confidence and equal debug payload
+
+The task-specific report now emits sample mean, sample standard deviation, coefficient of variation, standard error and a two-sided 95% Student-t interval for the arithmetic mean (101 samples, 100 degrees of freedom), together with raw samples and p50/p95/p99. The interval describes the observed runner only; it is not a confidence interval for the median or a claim about a different host. The direct-kernel shared-library size comparison includes a same-method DWARF5 companion in Cranelift scalar, Cranelift F64X2 and LLVM O2 outputs, and all three linked images are verified by `llvm-dwarfdump-18`.

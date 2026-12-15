@@ -696,7 +696,8 @@ fn run_loop_shaped_profile(
                 "p99": percentile(&timings[index], 0.99)?,
                 "sample_count": SAMPLES,
                 "iterations_per_sample": ITERATIONS_PER_SAMPLE,
-                "raw_samples_ns_per_call": timings[index]
+                "raw_samples_ns_per_call": timings[index],
+                "sample_statistics": sample_statistics(&timings[index])?
             },
             "machine_code": {
                 "vector_fp_instructions_observed": has_vector_fp_instructions(&assembly),
@@ -893,7 +894,8 @@ fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> 
                 "p99": percentile(&timings[index], 0.99)?,
                 "sample_count": SAMPLES,
                 "iterations_per_sample": ITERATIONS_PER_SAMPLE,
-                "raw_samples_ns_per_call": timings[index]
+                "raw_samples_ns_per_call": timings[index],
+                "sample_statistics": sample_statistics(&timings[index])?
             },
             "machine_code": {
                 "vector_fp_instructions_observed": has_vector_fp_instructions(&assembly),
@@ -1449,6 +1451,48 @@ fn percentile(samples: &[f64], percentile: f64) -> Result<f64> {
     Ok(sorted[index])
 }
 
+/// Report the sample spread and a two-sided Student-t confidence interval for the
+/// arithmetic mean. The benchmark protocol fixes n=101 (df=100), for which t_0.975
+/// is approximately 1.984. Raw samples remain authoritative; this interval is not
+/// a confidence interval for the median or a guarantee for another host or runner.
+fn sample_statistics(samples: &[f64]) -> Result<JsonValue> {
+    if samples.len() != 101 {
+        bail!(
+            "OGM-62 sample statistics require the fixed 101-sample protocol, got {}",
+            samples.len()
+        );
+    }
+    if samples.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+        bail!("OGM-62 timing samples must be finite and positive");
+    }
+    let count = samples.len() as f64;
+    let mean = samples.iter().sum::<f64>() / count;
+    let squared_deviation = samples
+        .iter()
+        .map(|value| {
+            let delta = value - mean;
+            delta * delta
+        })
+        .sum::<f64>();
+    let sample_stddev = (squared_deviation / (count - 1.0)).sqrt();
+    let standard_error = sample_stddev / count.sqrt();
+    const T_CRITICAL_95_DF_100: f64 = 1.984;
+    let half_width = T_CRITICAL_95_DF_100 * standard_error;
+    Ok(json!({
+        "sample_count": samples.len(),
+        "mean_ns_per_call": mean,
+        "sample_stddev_ns_per_call": sample_stddev,
+        "coefficient_of_variation": sample_stddev / mean,
+        "standard_error_ns_per_call": standard_error,
+        "mean_95ci_ns_per_call": {
+            "lower": mean - half_width,
+            "upper": mean + half_width
+        },
+        "confidence_method": "two-sided Student-t interval for the arithmetic mean; 95%, df=100, t-critical=1.984",
+        "interpretation": "CI describes this runner's interleaved timing sample; p50/p95/p99 and raw samples are reported separately and remain available for review"
+    }))
+}
+
 fn version(command: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(command)
         .args(args)
@@ -1579,6 +1623,7 @@ fn main() -> Result<()> {
     let cranelift_simd_object = artifact_dir.join("ogm62-cranelift-f64x2.o");
     let llvm_object = artifact_dir.join("ogm62-llvm-o2-auto.o");
     let cranelift_debug = artifact_dir.join("ogm62-cranelift-debug.o");
+    let cranelift_simd_debug = artifact_dir.join("ogm62-cranelift-f64x2-debug.o");
     let llvm_debug = artifact_dir.join("ogm62-llvm-debug.o");
     let cranelift_shared = artifact_dir.join("libogm62-cranelift-scalar.so");
     let cranelift_simd_shared = artifact_dir.join("libogm62-cranelift-f64x2.so");
@@ -1598,6 +1643,15 @@ fn main() -> Result<()> {
         source_line,
         source_column,
     )?;
+    let cranelift_simd_debug_report = emit_debug_companion(
+        &cranelift_simd_object,
+        &cranelift_simd_debug,
+        &function.symbol,
+        &function.name,
+        source_path,
+        source_line,
+        source_column,
+    )?;
     let llvm_debug_report = emit_debug_companion(
         &llvm_object,
         &llvm_debug,
@@ -1609,7 +1663,8 @@ fn main() -> Result<()> {
     )?;
 
     let cranelift_link_ns = link_shared(&[&cranelift_object, &cranelift_debug], &cranelift_shared)?;
-    let cranelift_simd_link_ns = link_shared(&[&cranelift_simd_object], &cranelift_simd_shared)?;
+    let cranelift_simd_link_ns =
+        link_shared(&[&cranelift_simd_object, &cranelift_simd_debug], &cranelift_simd_shared)?;
     let llvm_link_ns = link_shared(&[&llvm_object, &llvm_debug], &llvm_shared)?;
 
     let candidates = [
@@ -1696,8 +1751,9 @@ fn main() -> Result<()> {
         let llvm_optimized_ir = llvm_object.with_extension("optimized.ll");
         let debug_companion_bytes = match index {
             0 => fs::metadata(&cranelift_debug)?.len(),
+            1 => fs::metadata(&cranelift_simd_debug)?.len(),
             2 => fs::metadata(&llvm_debug)?.len(),
-            _ => 0,
+            _ => bail!("unexpected native candidate index {index}"),
         };
         candidate_reports.push(json!({
             "name": name,
@@ -1721,6 +1777,7 @@ fn main() -> Result<()> {
                 "sample_count": SAMPLES,
                 "iterations_per_sample": ITERATIONS_PER_SAMPLE,
                 "raw_samples_ns_per_call": timings[index],
+                "sample_statistics": sample_statistics(&timings[index])?,
                 "order": "interleaved rotating AB/BA-style three-candidate order"
             },
             "machine_code": {
@@ -1740,16 +1797,21 @@ fn main() -> Result<()> {
     let llvm_p50 = percentile(&timings[2], 0.50)?;
 
     let cranelift_dump = run_debug_dump(&cranelift_shared, source_path, &function.name)?;
+    let cranelift_simd_dump =
+        run_debug_dump(&cranelift_simd_shared, source_path, &function.name)?;
     let llvm_dump = run_debug_dump(&llvm_shared, source_path, &function.name)?;
     let cranelift_dwarf5 = cranelift_dump.contains("version = 0x0005")
         || cranelift_dump.contains("Version:               5")
         || cranelift_dump.contains("Version: 5");
+    let cranelift_simd_dwarf5 = cranelift_simd_dump.contains("version = 0x0005")
+        || cranelift_simd_dump.contains("Version:               5")
+        || cranelift_simd_dump.contains("Version: 5");
     let llvm_dwarf5 = llvm_dump.contains("version = 0x0005")
         || llvm_dump.contains("Version:               5")
         || llvm_dump.contains("Version: 5");
-    if !cranelift_dwarf5 || !llvm_dwarf5 {
+    if !cranelift_dwarf5 || !cranelift_simd_dwarf5 || !llvm_dwarf5 {
         bail!(
-            "DWARF dump did not confirm version 5 for both candidates (Cranelift={cranelift_dwarf5}, LLVM={llvm_dwarf5})"
+            "DWARF dump did not confirm version 5 for all linked candidates (Cranelift scalar={cranelift_dwarf5}, Cranelift F64X2={cranelift_simd_dwarf5}, LLVM={llvm_dwarf5})"
         );
     }
     let host_cpu = host_cpu_details()?;
@@ -1806,10 +1868,12 @@ fn main() -> Result<()> {
         "pinned_brick_breaker_aot_eligibility": brick_breaker_aot_eligibility,
         "debug_metadata_feasibility": {
             "candidate_backend_debug_objects": [
-                { "candidate": "cranelift", "report": cranelift_debug_report, "dump_contains_dwarf5": cranelift_dwarf5 },
-                { "candidate": "llvm", "report": llvm_debug_report, "dump_contains_dwarf5": llvm_dwarf5 }
+                { "candidate": "cranelift_scalar", "report": cranelift_debug_report, "dump_contains_dwarf5": cranelift_dwarf5 },
+                { "candidate": "cranelift_explicit_f64x2", "report": cranelift_simd_debug_report, "dump_contains_dwarf5": cranelift_simd_dwarf5 },
+                { "candidate": "llvm_o2_auto_vectorizer", "report": llvm_debug_report, "dump_contains_dwarf5": llvm_dwarf5 }
             ],
-            "llvm_dwarfdump_cranelift": cranelift_dump,
+            "llvm_dwarfdump_cranelift_scalar": cranelift_dump,
+            "llvm_dwarfdump_cranelift_f64x2": cranelift_simd_dump,
             "llvm_dwarfdump_llvm": llvm_dump,
             "limitation": "Gimli-produced DWARF5 companion objects carry a function DIE and one entry line row relocated to the candidate's native symbol. This does not prove variable locations, inlined call sites, CFI/unwind, debugger frame reconstruction or end-to-end source-level stepping."
         },
