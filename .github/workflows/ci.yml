@@ -1550,36 +1550,6 @@ jobs:
           command -v llvm-dwarfdump-18
       - name: Check backend evidence crate formatting
         run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
-      - name: Capture rustfmt-normalized compile graph for repair
-        if: always()
-        shell: bash
-        run: |
-          set +e
-          format_status=0
-          for manifest in \
-            benchmarks/backend-codegen/Cargo.toml \
-            benchmarks/rust-abi/Cargo.toml \
-            benchmarks/host-execution-scope/Cargo.toml \
-            benchmarks/typed-host-dispatch/Cargo.toml \
-            benchmarks/native-runtime-boundary/Cargo.toml; do
-            cargo fmt --manifest-path "$manifest" --all
-            status=$?
-            if (( status != 0 )); then
-              format_status=$status
-            fi
-          done
-          set -e
-          echo "RUSTFMT_EXIT_STATUS=$format_status"
-          mapfile -t formatted_files < <(git diff --name-only -- '*.rs')
-          printf 'RUSTFMT_CHANGED_FILE_COUNT=%s\\n' "${#formatted_files[@]}"
-          for file in "${formatted_files[@]}"; do
-            echo "BEGIN_RUSTFMT_FILE:$file"
-            cat "$file"
-            echo "END_RUSTFMT_FILE:$file"
-          done
-          if (( format_status != 0 )); then
-            exit "$format_status"
-          fi
       - name: Run backend evidence crate Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
       - name: Run backend evidence crate tests
