@@ -1071,7 +1071,15 @@ fn emit_debug_companion(
 fn link_shared(objects: &[&Path], output: &Path) -> Result<u64> {
     let started = Instant::now();
     let mut command = Command::new("cc");
-    command.arg("-shared").arg("-fPIC").arg("-o").arg(output);
+    // The benchmark loads these isolated libraries with dlsym. Some linker
+    // configurations localize unreferenced globals in .dynsym by default, so
+    // explicitly export the tested native entry points.
+    command
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-Wl,--export-dynamic")
+        .arg("-o")
+        .arg(output);
     for object in objects {
         command.arg(object);
     }
