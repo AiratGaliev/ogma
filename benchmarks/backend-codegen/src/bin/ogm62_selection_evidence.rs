@@ -853,7 +853,7 @@ fn emit_debug_companion(
         value: 0,
         size: 0,
         kind: object::SymbolKind::Text,
-        scope: object::SymbolScope::Linkage,
+        scope: object::SymbolScope::Dynamic,
         weak: false,
         section: object::write::SymbolSection::Undefined,
         flags: object::SymbolFlags::None,
@@ -1033,6 +1033,20 @@ fn emit_debug_companion(
         .map_err(|error| anyhow!("write DWARF companion object: {error}"))?;
     let debug_bytes = fs::read(debug_object)?;
     let debug_file = object::File::parse(debug_bytes.as_slice())?;
+    let code_symbol = debug_file
+        .symbol_by_name(symbol_name)
+        .context("DWARF companion object lost its undefined native code symbol")?;
+    if !code_symbol.is_undefined()
+        || !code_symbol.is_global()
+        || code_symbol.scope() != object::SymbolScope::Dynamic
+    {
+        bail!(
+            "DWARF companion native code relocation must be an undefined, dynamically visible symbol; got undefined={}, global={}, scope={:?}",
+            code_symbol.is_undefined(),
+            code_symbol.is_global(),
+            code_symbol.scope()
+        );
+    }
     let section_names = debug_file
         .sections()
         .filter_map(|section| section.name().ok().map(str::to_owned))
