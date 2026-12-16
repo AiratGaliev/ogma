@@ -303,13 +303,14 @@ that frame can be left. A native frame may not cross async suspension.
 ### Runtime helper and host-call interrupt policy
 
 Compiler polls cannot preempt a helper while control is executing inside it.
-The current implementation therefore uses three distinct policies:
+The current implementation therefore documents the following distinct policies:
 
 | Operation | Interrupt/budget policy |
 |---|---|
 | Generated primitive Number/F64 operations and CFG transfers | One canonical work unit per operation/edge; mandatory entry, loop/back-edge and safepoint polls. |
 | `Set.prototype.add`, `has` and `delete` scans | One shared work unit per examined element, cancellation/deadline poll between elements; mutating operations build/update under roots and do not publish a partially-built replacement after interruption. |
 | `Math.min` / `Math.max` argument scans | One shared work unit per converted argument and cancellation/deadline polls between arguments. |
+| Interpreter `CallKind::IterableSnapshot` and `CallKind::ObjectSpread` | Portable VM operations consume their enclosing dispatch unit and have forced cancellation/deadline polls on entry and return. Their internal per-element/per-property copy loops are not charged separately and cannot be preempted mid-operation. Source/destination objects and snapshots remain subject to managed-heap and maximum-allocation quotas; those quotas constrain storage, not worst-case latency. These operations are not lowered by the current native candidate and remain on portable OGMB. |
 | Nested interpreter calls from native code | OGM-66 `ogma_context_call` transition uses the same execution state; nested entry/return and VM loop polls observe the parent's limits. |
 | Rust host callbacks doing their own long-running work | Must cooperatively call `HostCallContext::poll_execution_work` with at most `interrupt_poll_interval` completed logical units per chunk and return `HostCallCompletion::Interrupted`; ordinary VM/native polls cannot interrupt arbitrary Rust code that does not cooperate. |
 | Native C helpers and external host functions that cannot expose safe incremental state | Non-preemptible while inside the helper. Such helpers must have an independently documented input/work cap or be unavailable in a bounded profile. The host must not assume a compiler poll can interrupt a blocking callback. |
