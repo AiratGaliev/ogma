@@ -286,6 +286,12 @@ impl HostModuleDefinition {
     }
 }
 
+fn is_native_service_id(value: &str) -> bool {
+    value
+        .strip_prefix("native.")
+        .is_some_and(|service| !service.trim().is_empty())
+}
+
 fn builtin_owner_id(owner: BuiltinOwner) -> &'static str {
     match owner {
         BuiltinOwner::Resolver => "resolver",
@@ -1015,8 +1021,9 @@ impl HybridManifest {
                 })?;
             ensure!(
                 fallback.module_id == function.module_id
-                    && fallback.function_id == function.function_id,
-                "portable fallback belongs to another module/function"
+                    && fallback.function_id == function.function_id
+                    && fallback.function_name == function.function_name,
+                "portable fallback belongs to another module/function/name"
             );
             ensure!(
                 is_sha256(&function.source_sha256),
@@ -1521,8 +1528,10 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
                 )
             })?;
         ensure!(
-            portable.module_id == item.module_id && portable.function_id == item.function_id,
-            "portable fallback belongs to a different module/function"
+            portable.module_id == item.module_id
+                && portable.function_id == item.function_id
+                && portable.function_name == item.function_name,
+            "portable fallback belongs to a different module/function/name"
         );
         ensure!(
             is_sha256(&item.source_sha256),
@@ -2055,12 +2064,30 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
             );
         }
         match (&module.kind, &module.node_profile) {
-            (HostModuleKind::Host, None) => ensure!(
-                !module.specifier.starts_with("node:")
-                    && builtin_registry.resolve(&module.specifier).is_none(),
-                "Node builtin {} must use the canonical NodeCompatibility module record",
-                module.specifier
-            ),
+            (HostModuleKind::Host, None) => {
+                ensure!(
+                    !module.specifier.starts_with("node:")
+                        && builtin_registry.resolve(&module.specifier).is_none(),
+                    "Node builtin {} must use the canonical NodeCompatibility module record",
+                    module.specifier
+                );
+                ensure!(
+                    module
+                        .required_capabilities
+                        .iter()
+                        .all(|item| !item.starts_with("native.")),
+                    "host module {} encodes a native service as a host capability",
+                    module.specifier
+                );
+                ensure!(
+                    module
+                        .native_requirements
+                        .iter()
+                        .all(|item| is_native_service_id(item)),
+                    "host module {} has a native service outside the native.* namespace",
+                    module.specifier
+                );
+            }
             (HostModuleKind::NodeCompatibility, Some(profile)) => {
                 ensure!(
                     !profile.profile_version.trim().is_empty()
@@ -2121,8 +2148,8 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
                     }
                     if let Some(requirement) = &export.native_requirement {
                         ensure!(
-                            requirement.starts_with("native."),
-                            "Node native requirements must use the native.* namespace"
+                            is_native_service_id(requirement),
+                            "Node native requirements must use a non-empty native.* service ID"
                         );
                         node_native.insert(requirement.clone());
                     }
@@ -2319,6 +2346,9 @@ fn is_safe_relative_path(value: &str) -> bool {
     }
     let path = Path::new(value);
     !path.is_absolute()
+        && value
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
         && path
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
@@ -3401,6 +3431,103 @@ mod tests {
     }
 
     #[test]
+    fn portable_fallback_name_must_match_module_local_function_identity() {
+        let mut input = base_input(ProfileMode::InterpreterOnly, None);
+        input.portable_artifacts[0].function_name = "forged-name".to_owned();
+        assert!(
+            build_manifest(input).is_err(),
+            "manifest producer must reject a fallback whose function name disagrees with its selection"
+        );
+
+        let mut manifest =
+            build_manifest(base_input(ProfileMode::InterpreterOnly, None)).unwrap();
+        manifest.portable_artifacts[0].function_name = "forged-name".to_owned();
+        assert!(
+            manifest.validate_contract().is_err(),
+            "manifest loader must reject a fallback whose function name disagrees with its selection"
+        );
+    }
+
+    #[test]
+    fn host_module_capabilities_and_native_services_use_separate_namespaces() {
+        let mut valid = base_input(ProfileMode::InterpreterOnly, None);
+        let valid_module = HostModuleDefinition::host(
+            "ogma:valid-host",
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["storage.read".to_owned()]),
+            BTreeSet::from(["native.storage.read".to_owned()]),
+        );
+        valid.module_graph.roots.insert(valid_module.specifier.clone());
+        valid.module_graph.modules.push(valid_module);
+        valid
+            .module_graph
+            .granted_capabilities
+            .insert("storage.read".to_owned());
+        valid
+            .module_graph
+            .available_native_services
+            .insert("native.storage.read".to_owned());
+        assert!(build_manifest(valid).is_ok());
+
+        let mut invalid_capability = base_input(ProfileMode::InterpreterOnly, None);
+        let capability_module = HostModuleDefinition::host(
+            "ogma:invalid-host-capability",
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["native.storage.read".to_owned()]),
+            BTreeSet::new(),
+        );
+        invalid_capability
+            .module_graph
+            .roots
+            .insert(capability_module.specifier.clone());
+        invalid_capability
+            .module_graph
+            .modules
+            .push(capability_module);
+        invalid_capability
+            .module_graph
+            .granted_capabilities
+            .insert("native.storage.read".to_owned());
+        assert!(
+            build_manifest(invalid_capability).is_err(),
+            "native service IDs cannot be smuggled through host capability grants"
+        );
+
+        let mut invalid_native = base_input(ProfileMode::InterpreterOnly, None);
+        let native_module = HostModuleDefinition::host(
+            "ogma:invalid-host-native",
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["storage.read".to_owned()]),
+        );
+        invalid_native
+            .module_graph
+            .roots
+            .insert(native_module.specifier.clone());
+        invalid_native
+            .module_graph
+            .modules
+            .push(native_module);
+        invalid_native
+            .module_graph
+            .available_native_services
+            .insert("storage.read".to_owned());
+        assert!(
+            build_manifest(invalid_native).is_err(),
+            "native service IDs must use the native.* namespace"
+        );
+    }
+
+    #[test]
     fn filesystem_validation_rejects_tampered_artifacts_and_path_traversal() {
         let mut unsafe_input = base_input(ProfileMode::InterpreterOnly, None);
         unsafe_input.portable_artifacts[0].relative_path = "../escape.ogmb".to_owned();
@@ -3408,6 +3535,10 @@ mod tests {
         assert!(!is_safe_relative_path("../escape.o"));
         assert!(!is_safe_relative_path("native\\escape.o"));
         assert!(!is_safe_relative_path("/absolute.o"));
+        assert!(!is_safe_relative_path("./native/escape.o"));
+        assert!(!is_safe_relative_path("native/./escape.o"));
+        assert!(!is_safe_relative_path("native//escape.o"));
+        assert!(!is_safe_relative_path("native/escape.o/"));
 
         let portable_input = base_input(ProfileMode::InterpreterOnly, None);
         let portable_manifest = build_manifest(portable_input.clone()).unwrap();
