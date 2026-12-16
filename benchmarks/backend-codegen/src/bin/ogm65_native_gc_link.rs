@@ -226,8 +226,6 @@ fn build_hybrid_manifest(
             source_sha256: sha256_hex(dynamic_source.as_bytes()),
         });
     }
-    let dynamic_id = format!("ogmb:{dynamic_module_id}:{}", dynamic_function.id);
-
     let allocation_object_bytes = fs::read(allocation_object).with_context(|| {
         format!(
             "read native allocation object {}",
