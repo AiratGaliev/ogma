@@ -18,13 +18,13 @@ use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_hybrid_artifacts::{
     BackendCandidate, FunctionSelectionInput, HostModuleDefinition, HybridBuildInput,
     ModuleGraphInput, ModuleReference, NativeEntryCandidate, NativeModuleEntryRecord,
-    NativeObjectInput, PortableArtifactInput, ProfileMode, ProfitabilityEvidence, RuntimeAbiRecord,
-    SelectionOverride, build_manifest, initial_node_module_definition, sha256_hex,
+    NativeObjectInput, PortableArtifactInput, ProfileMode, RuntimeAbiRecord, SelectionOverride,
+    build_manifest, initial_node_module_definition, sha256_hex,
 };
 use oxc_allocator::Allocator;
 use serde_json::{Value as JsonValue, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
