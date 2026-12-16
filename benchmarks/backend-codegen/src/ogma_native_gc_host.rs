@@ -3,7 +3,7 @@
 #[path = "core_ir_lowering.rs"]
 mod core_ir_lowering;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
@@ -29,6 +29,7 @@ use ogma_runtime::ValueType;
 use oxc_allocator::Allocator;
 use std::{
     ffi::c_void,
+    fs,
     mem::size_of,
     path::Path,
     ptr,
