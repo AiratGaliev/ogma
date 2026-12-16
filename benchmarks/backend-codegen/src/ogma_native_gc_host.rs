@@ -1346,27 +1346,43 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "native-function portable fallback left native frame roots active"
     );
 
-    let dynamic_artifact_path = artifact_root.join(&dynamic_artifact.relative_path);
-    let dynamic_artifact_bytes = fs::read(&dynamic_artifact_path).with_context(|| {
-        format!(
-            "read selected dynamic fallback {}",
-            dynamic_artifact_path.display()
-        )
-    })?;
-    ensure!(dynamic_artifact_bytes.len() as u64 == dynamic_artifact.size_bytes);
-    ensure!(sha256_hex(&dynamic_artifact_bytes) == dynamic_artifact.sha256);
+    let mut dynamic_module_artifacts = Vec::new();
+    let mut selected_dynamic_artifact_loaded = false;
+    for artifact in manifest
+        .portable_artifacts
+        .iter()
+        .filter(|item| item.module_id == dynamic_artifact.module_id)
+    {
+        let path = artifact_root.join(&artifact.relative_path);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("read dynamic module OGMB {}", path.display()))?;
+        ensure!(bytes.len() as u64 == artifact.size_bytes);
+        ensure!(
+            sha256_hex(&bytes) == artifact.sha256,
+            "dynamic module OGMB {} failed its manifest digest",
+            artifact.id
+        );
+        selected_dynamic_artifact_loaded |= artifact.id == *dynamic_artifact_id;
+        dynamic_module_artifacts.push(bytes);
+    }
+    ensure!(
+        selected_dynamic_artifact_loaded && dynamic_module_artifacts.len() >= 2,
+        "dynamic fallback must be loaded with its complete module compilation unit and parent environment"
+    );
     let dynamic_module_id = context
-        .load_module_with_id([dynamic_artifact_bytes])
+        .load_module_with_id(dynamic_module_artifacts)
         .map_err(|error| {
-            anyhow::anyhow!("load manifest-selected dynamic fallback OGMB: {error:?}")
+            anyhow::anyhow!("load manifest-selected dynamic fallback module OGMB unit: {error:?}")
         })?;
     let dynamic_functions = context
         .functions_in_module(dynamic_module_id)
-        .map_err(|error| anyhow::anyhow!("enumerate dynamic fallback OGMB: {error:?}"))?;
+        .map_err(|error| anyhow::anyhow!("enumerate dynamic fallback module OGMB: {error:?}"))?;
     let dynamic_function_id = dynamic_functions
         .iter()
-        .find(|item| item.name == dynamic_fallback.function_name)
-        .context("manifest-selected dynamic fallback function is absent from loaded OGMB")?
+        .find(|item| {
+            item.id == dynamic_fallback.function_id && item.name == dynamic_fallback.function_name
+        })
+        .context("manifest-selected dynamic fallback function is absent from loaded OGMB module")?
         .id
         .clone();
     let string_left = context

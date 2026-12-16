@@ -151,31 +151,82 @@ fn build_hybrid_manifest(
             .any(|code| code == "native.dynamic_add_fallback"),
         "dynamicFallback did not preserve the native.dynamic_add_fallback diagnostic: {ineligibility_reasons:?}"
     );
-    let dynamic_function = compile_function(dynamic_document).map_err(|diagnostics| {
-        anyhow::anyhow!("compile OGM-68 dynamic OGMB fallback: {diagnostics:?}")
+    // Compile the complete source unit, not only dynamicFallback in isolation.
+    // Its OGMB record references the module's parent lexical environment, so the
+    // root/program artifact and all sibling function artifacts must be loaded as
+    // one compilation unit by Runtime.
+    let dynamic_module = core_ir.emit_bytecode().map_err(|error| {
+        anyhow::anyhow!("compile OGM-68 dynamic fallback module to OGMB: {error:?}")
     })?;
+    let dynamic_function = dynamic_module
+        .functions
+        .iter()
+        .find(|function| function.name == "dynamicFallback")
+        .context("OGM-68 dynamicFallback OGMB function is missing")?;
 
     let allocation_module_id = "ogm65-native-gc";
     let dynamic_module_id = "ogm68-hybrid";
     let allocation_relative_path = "portable/ogm65-native-gc/ogm65-native-gc-allocation.ogmb";
     let dynamic_relative_path = "portable/ogm68-hybrid/ogm68-dynamic-fallback.ogmb";
     let allocation_artifact_path = backend_dir.join(allocation_relative_path);
-    let dynamic_artifact_path = backend_dir.join(dynamic_relative_path);
     fs::create_dir_all(
         allocation_artifact_path
             .parent()
             .context("allocation artifact has no parent")?,
     )?;
-    fs::create_dir_all(
-        dynamic_artifact_path
-            .parent()
-            .context("dynamic artifact has no parent")?,
-    )?;
     fs::write(
         &allocation_artifact_path,
         &allocation_function.artifact.bytes,
     )?;
-    fs::write(&dynamic_artifact_path, &dynamic_function.artifact.bytes)?;
+
+    let mut dynamic_portable_artifacts = Vec::with_capacity(dynamic_module.functions.len());
+    let mut dynamic_function_selections = Vec::with_capacity(dynamic_module.functions.len());
+    for (index, function) in dynamic_module.functions.iter().enumerate() {
+        let artifact_id = format!("ogmb:{dynamic_module_id}:{}", function.id);
+        let relative_path = if function.id == dynamic_function.id {
+            dynamic_relative_path.to_owned()
+        } else {
+            format!("portable/ogm68-hybrid/module-function-{index:03}.ogmb")
+        };
+        let artifact_path = backend_dir.join(&relative_path);
+        fs::create_dir_all(
+            artifact_path
+                .parent()
+                .context("dynamic module artifact has no parent")?,
+        )?;
+        fs::write(&artifact_path, &function.artifact.bytes)?;
+        dynamic_portable_artifacts.push(PortableArtifactInput {
+            id: artifact_id.clone(),
+            module_id: dynamic_module_id.to_owned(),
+            function_id: function.id.clone(),
+            function_name: function.name.clone(),
+            relative_path,
+            bytes: function.artifact.bytes.clone(),
+        });
+
+        let is_dynamic_fallback = function.id == dynamic_function.id;
+        dynamic_function_selections.push(FunctionSelectionInput {
+            module_id: dynamic_module_id.to_owned(),
+            function_id: function.id.clone(),
+            function_name: function.name.clone(),
+            portable_artifact_id: artifact_id,
+            native_candidate: None,
+            native_ineligibility_reasons: if is_dynamic_fallback {
+                ineligibility_reasons.clone()
+            } else {
+                Vec::new()
+            },
+            profitability: None,
+            selection_override: if is_dynamic_fallback {
+                SelectionOverride::Auto
+            } else {
+                SelectionOverride::ForceInterpreter
+            },
+            source_uri: dynamic_uri.to_owned(),
+            source_sha256: sha256_hex(dynamic_source.as_bytes()),
+        });
+    }
+    let dynamic_id = format!("ogmb:{dynamic_module_id}:{}", dynamic_function.id);
 
     let allocation_object_bytes = fs::read(allocation_object).with_context(|| {
         format!(
@@ -234,7 +285,36 @@ fn build_hybrid_manifest(
         .to_owned();
 
     let allocation_id = format!("ogmb:{allocation_module_id}:{}", allocation_function.id);
-    let dynamic_id = format!("ogmb:{dynamic_module_id}:{}", dynamic_function.id);
+    let mut portable_artifacts = vec![PortableArtifactInput {
+        id: allocation_id.clone(),
+        module_id: allocation_module_id.to_owned(),
+        function_id: allocation_function.id.clone(),
+        function_name: allocation_function.name.clone(),
+        relative_path: allocation_relative_path.to_owned(),
+        bytes: allocation_function.artifact.bytes,
+    }];
+    portable_artifacts.extend(dynamic_portable_artifacts);
+
+    let mut functions = vec![FunctionSelectionInput {
+        module_id: allocation_module_id.to_owned(),
+        function_id: allocation_function.id.clone(),
+        function_name: allocation_function.name.clone(),
+        portable_artifact_id: allocation_id,
+        native_candidate: Some(NativeEntryCandidate {
+            object_id: "ogm65-native-gc".to_owned(),
+            symbol: native_gc_codegen::ENTRY_SYMBOL.to_owned(),
+            calling_convention: "C".to_owned(),
+            signature: "ogma.native.gc-object-probe.v1".to_owned(),
+        }),
+        native_ineligibility_reasons: Vec::new(),
+        profitability: None,
+        selection_override: SelectionOverride::ForceNativeCandidate,
+        source_uri: "benchmarks/backend-codegen/fixtures/ogm65-native-gc-allocation.json"
+            .to_owned(),
+        source_sha256: sha256_hex(allocation_source.as_bytes()),
+    }];
+    functions.extend(dynamic_function_selections);
+
     let manifest = build_manifest(HybridBuildInput {
         profile_mode: ProfileMode::HybridCandidate,
         module_profile_modes: BTreeMap::new(),
@@ -271,56 +351,8 @@ fn build_hybrid_manifest(
             calling_convention: "C".to_owned(),
             signature: "ogma.runtime.native-interpreter-transition.v1".to_owned(),
         }],
-        portable_artifacts: vec![
-            PortableArtifactInput {
-                id: allocation_id.clone(),
-                module_id: allocation_module_id.to_owned(),
-                function_id: allocation_function.id.clone(),
-                function_name: allocation_function.name.clone(),
-                relative_path: allocation_relative_path.to_owned(),
-                bytes: allocation_function.artifact.bytes,
-            },
-            PortableArtifactInput {
-                id: dynamic_id.clone(),
-                module_id: dynamic_module_id.to_owned(),
-                function_id: dynamic_function.id.clone(),
-                function_name: dynamic_function.name.clone(),
-                relative_path: dynamic_relative_path.to_owned(),
-                bytes: dynamic_function.artifact.bytes,
-            },
-        ],
-        functions: vec![
-            FunctionSelectionInput {
-                module_id: "ogm65-native-gc".to_owned(),
-                function_id: allocation_function.id.clone(),
-                function_name: allocation_function.name.clone(),
-                portable_artifact_id: allocation_id,
-                native_candidate: Some(NativeEntryCandidate {
-                    object_id: "ogm65-native-gc".to_owned(),
-                    symbol: native_gc_codegen::ENTRY_SYMBOL.to_owned(),
-                    calling_convention: "C".to_owned(),
-                    signature: "ogma.native.gc-object-probe.v1".to_owned(),
-                }),
-                native_ineligibility_reasons: Vec::new(),
-                profitability: None,
-                selection_override: SelectionOverride::ForceNativeCandidate,
-                source_uri: "benchmarks/backend-codegen/fixtures/ogm65-native-gc-allocation.json"
-                    .to_owned(),
-                source_sha256: sha256_hex(allocation_source.as_bytes()),
-            },
-            FunctionSelectionInput {
-                module_id: "ogm68-hybrid".to_owned(),
-                function_id: dynamic_function.id.clone(),
-                function_name: dynamic_function.name.clone(),
-                portable_artifact_id: dynamic_id,
-                native_candidate: None,
-                native_ineligibility_reasons: ineligibility_reasons,
-                profitability: None,
-                selection_override: SelectionOverride::Auto,
-                source_uri: dynamic_uri.to_owned(),
-                source_sha256: sha256_hex(dynamic_source.as_bytes()),
-            },
-        ],
+        portable_artifacts,
+        functions,
     })?;
 
     let manifest_path = backend_dir.join("hybrid.ogma-manifest");
