@@ -1113,8 +1113,20 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
     )
     .expect("valid source");
     let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
-    compile_to_bytecode(&parsed)
-        .expect("source compiles and verifies to OGMB")
+    let compiled = compile_to_bytecode(&parsed).expect("source compiles and verifies to OGMB");
+    for function in &compiled.functions {
+        let captures = function
+            .artifact
+            .manifest
+            .pointer("/metadata/environment/captures")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "<missing>".to_owned());
+        eprintln!(
+            "OGM67_HOST_JS_FUNCTION id={} name={} captures={captures}",
+            function.id, function.name
+        );
+    }
+    compiled
         .functions
         .into_iter()
         .map(|function| function.artifact.bytes)
