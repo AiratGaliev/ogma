@@ -6,7 +6,7 @@
 
 The repository root is the only production Cargo workspace. It pins Rust **1.100.0** in `rust-toolchain.toml`, including the `rustfmt` and `clippy` components. All production crates inherit version, edition, MSRV, license, repository metadata and lint policy from the root manifest.
 
-The root `Cargo.lock` covers the eleven production workspace members. The complete `benchmarks/` tree is excluded: each M0 proof/benchmark keeps its own manifest, lockfile, dependency resolution and task-specific CI. In particular, the nested `benchmarks/parser-frontend` workspace remains independent. Do not move M0 projects into the root workspace or replace their lockfiles with the root lockfile.
+The root `Cargo.lock` covers the twelve workspace members, including the build-time-only `ogma-hybrid-artifacts` contract crate. The complete `benchmarks/` tree is excluded: each M0 proof/benchmark keeps its own manifest, lockfile, dependency resolution and task-specific CI. In particular, the nested `benchmarks/parser-frontend` workspace remains independent. Do not move M0 projects into the root workspace or replace their lockfiles with the root lockfile.
 
 ## Package ownership
 
@@ -17,6 +17,7 @@ The root `Cargo.lock` covers the eleven production workspace members. The comple
 | `ogma-runtime` | Runtime Values, heap, objects/functions, explicit roots and shared language operations (OGM-43/44) | None |
 | `ogma-bytecode` | Portable OGMB container, decoding/encoding and verifier boundary (OGM-45) | None |
 | `ogma-compiler` | Compiler-owned semantic analysis and lowering of frontend syntax into verified Core IR v1 documents (OGM-42); later Core IR-to-OGMB compilation (OGM-45) | `ogma-frontend`, `ogma-core-ir`, `ogma-bytecode` |
+| `ogma-hybrid-artifacts` | Build-time-only versioned hybrid manifest, deterministic function/module selection, portable fallback verification and host/Node graph closure (OGM-68) | `ogma-bytecode`, `ogma-node-compat`, `ogma-embedding` (ABI feature IDs), `anyhow`, `object`, `serde`, `serde_json` |
 | `ogma-interpreter` | Execution of verified portable bytecode using the shared Runtime (OGM-46) | `ogma-bytecode`, `ogma-runtime` |
 | `ogma-bindgen` | OGM-55 derive/attribute proc macros that generate checked, versioned Rust export metadata | `syn`, `quote`, `proc-macro2` (compile-time only) |
 | `ogma-embedding` | Consumer-facing Rust Runtime/Context and host-call API plus generated export-metadata registration (OGM-47/55); opt-in `debugger` feature exposes the existing owner-thread DebuggerSession facade | `ogma-interpreter`, `ogma-runtime`, `ogma-bindgen` |
@@ -42,9 +43,16 @@ ogma-bindgen ───────────────> ogma-embedding (proc
 ogma-embedding ─────────────> ogma-dap (only with `dap`)
 ogma-dap ──────────────────┐
 ogma-embedding ────────────┴──> ogma-cli (only with `dap-transport`)
+
+ogma-bytecode ──────────────┐
+ogma-node-compat ───────────┤
+ogma-embedding (ABI IDs) ───┼──> ogma-hybrid-artifacts (build-time only)
+object / anyhow / serde ────┘
 ```
 
-The `ogma-runtime` and `ogma-bytecode` packages do not depend on compile-time crates. The interpreter path is `ogma-interpreter → ogma-bytecode + ogma-runtime`; the embedding path adds only the embedding facade. Neither path depends on `ogma-compiler`, `ogma-frontend` or `ogma-core-ir`. A CI dependency-tree assertion protects this boundary.
+The `ogma-runtime` and `ogma-bytecode` packages do not depend on compile-time crates. The interpreter path is `ogma-interpreter → ogma-bytecode + ogma-runtime`; the embedding path adds only the embedding facade. Neither path depends on `ogma-compiler`, `ogma-frontend`, `ogma-core-ir` or `ogma-hybrid-artifacts`. A CI dependency-tree assertion protects this boundary.
+
+The `ogma-hybrid-artifacts` crate is a build-time/toolchain contract consumer, not an execution dependency. It reads the public embedding ABI feature identifiers so the manifest can fail before linking when shadow roots or native execution polls are not negotiated. It has no Cranelift/LLVM dependency and does not enter the portable interpreter or Runtime dependency graph. The authoritative serialization, validation and selection rules are documented in [Hybrid Artifact Contract](hybrid-artifacts-contract.md).
 
 The production package set includes the OGM-93 `ogma-cli` composition layer and the OGM-61 `ogma-dap` tooling crate. `ogma-dap` depends on the public embedding facade and never on Runtime/Interpreter internals; `ogma-cli` enables it only through the explicit `dap-transport` feature. The compile-time CLI dependencies combine compiler-side crates with the public embedding facade; the interpreter/Runtime dependency boundary remains unchanged. `ogma-cli` must not become a dependency of `ogma-interpreter`, `ogma-embedding` or `ogma-runtime`. Do not add further DAP transport code to Runtime or Interpreter.
 
