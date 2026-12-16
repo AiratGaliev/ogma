@@ -78,7 +78,13 @@ struct NativeExecutionMetadataV1 {
     work_unit_version: u32,
     max_work_units_per_poll: u32,
     safepoints: [u32; 10],
+    reserved: u32,
 }
+
+const _: () = {
+    assert!(size_of::<NativeExecutionMetadataV1>() == 80);
+    assert!(std::mem::offset_of!(NativeExecutionMetadataV1, reserved) == 76);
+};
 
 unsafe extern "C" {
     static ogma_ogm65_native_gc_metadata: NativeGcMetadataV1;
@@ -217,7 +223,7 @@ fn execution_safepoint_id(
 fn validate_linked_execution_metadata(
     function: &NativeFunction,
 ) -> Result<NativeExecutionMetadataV1> {
-    // SAFETY: the generated object defines an immutable, aligned 76-byte record.
+    // SAFETY: the generated object defines an immutable, aligned 80-byte record.
     let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm67_native_execution_metadata)) };
     ensure!(
         value.magic == *b"OGM67EX1",
@@ -238,6 +244,7 @@ fn validate_linked_execution_metadata(
         value.max_work_units_per_poll == core_ir_lowering::MAX_NATIVE_WORK_UNITS_PER_POLL,
         "native metadata max-work chunk differs from the generated poll sites"
     );
+    ensure!(value.reserved == 0, "OGM-67 metadata reserved word must be zero");
     let expected = [
         execution_safepoint_id(function, "FunctionEntry", Some("entry"), None, None)?,
         execution_safepoint_id(
@@ -1130,7 +1137,7 @@ pub fn run(backend: &str) -> Result<()> {
     let native_execution_frame_descriptor =
         RuntimeFrameDescriptor::new(&native_execution_function)?;
     ensure!(
-        size_of::<NativeExecutionMetadataV1>() == 76
+        size_of::<NativeExecutionMetadataV1>() == 80
             && native_execution_metadata.safepoints.len() == 10,
         "OGM-67 metadata schema layout changed unexpectedly"
     );

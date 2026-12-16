@@ -2879,7 +2879,7 @@ jobs:
               assert item["ogm67_execution_object_symbols"] > 0
               assert item["ogm67_execution_object_relocations"] >= 3
               assert item["ogm67_execution_deterministic_reemission"] is True
-              assert item["ogm67_execution_metadata_bytes"] == 76
+              assert item["ogm67_execution_metadata_bytes"] == 80
               assert item["ogm67_execution_work_unit_version"] == 1
               assert item["ogm67_execution_function_id"] > 0
               assert item["ogm67_execution_root_slot_count"] == 0

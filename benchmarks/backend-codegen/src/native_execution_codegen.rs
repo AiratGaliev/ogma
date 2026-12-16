@@ -34,7 +34,7 @@ pub const ENTRY_SYMBOL: &str = "ogma_ogm67_native_loop_probe";
 pub const BASELINE_SYMBOL: &str = "ogma_ogm67_native_loop_baseline";
 pub const METADATA_SYMBOL: &str = "ogma_ogm67_native_execution_metadata";
 const METADATA_MAGIC: &[u8; 8] = b"OGM67EX1";
-const METADATA_BYTES: u32 = 76;
+const METADATA_BYTES: u32 = 80;
 pub use crate::core_ir_lowering::MAX_NATIVE_WORK_UNITS_PER_POLL as MAX_WORK_UNITS_PER_POLL;
 
 /// Safepoint IDs for one verified native loop, sourced only from Core IR liveness.
@@ -288,6 +288,7 @@ pub fn metadata_bytes(plan: &NativeExecutionCodegenPlan) -> Vec<u8> {
     ] {
         bytes.extend_from_slice(&id.to_le_bytes());
     }
+    bytes.extend_from_slice(&0_u32.to_le_bytes()); // reserved, must remain zero
     debug_assert_eq!(bytes.len(), METADATA_BYTES as usize);
     bytes
 }
@@ -1310,8 +1311,9 @@ mod tests {
         let plan = build_codegen_plan(&function)?;
         let bytes = metadata_bytes(&plan);
 
+        assert_eq!(bytes.len(), 80);
         assert_eq!(&bytes[0..8], b"OGM67EX1");
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into()?), 76);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into()?), 80);
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into()?), 1);
         assert_eq!(
             u64::from_le_bytes(bytes[16..24].try_into()?),
@@ -1328,7 +1330,9 @@ mod tests {
             "each generated Core IR operation and CFG edge is polled separately"
         );
 
-        let (encoded_id_chunks, remainder) = bytes[36..].as_chunks::<4>();
+        assert_eq!(u32::from_le_bytes(bytes[76..80].try_into()?), 0);
+
+        let (encoded_id_chunks, remainder) = bytes[36..76].as_chunks::<4>();
         assert!(
             remainder.is_empty(),
             "metadata ends on a complete safepoint ID"

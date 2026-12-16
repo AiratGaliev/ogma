@@ -283,7 +283,7 @@ The generated OGM-67 numeric-loop proof publishes the unchanged BlockEntry
 root map immediately after its pure NumberEqual comparison, then polls the
 selected CFG edge separately. Every operation and edge is therefore charged
 in its own one-unit chunk, including when the Runtime interval is configured
-to the minimum value of one. The versioned object metadata records this
+to the minimum value of one. The OGM-67 `OGM67EX1` poll metadata is an explicit 80-byte `repr(C)` record: ten safepoint IDs occupy bytes 36–75 and a zero reserved `u32` occupies bytes 76–79. The reserved field makes the wire size match the host C layout explicitly; no consumer relies on implicit trailing structure padding. The versioned object metadata records this
 maximum chunk size. The proof demonstrates zero fuel overshoot. Exact fuel
 consumption at a terminal return is allowed; exhaustion is raised when
 further work would continue.
