@@ -1284,6 +1284,18 @@ mod tests {
             ids.len(),
             "poll/cleanup map IDs must be unique"
         );
+        let conversion_after = function
+            .gc_frame
+            .safepoint(plan.conversion_after)
+            .expect("scalarized conversion must get an explicit post-operation map");
+        let body_edge = function
+            .gc_frame
+            .safepoint(plan.body_to_loop)
+            .expect("body edge map must exist");
+        assert_eq!(conversion_after.live_values, body_edge.live_values);
+        assert_eq!(conversion_after.live_slots, body_edge.live_slots);
+        assert!(conversion_after.edge_transfers.is_empty());
+
         assert_ne!(
             plan.body_to_loop, plan.loop_header,
             "back-edge and block-entry maps are distinct"

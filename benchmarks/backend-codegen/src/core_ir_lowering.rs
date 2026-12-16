@@ -997,10 +997,85 @@ fn elided_effect_names(effects: ogma_core_ir::Effects) -> Vec<String> {
 fn specialize_gc_frame_for_native_facts(
     mut frame: NativeGcFramePlan,
     facts: &HashMap<String, ValueFact>,
+    document: Option<&FunctionDocument>,
 ) -> Result<NativeGcFramePlan> {
     frame
         .validate()
         .context("validate conservative Core IR GC frame before specialization")?;
+    // Core IR liveness emits InstructionAfter maps for managed results. When
+    // native facts prove a boxed declaration is actually a primitive scalar,
+    // that result no longer needs a GC slot and the conservative pass omits
+    // its after-map. A budget poll still needs an exact map at the completed
+    // operation. For a final instruction followed by exactly one CFG edge,
+    // the outgoing edge's source live-set is the exact pre-transfer live-set
+    // after that instruction. Materialize a distinct InstructionAfter map
+    // with those live slots and without edge-transfer obligations.
+    let mut cleanup = frame
+        .safepoints
+        .pop()
+        .context("native GC frame is missing its cleanup map")?;
+    ensure!(
+        cleanup.kind == native_gc_liveness::NativeGcSafepointKind::FrameCleanup,
+        "native GC frame must end with its cleanup map"
+    );
+    if let Some(document) = document {
+        for block in &document.function.blocks {
+            let Some(instruction) = block.instructions.last() else {
+                continue;
+            };
+            let Some(result) = instruction.result.as_ref() else {
+                continue;
+            };
+            if !facts
+                .get(&result.id)
+                .is_some_and(|fact| matches!(fact.value_type, NativeType::F64 | NativeType::I1))
+            {
+                continue;
+            }
+            if frame.safepoints.iter().any(|map| {
+                map.kind == native_gc_liveness::NativeGcSafepointKind::InstructionAfter
+                    && map.block_id.as_deref() == Some(block.id.as_str())
+                    && map.instruction_id.as_deref() == Some(instruction.id.as_str())
+            }) {
+                continue;
+            }
+            let outgoing_edges = frame
+                .safepoints
+                .iter()
+                .filter(|map| {
+                    map.kind == native_gc_liveness::NativeGcSafepointKind::ControlFlowEdge
+                        && map.block_id.as_deref() == Some(block.id.as_str())
+                })
+                .collect::<Vec<_>>();
+            let [edge] = outgoing_edges.as_slice() else {
+                // No unique pre-transfer map exists (e.g. a conditional branch).
+                // Do not guess: a codegen profile needing this poll must provide
+                // a more precise lowering-specific map or fall back.
+                continue;
+            };
+            let after = native_gc_liveness::NativeGcSafepoint {
+                id: cleanup.id,
+                kind: native_gc_liveness::NativeGcSafepointKind::InstructionAfter,
+                block_id: Some(block.id.clone()),
+                instruction_id: Some(instruction.id.clone()),
+                edge_target: None,
+                exception_target: None,
+                live_values: edge.live_values.clone(),
+                live_slots: edge.live_slots.clone(),
+                edge_transfers: Vec::new(),
+                exception_transfers: Vec::new(),
+                requires_exception_handoff: false,
+                requires_continuation_transfer: false,
+            };
+            cleanup.id = cleanup
+                .id
+                .checked_add(1)
+                .context("native GC cleanup safepoint ID overflow after poll-map synthesis")?;
+            frame.safepoints.push(after);
+        }
+    }
+    frame.safepoints.push(cleanup);
+
     let mut slot_remap = vec![None; frame.root_slot_count as usize];
     let mut roots = Vec::with_capacity(frame.roots.len());
 
@@ -1095,7 +1170,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let gc_frame = analyze_native_gc_liveness(document)
         .map_err(|error| anyhow!("derive native GC frame plan: {error:#}"))?;
     let facts = analyse_value_facts(document);
-    let gc_frame = specialize_gc_frame_for_native_facts(gc_frame, &facts)?;
+    let gc_frame = specialize_gc_frame_for_native_facts(gc_frame, &facts, Some(document))?;
     let mut reasons = Vec::new();
 
     if !function.captures.is_empty() {
@@ -4439,7 +4514,7 @@ mod tests {
                 },
             ),
         ]);
-        let specialized = specialize_gc_frame_for_native_facts(frame, &facts)
+        let specialized = specialize_gc_frame_for_native_facts(frame, &facts, None)
             .expect("specialized GC plan remains valid");
 
         assert_eq!(specialized.root_slot_count, 3);

@@ -287,7 +287,7 @@ to the minimum value of one. The versioned object metadata records this
 maximum chunk size. The proof demonstrates zero fuel overshoot. Exact fuel
 consumption at a terminal return is allowed; exhaustion is raised when
 further work would continue.
-Native root maps are first derived conservatively from Core IR declarations. After native value facts prove the physical representation, the frame plan is specialized: values proven to be F64/I1 are removed from GC slots, while GcRef and unknown values remain rooted. Slot indexes are rebuilt consistently across safepoint maps and normal/exceptional root transfers, then the specialized plan is validated before code generation.
+Native root maps are first derived conservatively from Core IR declarations. After native value facts prove the physical representation, the frame plan is specialized: values proven to be F64/I1 are removed from GC slots, while GcRef and unknown values remain rooted. Slot indexes are rebuilt consistently across safepoint maps and normal/exceptional root transfers, then the specialized plan is validated before code generation. For a scalarized final block instruction with exactly one outgoing CFG edge, lowering also materializes a distinct InstructionAfter map from that edge pre-transfer live roots, without copying its edge transfers. Ambiguous multi-edge blocks do not get a guessed map; a codegen profile requiring one must provide a more precise map or fall back.
 
 Cancellation/deadline are checked at the same safe points and take precedence over fuel when simultaneously observed.
 
