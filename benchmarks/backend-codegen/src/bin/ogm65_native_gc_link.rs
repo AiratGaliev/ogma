@@ -1,7 +1,11 @@
+#![recursion_limit = "256"]
+
 //! OGM-65 native shadow-root object and linked Runtime integration proof.
 
 #[path = "../core_ir_lowering.rs"]
 mod core_ir_lowering;
+#[path = "../native_execution_codegen.rs"]
+mod native_execution_codegen;
 #[path = "../native_gc_codegen.rs"]
 mod native_gc_codegen;
 
@@ -50,6 +54,21 @@ fn lower_native_gc_join_fixture() -> Result<NativeFunction> {
             anyhow::bail!(
                 "OGM-65 CFG-join fixture did not enter the native lowering pipeline: {reasons:?}"
             )
+        }
+    }
+}
+
+fn lower_native_execution_loop_fixture() -> Result<NativeFunction> {
+    let document = parse_and_verify(include_str!(
+        "../../../../tests/core-ir/fixtures/positive-loop-carried-values.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-67 canonical numeric loop fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-67 numeric loop fixture did not enter native lowering: {reasons:?}")
         }
     }
 }
@@ -171,11 +190,37 @@ fn reentrant_call_object_inventory(path: &Path) -> Result<(usize, usize, usize, 
     )
 }
 
+fn execution_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+    let inventory = object_inventory_with_symbols(
+        path,
+        BTreeSet::from([
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_poll".to_owned(),
+        ]),
+        native_execution_codegen::ENTRY_SYMBOL,
+        native_execution_codegen::METADATA_SYMBOL,
+    )?;
+    let bytes = fs::read(path)?;
+    let object = object::File::parse(bytes.as_slice())?;
+    ensure!(
+        object.symbols().any(|symbol| {
+            !symbol.is_undefined()
+                && symbol
+                    .name()
+                    .is_ok_and(|name| name == native_execution_codegen::BASELINE_SYMBOL)
+        }),
+        "OGM-67 native object does not export the unpolled measurement baseline"
+    );
+    Ok(inventory)
+}
+
 fn link_and_run_host(
     backend: &str,
     allocation_object: &Path,
     cfg_join_object: &Path,
     transition_object: &Path,
+    execution_object: &Path,
     root: &Path,
 ) -> Result<(PathBuf, String)> {
     let binary_name = match backend {
@@ -200,7 +245,9 @@ fn link_and_run_host(
         .arg("-C")
         .arg(format!("link-arg={}", cfg_join_object.display()))
         .arg("-C")
-        .arg(format!("link-arg={}", transition_object.display()));
+        .arg(format!("link-arg={}", transition_object.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", execution_object.display()));
     let build = command
         .current_dir(root)
         .output()
@@ -233,9 +280,29 @@ fn link_and_run_host(
     let stdout = String::from_utf8_lossy(&execution.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&execution.stderr).trim().to_owned();
     ensure!(
-        execution.status.success()
-            && stdout.contains("OGM65_NATIVE_GC_OK")
-            && stdout.contains("OGM66_NATIVE_INTERPRETER_OK"),
+        execution.status.success(),
+        "{backend} linked Runtime host exited with {} before producing proof evidence\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        execution.status
+    );
+    let metrics = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("OGM67_NATIVE_EXECUTION_METRICS "))
+        .ok_or_else(|| {
+            anyhow::anyhow!("{backend} host did not emit OGM-67 polling measurements\nstdout:\n{stdout}\nstderr:\n{stderr}")
+        })?;
+    let metrics: JsonValue =
+        serde_json::from_str(metrics).context("parse OGM-67 native poll-overhead measurements")?;
+    ensure!(
+        metrics["samples"].as_u64().unwrap_or(0) >= 5
+            && metrics["poll_calls"].as_u64().unwrap_or(0) > 0
+            && metrics["polled_total_ns"].as_u64().unwrap_or(0) > 0
+            && metrics["estimated_incremental_ns_per_poll"].is_number(),
+        "OGM-67 native poll-overhead measurement is incomplete: {metrics}"
+    );
+    ensure!(
+        stdout.contains("OGM65_NATIVE_GC_OK")
+            && stdout.contains("OGM66_NATIVE_INTERPRETER_OK")
+            && stdout.contains("OGM67_NATIVE_EXECUTION_OK"),
         "{backend} linked Runtime host failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     Ok((executable, stdout))
@@ -257,6 +324,10 @@ fn emit_candidate(
     let transition_object_path = backend_dir.join("ogma-native-interpreter-transition.o");
     let transition_repeated_path = backend_dir.join("ogma-native-interpreter-transition-repeat.o");
     let cfg_function = lower_native_gc_join_fixture()?;
+    let execution_function = lower_native_execution_loop_fixture()?;
+
+    let execution_object_path = backend_dir.join("ogma-native-execution-polls.o");
+    let execution_repeated_path = backend_dir.join("ogma-native-execution-polls-repeat.o");
 
     match backend {
         "cranelift" => {
@@ -272,6 +343,10 @@ fn emit_candidate(
                 .context("emit Cranelift OGM-66 native interpreter transition object")?;
             native_gc_codegen::emit_reentrant_call_cranelift(&transition_repeated_path)
                 .context("repeat Cranelift OGM-66 native interpreter transition emission")?;
+            native_execution_codegen::emit_cranelift(&execution_function, &execution_object_path)
+                .context("emit Cranelift OGM-67 native execution polling object")?;
+            native_execution_codegen::emit_cranelift(&execution_function, &execution_repeated_path)
+                .context("repeat Cranelift OGM-67 native execution polling object emission")?;
         }
         "llvm" => {
             native_gc_codegen::emit_llvm(function, &object_path)
@@ -286,6 +361,10 @@ fn emit_candidate(
                 .context("emit LLVM OGM-66 native interpreter transition object")?;
             native_gc_codegen::emit_reentrant_call_llvm(&transition_repeated_path)
                 .context("repeat LLVM OGM-66 native interpreter transition emission")?;
+            native_execution_codegen::emit_llvm(&execution_function, &execution_object_path)
+                .context("emit LLVM OGM-67 native execution polling object")?;
+            native_execution_codegen::emit_llvm(&execution_function, &execution_repeated_path)
+                .context("repeat LLVM OGM-67 native execution polling object emission")?;
         }
         _ => anyhow::bail!("unknown native backend {backend}"),
     }
@@ -308,6 +387,12 @@ fn emit_candidate(
         transition_object_bytes == transition_repeated_bytes,
         "{backend} OGM-66 native interpreter transition object emission is not deterministic"
     );
+    let execution_object_bytes = fs::read(&execution_object_path)?;
+    let execution_repeated_bytes = fs::read(&execution_repeated_path)?;
+    ensure!(
+        execution_object_bytes == execution_repeated_bytes,
+        "{backend} OGM-67 native execution poll object emission is not deterministic"
+    );
 
     let object_crc32 = format!("{:08x}", crc32fast::hash(&object_bytes));
     let (sections, symbols, relocations, required_symbols) =
@@ -322,6 +407,11 @@ fn emit_candidate(
         transition_relocations,
         transition_required_symbols,
     ) = reentrant_call_object_inventory(&transition_object_path)?;
+    let execution_object_crc32 = format!("{:08x}", crc32fast::hash(&execution_object_bytes));
+    let (execution_sections, execution_symbols, execution_relocations, execution_required_symbols) =
+        execution_object_inventory(&execution_object_path)?;
+    let execution_plan = native_execution_codegen::build_codegen_plan(&execution_function)?;
+    let execution_metadata_size = native_execution_codegen::metadata_bytes(&execution_plan).len();
 
     let codegen_plan = native_gc_codegen::build_codegen_plan(function)?;
     let metadata_size = native_gc_codegen::metadata_bytes(&codegen_plan)?.len();
@@ -377,11 +467,13 @@ fn emit_candidate(
         &object_path,
         &cfg_object_path,
         &transition_object_path,
+        &execution_object_path,
         root,
     )?;
     fs::remove_file(&repeated_path).ok();
     fs::remove_file(&cfg_repeated_path).ok();
     fs::remove_file(&transition_repeated_path).ok();
+    fs::remove_file(&execution_repeated_path).ok();
     Ok(json!({
         "backend": backend,
         "target": target_lexicon::HOST.to_string(),
@@ -421,6 +513,38 @@ fn emit_candidate(
         "ogm66_transition_function_id": native_gc_codegen::REENTRANT_CALL_FUNCTION_ID,
         "ogm66_transition_live_root_slots": [0, 1, 2],
         "ogm66_transition_runtime_execution": "passed",
+        "ogm67_execution_object_file": execution_object_path.display().to_string(),
+        "ogm67_execution_object_size_bytes": execution_object_bytes.len(),
+        "ogm67_execution_object_crc32": execution_object_crc32,
+        "ogm67_execution_object_sections": execution_sections,
+        "ogm67_execution_object_symbols": execution_symbols,
+        "ogm67_execution_object_relocations": execution_relocations,
+        "ogm67_execution_required_runtime_symbols": execution_required_symbols,
+        "ogm67_execution_deterministic_reemission": true,
+        "ogm67_execution_metadata_bytes": execution_metadata_size,
+        "ogm67_execution_work_unit_version": 1,
+        "ogm67_execution_function_id": execution_plan.function_id,
+        "ogm67_execution_root_slot_count": 0,
+        "ogm67_execution_max_work_units_per_poll": native_execution_codegen::MAX_WORK_UNITS_PER_POLL,
+        "ogm67_execution_poll_safepoints": {
+            "function_entry": execution_plan.entry,
+            "entry_to_loop": execution_plan.entry_to_loop,
+            "loop_header": execution_plan.loop_header,
+            "loop_to_body": execution_plan.loop_to_body,
+            "increment_after": execution_plan.increment_after,
+            "conversion_after": execution_plan.conversion_after,
+            "body_to_loop_back_edge": execution_plan.body_to_loop,
+            "loop_to_exit": execution_plan.loop_to_exit,
+            "function_return": execution_plan.function_return
+        },
+        "ogm67_execution_frame_cleanup_safepoint": execution_plan.cleanup,
+        "ogm67_execution_runtime_execution": "passed",
+        "ogm67_poll_overhead_measurement": serde_json::from_str::<JsonValue>(
+            host_stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("OGM67_NATIVE_EXECUTION_METRICS "))
+                .ok_or_else(|| anyhow::anyhow!("missing OGM-67 poll-overhead metrics"))?
+        )?,
         "host_executable": host.display().to_string(),
         "link_and_execution": "passed",
         "host_stdout": host_stdout
@@ -444,14 +568,17 @@ fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let abi = ogma_embedding::ogma_abi_version();
     let report = json!({
-        "task": "OGM-65",
+        "task": "OGM-67",
         "result": "passed",
-        "proof_scope": "generated host-native objects linked into the real Engine -> Runtime -> Context embedding host; OGM-66 transition included; x86_64-unknown-linux-gnu only",
+        "proof_scope": "generated host-native OGM-65/66/67 objects linked into the real Engine -> Runtime -> Context embedding host; shared fuel/cancellation/deadline and frame unwind proved on x86_64-unknown-linux-gnu only",
+        "prerequisite_proofs": ["OGM-65", "OGM-66"],
         "ogm66_transition_proof_scope": "bounded generated Cranelift/LLVM entry calls the public Runtime ABI 1.2 interpreter-call adapter while a precise native shadow-root frame is active; general Core IR js.call/host.call lowering remains fail-closed and out of scope",
+        "ogm67_execution_proof_scope": "canonical verified Core IR Number/F64 loop with one canonical work unit per operation/CFG edge, entry/back-edge/safepoint polling and exact empty GC root maps; production backend selection remains disabled",
         "production_backend_selected": false,
         "target": target,
         "runtime_abi": {"major": abi.major, "minor": abi.minor, "patch": abi.patch},
         "native_root_protocol_version": 1,
+        "native_execution_poll_feature": true,
         "native_candidates": candidates
     });
     let report_path = output.join("ogm65-native-gc-report.json");

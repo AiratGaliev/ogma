@@ -245,9 +245,10 @@ Rust callback remains an Interrupted completion rather than a host transport
 error. The host checks native frames and root snapshots are released after
 Return, Throw and Interrupted, and object re-emission is byte-identical. This proof is bounded to x86_64-unknown-linux-gnu; it is
 generated candidate evidence, not general Core IR lowering or production
-backend selection. Fast CI runs this task-scoped linked proof on OGM-65/66
-topic branches. Native budget polling, debugger pause/resume, async continuation
-roots and general handler routing remain separate work.
+backend selection. Fast CI runs this task-scoped linked proof on OGM-65/66/67
+topic branches. OGM-67 adds the shared native/runtime-helper budget polling
+contract below; debugger pause/resume, async continuation roots and general
+handler routing remain separate work.
 
 ### OGM-66 evidence map
 
@@ -261,3 +262,73 @@ roots and general handler routing remain separate work.
 | Mixed stack/source metadata | Interpreter, callback and native frame journal captured before Throw unwind |
 | Rust callback re-entry and cancellation | Dedicated Rust and generated Cranelift/LLVM native-entry tests exercise effect-gating, nested cancellation and shared CancellationToken |
 | Teardown | Native leave plus ActiveCContextGuard reverse cleanup; existing callback error/unwind root tests |
+
+
+## OGM-67 — shared execution budgets, cancellation and helper policy
+
+ABI 1.3 adds the optional `NATIVE_EXECUTION_POLLS` feature. Generated code
+uses `ogma_native_frame_poll` with the active native frame and the exact
+safepoint root map. The Runtime publishes that map, accounts completed logical
+work against the invocation's existing interpreter fuel, then checks the
+same cancellation token and monotonic deadline. Native code does not create a
+second counter or an independent time budget.
+
+The work unit is one completed canonical Core IR operation or control-flow
+edge. It is deliberately independent of CPU instruction count, optimization
+level and backend. A candidate must provide polls at function entry,
+loop-header/back-edge transitions and required allocation/call/safepoint
+boundaries. `interrupt_poll_interval` is the maximum number of reported
+units in one chunk; an over-sized chunk is rejected without charging it.
+The generated OGM-67 numeric-loop proof publishes the unchanged BlockEntry
+root map immediately after its pure NumberEqual comparison, then polls the
+selected CFG edge separately. Every operation and edge is therefore charged
+in its own one-unit chunk, including when the Runtime interval is configured
+to the minimum value of one. The OGM-67 `OGM67EX1` poll metadata is an explicit 80-byte `repr(C)` record: ten safepoint IDs occupy bytes 36–75 and a zero reserved `u32` occupies bytes 76–79. The reserved field makes the wire size match the host C layout explicitly; no consumer relies on implicit trailing structure padding. The versioned object metadata records this
+maximum chunk size. The proof demonstrates zero fuel overshoot. Exact fuel
+consumption at a terminal return is allowed; exhaustion is raised when
+further work would continue.
+Native root maps are first derived conservatively from Core IR declarations. After native value facts prove the physical representation, the frame plan is specialized: values proven to be F64/I1 are removed from GC slots, while GcRef and unknown values remain rooted. Slot indexes are rebuilt consistently across safepoint maps and normal/exceptional root transfers, then the specialized plan is validated before code generation. For a scalarized final block instruction with exactly one outgoing CFG edge, lowering also materializes a distinct InstructionAfter map from that edge pre-transfer live roots, without copying its edge transfers. Ambiguous multi-edge blocks do not get a guessed map; a codegen profile requiring one must provide a more precise map or fall back.
+
+Cancellation/deadline are checked at the same safe points and take precedence over fuel when simultaneously observed.
+
+The interruption is sticky in the shared execution state. This preserves
+cancellation/fuel/deadline through legacy native C callback adapters whose
+completion record can carry only Return/Throw. The native frame is left on
+the generated cleanup path, and the embedding callback guard also removes
+any still-active frames in reverse order after callback failure or unwind.
+Nested interpreter calls use the existing OGM-66 transition: they share the
+parent budget and cancellation/deadline and return to the native frame before
+that frame can be left. A native frame may not cross async suspension.
+
+### Runtime helper and host-call interrupt policy
+
+Compiler polls cannot preempt a helper while control is executing inside it.
+The current implementation therefore documents the following distinct policies:
+
+| Operation | Interrupt/budget policy |
+|---|---|
+| Generated primitive Number/F64 operations and CFG transfers | One canonical work unit per operation/edge; mandatory entry, loop/back-edge and safepoint polls. |
+| `Set.prototype.add`, `has` and `delete` scans | One shared work unit per examined element, cancellation/deadline poll between elements; mutating operations build/update under roots and do not publish a partially-built replacement after interruption. |
+| `Math.min` / `Math.max` argument scans | One shared work unit per converted argument and cancellation/deadline polls between arguments. |
+| Interpreter `CallKind::IterableSnapshot` and `CallKind::ObjectSpread` | Portable VM operations consume their enclosing dispatch unit and have forced cancellation/deadline polls on entry and return. Their internal per-element/per-property copy loops are not charged separately and cannot be preempted mid-operation. Source/destination objects and snapshots remain subject to managed-heap and maximum-allocation quotas; those quotas constrain storage, not worst-case latency. These operations are not lowered by the current native candidate and remain on portable OGMB. |
+| Nested interpreter calls from native code | OGM-66 `ogma_context_call` transition uses the same execution state; nested entry/return and VM loop polls observe the parent's limits. |
+| Rust host callbacks doing their own long-running work | Must cooperatively call `HostCallContext::poll_execution_work` with at most `interrupt_poll_interval` completed logical units per chunk and return `HostCallCompletion::Interrupted`; ordinary VM/native polls cannot interrupt arbitrary Rust code that does not cooperate. |
+| Native C helpers and external host functions that cannot expose safe incremental state | Non-preemptible while inside the helper. Such helpers must have an independently documented input/work cap or be unavailable in a bounded profile. The host must not assume a compiler poll can interrupt a blocking callback. |
+| Number/string conversion and one-shot Heap helpers | No internal asynchronous interruption. Inputs/allocations are subject to the Runtime's maximum-allocation and aggregate heap quotas; call sites must poll before/after the helper. These limits bound accepted input/memory, not worst-case wall-clock time. |
+| Mark/sweep collection and other heap-wide maintenance | Not interrupted mid-collection because partially applied GC is unsafe. Work is bounded by the configured managed-heap quota and object/allocation limits; cancellation is observed at the next safe point after return. |
+| RegExp, JSON traversal, sorting and other long-running bulk builtins | Not currently exposed as Runtime builtins. They remain unavailable until an incremental poll/cancel implementation or an explicit input/work cap is part of the feature contract. |
+
+A host callback that blocks in foreign I/O, waits indefinitely or runs arbitrary
+native code is not preemptible by Ogma. Hosts needing a hard wall-clock bound
+must use their own interruptible I/O/process boundary. A capability check is
+not a substitute for cooperative cancellation.
+
+### Security and quota boundary
+
+Execution budgets, stack limits, heap quotas, maximum-allocation limits and
+capabilities are resource/policy controls inside the Ogma Runtime. They are
+**not** an operating-system process boundary, memory-safety boundary or
+security sandbox for arbitrary native instructions. Native code executes in
+the host process and can violate process memory outside the managed Heap if
+the code generator, ABI consumer or native extension is defective. Untrusted
+native code requires a separate OS sandbox/process isolation mechanism.

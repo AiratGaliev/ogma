@@ -9,7 +9,11 @@
 // each binary intentionally exercises a different subset of the lowering API.
 #![allow(dead_code)]
 
-use anyhow::{Context as _, Result, anyhow, bail};
+/// Maximum logical native work units accepted in a single Runtime poll chunk.
+/// Shared by code generation and the linked host-side metadata verifier.
+pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
         AbiParam, Block, InstBuilder, UserFuncName, Value as ClifValue,
@@ -985,6 +989,168 @@ fn elided_effect_names(effects: ogma_core_ir::Effects) -> Vec<String> {
     result
 }
 
+/// Specialize a conservative Core IR GC-liveness plan to the physical values
+/// proven by native lowering. A Core IR `dynamic/boxed` result may become a
+/// primitive F64/I1 only when `analyse_value_facts` proves its exact semantics
+/// (for example Number + Number). Such a native scalar must not occupy a GC
+/// shadow-root slot. Unknown facts remain rooted conservatively.
+fn specialize_gc_frame_for_native_facts(
+    mut frame: NativeGcFramePlan,
+    facts: &HashMap<String, ValueFact>,
+    document: Option<&FunctionDocument>,
+) -> Result<NativeGcFramePlan> {
+    frame
+        .validate()
+        .context("validate conservative Core IR GC frame before specialization")?;
+    // Core IR liveness emits InstructionAfter maps for managed results. When
+    // native facts prove a boxed declaration is actually a primitive scalar,
+    // that result no longer needs a GC slot and the conservative pass omits
+    // its after-map. A budget poll still needs an exact map at the completed
+    // operation. For a final instruction followed by exactly one CFG edge,
+    // the outgoing edge's source live-set is the exact pre-transfer live-set
+    // after that instruction. Materialize a distinct InstructionAfter map
+    // with those live slots and without edge-transfer obligations.
+    let mut cleanup = frame
+        .safepoints
+        .pop()
+        .context("native GC frame is missing its cleanup map")?;
+    ensure!(
+        cleanup.kind == native_gc_liveness::NativeGcSafepointKind::FrameCleanup,
+        "native GC frame must end with its cleanup map"
+    );
+    if let Some(document) = document {
+        for block in &document.function.blocks {
+            let Some(instruction) = block.instructions.last() else {
+                continue;
+            };
+            let Some(result) = instruction.result.as_ref() else {
+                continue;
+            };
+            if !facts
+                .get(&result.id)
+                .is_some_and(|fact| matches!(fact.value_type, NativeType::F64 | NativeType::I1))
+            {
+                continue;
+            }
+            if frame.safepoints.iter().any(|map| {
+                map.kind == native_gc_liveness::NativeGcSafepointKind::InstructionAfter
+                    && map.block_id.as_deref() == Some(block.id.as_str())
+                    && map.instruction_id.as_deref() == Some(instruction.id.as_str())
+            }) {
+                continue;
+            }
+            let outgoing_edges = frame
+                .safepoints
+                .iter()
+                .filter(|map| {
+                    map.kind == native_gc_liveness::NativeGcSafepointKind::ControlFlowEdge
+                        && map.block_id.as_deref() == Some(block.id.as_str())
+                })
+                .collect::<Vec<_>>();
+            let [edge] = outgoing_edges.as_slice() else {
+                // No unique pre-transfer map exists (e.g. a conditional branch).
+                // Do not guess: a codegen profile needing this poll must provide
+                // a more precise lowering-specific map or fall back.
+                continue;
+            };
+            let after = native_gc_liveness::NativeGcSafepoint {
+                id: cleanup.id,
+                kind: native_gc_liveness::NativeGcSafepointKind::InstructionAfter,
+                block_id: Some(block.id.clone()),
+                instruction_id: Some(instruction.id.clone()),
+                edge_target: None,
+                exception_target: None,
+                live_values: edge.live_values.clone(),
+                live_slots: edge.live_slots.clone(),
+                edge_transfers: Vec::new(),
+                exception_transfers: Vec::new(),
+                requires_exception_handoff: false,
+                requires_continuation_transfer: false,
+            };
+            cleanup.id = cleanup
+                .id
+                .checked_add(1)
+                .context("native GC cleanup safepoint ID overflow after poll-map synthesis")?;
+            frame.safepoints.push(after);
+        }
+    }
+    frame.safepoints.push(cleanup);
+
+    let mut slot_remap = vec![None; frame.root_slot_count as usize];
+    let mut roots = Vec::with_capacity(frame.roots.len());
+
+    for root in frame.roots {
+        if facts
+            .get(&root.value_id)
+            .is_some_and(|fact| matches!(fact.value_type, NativeType::F64 | NativeType::I1))
+        {
+            continue;
+        }
+        let old_slot = usize::try_from(root.slot)
+            .context("native GC root slot does not fit the host address space")?;
+        ensure!(
+            old_slot < slot_remap.len(),
+            "native GC root {} references missing old slot {}",
+            root.value_id,
+            root.slot
+        );
+        let new_slot = u32::try_from(roots.len())
+            .context("specialized native GC root-slot count exceeds u32")?;
+        slot_remap[old_slot] = Some(new_slot);
+        roots.push(native_gc_liveness::NativeGcRootValue {
+            value_id: root.value_id,
+            slot: new_slot,
+        });
+    }
+
+    for map in &mut frame.safepoints {
+        let old_values = std::mem::take(&mut map.live_values);
+        let old_slots = std::mem::take(&mut map.live_slots);
+        ensure!(
+            old_values.len() == old_slots.len(),
+            "native GC safepoint {} has inconsistent value/slot vectors",
+            map.id
+        );
+        for (value, old_slot) in old_values.into_iter().zip(old_slots) {
+            let old_slot = usize::try_from(old_slot)
+                .context("native GC live slot does not fit the host address space")?;
+            if let Some(new_slot) = slot_remap.get(old_slot).copied().flatten() {
+                map.live_values.push(value);
+                map.live_slots.push(new_slot);
+            }
+        }
+
+        let remap_transfer = |transfer: &mut native_gc_liveness::NativeGcRootTransfer| {
+            let Some(source_slot) = slot_remap
+                .get(transfer.source_slot as usize)
+                .copied()
+                .flatten()
+            else {
+                return false;
+            };
+            let Some(destination_slot) = slot_remap
+                .get(transfer.destination_slot as usize)
+                .copied()
+                .flatten()
+            else {
+                return false;
+            };
+            transfer.source_slot = source_slot;
+            transfer.destination_slot = destination_slot;
+            true
+        };
+        map.edge_transfers.retain_mut(remap_transfer);
+        map.exception_transfers.retain_mut(remap_transfer);
+    }
+
+    frame.root_slot_count =
+        u32::try_from(roots.len()).context("specialized native GC root-slot count exceeds u32")?;
+    frame.roots = roots;
+    frame
+        .validate()
+        .context("validate GC frame specialized to native value representations")?;
+    Ok(frame)
+}
 /// Lower one verified function into the common native SSA form or return an
 /// explicit portable fallback decision. Entry parameters are specialized:
 /// only callers that have proven the declared Number/F64 signature may call
@@ -1004,6 +1170,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let gc_frame = analyze_native_gc_liveness(document)
         .map_err(|error| anyhow!("derive native GC frame plan: {error:#}"))?;
     let facts = analyse_value_facts(document);
+    let gc_frame = specialize_gc_frame_for_native_facts(gc_frame, &facts, Some(document))?;
     let mut reasons = Vec::new();
 
     if !function.captures.is_empty() {
@@ -4212,6 +4379,174 @@ mod tests {
         ogma_core_ir::parse_and_verify(&serialized).unwrap()
     }
 
+    #[test]
+    fn specialized_gc_frame_prunes_only_values_proven_to_be_native_scalars() {
+        use native_gc_liveness::{
+            NativeGcFramePlan, NativeGcRootTransfer, NativeGcRootValue, NativeGcSafepoint,
+            NativeGcSafepointKind,
+        };
+
+        let frame = NativeGcFramePlan {
+            function_id: 1,
+            source_function_id: "fn_specialized_roots".to_owned(),
+            root_slot_count: 4,
+            roots: vec![
+                NativeGcRootValue {
+                    value_id: "a_number".to_owned(),
+                    slot: 0,
+                },
+                NativeGcRootValue {
+                    value_id: "b_object".to_owned(),
+                    slot: 1,
+                },
+                NativeGcRootValue {
+                    value_id: "c_next".to_owned(),
+                    slot: 2,
+                },
+                NativeGcRootValue {
+                    value_id: "d_unknown".to_owned(),
+                    slot: 3,
+                },
+            ],
+            safepoints: vec![
+                NativeGcSafepoint {
+                    id: 1,
+                    kind: NativeGcSafepointKind::FunctionEntry,
+                    block_id: Some("entry".to_owned()),
+                    instruction_id: None,
+                    edge_target: None,
+                    exception_target: None,
+                    live_values: vec![
+                        "a_number".to_owned(),
+                        "b_object".to_owned(),
+                        "d_unknown".to_owned(),
+                    ],
+                    live_slots: vec![0, 1, 3],
+                    edge_transfers: Vec::new(),
+                    exception_transfers: Vec::new(),
+                    requires_exception_handoff: false,
+                    requires_continuation_transfer: false,
+                },
+                NativeGcSafepoint {
+                    id: 2,
+                    kind: NativeGcSafepointKind::ControlFlowEdge,
+                    block_id: Some("entry".to_owned()),
+                    instruction_id: None,
+                    edge_target: Some("next".to_owned()),
+                    exception_target: None,
+                    live_values: vec![
+                        "a_number".to_owned(),
+                        "b_object".to_owned(),
+                        "d_unknown".to_owned(),
+                    ],
+                    live_slots: vec![0, 1, 3],
+                    edge_transfers: vec![NativeGcRootTransfer {
+                        source_value_id: "b_object".to_owned(),
+                        destination_value_id: "c_next".to_owned(),
+                        source_slot: 1,
+                        destination_slot: 2,
+                    }],
+                    exception_transfers: Vec::new(),
+                    requires_exception_handoff: false,
+                    requires_continuation_transfer: false,
+                },
+                NativeGcSafepoint {
+                    id: 3,
+                    kind: NativeGcSafepointKind::InstructionBefore,
+                    block_id: Some("entry".to_owned()),
+                    instruction_id: Some("call".to_owned()),
+                    edge_target: None,
+                    exception_target: Some("handler".to_owned()),
+                    live_values: vec![
+                        "a_number".to_owned(),
+                        "b_object".to_owned(),
+                        "d_unknown".to_owned(),
+                    ],
+                    live_slots: vec![0, 1, 3],
+                    edge_transfers: Vec::new(),
+                    exception_transfers: vec![NativeGcRootTransfer {
+                        source_value_id: "b_object".to_owned(),
+                        destination_value_id: "c_next".to_owned(),
+                        source_slot: 1,
+                        destination_slot: 2,
+                    }],
+                    requires_exception_handoff: true,
+                    requires_continuation_transfer: false,
+                },
+                NativeGcSafepoint {
+                    id: 4,
+                    kind: NativeGcSafepointKind::FrameCleanup,
+                    block_id: None,
+                    instruction_id: None,
+                    edge_target: None,
+                    exception_target: None,
+                    live_values: Vec::new(),
+                    live_slots: Vec::new(),
+                    edge_transfers: Vec::new(),
+                    exception_transfers: Vec::new(),
+                    requires_exception_handoff: false,
+                    requires_continuation_transfer: false,
+                },
+            ],
+        };
+        frame.validate().expect("initial GC plan is valid");
+
+        let facts = HashMap::from([
+            (
+                "a_number".to_owned(),
+                ValueFact {
+                    value_type: NativeType::F64,
+                    constant: None,
+                },
+            ),
+            (
+                "b_object".to_owned(),
+                ValueFact {
+                    value_type: NativeType::GcRef,
+                    constant: None,
+                },
+            ),
+            (
+                "c_next".to_owned(),
+                ValueFact {
+                    value_type: NativeType::GcRef,
+                    constant: None,
+                },
+            ),
+        ]);
+        let specialized = specialize_gc_frame_for_native_facts(frame, &facts, None)
+            .expect("specialized GC plan remains valid");
+
+        assert_eq!(specialized.root_slot_count, 3);
+        assert_eq!(
+            specialized
+                .roots
+                .iter()
+                .map(|root| (root.value_id.as_str(), root.slot))
+                .collect::<Vec<_>>(),
+            vec![("b_object", 0), ("c_next", 1), ("d_unknown", 2)]
+        );
+        assert_eq!(
+            specialized.safepoints[0].live_values,
+            vec!["b_object", "d_unknown"]
+        );
+        assert_eq!(specialized.safepoints[0].live_slots, vec![0, 2]);
+        let transfer = &specialized.safepoints[1].edge_transfers[0];
+        assert_eq!(transfer.source_slot, 0);
+        assert_eq!(transfer.destination_slot, 1);
+        assert_eq!(
+            specialized.safepoints[1].live_values,
+            vec!["b_object", "d_unknown"]
+        );
+        assert_eq!(specialized.safepoints[1].live_slots, vec![0, 2]);
+        let exception_transfer = &specialized.safepoints[2].exception_transfers[0];
+        assert_eq!(exception_transfer.source_slot, 0);
+        assert_eq!(exception_transfer.destination_slot, 1);
+        assert_eq!(specialized.safepoints[2].live_slots, vec![0, 2]);
+        specialized
+            .validate()
+            .expect("specialized maps preserve all managed references");
+    }
     #[test]
     fn dynamic_or_boxed_numeric_arithmetic_remains_on_portable_runtime() {
         for operation in ["js.add", "js.subtract", "js.multiply"] {

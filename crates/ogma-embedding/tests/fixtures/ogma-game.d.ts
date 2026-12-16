@@ -3,7 +3,7 @@
 declare module "ogma:game" {
   /** @ogma-version 1.0.0
    * @ogma-metadata-abi 1.2
-   * @ogma-runtime-abi 1.2
+   * @ogma-runtime-abi 1.3
    * @ogma-required-capabilities 0x0000000000000001
    */
   export type Direction = { readonly __ogma_variant: "Diagonal"; readonly x: number; readonly y: number; } | { readonly __ogma_variant: "North"; } | { readonly __ogma_variant: "South"; };
