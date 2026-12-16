@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OGMA_ABI_MAJOR 1u
-#define OGMA_ABI_MINOR 2u
+#define OGMA_ABI_MINOR 3u
 #define OGMA_ABI_PATCH 0u
 #define OGMA_HOST_DESCRIPTOR_VERSION 1u
 
@@ -20,6 +20,7 @@ extern "C" {
 #define OGMA_FEATURE_COMPLETIONS         (UINT64_C(1) << 4)
 #define OGMA_FEATURE_NATIVE_ROOT_FRAMES   (UINT64_C(1) << 5)
 #define OGMA_FEATURE_EXECUTION_CALLS      (UINT64_C(1) << 6)
+#define OGMA_FEATURE_NATIVE_EXECUTION_POLLS (UINT64_C(1) << 7)
 #define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
 #define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
 
@@ -118,6 +119,7 @@ typedef struct OgmaCompletion {
 #define OGMA_EXECUTION_COMPLETION_THROW        1u
 #define OGMA_EXECUTION_COMPLETION_INTERRUPTED  2u
 
+#define OGMA_EXECUTION_INTERRUPTION_NONE           0u
 #define OGMA_EXECUTION_INTERRUPTION_FUEL_EXHAUSTED 1u
 #define OGMA_EXECUTION_INTERRUPTION_CANCELLED      2u
 #define OGMA_EXECUTION_INTERRUPTION_DEADLINE       3u
@@ -218,6 +220,23 @@ OgmaStatus ogma_native_frame_safepoint(
     uint32_t flags,
     const OgmaNativeRootSlotV1 *roots,
     size_t roots_len);
+/*
+ * Publishes the exact live-root map, charges completed canonical work units to
+ * the active invocation's shared fuel, then checks cancellation and deadline.
+ * completed_work_units must not exceed the execution's interrupt_poll_interval.
+ * will_continue is exactly 0 or 1. out_interruption receives one of the
+ * OGMA_EXECUTION_INTERRUPTION_* values (NONE means continue).
+ */
+OgmaStatus ogma_native_frame_poll(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame,
+    uint32_t safepoint,
+    const OgmaNativeRootSlotV1 *roots,
+    size_t roots_len,
+    uint64_t completed_work_units,
+    uint32_t will_continue,
+    uint32_t *out_interruption);
 OgmaStatus ogma_native_frame_leave(
     const OgmaRuntime *runtime,
     const OgmaContextHandle *context,

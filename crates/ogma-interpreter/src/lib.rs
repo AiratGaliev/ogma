@@ -18,8 +18,9 @@ pub use ogma_bytecode::{
 pub use vm::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
     ExecutionFrameKind, ExecutionFrameSnapshot, ExecutionFrameToken, ExecutionInterruption,
-    ExecutionOptions, ExecutionReport, Host, HostCallCompletion, HostCallContext, HostCallRoot,
-    HostError, InstructionLocation, InterpreterError, ModuleBindingLink, NoHost, ScopedHostValue,
+    ExecutionOptions, ExecutionPollError, ExecutionReport, Host, HostCallCompletion,
+    HostCallContext, HostCallRoot, HostError, InstructionLocation, InterpreterError,
+    ModuleBindingLink, NativeExecutionPollError, NoHost, ScopedHostValue,
 };
 
 #[cfg(any(debug_assertions, feature = "debugger"))]

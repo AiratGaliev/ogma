@@ -8,22 +8,30 @@ use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
-    EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, Engine, EngineConfig,
-    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, EXECUTION_COMPLETION_INTERRUPTED,
-    EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, NATIVE_ROOT_PROTOCOL_VERSION,
-    OgmaCompletion, OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle,
-    OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
-    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus,
-    SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, HostFunctionDescriptor, Value, HostCallCompletion,
-    ogma_abi_version, ogma_context_call, ogma_context_collect_unrooted,
-    ogma_context_create_object, ogma_context_get_this_value, ogma_context_release_value,
-    ogma_native_frame_enter, ogma_native_frame_retain_root,
+    EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
+    EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
+    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS,
+    HostCallCompletion, HostFunctionDescriptor, NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion,
+    OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor,
+    OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle, OgmaNativeRootSlotV1,
+    OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC,
+    Value, ogma_abi_version, ogma_context_call, ogma_context_collect_unrooted,
+    ogma_context_create_number, ogma_context_create_object, ogma_context_get_number,
+    ogma_context_get_this_value, ogma_context_release_value, ogma_native_frame_enter,
+    ogma_native_frame_retain_root,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_interpreter::CancellationToken;
 use ogma_runtime::ValueType;
 use oxc_allocator::Allocator;
-use std::{ffi::c_void, mem::size_of, ptr};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,9 +67,43 @@ struct NativeGcCfgMetadataV1 {
     maps: [InlineSafepointV1; 10],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeExecutionMetadataV1 {
+    magic: [u8; 8],
+    struct_size: u32,
+    protocol_version: u32,
+    function_id: u64,
+    root_slot_count: u32,
+    work_unit_version: u32,
+    max_work_units_per_poll: u32,
+    safepoints: [u32; 10],
+}
+
 unsafe extern "C" {
     static ogma_ogm65_native_gc_metadata: NativeGcMetadataV1;
     static ogma_ogm65_cfg_gc_metadata: NativeGcCfgMetadataV1;
+    static ogma_ogm67_native_execution_metadata: NativeExecutionMetadataV1;
+
+    fn ogma_ogm67_native_loop_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        start: f64,
+        limit: f64,
+        step: f64,
+        out_value: *mut f64,
+        out_interruption: *mut u32,
+        out_poll_count: *mut u64,
+    ) -> OgmaStatus;
+
+    fn ogma_ogm67_native_loop_baseline(
+        start: f64,
+        limit: f64,
+        step: f64,
+        out_value: *mut f64,
+    ) -> OgmaStatus;
 
     fn ogma_ogm65_gc_probe(
         runtime: *const c_void,
@@ -89,6 +131,14 @@ static PANIC_MODE: u8 = 2;
 static CALLBACK_ERROR_MODE: u8 = 3;
 static CFG_LEFT_MODE: u8 = 4;
 static CFG_RIGHT_MODE: u8 = 5;
+#[repr(C)]
+struct NativeExecutionCallbackConfig {
+    descriptor: *const OgmaNativeFrameDescriptorV1,
+    measure_overhead: bool,
+}
+
+static NATIVE_EXECUTION_CALLBACK_STARTED: AtomicBool = AtomicBool::new(false);
+static NATIVE_EXECUTION_LAST_POLL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn lower_native_gc_function() -> Result<NativeFunction> {
     let document =
@@ -117,6 +167,130 @@ fn lower_native_gc_join_function() -> Result<NativeFunction> {
             anyhow::bail!("OGM-65 CFG-join fixture did not lower natively: {reasons:?}")
         }
     }
+}
+
+fn lower_native_execution_loop_function() -> Result<NativeFunction> {
+    let document = ogma_core_ir::parse_and_verify(include_str!(
+        "../../../tests/core-ir/fixtures/positive-loop-carried-values.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-67 canonical Number/F64 loop fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-67 native loop fixture did not lower: {reasons:?}")
+        }
+    }
+}
+
+fn execution_safepoint_id(
+    function: &NativeFunction,
+    kind: &str,
+    block_id: Option<&str>,
+    instruction_id: Option<&str>,
+    edge_target: Option<&str>,
+) -> Result<u32> {
+    let matches = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|map| {
+            format!("{:?}", map.kind) == kind
+                && map.block_id.as_deref() == block_id
+                && map.instruction_id.as_deref() == instruction_id
+                && map.edge_target.as_deref() == edge_target
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        matches.len() == 1,
+        "expected one OGM-67 {kind} map at block={block_id:?}, instruction={instruction_id:?}, edge={edge_target:?}"
+    );
+    ensure!(
+        matches[0].live_values.is_empty() && matches[0].live_slots.is_empty(),
+        "OGM-67 Number/F64 poll map unexpectedly contains GC roots: {:?}",
+        matches[0].live_values
+    );
+    Ok(matches[0].id)
+}
+
+fn validate_linked_execution_metadata(
+    function: &NativeFunction,
+) -> Result<NativeExecutionMetadataV1> {
+    // SAFETY: the generated object defines an immutable, aligned 76-byte record.
+    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm67_native_execution_metadata)) };
+    ensure!(
+        value.magic == *b"OGM67EX1",
+        "linked OGM-67 metadata magic mismatch"
+    );
+    ensure!(
+        value.struct_size as usize == size_of::<NativeExecutionMetadataV1>(),
+        "OGM-67 metadata size mismatch"
+    );
+    ensure!(value.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION);
+    ensure!(value.function_id == function.gc_frame.function_id);
+    ensure!(value.root_slot_count == 0 && function.gc_frame.root_slot_count == 0);
+    ensure!(
+        value.work_unit_version == 1,
+        "unknown native work-unit accounting version"
+    );
+    ensure!(
+        value.max_work_units_per_poll == native_execution_codegen::MAX_WORK_UNITS_PER_POLL,
+        "native metadata max-work chunk differs from the generated poll sites"
+    );
+    let expected = [
+        execution_safepoint_id(function, "FunctionEntry", Some("entry"), None, None)?,
+        execution_safepoint_id(
+            function,
+            "ControlFlowEdge",
+            Some("entry"),
+            None,
+            Some("loop"),
+        )?,
+        execution_safepoint_id(function, "BlockEntry", Some("loop"), None, None)?,
+        execution_safepoint_id(
+            function,
+            "ControlFlowEdge",
+            Some("loop"),
+            None,
+            Some("body"),
+        )?,
+        execution_safepoint_id(
+            function,
+            "InstructionAfter",
+            Some("body"),
+            Some("increment"),
+            None,
+        )?,
+        execution_safepoint_id(
+            function,
+            "InstructionAfter",
+            Some("body"),
+            Some("convert_increment"),
+            None,
+        )?,
+        execution_safepoint_id(
+            function,
+            "ControlFlowEdge",
+            Some("body"),
+            None,
+            Some("loop"),
+        )?,
+        execution_safepoint_id(
+            function,
+            "ControlFlowEdge",
+            Some("loop"),
+            None,
+            Some("exit"),
+        )?,
+        execution_safepoint_id(function, "FunctionReturn", Some("exit"), None, None)?,
+        execution_safepoint_id(function, "FrameCleanup", None, None, None)?,
+    ];
+    ensure!(
+        value.safepoints == expected,
+        "OGM-67 linked poll maps differ from verified Core IR liveness"
+    );
+    Ok(value)
 }
 
 fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
@@ -158,7 +332,10 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
 fn validate_linked_cfg_metadata(function: &NativeFunction) -> Result<NativeGcCfgMetadataV1> {
     // SAFETY: the linked CFG object defines this immutable, aligned data symbol.
     let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_cfg_gc_metadata)) };
-    ensure!(value.magic == *b"OGMGC01\0", "linked CFG object has no OGMGC01 metadata");
+    ensure!(
+        value.magic == *b"OGMGC01\0",
+        "linked CFG object has no OGMGC01 metadata"
+    );
     ensure!(
         value.struct_size as usize == size_of::<NativeGcCfgMetadataV1>(),
         "CFG native GC metadata size mismatch: {}",
@@ -169,7 +346,10 @@ fn validate_linked_cfg_metadata(function: &NativeFunction) -> Result<NativeGcCfg
     ensure!(value.root_slot_count == function.gc_frame.root_slot_count);
     ensure!(value.root_slot_count == 4);
     ensure!(value.safepoint_count as usize == function.gc_frame.safepoints.len());
-    ensure!(value.safepoint_count == 10, "CFG join proof expects ten safepoints");
+    ensure!(
+        value.safepoint_count == 10,
+        "CFG join proof expects ten safepoints"
+    );
     for (record, expected) in value.maps.iter().zip(&function.gc_frame.safepoints) {
         ensure!(record.struct_size == size_of::<InlineSafepointV1>() as u32);
         ensure!(record.safepoint_id == expected.id);
@@ -297,15 +477,8 @@ fn create_unclosed_native_frame(
     // This proves the root remains resolvable after the forced collection without
     // exposing a raw managed pointer or letting the inspection handle escape the callback.
     let mut inspected = OgmaHandle::default();
-    let status = unsafe {
-        ogma_native_frame_retain_root(
-            runtime,
-            &context,
-            frame_out,
-            0,
-            &mut inspected,
-        )
-    };
+    let status =
+        unsafe { ogma_native_frame_retain_root(runtime, &context, frame_out, 0, &mut inspected) };
     if status != OgmaStatus::OK {
         return status;
     }
@@ -353,7 +526,11 @@ unsafe extern "C-unwind" fn native_gc_callback(
         return OgmaStatus::OK;
     }
 
-    if user_data == ptr::addr_of!(CALLBACK_ERROR_MODE).cast_mut().cast::<c_void>() {
+    if user_data
+        == ptr::addr_of!(CALLBACK_ERROR_MODE)
+            .cast_mut()
+            .cast::<c_void>()
+    {
         let mut frame = OgmaNativeFrameHandle::default();
         let status = create_unclosed_native_frame(runtime, context, &function, &mut frame);
         if status != OgmaStatus::OK {
@@ -378,9 +555,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
         let mut temporary = OgmaHandle::default();
         // This allocation happens after a forced collection while the native frame is active.
         // The callback scope must release its handle and the frame root during unwind.
-        let status = unsafe {
-            ogma_context_create_object(runtime, &context, &mut temporary)
-        };
+        let status = unsafe { ogma_context_create_object(runtime, &context, &mut temporary) };
         if status != OgmaStatus::OK {
             return status;
         }
@@ -402,17 +577,30 @@ unsafe extern "C-unwind" fn native_gc_callback(
             Err(_) => return OgmaStatus::INTERNAL_ERROR,
         };
         let mut roots = [
-            OgmaNativeRootSlotV1 { slot: 0, ..OgmaNativeRootSlotV1::default() },
-            OgmaNativeRootSlotV1 { slot: 1, ..OgmaNativeRootSlotV1::default() },
-            OgmaNativeRootSlotV1 { slot: 2, ..OgmaNativeRootSlotV1::default() },
-            OgmaNativeRootSlotV1 { slot: 3, ..OgmaNativeRootSlotV1::default() },
+            OgmaNativeRootSlotV1 {
+                slot: 0,
+                ..OgmaNativeRootSlotV1::default()
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 1,
+                ..OgmaNativeRootSlotV1::default()
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 2,
+                ..OgmaNativeRootSlotV1::default()
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 3,
+                ..OgmaNativeRootSlotV1::default()
+            },
         ];
         // The object is a real closure-captured managed reference from the interpreter.
         // SAFETY: callback ABI provides one readable handle when arguments_len == 1.
         roots[0].value = unsafe { *arguments };
         let mut frame = OgmaNativeFrameHandle::default();
         let mut result_handle = OgmaHandle::default();
-        let (left, right) = if user_data == ptr::addr_of!(CFG_LEFT_MODE).cast_mut().cast::<c_void>() {
+        let (left, right) = if user_data == ptr::addr_of!(CFG_LEFT_MODE).cast_mut().cast::<c_void>()
+        {
             (0.0, 0.0)
         } else {
             (1.0, 0.0)
@@ -509,6 +697,157 @@ unsafe extern "C-unwind" fn native_gc_callback(
     OgmaStatus::OK
 }
 
+unsafe extern "C-unwind" fn native_execution_callback(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    completion: *mut OgmaCompletion,
+    user_data: *mut c_void,
+) -> OgmaStatus {
+    if completion.is_null() || arguments.is_null() || arguments_len != 3 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    if user_data.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: registration keeps the callback configuration alive until unregistration.
+    let config = unsafe { &*user_data.cast::<NativeExecutionCallbackConfig>() };
+    if config.descriptor.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let descriptor = config.descriptor;
+
+    let mut start = 0.0;
+    let mut limit = 0.0;
+    let mut step = 0.0;
+    // SAFETY: the host callback ABI supplies three readable, callback-rooted Number handles.
+    let status = unsafe { ogma_context_get_number(runtime, context, *arguments, &mut start) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: argument index one is in range because arguments_len == 3.
+    let status =
+        unsafe { ogma_context_get_number(runtime, context, *arguments.add(1), &mut limit) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: argument index two is in range because arguments_len == 3.
+    let status = unsafe { ogma_context_get_number(runtime, context, *arguments.add(2), &mut step) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+
+    let measure = config.measure_overhead;
+    let samples = if measure { 7_u32 } else { 1_u32 };
+    let mut baseline_total_ns = 0_u128;
+    let mut native_total_ns = 0_u128;
+    let mut total_poll_count = 0_u64;
+    let mut final_value = start;
+    let mut final_interruption = 0_u32;
+
+    for _ in 0..samples {
+        let mut baseline_value = start;
+        if measure {
+            let baseline_started = Instant::now();
+            // SAFETY: the linked baseline has a stable four-argument C ABI.
+            let baseline_status =
+                unsafe { ogma_ogm67_native_loop_baseline(start, limit, step, &mut baseline_value) };
+            baseline_total_ns =
+                baseline_total_ns.saturating_add(baseline_started.elapsed().as_nanos());
+            if baseline_status != OgmaStatus::OK {
+                return baseline_status;
+            }
+        }
+
+        let mut frame = OgmaNativeFrameHandle::default();
+        let mut out_value = start;
+        let mut out_interruption = 0_u32;
+        let mut poll_count = 0_u64;
+        NATIVE_EXECUTION_CALLBACK_STARTED.store(true, Ordering::Release);
+        let native_started = Instant::now();
+        // SAFETY: the metadata-derived maps, Runtime frame descriptor and outputs
+        // remain alive for the complete generated synchronous entry call.
+        let status = unsafe {
+            ogma_ogm67_native_loop_probe(
+                runtime.cast::<c_void>(),
+                &context,
+                descriptor,
+                &mut frame,
+                start,
+                limit,
+                step,
+                &mut out_value,
+                &mut out_interruption,
+                &mut poll_count,
+            )
+        };
+        native_total_ns = native_total_ns.saturating_add(native_started.elapsed().as_nanos());
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        if measure && out_value != baseline_value {
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+        final_value = out_value;
+        final_interruption = out_interruption;
+        total_poll_count = total_poll_count.saturating_add(poll_count);
+        if final_interruption != 0 {
+            break;
+        }
+    }
+
+    NATIVE_EXECUTION_LAST_POLL_COUNT.store(total_poll_count, Ordering::Release);
+    if measure {
+        let incremental_ns = native_total_ns.saturating_sub(baseline_total_ns);
+        let metrics = serde_json::json!({
+            "samples": samples,
+            "iterations_per_sample": limit - start,
+            "baseline_total_ns": baseline_total_ns,
+            "polled_total_ns": native_total_ns,
+            "poll_calls": total_poll_count,
+            "estimated_incremental_ns_per_poll": if total_poll_count == 0 {
+                0
+            } else {
+                incremental_ns / u128::from(total_poll_count)
+            },
+            "measurement_scope": "generated native helper calls, map publication, frame enter/leave and branch checks; excludes process startup"
+        });
+        println!("OGM67_NATIVE_EXECUTION_METRICS {}", metrics);
+    }
+
+    if final_interruption != 0 {
+        // Return an existing callback-rooted argument; sticky ExecutionState
+        // interruption is observed by the interpreter immediately after callback exit.
+        // SAFETY: arguments[0] remains rooted for this active callback.
+        unsafe {
+            completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: *arguments,
+            });
+        }
+        return OgmaStatus::OK;
+    }
+
+    let mut result_handle = OgmaHandle::default();
+    // SAFETY: active Runtime/Context and writable local output belong to this callback.
+    let status =
+        unsafe { ogma_context_create_number(runtime, context, final_value, &mut result_handle) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: the host dispatcher supplied writable completion storage.
+    unsafe {
+        completion.write(OgmaCompletion {
+            kind: COMPLETION_NORMAL,
+            reserved: 0,
+            value: result_handle,
+        });
+    }
+    OgmaStatus::OK
+}
+
 fn host_descriptor(
     function_id: u64,
     name: &[u8],
@@ -537,7 +876,6 @@ fn host_descriptor(
         user_data,
     }
 }
-
 
 /// Owns the precise roots published by the bounded OGM-66 generated object entry.
 struct NativeTransitionFrameDescriptor {
@@ -635,11 +973,7 @@ unsafe extern "C-unwind" fn native_transition_callback(
     out_completion: *mut OgmaCompletion,
     _user_data: *mut c_void,
 ) -> OgmaStatus {
-    if runtime.is_null()
-        || out_completion.is_null()
-        || arguments.is_null()
-        || arguments_len != 2
-    {
+    if runtime.is_null() || out_completion.is_null() || arguments.is_null() || arguments_len != 2 {
         return OgmaStatus::INVALID_ARGUMENT;
     }
     // SAFETY: the dispatcher supplies two callback-scoped readable handles.
@@ -692,8 +1026,7 @@ unsafe extern "C-unwind" fn native_transition_callback(
     if status != OgmaStatus::OK {
         return status;
     }
-    if nested.struct_size as usize != size_of::<OgmaExecutionCompletionV1>()
-        || nested.reserved != 0
+    if nested.struct_size as usize != size_of::<OgmaExecutionCompletionV1>() || nested.reserved != 0
     {
         return OgmaStatus::INVALID_COMPLETION;
     }
@@ -729,9 +1062,7 @@ unsafe extern "C-unwind" fn native_transition_callback(
     OgmaStatus::OK
 }
 
-fn validate_native_transition_metadata(
-    descriptor: &NativeTransitionFrameDescriptor,
-) -> Result<()> {
+fn validate_native_transition_metadata(descriptor: &NativeTransitionFrameDescriptor) -> Result<()> {
     // SAFETY: both backend objects export this immutable 60-byte metadata record.
     let bytes = unsafe {
         std::slice::from_raw_parts(
@@ -752,9 +1083,7 @@ fn validate_native_transition_metadata(
     ensure!(read_u32(32) == 28 && read_u32(36) == 0);
     ensure!(read_u32(40) == 3 && read_u32(44) == 0);
     ensure!((0..3).all(|index| read_u32(48 + index * 4) == index as u32));
-    ensure!(
-        descriptor.descriptor.struct_size as usize == size_of::<OgmaNativeFrameDescriptorV1>()
-    );
+    ensure!(descriptor.descriptor.struct_size as usize == size_of::<OgmaNativeFrameDescriptorV1>());
     ensure!(descriptor.descriptor.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION);
     ensure!(descriptor.descriptor.safepoint_count == 1);
     ensure!(descriptor.descriptor.root_slot_count == 3);
@@ -792,6 +1121,27 @@ pub fn run(backend: &str) -> Result<()> {
         abi.features & (1 << 5) != 0,
         "Runtime does not advertise native shadow-root support"
     );
+    ensure!(
+        abi.features & FEATURE_NATIVE_EXECUTION_POLLS != 0,
+        "Runtime does not advertise shared native execution polling"
+    );
+    let native_execution_function = lower_native_execution_loop_function()?;
+    let native_execution_metadata = validate_linked_execution_metadata(&native_execution_function)?;
+    let native_execution_frame_descriptor =
+        RuntimeFrameDescriptor::new(&native_execution_function)?;
+    ensure!(
+        size_of::<NativeExecutionMetadataV1>() == 76
+            && native_execution_metadata.safepoints.len() == 10,
+        "OGM-67 metadata schema layout changed unexpectedly"
+    );
+    let native_execution_config = NativeExecutionCallbackConfig {
+        descriptor: &native_execution_frame_descriptor.descriptor,
+        measure_overhead: false,
+    };
+    let native_execution_measure_config = NativeExecutionCallbackConfig {
+        descriptor: &native_execution_frame_descriptor.descriptor,
+        measure_overhead: true,
+    };
     let function = lower_native_gc_function()?;
     let metadata = validate_linked_metadata(&function)?;
     let descriptor = RuntimeFrameDescriptor::new(&function)?;
@@ -807,8 +1157,13 @@ pub fn run(backend: &str) -> Result<()> {
         "host/native CFG-join metadata layout changed unexpectedly"
     );
 
-    let engine = Engine::new(EngineConfig::default())
-        .map_err(|error| anyhow::anyhow!("create Engine: {error:?}"))?;
+    let engine = Engine::new(EngineConfig {
+        // Every generated Core IR operation and CFG edge is charged in a
+        // separate one-unit poll, including the loop comparison and branch.
+        interrupt_poll_interval: 1,
+        ..EngineConfig::default()
+    })
+    .map_err(|error| anyhow::anyhow!("create Engine: {error:?}"))?;
     let mut runtime = engine
         .create_runtime()
         .map_err(|error| anyhow::anyhow!("create Runtime: {error:?}"))?;
@@ -817,16 +1172,26 @@ pub fn run(backend: &str) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("create Context: {error:?}"))?;
     context
         .load_module(compile_module(
-            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); }",
+            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
         ))
         .map_err(|error| anyhow::anyhow!("load JS callback dispatch module: {error:?}"))?;
-    let function_id = context
+    let functions = context
         .functions()
-        .map_err(|error| anyhow::anyhow!("enumerate JS entry points: {error:?}"))?
-        .into_iter()
+        .map_err(|error| anyhow::anyhow!("enumerate JS entry points: {error:?}"))?;
+    let function_id = functions
+        .iter()
         .find(|function| function.name == "run")
         .ok_or_else(|| anyhow::anyhow!("missing run(callback) entry point"))?
-        .id;
+        .id
+        .clone();
+    let run_execution_id = functions
+        .iter()
+        .find(|function| function.name == "runExecution")
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing runExecution(callback,start,limit,step) entry point")
+        })?
+        .id
+        .clone();
 
     let normal_descriptor = host_descriptor(0x6502, b"native.gc.probe", ptr::null_mut());
     let failure_descriptor = host_descriptor(
@@ -842,7 +1207,9 @@ pub fn run(backend: &str) -> Result<()> {
     let transport_error_descriptor = host_descriptor(
         0x6505,
         b"native.gc.transport-error",
-        ptr::addr_of!(CALLBACK_ERROR_MODE).cast_mut().cast::<c_void>(),
+        ptr::addr_of!(CALLBACK_ERROR_MODE)
+            .cast_mut()
+            .cast::<c_void>(),
     );
     let cfg_left_descriptor = host_descriptor(
         0x6506,
@@ -854,6 +1221,22 @@ pub fn run(backend: &str) -> Result<()> {
         b"native.gc.cfg-right",
         ptr::addr_of!(CFG_RIGHT_MODE).cast_mut().cast::<c_void>(),
     );
+    let mut native_execution_descriptor = host_descriptor(
+        0x6701,
+        b"native.execution.poll",
+        ptr::addr_of!(native_execution_config)
+            .cast_mut()
+            .cast::<c_void>(),
+    );
+    native_execution_descriptor.generic_callback = Some(native_execution_callback);
+    let mut native_execution_measure_descriptor = host_descriptor(
+        0x6702,
+        b"native.execution.measure",
+        ptr::addr_of!(native_execution_measure_config)
+            .cast_mut()
+            .cast::<c_void>(),
+    );
+    native_execution_measure_descriptor.generic_callback = Some(native_execution_callback);
     // SAFETY: descriptors and callback/user_data storage remain valid until Context is dropped.
     let normal_slot = unsafe { context.register_c_host_function(&normal_descriptor) }
         .map_err(|error| anyhow::anyhow!("register linked native GC callback: {error:?}"))?;
@@ -873,6 +1256,13 @@ pub fn run(backend: &str) -> Result<()> {
     // SAFETY: CFG branch mode markers remain valid for the complete Context lifetime.
     let cfg_right_slot = unsafe { context.register_c_host_function(&cfg_right_descriptor) }
         .map_err(|error| anyhow::anyhow!("register CFG-right callback: {error:?}"))?;
+    let native_execution_slot =
+        unsafe { context.register_c_host_function(&native_execution_descriptor) }.map_err(
+            |error| anyhow::anyhow!("register OGM-67 native execution callback: {error:?}"),
+        )?;
+    let native_execution_measure_slot =
+        unsafe { context.register_c_host_function(&native_execution_measure_descriptor) }
+            .map_err(|error| anyhow::anyhow!("register OGM-67 measurement callback: {error:?}"))?;
     let normal_function = context
         .create_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("create normal callback handle: {error:?}"))?;
@@ -891,6 +1281,12 @@ pub fn run(backend: &str) -> Result<()> {
     let cfg_right_function = context
         .create_host_function(cfg_right_slot)
         .map_err(|error| anyhow::anyhow!("create CFG-right callback handle: {error:?}"))?;
+    let native_execution_function_handle = context
+        .create_host_function(native_execution_slot)
+        .map_err(|error| anyhow::anyhow!("create OGM-67 native execution Function: {error:?}"))?;
+    let native_execution_measure_handle = context
+        .create_host_function(native_execution_measure_slot)
+        .map_err(|error| anyhow::anyhow!("create OGM-67 measurement Function: {error:?}"))?;
 
     let baseline = context.heap_stats();
     let callback = context
@@ -922,10 +1318,9 @@ pub fn run(backend: &str) -> Result<()> {
     ensure!(context.native_frame_snapshots().is_empty());
 
     let mut cfg_baseline = after_normal;
-    for (callback_handle, branch_label) in [
-        (cfg_left_function, "left"),
-        (cfg_right_function, "right"),
-    ] {
+    for (callback_handle, branch_label) in
+        [(cfg_left_function, "left"), (cfg_right_function, "right")]
+    {
         let callback = context
             .resolve(callback_handle)
             .map_err(|error| anyhow::anyhow!("resolve CFG-{branch_label} callback: {error:?}"))?;
@@ -969,8 +1364,11 @@ pub fn run(backend: &str) -> Result<()> {
     let transport_error = context
         .resolve(transport_error_function)
         .map_err(|error| anyhow::anyhow!("resolve transport-error callback: {error:?}"))?;
-    let transport_error_result =
-        context.execute(&function_id, &[transport_error], ExecutionRequest::default());
+    let transport_error_result = context.execute(
+        &function_id,
+        &[transport_error],
+        ExecutionRequest::default(),
+    );
     ensure!(
         matches!(
             transport_error_result,
@@ -983,9 +1381,9 @@ pub fn run(backend: &str) -> Result<()> {
     let roots = context.root_snapshot();
     ensure!(roots.native_frames == 0 && roots.native_frame_roots == 0);
     ensure!(context.native_frame_snapshots().is_empty());
-    context
-        .collect()
-        .map_err(|error| anyhow::anyhow!("collect after callback transport-error cleanup: {error:?}"))?;
+    context.collect().map_err(|error| {
+        anyhow::anyhow!("collect after callback transport-error cleanup: {error:?}")
+    })?;
 
     let panic = context
         .resolve(panic_function)
@@ -1046,9 +1444,7 @@ pub fn run(backend: &str) -> Result<()> {
     let inner_slot = context
         .register_host_function(
             HostFunctionDescriptor::new(0x6603, "native.rust.inner-service"),
-            |_call, _arguments| {
-                Ok(HostCallCompletion::Normal(Value::number(3.0)))
-            },
+            |_call, _arguments| Ok(HostCallCompletion::Normal(Value::number(3.0))),
         )
         .map_err(|error| anyhow::anyhow!("register nested Rust service: {error:?}"))?;
     let inner_bridge = context
@@ -1085,18 +1481,13 @@ pub fn run(backend: &str) -> Result<()> {
         .define_own_data_property(global, "cancelInner", cancel_value)
         .map_err(|error| anyhow::anyhow!("install nested cancellation service: {error:?}"))?;
 
-    let mut native_bridge_descriptor = host_descriptor(
-        0x6602,
-        b"native.aot.interpreter-bridge",
-        ptr::null_mut(),
-    );
+    let mut native_bridge_descriptor =
+        host_descriptor(0x6602, b"native.aot.interpreter-bridge", ptr::null_mut());
     native_bridge_descriptor.effects |= EFFECT_MAY_REENTER;
     native_bridge_descriptor.generic_callback = Some(native_transition_callback);
     // SAFETY: the callback has static lifetime and does not retain user_data.
-    let native_bridge_slot = unsafe {
-        context.register_c_host_function(&native_bridge_descriptor)
-    }
-    .map_err(|error| anyhow::anyhow!("register generated native bridge: {error:?}"))?;
+    let native_bridge_slot = unsafe { context.register_c_host_function(&native_bridge_descriptor) }
+        .map_err(|error| anyhow::anyhow!("register generated native bridge: {error:?}"))?;
     let native_bridge = context
         .create_host_function(native_bridge_slot)
         .map_err(|error| anyhow::anyhow!("create generated native bridge Function: {error:?}"))?;
@@ -1172,7 +1563,9 @@ pub fn run(backend: &str) -> Result<()> {
                 ..ExecutionRequest::default()
             },
         )
-        .map_err(|error| anyhow::anyhow!("execute OGM-66 native cancellation transition: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 native cancellation transition: {error:?}")
+        })?;
     ensure!(
         matches!(
             cancel_report.completion,
@@ -1217,6 +1610,255 @@ pub fn run(backend: &str) -> Result<()> {
         "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1",
         after_transition.collections - before_transition.collections
     );
+
+    let native_execution_callback_value = context
+        .resolve(native_execution_function_handle)
+        .map_err(|error| anyhow::anyhow!("resolve OGM-67 callback: {error:?}"))?;
+    let native_execution_measure_value = context
+        .resolve(native_execution_measure_handle)
+        .map_err(|error| anyhow::anyhow!("resolve OGM-67 measurement callback: {error:?}"))?;
+
+    // Measure the complete poll protocol against the equivalent unpolled loop.
+    // Each sample includes Runtime frame enter/leave and exact root-map publication.
+    let measure_report = context
+        .execute(
+            &run_execution_id,
+            &[
+                native_execution_measure_value,
+                Value::number(0.0),
+                Value::number(128.0),
+                Value::number(1.0),
+            ],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-67 poll-overhead measurement: {error:?}"))?;
+    ensure!(
+        matches!(
+            measure_report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(129.0)
+        ),
+        "OGM-67 measurement loop returned an unexpected result: {:?}",
+        measure_report.completion
+    );
+    ensure!(
+        measure_report.instructions_executed >= 7 * (5 * 128 + 4),
+        "shared execution accounting omitted generated native work units"
+    );
+    ensure!(
+        context.native_frame_snapshots().is_empty(),
+        "OGM-67 measurement leaked native execution frames"
+    );
+
+    // Mixed interpreter/native fairness: changing only native loop iterations
+    // must charge exactly five additional Core IR units per completed iteration.
+    let short_report = context
+        .execute(
+            &run_execution_id,
+            &[
+                native_execution_callback_value,
+                Value::number(0.0),
+                Value::number(0.0),
+                Value::number(1.0),
+            ],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute empty OGM-67 loop: {error:?}"))?;
+    let mixed_report = context
+        .execute(
+            &run_execution_id,
+            &[
+                native_execution_callback_value,
+                Value::number(0.0),
+                Value::number(10.0),
+                Value::number(1.0),
+            ],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute mixed OGM-67 loop: {error:?}"))?;
+    ensure!(
+        matches!(short_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(1.0))
+            && matches!(mixed_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(11.0)),
+        "OGM-67 native loop changed JavaScript Number results"
+    );
+    ensure!(
+        mixed_report
+            .instructions_executed
+            .saturating_sub(short_report.instructions_executed)
+            == 50,
+        "mixed interpreter/native work was not charged to the shared fuel: short={}, mixed={}",
+        short_report.instructions_executed,
+        mixed_report.instructions_executed
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "normal OGM-67 native return leaked a frame"
+    );
+
+    // Exhaust the shared fuel from inside generated native code. A one-unit
+    // poll interval proves no more than one canonical work unit can be overshot.
+    let budget_report = context
+        .execute(
+            &run_execution_id,
+            &[
+                native_execution_callback_value,
+                Value::number(0.0),
+                Value::number(1_000.0),
+                Value::number(1.0),
+            ],
+            ExecutionRequest {
+                instruction_budget: Some(80),
+                ..ExecutionRequest::default()
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-67 fuel interruption: {error:?}"))?;
+    ensure!(
+        matches!(
+            budget_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+        ),
+        "generated native loop ignored the shared fuel budget: {:?}",
+        budget_report.completion
+    );
+    ensure!(
+        budget_report.instructions_executed == 80 && budget_report.fuel_remaining == 0,
+        "OGM-67 one-unit polling must exhaust exactly at the configured fuel boundary: executed={}, remaining={}",
+        budget_report.instructions_executed,
+        budget_report.fuel_remaining
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "fuel interruption did not unwind the active native frame"
+    );
+
+    // Cancel after generated native execution has actually entered the poll loop.
+    let cancellation = CancellationToken::new();
+    let worker_cancellation = cancellation.clone();
+    NATIVE_EXECUTION_CALLBACK_STARTED.store(false, Ordering::Release);
+    NATIVE_EXECUTION_LAST_POLL_COUNT.store(0, Ordering::Release);
+    let cancellation_worker = thread::spawn(move || {
+        while !NATIVE_EXECUTION_CALLBACK_STARTED.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        thread::sleep(Duration::from_millis(2));
+        worker_cancellation.cancel();
+    });
+    let cancellation_report = context
+        .execute(
+            &run_execution_id,
+            &[
+                native_execution_callback_value,
+                Value::number(0.0),
+                Value::number(100_000.0),
+                Value::number(1.0),
+            ],
+            ExecutionRequest {
+                instruction_budget: Some(10_000_000),
+                cancellation: Some(cancellation),
+                ..ExecutionRequest::default()
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-67 native cancellation: {error:?}"))?;
+    cancellation_worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("OGM-67 cancellation worker panicked"))?;
+    ensure!(
+        matches!(
+            cancellation_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ),
+        "native cancellation was not observed at a generated poll: {:?}",
+        cancellation_report.completion
+    );
+    ensure!(
+        NATIVE_EXECUTION_LAST_POLL_COUNT.load(Ordering::Acquire) > 1,
+        "cancellation must be observed after entering generated native code and executing polls"
+    );
+    ensure!(
+        cancellation_report.instructions_executed > short_report.instructions_executed,
+        "cancellation was observed before the generated native loop completed any iteration: short={}, cancelled={}",
+        short_report.instructions_executed,
+        cancellation_report.instructions_executed
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "cancellation did not unwind the active native frame"
+    );
+
+    // The same safe-point protocol observes a monotonic deadline without a
+    // host cancellation thread.
+    NATIVE_EXECUTION_CALLBACK_STARTED.store(false, Ordering::Release);
+    NATIVE_EXECUTION_LAST_POLL_COUNT.store(0, Ordering::Release);
+    let deadline_report = context
+        .execute(
+            &run_execution_id,
+            &[
+                native_execution_callback_value,
+                Value::number(0.0),
+                Value::number(100_000.0),
+                Value::number(1.0),
+            ],
+            ExecutionRequest {
+                instruction_budget: Some(10_000_000),
+                time_budget: Some(Duration::from_millis(50)),
+                ..ExecutionRequest::default()
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-67 native deadline: {error:?}"))?;
+    ensure!(
+        NATIVE_EXECUTION_CALLBACK_STARTED.load(Ordering::Acquire)
+            && NATIVE_EXECUTION_LAST_POLL_COUNT.load(Ordering::Acquire) > 1
+            && deadline_report.instructions_executed > short_report.instructions_executed,
+        "deadline test must execute at least one generated native loop iteration before expiry: short={}, deadline={}",
+        short_report.instructions_executed,
+        deadline_report.instructions_executed
+    );
+    ensure!(
+        matches!(
+            deadline_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::DeadlineExceeded)
+        ),
+        "native polling did not observe the monotonic deadline: {:?}",
+        deadline_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "deadline interruption did not unwind the active native frame"
+    );
+
+    println!(
+        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta=50",
+        abi.minor,
+        native_execution_metadata.function_id,
+        native_execution_metadata.safepoints.len(),
+        native_execution_metadata.root_slot_count,
+        budget_report.instructions_executed,
+        budget_report.instructions_executed.saturating_sub(80),
+        cancellation_report.instructions_executed,
+        deadline_report.instructions_executed
+    );
+
+    context
+        .release(native_execution_function_handle)
+        .map_err(|error| anyhow::anyhow!("release OGM-67 native execution Function: {error:?}"))?;
+    context
+        .release(native_execution_measure_handle)
+        .map_err(|error| anyhow::anyhow!("release OGM-67 measurement Function: {error:?}"))?;
+    context
+        .unregister_host_function(native_execution_slot)
+        .map_err(|error| {
+            anyhow::anyhow!("unregister OGM-67 native execution callback: {error:?}")
+        })?;
+    context
+        .unregister_host_function(native_execution_measure_slot)
+        .map_err(|error| anyhow::anyhow!("unregister OGM-67 measurement callback: {error:?}"))?;
 
     context
         .release(normal_function)

@@ -54,9 +54,9 @@ use jobs::{JobScheduler, PendingJob};
 pub use ogma_interpreter::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
     ExecutionFrameKind, ExecutionFrameSnapshot, ExecutionFrameToken, ExecutionInterruption,
-    ExecutionReport, Host, HostCallCompletion, HostCallContext, HostCallRoot, HostError,
-    InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport, ModuleExportKind,
-    ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
+    ExecutionPollError, ExecutionReport, Host, HostCallCompletion, HostCallContext, HostCallRoot,
+    HostError, InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport,
+    ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
 };
 
 #[cfg(any(debug_assertions, feature = "debugger"))]
@@ -80,7 +80,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 2;
+pub const ABI_MINOR: u16 = 3;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -98,6 +98,8 @@ pub const FEATURE_COMPLETIONS: u64 = 1 << 4;
 pub const FEATURE_NATIVE_ROOT_FRAMES: u64 = 1 << 5;
 /// Feature bit for reentrant native-to-interpreter Function calls.
 pub const FEATURE_EXECUTION_CALLS: u64 = 1 << 6;
+/// Feature bit for shared-budget and cancellation polls in generated native code.
+pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
 
 /// All production ABI-v1 features implemented by the embedding boundary.
 pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
@@ -106,7 +108,8 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_CALLBACKS
     | FEATURE_COMPLETIONS
     | FEATURE_NATIVE_ROOT_FRAMES
-    | FEATURE_EXECUTION_CALLS;
+    | FEATURE_EXECUTION_CALLS
+    | FEATURE_NATIVE_EXECUTION_POLLS;
 
 const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
@@ -308,11 +311,13 @@ pub struct EngineConfig {
     pub max_allocation_bytes: usize,
     /// Maximum estimated active VM frame/register stack size per Runtime execution.
     pub max_stack_bytes: usize,
-    /// Maximum dispatched interpreter instructions per top-level execution.
+    /// Maximum shared interpreter instructions and compiler-accounted native
+    /// work units per top-level execution.
     pub instruction_budget: u64,
     /// Maximum nested interpreter/host execution depth.
     pub max_call_depth: u32,
-    /// Maximum ordinary instruction dispatches between cooperative polls.
+    /// Maximum interpreter dispatches or compiler-accounted native work
+    /// units between cooperative cancellation/deadline polls.
     pub interrupt_poll_interval: u32,
     /// Maximum number of verified executable modules retained by one Context.
     pub max_loaded_modules: usize,
@@ -1477,6 +1482,17 @@ pub struct Context<'runtime> {
     registered_export_functions: RefCell<Vec<RegisteredExportFunction>>,
 }
 
+fn poll_builtin_work(
+    context: &mut HostCallContext<'_>,
+    completed_work_units: u64,
+    will_continue: bool,
+) -> Result<Option<HostCallCompletion>, HostError> {
+    context
+        .poll_execution_work(completed_work_units, will_continue)
+        .map(|interruption| interruption.map(HostCallCompletion::Interrupted))
+        .map_err(|_| HostError::CallbackFailed)
+}
+
 fn set_receiver(context: &mut HostCallContext<'_>) -> Result<(Value, Value, u32), HostError> {
     let receiver = context.this_value();
     if receiver.value_type() != ValueType::Object {
@@ -1638,12 +1654,18 @@ impl Context<'_> {
                     let existing = context
                         .read_array_element(values, index)
                         .map_err(HostError::Runtime)?;
-                    if context
+                    let found = context
                         .same_value_zero(existing, value)
-                        .map_err(HostError::Runtime)?
-                    {
+                        .map_err(HostError::Runtime)?;
+                    if let Some(interrupted) = poll_builtin_work(context, 1, !found)? {
+                        return Ok(interrupted);
+                    }
+                    if found {
                         return Ok(HostCallCompletion::Normal(receiver));
                     }
+                }
+                if let Some(interrupted) = poll_builtin_work(context, 0, true)? {
+                    return Ok(interrupted);
                 }
                 context
                     .push_array(values, value)
@@ -1651,6 +1673,9 @@ impl Context<'_> {
                 context
                     .write_property(receiver, "size", Value::number(f64::from(length + 1)))
                     .map_err(HostError::Runtime)?;
+                if let Some(interrupted) = poll_builtin_work(context, 1, false)? {
+                    return Ok(interrupted);
+                }
                 Ok(HostCallCompletion::Normal(receiver))
             })?;
         self.install_host_function_property(set_prototype, "add", add)?;
@@ -1663,10 +1688,15 @@ impl Context<'_> {
                     let existing = context
                         .read_array_element(values, index)
                         .map_err(HostError::Runtime)?;
-                    if context
+                    let found = context
                         .same_value_zero(existing, value)
-                        .map_err(HostError::Runtime)?
+                        .map_err(HostError::Runtime)?;
+                    if let Some(interrupted) =
+                        poll_builtin_work(context, 1, !found && index + 1 < length)?
                     {
+                        return Ok(interrupted);
+                    }
+                    if found {
                         return Ok(HostCallCompletion::Normal(Value::boolean(true)));
                     }
                 }
@@ -1696,11 +1726,20 @@ impl Context<'_> {
                         {
                             removed = true;
                         } else {
+                            if let Some(interrupted) = poll_builtin_work(context, 0, true)? {
+                                return Ok(interrupted);
+                            }
                             context
                                 .write_array_element(replacement, next_index, existing)
                                 .map_err(HostError::Runtime)?;
                             next_index += 1;
                         }
+                        if let Some(interrupted) = poll_builtin_work(context, 1, true)? {
+                            return Ok(interrupted);
+                        }
+                    }
+                    if let Some(interrupted) = poll_builtin_work(context, 0, true)? {
+                        return Ok(interrupted);
                     }
                     context
                         .write_property(receiver, "__ogma_set_values", replacement)
@@ -1708,6 +1747,9 @@ impl Context<'_> {
                     context
                         .write_property(receiver, "size", Value::number(f64::from(next_index)))
                         .map_err(HostError::Runtime)?;
+                    if let Some(interrupted) = poll_builtin_work(context, 1, false)? {
+                        return Ok(interrupted);
+                    }
                     Ok(HostCallCompletion::Normal(Value::boolean(removed)))
                 })();
                 let cleanup = context.release_root(root).map_err(HostError::Runtime);
@@ -1722,6 +1764,9 @@ impl Context<'_> {
         let clear =
             self.create_builtin_function(0x1005, "Set.prototype.clear", |context, _arguments| {
                 let (receiver, _values, _length) = set_receiver(context)?;
+                if let Some(interrupted) = poll_builtin_work(context, 0, true)? {
+                    return Ok(interrupted);
+                }
                 let replacement = context.create_array().map_err(HostError::Runtime)?;
                 let root = context
                     .retain_value(replacement)
@@ -1733,6 +1778,9 @@ impl Context<'_> {
                     context
                         .write_property(receiver, "size", Value::number(0.0))
                         .map_err(HostError::Runtime)?;
+                    if let Some(interrupted) = poll_builtin_work(context, 1, false)? {
+                        return Ok(interrupted);
+                    }
                     Ok(HostCallCompletion::Normal(Value::undefined()))
                 })();
                 let cleanup = context.release_root(root).map_err(HostError::Runtime);
@@ -1763,24 +1811,46 @@ impl Context<'_> {
             .map_err(RuntimeError::Heap)?;
         let min = self.create_builtin_function(0x1020, "Math.min", |context, arguments| {
             let mut result = f64::INFINITY;
-            for argument in arguments {
+            for (index, argument) in arguments.iter().enumerate() {
+                if let Some(interrupted) = poll_builtin_work(context, 0, true)? {
+                    return Ok(interrupted);
+                }
                 let value = context.to_number(*argument).map_err(HostError::Runtime)?;
                 if value.is_nan() {
+                    if let Some(interrupted) = poll_builtin_work(context, 1, false)? {
+                        return Ok(interrupted);
+                    }
                     return Ok(HostCallCompletion::Normal(Value::number(f64::NAN)));
                 }
                 result = result.min(value);
+                if let Some(interrupted) =
+                    poll_builtin_work(context, 1, index + 1 < arguments.len())?
+                {
+                    return Ok(interrupted);
+                }
             }
             Ok(HostCallCompletion::Normal(Value::number(result)))
         })?;
         self.install_host_function_property(math, "min", min)?;
         let max = self.create_builtin_function(0x1021, "Math.max", |context, arguments| {
             let mut result = f64::NEG_INFINITY;
-            for argument in arguments {
+            for (index, argument) in arguments.iter().enumerate() {
+                if let Some(interrupted) = poll_builtin_work(context, 0, true)? {
+                    return Ok(interrupted);
+                }
                 let value = context.to_number(*argument).map_err(HostError::Runtime)?;
                 if value.is_nan() {
+                    if let Some(interrupted) = poll_builtin_work(context, 1, false)? {
+                        return Ok(interrupted);
+                    }
                     return Ok(HostCallCompletion::Normal(Value::number(f64::NAN)));
                 }
                 result = result.max(value);
+                if let Some(interrupted) =
+                    poll_builtin_work(context, 1, index + 1 < arguments.len())?
+                {
+                    return Ok(interrupted);
+                }
             }
             Ok(HostCallCompletion::Normal(Value::number(result)))
         })?;
@@ -3044,6 +3114,8 @@ pub const EXECUTION_COMPLETION_THROW: u32 = 1;
 /// Native execution call was interrupted by the shared budget or cancellation.
 pub const EXECUTION_COMPLETION_INTERRUPTED: u32 = 2;
 
+/// A native poll did not observe an interruption.
+pub const EXECUTION_INTERRUPTION_NONE: u32 = 0;
 /// Shared instruction fuel was exhausted.
 pub const EXECUTION_INTERRUPTION_FUEL_EXHAUSTED: u32 = 1;
 /// The shared cancellation token was cancelled.
@@ -3624,6 +3696,87 @@ pub unsafe extern "C" fn ogma_native_frame_safepoint(
                 .collect()
                 .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         }
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Publishes an exact native root map and polls the shared execution budget.
+///
+/// The helper accounts the completed canonical Core IR work units against the
+/// same fuel, cancellation token and monotonic deadline used by interpreter
+/// dispatch and re-entrant calls. A reported work chunk may not exceed the
+/// active execution's configured interrupt polling interval.
+///
+/// # Safety
+/// runtime/context/frame must identify the active owner-thread callback and
+/// frame must be its top native frame. roots must contain exactly the entries
+/// declared by the selected safepoint and be readable for roots_len entries.
+/// out_interruption must point to writable, aligned u32 storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_poll(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    safepoint: u32,
+    roots: *const OgmaNativeRootSlotV1,
+    roots_len: usize,
+    completed_work_units: u64,
+    will_continue: u32,
+    out_interruption: *mut u32,
+) -> OgmaStatus {
+    if context.is_null() || frame.is_null() || out_interruption.is_null() || will_continue > 1 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and frame handles.
+        let context = unsafe { *context };
+        let frame = unsafe { *frame };
+        // SAFETY: supplied by the active callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        require_top_native_frame(runtime, frame)?;
+        let native_frame = runtime
+            .active_native_frames
+            .borrow()
+            .get(&frame)
+            .copied()
+            .ok_or(OgmaStatus::STALE_HANDLE)?;
+        let values = {
+            let expected = host_context
+                .native_safepoint_slots(native_frame.token, safepoint)
+                .map_err(native_heap_status)?;
+            // SAFETY: caller supplies an exact, readable root-slot array.
+            unsafe {
+                collect_native_root_values(
+                    runtime,
+                    host_context,
+                    context,
+                    roots,
+                    roots_len,
+                    expected,
+                )?
+            }
+        };
+        host_context
+            .publish_native_safepoint(native_frame.token, safepoint, &values)
+            .map_err(native_heap_status)?;
+        let reason = host_context
+            .poll_native_execution(completed_work_units, will_continue != 0)
+            .map_err(|_| OgmaStatus::OUT_OF_RANGE)?;
+        let interruption = match reason {
+            None => EXECUTION_INTERRUPTION_NONE,
+            Some(ExecutionInterruption::FuelExhausted) => EXECUTION_INTERRUPTION_FUEL_EXHAUSTED,
+            Some(ExecutionInterruption::Cancelled) => EXECUTION_INTERRUPTION_CANCELLED,
+            Some(ExecutionInterruption::DeadlineExceeded) => {
+                EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED
+            }
+        };
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_interruption.write(interruption) };
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -6381,13 +6534,17 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_EXECUTION_CALLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 2);
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
+            0
+        );
+        assert_eq!(OgmaAbiVersion::current().minor, 3);
         assert_eq!(
             negotiate_abi(1, 0, FEATURE_NATIVE_ROOT_FRAMES | FEATURE_EXECUTION_CALLS),
             Ok(OgmaAbiVersion::current())
         );
-        // A 1.0/1.1 consumer remains compatible as long as it does not require
-        // the newly introduced ABI 1.2 execution-call feature.
+        // Older minor consumers remain compatible when they do not require
+        // optional capabilities added by later minor versions.
         assert_eq!(
             negotiate_abi(1, 1, FEATURE_NATIVE_ROOT_FRAMES),
             Ok(OgmaAbiVersion::current())
@@ -6405,7 +6562,11 @@ mod tests {
             Ok(OgmaAbiVersion::current())
         );
         assert_eq!(
-            negotiate_abi(1, 3, 0),
+            negotiate_abi(1, 3, FEATURE_NATIVE_EXECUTION_POLLS),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, 0),
             Err(AbiNegotiationError::IncompatibleVersion)
         );
         assert_eq!(
@@ -9333,6 +9494,219 @@ mod tests {
             "new must create an object and invoke the constructor with that object as this"
         );
         context.release(value).expect("release result");
+    }
+
+    #[test]
+    fn long_set_builtin_scans_share_the_execution_budget() {
+        let engine = Engine::new(EngineConfig {
+            interrupt_poll_interval: 1,
+            ..EngineConfig::default()
+        })
+        .expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function build() { const values = new Set(); for (let i = 0; i < 128; i = i + 1) values.add(i); return values; } function scan(values) { return values.has(-1); }",
+            ))
+            .expect("Set source compiles to verified OGMB");
+        let functions = context.functions().expect("function metadata");
+        let build_id = functions
+            .iter()
+            .find(|function| function.name == "build")
+            .expect("build function")
+            .id
+            .clone();
+        let scan_id = functions
+            .iter()
+            .find(|function| function.name == "scan")
+            .expect("scan function")
+            .id
+            .clone();
+
+        let build = context
+            .execute_persistent(&build_id, &[], ExecutionRequest::default())
+            .expect("build Set");
+        let PersistentCompletion::Return(values_handle) = build.completion else {
+            panic!("expected persistent Set");
+        };
+        let values = context.resolve(values_handle).expect("live Set value");
+
+        let report = context
+            .execute(
+                &scan_id,
+                &[values],
+                ExecutionRequest {
+                    instruction_budget: Some(32),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("Set.has reports cooperative fuel interruption");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+        ));
+        assert!(
+            (32..=33).contains(&report.instructions_executed),
+            "Set.has must charge its internal scan to the same bounded execution budget, got {}",
+            report.instructions_executed
+        );
+        context
+            .release(values_handle)
+            .expect("release persistent Set");
+    }
+
+    #[test]
+    fn interrupted_set_mutations_do_not_publish_partial_changes() {
+        let engine = Engine::new(EngineConfig {
+            interrupt_poll_interval: 1,
+            ..EngineConfig::default()
+        })
+        .expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "function build() { const values = new Set(); for (let i = 0; i < 128; i = i + 1) values.add(i); return values; } function addValue(values) { return values.add(1000); } function deleteValue(values) { return values.delete(64); } function getSize(values) { return values.size; } function hasValue(values, value) { return values.has(value); }",
+            ))
+            .expect("Set mutation source compiles to verified OGMB");
+        let functions = context.functions().expect("function metadata");
+        let function_id = |name: &str| {
+            functions
+                .iter()
+                .find(|function| function.name == name)
+                .unwrap_or_else(|| panic!("missing {name} function"))
+                .id
+                .clone()
+        };
+        let build_id = function_id("build");
+        let add_id = function_id("addValue");
+        let delete_id = function_id("deleteValue");
+        let size_id = function_id("getSize");
+        let has_id = function_id("hasValue");
+
+        let build = context
+            .execute_persistent(&build_id, &[], ExecutionRequest::default())
+            .expect("build Set");
+        let PersistentCompletion::Return(values_handle) = build.completion else {
+            panic!("expected persistent Set");
+        };
+        let values = context.resolve(values_handle).expect("live Set value");
+
+        for operation in [(&add_id, "Set.add"), (&delete_id, "Set.delete")] {
+            let report = context
+                .execute(
+                    operation.0,
+                    &[values],
+                    ExecutionRequest {
+                        instruction_budget: Some(32),
+                        ..ExecutionRequest::default()
+                    },
+                )
+                .expect("Set mutation reports cooperative fuel interruption");
+            assert!(
+                matches!(
+                    report.completion,
+                    ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+                ),
+                "{} ignored its shared execution budget: {:?}",
+                operation.1,
+                report.completion
+            );
+
+            let size = context
+                .execute(&size_id, &[values], ExecutionRequest::default())
+                .expect("read Set size after interruption");
+            assert!(
+                matches!(size.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(128.0)),
+                "{} published a partially-completed replacement: {:?}",
+                operation.1,
+                size.completion
+            );
+        }
+
+        let contains_original = context
+            .execute(
+                &has_id,
+                &[values, Value::number(64.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("read original Set element after interrupted deletion");
+        assert!(matches!(
+            contains_original.completion,
+            ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+        ));
+        let contains_uncommitted_addition = context
+            .execute(
+                &has_id,
+                &[values, Value::number(1000.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("read absent Set element after interrupted addition");
+        assert!(matches!(
+            contains_uncommitted_addition.completion,
+            ExecutionCompletion::Return(value) if value.as_boolean() == Some(false)
+        ));
+
+        context
+            .release(values_handle)
+            .expect("release persistent Set");
+    }
+
+    #[test]
+    fn math_min_max_argument_scans_share_the_execution_budget() {
+        let engine = Engine::new(EngineConfig {
+            interrupt_poll_interval: 1,
+            ..EngineConfig::default()
+        })
+        .expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        let arguments = (0..128)
+            .rev()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        context
+            .load_module(compile_source(&format!(
+                "function scanMin() {{ return Math.min({arguments}); }} function scanMax() {{ return Math.max({arguments}); }}"
+            )))
+            .expect("Math source compiles to verified OGMB");
+        let functions = context.functions().expect("function metadata");
+
+        for function_name in ["scanMin", "scanMax"] {
+            let function_id = functions
+                .iter()
+                .find(|function| function.name == function_name)
+                .unwrap_or_else(|| panic!("missing {function_name} function"))
+                .id
+                .clone();
+            let report = context
+                .execute(
+                    &function_id,
+                    &[],
+                    ExecutionRequest {
+                        instruction_budget: Some(32),
+                        ..ExecutionRequest::default()
+                    },
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{function_name} should interrupt cooperatively: {error:?}")
+                });
+            assert!(
+                matches!(
+                    report.completion,
+                    ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+                ),
+                "{function_name} ignored its shared execution budget: {:?}",
+                report.completion
+            );
+            assert!(
+                (32..=33).contains(&report.instructions_executed),
+                "{function_name} exceeded its one-unit poll window: {}",
+                report.instructions_executed
+            );
+        }
     }
 
     #[test]

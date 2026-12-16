@@ -291,7 +291,57 @@ reverse-order cleanup after callback error or Rust unwind.
 
 This ABI is a backend-neutral boundary and does not select a production AOT
 backend. It makes the interpreter/host transition executable from a C/Rust
-native callback and lets future native entries use the same contract. General
-native lowering, native instruction budget polling, debugger integration,
-async continuations and production backend selection remain separately scoped;
-native frames must not cross suspension.
+native callback and lets generated native entries use the same execution
+contract through the ABI 1.3 poll helper. General Core IR lowering, debugger
+integration, async continuations and production backend selection remain
+separately scoped; native frames must not cross suspension.
+
+
+## Production ABI 1.3 — generated native execution polls (OGM-67)
+
+The production embedding ABI advertises **1.3.0** and the optional
+`FEATURE_NATIVE_EXECUTION_POLLS` capability. This additive minor revision does
+not extend or reinterpret any existing ABI record. ABI 1.0, 1.1 and 1.2
+consumers remain compatible when they do not request the new feature.
+
+The new `ogma_native_frame_poll` helper publishes the exact root map for the
+active native frame and accounts completed compiler-defined work units against
+the same `ExecutionState` used by interpreter dispatch and re-entrant calls.
+It then checks the invocation's cancellation token and monotonic deadline and
+returns one of NONE, FUEL_EXHAUSTED, CANCELLED or DEADLINE_EXCEEDED through a
+separate output value; `OgmaStatus` remains reserved for ABI transport and
+validation failures. The helper validates the active owner-thread Context,
+top-of-stack native frame, safepoint identity, exact root-slot set and
+boolean continuation flag. A work chunk larger than
+`EngineConfig::interrupt_poll_interval` is rejected before it changes fuel or
+work counters.
+
+Native work units are defined by the verified Core IR accounting contract,
+not physical CPU instructions or elapsed time. A backend charges each
+completed canonical work unit before continuing. It must poll at function
+entry, every loop back-edge, and at operations/edges that require an interrupt
+or safepoint. The same poll interval is a hard maximum on compiler-reported
+work per chunk; when a chunk of at most B units is charged after at least
+one unit remains, fuel overshoot is at most B - 1 units. When
+exactly the remaining fuel is consumed at a terminal return, the Runtime does
+not report exhaustion unless more work would continue. Cancellation and
+deadline expiry take precedence when observed at the same poll as fuel
+exhaustion.
+
+The interruption reason is latched in the shared invocation state. This is
+necessary because the existing C callback completion record carries only
+Return/Throw: when an older callback adapter returns its neutral callback
+value after the native poll observed interruption, the interpreter's next
+ordinary poll still observes the original interruption. Native frame/root
+teardown remains reverse-order and is performed on normal completion,
+interruption, callback error and unwind.
+
+The OGM-67 generated-object evidence uses the existing Core IR verifier,
+native lowering and GC liveness plan. It emits a bounded Number/F64 loop
+through Cranelift and LLVM candidate emitters, imports the ABI 1.3 poll helper,
+and carries the exact (empty) root maps for that fixture. It validates both
+the object metadata/relocations and execution against the real
+Engine → Runtime → Context path, including mixed interpreter/native fuel,
+fuel exhaustion, cancellation, deadline expiry, frame cleanup and polling
+overhead measurement. This bounded candidate proof does not select a
+production AOT backend or establish general lowering of arbitrary Core IR.

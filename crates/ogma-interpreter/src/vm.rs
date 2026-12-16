@@ -79,6 +79,21 @@ pub enum ExecutionInterruption {
     DeadlineExceeded,
 }
 
+/// A generated native/runtime-helper poll violated the configured maximum work window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionPollError {
+    /// The caller reported more completed work than may occur between polls.
+    WorkWindowExceeded {
+        /// Maximum work units allowed by `ExecutionOptions::interrupt_poll_interval`.
+        maximum: u64,
+        /// Completed work units reported by the poll.
+        requested: u64,
+    },
+}
+
+/// Backwards-compatible name for callers that specifically account native work.
+pub type NativeExecutionPollError = ExecutionPollError;
+
 /// Observable completion of a synchronous M1 invocation.
 ///
 /// Values in Return and Throw are transient Runtime values. After execute()
@@ -97,17 +112,20 @@ pub enum ExecutionCompletion {
 /// Host execution limits and cooperative interrupt policy.
 #[derive(Clone, Debug)]
 pub struct ExecutionOptions {
-    /// Maximum VM instructions dispatched across the complete call tree.
+    /// Maximum shared VM instructions and compiler-accounted native work units
+    /// consumed across the complete call tree.
     pub instruction_budget: u64,
     /// Host call-depth ceiling, further restricted by the artifact manifest.
     pub max_call_depth: u32,
     /// Maximum estimated active VM frame/register-stack bytes, including nested
     /// host re-entry on the same ExecutionState.
     pub max_stack_bytes: usize,
-    /// Maximum dispatches between ordinary cancellation/deadline polls.
+    /// Maximum VM dispatches or compiler-accounted native work units between
+    /// ordinary cancellation/deadline polls.
     ///
     /// Function entry, call boundaries, loop back-edges and potentially
-    /// allocating/runtime operations are polled immediately.
+    /// allocating/runtime operations are polled immediately. Native backends
+    /// must report no more than this many completed work units at one poll.
     pub interrupt_poll_interval: u32,
     /// Optional host-controlled cancellation signal.
     pub cancellation: Option<CancellationToken>,
@@ -202,7 +220,7 @@ pub struct ExecutionReport {
     pub completion: ExecutionCompletion,
     /// Mixed interpreter/native stack, populated when a throw escapes execution.
     pub stack_trace: Vec<ExecutionFrameSnapshot>,
-    /// Number of dispatched VM instructions.
+    /// Number of dispatched VM instructions plus compiler-accounted native work units.
     pub instructions_executed: u64,
     /// Remaining instruction fuel.
     pub fuel_remaining: u64,
@@ -813,6 +831,40 @@ impl HostCallContext<'_> {
     ) -> Result<(), InterpreterError> {
         self.state.pop_frame(token)
     }
+
+    /// Charges completed Runtime-helper or generated-native work to the
+    /// invocation's shared instruction budget and checks cancellation/deadline.
+    ///
+    /// `completed_work_units` is the number of deterministic logical work
+    /// units completed since the preceding poll. It is not a count of physical
+    /// CPU instructions or elapsed time and must not exceed
+    /// `interrupt_poll_interval`. The interruption is latched in the shared
+    /// execution state so legacy Return/Throw-only callback adapters cannot
+    /// swallow it.
+    pub fn poll_execution_work(
+        &mut self,
+        completed_work_units: u64,
+        will_continue: bool,
+    ) -> Result<Option<ExecutionInterruption>, ExecutionPollError> {
+        self.state.poll_native_execution(
+            completed_work_units,
+            will_continue,
+            self.options.interrupt_poll_interval,
+        )
+    }
+
+    /// Charges compiler-accounted Core IR work in generated native code.
+    ///
+    /// The work units must correspond to completed canonical Core IR
+    /// operations/edges, not physical CPU instructions.
+    pub fn poll_native_execution(
+        &mut self,
+        completed_work_units: u64,
+        will_continue: bool,
+    ) -> Result<Option<ExecutionInterruption>, NativeExecutionPollError> {
+        self.poll_execution_work(completed_work_units, will_continue)
+    }
+
     /// Allocates a JavaScript String in the active Runtime.
     ///
     /// The returned Value is transient. Retain it with `retain_value` before
@@ -3926,6 +3978,7 @@ fn validate_options(options: &ExecutionOptions) -> Result<(), InterpreterError> 
 struct ExecutionState {
     fuel_remaining: u64,
     instructions_executed: u64,
+    native_interruption: Option<ExecutionInterruption>,
     max_call_depth_reached: u32,
     cancellation: Option<CancellationToken>,
     deadline: Option<Instant>,
@@ -3977,6 +4030,7 @@ impl ExecutionState {
         Ok(Self {
             fuel_remaining: options.instruction_budget,
             instructions_executed: 0,
+            native_interruption: None,
             max_call_depth_reached: 0,
             cancellation: options.cancellation.clone(),
             deadline,
@@ -4061,6 +4115,9 @@ impl ExecutionState {
     }
 
     fn poll(&self, force: bool) -> Option<ExecutionInterruption> {
+        if let Some(reason) = self.native_interruption {
+            return Some(reason);
+        }
         if !force
             && !self
                 .instructions_executed
@@ -4082,6 +4139,41 @@ impl ExecutionState {
             return Some(ExecutionInterruption::DeadlineExceeded);
         }
         None
+    }
+
+    fn poll_native_execution(
+        &mut self,
+        completed_work_units: u64,
+        will_continue: bool,
+        maximum_work_window: u32,
+    ) -> Result<Option<ExecutionInterruption>, NativeExecutionPollError> {
+        let maximum = u64::from(maximum_work_window);
+        if completed_work_units > maximum {
+            return Err(NativeExecutionPollError::WorkWindowExceeded {
+                maximum,
+                requested: completed_work_units,
+            });
+        }
+        if let Some(reason) = self.native_interruption {
+            return Ok(Some(reason));
+        }
+
+        let exceeded_fuel = completed_work_units > self.fuel_remaining;
+        self.instructions_executed = self
+            .instructions_executed
+            .saturating_add(completed_work_units);
+        self.fuel_remaining = self.fuel_remaining.saturating_sub(completed_work_units);
+
+        // Cancellation/deadline take precedence when both are observed at the
+        // same safe point, matching interpreter callback-return polling.
+        let reason = self.poll(true).or_else(|| {
+            (exceeded_fuel || (will_continue && self.fuel_remaining == 0))
+                .then_some(ExecutionInterruption::FuelExhausted)
+        });
+        if let Some(reason) = reason {
+            self.native_interruption = Some(reason);
+        }
+        Ok(reason)
     }
 
     fn last_location(&self) -> Option<InstructionLocation> {
@@ -4621,4 +4713,136 @@ fn format_number(number: f64) -> String {
         return "0".to_owned();
     }
     number.to_string()
+}
+
+#[cfg(test)]
+mod native_execution_poll_tests {
+    use super::*;
+
+    #[test]
+    fn native_work_uses_the_shared_fuel_and_bounds_poll_overshoot() {
+        let options = ExecutionOptions {
+            instruction_budget: 5,
+            interrupt_poll_interval: 2,
+            ..ExecutionOptions::default()
+        };
+        let mut state = ExecutionState::new(&options).expect("valid options");
+
+        assert_eq!(state.poll_native_execution(2, true, 2), Ok(None));
+        assert_eq!(state.poll_native_execution(2, true, 2), Ok(None));
+        assert_eq!(
+            state.poll_native_execution(2, true, 2),
+            Ok(Some(ExecutionInterruption::FuelExhausted))
+        );
+        assert_eq!(state.instructions_executed, 6);
+        assert_eq!(state.fuel_remaining, 0);
+        assert_eq!(state.instructions_executed - options.instruction_budget, 1);
+        assert_eq!(
+            state.poll(false),
+            Some(ExecutionInterruption::FuelExhausted)
+        );
+    }
+
+    #[test]
+    fn exact_fuel_at_function_return_is_not_reported_as_exhaustion() {
+        let options = ExecutionOptions {
+            instruction_budget: 4,
+            interrupt_poll_interval: 2,
+            ..ExecutionOptions::default()
+        };
+        let mut state = ExecutionState::new(&options).expect("valid options");
+
+        assert_eq!(state.poll_native_execution(2, true, 2), Ok(None));
+        assert_eq!(state.poll_native_execution(2, false, 2), Ok(None));
+        assert_eq!(state.fuel_remaining, 0);
+        assert_eq!(state.instructions_executed, 4);
+    }
+
+    #[test]
+    fn exact_fuel_before_a_native_back_edge_interrupts_before_more_work() {
+        let options = ExecutionOptions {
+            instruction_budget: 4,
+            interrupt_poll_interval: 2,
+            ..ExecutionOptions::default()
+        };
+        let mut state = ExecutionState::new(&options).expect("valid options");
+
+        assert_eq!(state.poll_native_execution(2, true, 2), Ok(None));
+        assert_eq!(
+            state.poll_native_execution(2, true, 2),
+            Ok(Some(ExecutionInterruption::FuelExhausted))
+        );
+        assert_eq!(state.instructions_executed, 4);
+        assert_eq!(state.fuel_remaining, 0);
+    }
+
+    #[test]
+    fn native_poll_rejects_a_work_chunk_larger_than_the_configured_window() {
+        let options = ExecutionOptions {
+            instruction_budget: 10,
+            interrupt_poll_interval: 2,
+            ..ExecutionOptions::default()
+        };
+        let mut state = ExecutionState::new(&options).expect("valid options");
+
+        assert_eq!(
+            state.poll_native_execution(3, true, 2),
+            Err(NativeExecutionPollError::WorkWindowExceeded {
+                maximum: 2,
+                requested: 3
+            })
+        );
+        assert_eq!(state.instructions_executed, 0);
+        assert_eq!(state.fuel_remaining, 10);
+    }
+
+    #[test]
+    fn cancellation_and_deadline_precede_fuel_exhaustion_at_native_polls() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let cancelled_options = ExecutionOptions {
+            instruction_budget: 1,
+            interrupt_poll_interval: 2,
+            cancellation: Some(cancellation),
+            ..ExecutionOptions::default()
+        };
+        let mut cancelled = ExecutionState::new(&cancelled_options).expect("valid options");
+        assert_eq!(
+            cancelled.poll_native_execution(2, true, 2),
+            Ok(Some(ExecutionInterruption::Cancelled))
+        );
+
+        let deadline_options = ExecutionOptions {
+            instruction_budget: 1,
+            interrupt_poll_interval: 2,
+            deadline: Some(Instant::now()),
+            ..ExecutionOptions::default()
+        };
+        let mut deadline = ExecutionState::new(&deadline_options).expect("valid options");
+        assert_eq!(
+            deadline.poll_native_execution(2, true, 2),
+            Ok(Some(ExecutionInterruption::DeadlineExceeded))
+        );
+    }
+
+    #[test]
+    fn native_interruption_remains_sticky_across_the_host_callback_return() {
+        let options = ExecutionOptions {
+            instruction_budget: 1,
+            interrupt_poll_interval: 3,
+            ..ExecutionOptions::default()
+        };
+        let mut state = ExecutionState::new(&options).expect("valid options");
+
+        assert_eq!(
+            state.poll_native_execution(2, true, 3),
+            Ok(Some(ExecutionInterruption::FuelExhausted))
+        );
+        // Ordinary interval polling would skip at two work units. A native
+        // interruption must survive the C callback and be observed immediately.
+        assert_eq!(
+            state.poll(false),
+            Some(ExecutionInterruption::FuelExhausted)
+        );
+    }
 }
