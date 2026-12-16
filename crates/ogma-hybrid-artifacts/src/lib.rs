@@ -3439,8 +3439,7 @@ mod tests {
             "manifest producer must reject a fallback whose function name disagrees with its selection"
         );
 
-        let mut manifest =
-            build_manifest(base_input(ProfileMode::InterpreterOnly, None)).unwrap();
+        let mut manifest = build_manifest(base_input(ProfileMode::InterpreterOnly, None)).unwrap();
         manifest.portable_artifacts[0].function_name = "forged-name".to_owned();
         assert!(
             manifest.validate_contract().is_err(),
@@ -3460,7 +3459,10 @@ mod tests {
             BTreeSet::from(["storage.read".to_owned()]),
             BTreeSet::from(["native.storage.read".to_owned()]),
         );
-        valid.module_graph.roots.insert(valid_module.specifier.clone());
+        valid
+            .module_graph
+            .roots
+            .insert(valid_module.specifier.clone());
         valid.module_graph.modules.push(valid_module);
         valid
             .module_graph
@@ -3513,10 +3515,7 @@ mod tests {
             .module_graph
             .roots
             .insert(native_module.specifier.clone());
-        invalid_native
-            .module_graph
-            .modules
-            .push(native_module);
+        invalid_native.module_graph.modules.push(native_module);
         invalid_native
             .module_graph
             .available_native_services
