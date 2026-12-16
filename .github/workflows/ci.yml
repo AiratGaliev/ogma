@@ -2749,7 +2749,7 @@ jobs:
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 
       - name: Run OGM-65/66/67 backend proof and ABI tests
-        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --lib --all-features --locked
+        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
       - name: Emit, validate, link and execute both native GC/interpreter/execution-budget candidates
         run: |
