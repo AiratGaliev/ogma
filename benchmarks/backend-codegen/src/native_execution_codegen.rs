@@ -35,7 +35,7 @@ pub const BASELINE_SYMBOL: &str = "ogma_ogm67_native_loop_baseline";
 pub const METADATA_SYMBOL: &str = "ogma_ogm67_native_execution_metadata";
 const METADATA_MAGIC: &[u8; 8] = b"OGM67EX1";
 const METADATA_BYTES: u32 = 76;
-pub const MAX_WORK_UNITS_PER_POLL: u32 = 1;
+pub use crate::core_ir_lowering::MAX_NATIVE_WORK_UNITS_PER_POLL as MAX_WORK_UNITS_PER_POLL;
 
 /// Safepoint IDs for one verified native loop, sourced only from Core IR liveness.
 #[derive(Clone, Debug, Eq, PartialEq)]

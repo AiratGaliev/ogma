@@ -235,7 +235,7 @@ fn validate_linked_execution_metadata(
         "unknown native work-unit accounting version"
     );
     ensure!(
-        value.max_work_units_per_poll == native_execution_codegen::MAX_WORK_UNITS_PER_POLL,
+        value.max_work_units_per_poll == core_ir_lowering::MAX_NATIVE_WORK_UNITS_PER_POLL,
         "native metadata max-work chunk differs from the generated poll sites"
     );
     let expected = [

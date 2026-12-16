@@ -9,6 +9,10 @@
 // each binary intentionally exercises a different subset of the lowering API.
 #![allow(dead_code)]
 
+/// Maximum logical native work units accepted in a single Runtime poll chunk.
+/// Shared by code generation and the linked host-side metadata verifier.
+pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{
