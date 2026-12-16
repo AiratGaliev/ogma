@@ -7273,6 +7273,47 @@ mod tests {
         if collected != OgmaStatus::OK {
             return collected;
         }
+
+        // Exercise the ABI 1.3 budget poll against this live two-slot root map.
+        // An oversized chunk must fail before charging; a bounded poll must
+        // publish the exact same roots and report a defined interruption code.
+        let mut rejected_interruption = u32::MAX;
+        // SAFETY: frame, roots and output storage belong to this active callback.
+        let rejected_poll = unsafe {
+            ogma_native_frame_poll(
+                runtime,
+                &context,
+                &frame,
+                0,
+                roots.as_ptr(),
+                roots.len(),
+                u64::MAX,
+                1,
+                &mut rejected_interruption,
+            )
+        };
+        if rejected_poll != OgmaStatus::OUT_OF_RANGE || rejected_interruption != u32::MAX {
+            return OgmaStatus::CALLBACK_ERROR;
+        }
+        let mut interruption = u32::MAX;
+        // SAFETY: this is the same active frame and exact root-slot set.
+        let poll = unsafe {
+            ogma_native_frame_poll(
+                runtime,
+                &context,
+                &frame,
+                0,
+                roots.as_ptr(),
+                roots.len(),
+                0,
+                1,
+                &mut interruption,
+            )
+        };
+        if poll != OgmaStatus::OK || interruption != EXECUTION_INTERRUPTION_NONE {
+            return OgmaStatus::CALLBACK_ERROR;
+        }
+
         if user_data
             == std::ptr::addr_of!(NATIVE_CALLBACK_ERROR_MODE)
                 .cast_mut()

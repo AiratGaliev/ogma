@@ -287,8 +287,9 @@ to the minimum value of one. The versioned object metadata records this
 maximum chunk size. The proof demonstrates zero fuel overshoot. Exact fuel
 consumption at a terminal return is allowed; exhaustion is raised when
 further work would continue.
-Cancellation/deadline are checked at the same safe points and take precedence
-over fuel when simultaneously observed.
+Native root maps are first derived conservatively from Core IR declarations. After native value facts prove the physical representation, the frame plan is specialized: values proven to be F64/I1 are removed from GC slots, while GcRef and unknown values remain rooted. Slot indexes are rebuilt consistently across safepoint maps and normal/exceptional root transfers, then the specialized plan is validated before code generation.
+
+Cancellation/deadline are checked at the same safe points and take precedence over fuel when simultaneously observed.
 
 The interruption is sticky in the shared execution state. This preserves
 cancellation/fuel/deadline through legacy native C callback adapters whose
