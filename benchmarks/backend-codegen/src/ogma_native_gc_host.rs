@@ -1800,15 +1800,18 @@ pub fn run(backend: &str) -> Result<()> {
     );
 
     // The same safe-point protocol observes a monotonic deadline without a
-    // host cancellation thread.
+    // host cancellation thread. Keep a workload substantially longer than
+    // the 50 ms budget, so normal completion cannot race deadline expiry.
     NATIVE_EXECUTION_CALLBACK_STARTED.store(false, Ordering::Release);
     NATIVE_EXECUTION_LAST_POLL_COUNT.store(0, Ordering::Release);
     let deadline_report = context
-        .execute_in_module(js_dispatch_module_id, &run_execution_id,
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
-                Value::number(100_000.0),
+                Value::number(1_000_000.0),
                 Value::number(1.0),
             ],
             ExecutionRequest {
