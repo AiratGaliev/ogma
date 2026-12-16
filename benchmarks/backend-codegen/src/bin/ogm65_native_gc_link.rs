@@ -279,11 +279,16 @@ fn link_and_run_host(
         .with_context(|| format!("execute {backend} OGM-65 host"))?;
     let stdout = String::from_utf8_lossy(&execution.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&execution.stderr).trim().to_owned();
+    ensure!(
+        execution.status.success(),
+        "{backend} linked Runtime host exited with {} before producing proof evidence\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        execution.status
+    );
     let metrics = stdout
         .lines()
         .find_map(|line| line.strip_prefix("OGM67_NATIVE_EXECUTION_METRICS "))
         .ok_or_else(|| {
-            anyhow::anyhow!("{backend} host did not emit OGM-67 polling measurements")
+            anyhow::anyhow!("{backend} host did not emit OGM-67 polling measurements\nstdout:\n{stdout}\nstderr:\n{stderr}")
         })?;
     let metrics: JsonValue =
         serde_json::from_str(metrics).context("parse OGM-67 native poll-overhead measurements")?;
@@ -295,8 +300,7 @@ fn link_and_run_host(
         "OGM-67 native poll-overhead measurement is incomplete: {metrics}"
     );
     ensure!(
-        execution.status.success()
-            && stdout.contains("OGM65_NATIVE_GC_OK")
+        stdout.contains("OGM65_NATIVE_GC_OK")
             && stdout.contains("OGM66_NATIVE_INTERPRETER_OK")
             && stdout.contains("OGM67_NATIVE_EXECUTION_OK"),
         "{backend} linked Runtime host failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
