@@ -1114,18 +1114,6 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
     .expect("valid source");
     let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
     let compiled = compile_to_bytecode(&parsed).expect("source compiles and verifies to OGMB");
-    for function in &compiled.functions {
-        let captures = function
-            .artifact
-            .manifest
-            .pointer("/metadata/environment/captures")
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "<missing>".to_owned());
-        eprintln!(
-            "OGM67_HOST_JS_FUNCTION id={} name={} captures={captures}",
-            function.id, function.name
-        );
-    }
     compiled
         .functions
         .into_iter()
@@ -1189,13 +1177,16 @@ pub fn run(backend: &str) -> Result<()> {
     let mut context = runtime
         .create_context()
         .map_err(|error| anyhow::anyhow!("create Context: {error:?}"))?;
-    context
-        .load_module(compile_module(
+    // Function identifiers are module-local. Keep this token because the same
+    // Context loads the OGM-66 transition module later; never resolve these
+    // JS helper IDs through the mutable active-module selection.
+    let js_dispatch_module_id = context
+        .load_module_with_id(compile_module(
             "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
         ))
         .map_err(|error| anyhow::anyhow!("load JS callback dispatch module: {error:?}"))?;
     let functions = context
-        .functions()
+        .functions_in_module(js_dispatch_module_id)
         .map_err(|error| anyhow::anyhow!("enumerate JS entry points: {error:?}"))?;
     let function_id = functions
         .iter()
@@ -1312,7 +1303,7 @@ pub fn run(backend: &str) -> Result<()> {
         .resolve(normal_function)
         .map_err(|error| anyhow::anyhow!("resolve normal callback: {error:?}"))?;
     let report = context
-        .execute(&function_id, &[callback], ExecutionRequest::default())
+        .execute_in_module(js_dispatch_module_id, &function_id, &[callback], ExecutionRequest::default())
         .map_err(|error| {
             anyhow::anyhow!(
                 "execute linked native code through the production interpreter: {error:?}"
@@ -1344,7 +1335,7 @@ pub fn run(backend: &str) -> Result<()> {
             .resolve(callback_handle)
             .map_err(|error| anyhow::anyhow!("resolve CFG-{branch_label} callback: {error:?}"))?;
         let report = context
-            .execute(&function_id, &[callback], ExecutionRequest::default())
+            .execute_in_module(js_dispatch_module_id, &function_id, &[callback], ExecutionRequest::default())
             .map_err(|error| {
                 anyhow::anyhow!("execute linked native CFG-{branch_label} callback: {error:?}")
             })?;
@@ -1368,7 +1359,7 @@ pub fn run(backend: &str) -> Result<()> {
         .resolve(failure_function)
         .map_err(|error| anyhow::anyhow!("resolve failure callback: {error:?}"))?;
     let failed = context
-        .execute(&function_id, &[failure], ExecutionRequest::default())
+        .execute_in_module(js_dispatch_module_id, &function_id, &[failure], ExecutionRequest::default())
         .map_err(|error| {
             anyhow::anyhow!("execute callback that exits with a registered native frame: {error:?}")
         })?;
@@ -1383,8 +1374,7 @@ pub fn run(backend: &str) -> Result<()> {
     let transport_error = context
         .resolve(transport_error_function)
         .map_err(|error| anyhow::anyhow!("resolve transport-error callback: {error:?}"))?;
-    let transport_error_result = context.execute(
-        &function_id,
+    let transport_error_result = context.execute_in_module(js_dispatch_module_id, &function_id,
         &[transport_error],
         ExecutionRequest::default(),
     );
@@ -1407,7 +1397,7 @@ pub fn run(backend: &str) -> Result<()> {
     let panic = context
         .resolve(panic_function)
         .map_err(|error| anyhow::anyhow!("resolve panic callback: {error:?}"))?;
-    let panic_result = context.execute(&function_id, &[panic], ExecutionRequest::default());
+    let panic_result = context.execute_in_module(js_dispatch_module_id, &function_id, &[panic], ExecutionRequest::default());
     ensure!(
         matches!(
             panic_result,
@@ -1433,14 +1423,22 @@ pub fn run(backend: &str) -> Result<()> {
     ensure!(transition_abi.major == ABI_VERSION && transition_abi.minor >= 2);
     ensure!(size_of::<OgmaExecutionCompletionV1>() == 56);
 
-    context
-        .load_module(compile_module(
+    // OGM-66 owns a separate function-ID namespace as well.
+    let transition_module_id = context
+        .load_module_with_id(compile_module(
             "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(value) { return this.base + value.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), { offset: 7 }); } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), { marker: 73 }); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(value) { globalThis.cancelInner(); return this.base + value.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), { offset: 7 }); }",
         ))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
-        .functions()
+        .functions_in_module(transition_module_id)
         .map_err(|error| anyhow::anyhow!("enumerate OGM-66 functions: {error:?}"))?;
+    ensure!(
+        transition_functions
+            .iter()
+            .any(|function| function.id == run_execution_id),
+        "OGM-67 module-local function-ID collision regression fixture is no longer exercised: {run_execution_id}"
+    );
+
     let run_transition = transition_functions
         .iter()
         .find(|function| function.name == "runOgm66NativeBridge")
@@ -1516,8 +1514,7 @@ pub fn run(backend: &str) -> Result<()> {
 
     let before_transition = context.heap_stats();
     let transition_report = context
-        .execute(
-            &run_transition,
+        .execute_in_module(transition_module_id, &run_transition,
             &[native_bridge_value],
             ExecutionRequest::default(),
         )
@@ -1546,8 +1543,7 @@ pub fn run(backend: &str) -> Result<()> {
     );
 
     let throw_report = context
-        .execute(
-            &run_transition_throw,
+        .execute_in_module(transition_module_id, &run_transition_throw,
             &[native_bridge_value],
             ExecutionRequest::default(),
         )
@@ -1574,8 +1570,7 @@ pub fn run(backend: &str) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("collect after OGM-66 transition proof: {error:?}"))?;
 
     let cancel_report = context
-        .execute(
-            &run_transition_cancel,
+        .execute_in_module(transition_module_id, &run_transition_cancel,
             &[native_bridge_value],
             ExecutionRequest {
                 cancellation: Some(cancellation.clone()),
@@ -1640,8 +1635,7 @@ pub fn run(backend: &str) -> Result<()> {
     // Measure the complete poll protocol against the equivalent unpolled loop.
     // Each sample includes Runtime frame enter/leave and exact root-map publication.
     let measure_report = context
-        .execute(
-            &run_execution_id,
+        .execute_in_module(js_dispatch_module_id, &run_execution_id,
             &[
                 native_execution_measure_value,
                 Value::number(0.0),
@@ -1671,8 +1665,7 @@ pub fn run(backend: &str) -> Result<()> {
     // Mixed interpreter/native fairness: changing only native loop iterations
     // must charge exactly five additional Core IR units per completed iteration.
     let short_report = context
-        .execute(
-            &run_execution_id,
+        .execute_in_module(js_dispatch_module_id, &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1683,8 +1676,7 @@ pub fn run(backend: &str) -> Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("execute empty OGM-67 loop: {error:?}"))?;
     let mixed_report = context
-        .execute(
-            &run_execution_id,
+        .execute_in_module(js_dispatch_module_id, &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1718,8 +1710,7 @@ pub fn run(backend: &str) -> Result<()> {
     // Exhaust the shared fuel from inside generated native code. A one-unit
     // poll interval proves no more than one canonical work unit can be overshot.
     let budget_report = context
-        .execute(
-            &run_execution_id,
+        .execute_in_module(js_dispatch_module_id, &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1766,8 +1757,7 @@ pub fn run(backend: &str) -> Result<()> {
         worker_cancellation.cancel();
     });
     let cancellation_report = context
-        .execute(
-            &run_execution_id,
+        .execute_in_module(js_dispatch_module_id, &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1814,8 +1804,7 @@ pub fn run(backend: &str) -> Result<()> {
     NATIVE_EXECUTION_CALLBACK_STARTED.store(false, Ordering::Release);
     NATIVE_EXECUTION_LAST_POLL_COUNT.store(0, Ordering::Release);
     let deadline_report = context
-        .execute(
-            &run_execution_id,
+        .execute_in_module(js_dispatch_module_id, &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
