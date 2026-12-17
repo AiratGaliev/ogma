@@ -44,6 +44,22 @@ fn normalize_llvm_source_path(path: &str) -> String {
     relative_path.to_owned()
 }
 
+fn llvm_source_file_parts(path: &str) -> Result<(String, String)> {
+    let normalized = normalize_llvm_source_path(path);
+    let source_path = Path::new(&normalized);
+    let filename = source_path
+        .file_name()
+        .context("LLVM source path has no filename")?
+        .to_string_lossy()
+        .into_owned();
+    let directory = source_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((directory, filename))
+}
+
 type SourceFileContents<'a> = HashMap<String, (&'a SourceFile, String)>;
 type SourceLocation<'a> = (
     &'a str,
@@ -545,18 +561,24 @@ mod llvm_language_patch_tests {
     }
 
     #[test]
-    fn llvm_source_paths_drop_all_redundant_current_directory_prefixes() {
+    fn llvm_source_paths_use_a_directory_and_basename_without_duplicate_roots() {
         assert_eq!(
-            normalize_llvm_source_path("././benchmarks/dual-backend/sources/branch.js"),
-            "benchmarks/dual-backend/sources/branch.js"
+            llvm_source_file_parts("././benchmarks/dual-backend/sources/branch.js").unwrap(),
+            (
+                "benchmarks/dual-backend/sources".to_owned(),
+                "branch.js".to_owned()
+            )
         );
         assert_eq!(
-            normalize_llvm_source_path(".\\.\\benchmarks\\dual-backend\\sources\\branch.js"),
-            "benchmarks/dual-backend/sources/branch.js"
+            llvm_source_file_parts(".\\.\\benchmarks\\dual-backend\\sources\\branch.js").unwrap(),
+            (
+                "benchmarks/dual-backend/sources".to_owned(),
+                "branch.js".to_owned()
+            )
         );
         assert_eq!(
-            normalize_llvm_source_path("benchmarks/dual-backend/sources/branch.js"),
-            "benchmarks/dual-backend/sources/branch.js"
+            llvm_source_file_parts("branch.js").unwrap(),
+            (String::new(), "branch.js".to_owned())
         );
     }
 
@@ -1530,11 +1552,12 @@ impl LlvmDebugInfo {
                     repository_root.join(source.path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let contents = fs::read_to_string(&absolute)
                     .with_context(|| format!("read LLVM debug source {}", absolute.display()))?;
-                // Keep the repository-relative path in the filename and
-                // use "." as the directory. LLVM otherwise combines the source
-                // parent with its compile directory and addr2line duplicates it.
-                let filename = normalize_llvm_source_path(&source.path);
-                let directory = ".".to_owned();
+                // Keep the compile directory at ".", and store the source
+                // parent separately in the line table. Putting the entire
+                // repository-relative path in the filename while also using "."
+                // as DIFile directory duplicates the current directory in addr2line.
+                let (directory, filename) = llvm_source_file_parts(&source.path)
+                    .with_context(|| format!("normalize LLVM debug source {}", source.path))?;
                 let file = unsafe {
                     LLVMDIBuilderCreateFile(
                         debug_builder,
