@@ -38,7 +38,7 @@ LLVM object code contains its relocatable DWARF sections. Function-relative addr
 
 The proof links each object into the existing Cargo-managed Ogma native host, executes the exported C ABI function, extracts a separate debug file with GNU `objcopy --only-keep-debug`, strips the executable with `strip --strip-all`, and attaches the external file with `.gnu_debuglink`.
 
-It then checks that the stripped executable still runs and resolves the exported function's link-time address through `addr2line` using the separate symbols. CI independently inspects ELF sections, decoded line tables, DWARF validity, generated-range records, parameter locations and post-mortem address resolution.
+The proof-only Rust host link explicitly uses `-C strip=none` so the repository's portable-interpreter Release strip policy cannot discard native sidecar DWARF before extraction. The runner then deliberately strips the executable after saving its external symbols. It checks that the stripped executable still runs and resolves an in-function address through `addr2line` using the separate symbols. CI independently inspects ELF sections, decoded line tables, DWARF validity, generated-range records, parameter locations and post-mortem address resolution.
 
 The workspace Release profile intentionally continues to strip symbols from its portable-interpreter baseline. This proof demonstrates a separate-symbol packaging path for native artifacts; integrating that lifecycle into a production AOT release profile belongs with the future production native-artifact pipeline.
 

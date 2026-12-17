@@ -122,6 +122,11 @@ fn run_host_and_split_symbols(
         "--release".to_owned(),
         "--locked".to_owned(),
         "--".to_owned(),
+        // The workspace Release profile strips debug sections by default.
+        // Preserve the linked sidecar/LLVM DWARF until this proof extracts
+        // the separate post-mortem symbol file and explicitly strips the host.
+        "-C".to_owned(),
+        "strip=none".to_owned(),
         "-C".to_owned(),
         format!("link-arg={}", object_path.display()),
     ];
