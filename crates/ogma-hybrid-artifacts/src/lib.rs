@@ -2084,11 +2084,11 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
     let builtin_registry = BuiltinRegistry::initial();
     for module in &graph.included_modules {
         ensure!(
-            !module.specifier.trim().is_empty() && !module.version.trim().is_empty(),
             module.specifier != APPLICATION_MODULE_SENTINEL,
             "retained host module cannot use the reserved application source sentinel"
         );
         ensure!(
+            !module.specifier.trim().is_empty() && !module.version.trim().is_empty(),
             "retained host module specifier/version cannot be empty"
         );
         ensure!(
@@ -2122,8 +2122,7 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
         match (&module.kind, &module.node_profile) {
             (HostModuleKind::Host, None) => {
                 ensure!(
-                    module.specifier != APPLICATION_MODULE_SENTINEL
-                        && !module.specifier.starts_with("node:")
+                    !module.specifier.starts_with("node:")
                         && builtin_registry.resolve(&module.specifier).is_none(),
                     "Node builtin {} must use the canonical NodeCompatibility module record",
                     module.specifier
