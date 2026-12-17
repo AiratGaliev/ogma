@@ -733,6 +733,10 @@ impl HybridManifest {
             "manifest backend toolchain does not match the selected candidate"
         );
         ensure!(
+            self.feature_flags.iter().all(|item| !item.trim().is_empty()),
+            "manifest feature flags cannot contain empty identifiers"
+        );
+        ensure!(
             self.module_graph
                 .required_features
                 .is_subset(&self.feature_flags),
@@ -1053,8 +1057,8 @@ impl HybridManifest {
                         "native entry {symbol} is not an exported function in object {object_id}"
                     );
                     ensure!(
-                        !calling_convention.trim().is_empty() && !signature.trim().is_empty(),
-                        "native ABI metadata is required"
+                        !calling_convention.trim().is_empty() && is_versioned_signature(signature),
+                        "native ABI metadata requires a calling convention and versioned signature"
                     );
                     ensure!(
                         function.fallback_policy == FallbackPolicy::PortableOnGuardFailure,
@@ -1183,8 +1187,9 @@ impl HybridManifest {
                 entry.object_id
             );
             ensure!(
-                !entry.calling_convention.trim().is_empty() && !entry.signature.trim().is_empty(),
-                "native module entry ABI metadata is required"
+                !entry.calling_convention.trim().is_empty()
+                    && is_versioned_signature(&entry.signature),
+                "native module entry ABI metadata requires a calling convention and versioned signature"
             );
         }
         ensure!(
@@ -1249,8 +1254,16 @@ impl HybridManifest {
                 "OGMB SHA-256 mismatch for {}",
                 artifact.id
             );
-            verify_register_artifact_from_manifest(&bytes).map_err(|diagnostics| {
-                anyhow::anyhow!("OGMB verifier rejected {}: {diagnostics:?}", artifact.id)
+            verify_portable_artifact_identity(
+                &bytes,
+                &artifact.function_id,
+                &artifact.function_name,
+            )
+            .with_context(|| {
+                format!(
+                    "OGMB artifact {} does not contain its manifest-selected function",
+                    artifact.id
+                )
             })?;
         }
         for item in &self.native_objects {
@@ -1476,9 +1489,12 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
             "unsafe portable artifact path {}",
             item.relative_path
         );
-        verify_register_artifact_from_manifest(&item.bytes).map_err(|diagnostics| {
-            anyhow::anyhow!("OGMB verifier rejected {}: {diagnostics:?}", item.id)
-        })?;
+        verify_portable_artifact_identity(
+            &item.bytes,
+            &item.function_id,
+            &item.function_name,
+        )
+        .with_context(|| format!("OGMB artifact {} has mismatched function identity", item.id))?;
         portable_artifacts.push(PortableArtifactRecord {
             id: item.id,
             module_id: item.module_id,
@@ -1680,8 +1696,8 @@ fn select_path(
         );
         ensure!(
             !candidate.calling_convention.trim().is_empty()
-                && !candidate.signature.trim().is_empty(),
-            "native calling convention/signature required"
+                && is_versioned_signature(&candidate.signature),
+            "native calling convention and versioned signature required"
         );
         return Ok((
             PrimaryExecutionPath::NativeAot {
@@ -1733,8 +1749,9 @@ fn select_path(
         candidate.object_id
     );
     ensure!(
-        !candidate.calling_convention.trim().is_empty() && !candidate.signature.trim().is_empty(),
-        "native calling convention/signature required"
+        !candidate.calling_convention.trim().is_empty()
+            && is_versioned_signature(&candidate.signature),
+        "native calling convention and versioned signature required"
     );
     Ok((
         PrimaryExecutionPath::NativeAot {
@@ -2055,6 +2072,21 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
     let mut native = BTreeSet::new();
     let builtin_registry = BuiltinRegistry::initial();
     for module in &graph.included_modules {
+        ensure!(
+            !module.specifier.trim().is_empty() && !module.version.trim().is_empty(),
+            "retained host module specifier/version cannot be empty"
+        );
+        ensure!(
+            module.dependencies.iter().all(|item| !item.trim().is_empty()),
+            "retained module {} has an empty dependency specifier",
+            module.specifier
+        );
+        ensure!(
+            module.required_features.iter().all(|item| !item.trim().is_empty())
+                && module.required_capabilities.iter().all(|item| !item.trim().is_empty()),
+            "retained module {} has an empty feature/capability identifier",
+            module.specifier
+        );
         for dependency in &module.dependencies {
             ensure!(
                 modules.contains_key(dependency.as_str()),
@@ -2228,6 +2260,10 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
         .iter()
         .chain(graph.native_module_references.iter())
     {
+        ensure!(
+            !reference.from.trim().is_empty() && !reference.specifier.trim().is_empty(),
+            "module references cannot contain empty endpoints"
+        );
         if reference.from != "application" {
             ensure!(
                 modules.contains_key(reference.from.as_str()),
@@ -2322,6 +2358,47 @@ fn decode_native_object(bytes: &[u8]) -> Result<DecodedObject> {
         exported_function_symbols,
         required_symbols,
     })
+}
+
+fn verify_portable_artifact_identity(
+    bytes: &[u8],
+    expected_function_id: &str,
+    expected_function_name: &str,
+) -> Result<()> {
+    let verified = verify_register_artifact_from_manifest(bytes)
+        .map_err(|diagnostics| anyhow::anyhow!("OGMB verifier rejected artifact: {diagnostics:?}"))?;
+    let function = verified
+        .manifest
+        .pointer("/metadata/function")
+        .context("OGMB metadata omits the compiled function identity")?;
+    let actual_id = function
+        .get("id")
+        .and_then(|item| item.as_str())
+        .context("OGMB metadata function id is missing or not a string")?;
+    let actual_name = function
+        .get("name")
+        .and_then(|item| item.as_str())
+        .context("OGMB metadata function name is missing or not a string")?;
+    ensure!(
+        actual_id == expected_function_id,
+        "OGMB function id {actual_id:?} does not match manifest function id {expected_function_id:?}"
+    );
+    ensure!(
+        actual_name == expected_function_name,
+        "OGMB function name {actual_name:?} does not match manifest function name {expected_function_name:?}"
+    );
+    Ok(())
+}
+
+fn is_versioned_signature(value: &str) -> bool {
+    let Some((prefix, version)) = value.rsplit_once(".v") else {
+        return false;
+    };
+    !prefix.trim().is_empty()
+        && value.trim() == value
+        && !version.is_empty()
+        && version.bytes().all(|item| item.is_ascii_digit())
+        && version.parse::<u32>().is_ok_and(|item| item > 0)
 }
 
 fn resolve_artifact_path(root: &Path, relative_path: &str) -> Result<PathBuf> {
