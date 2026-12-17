@@ -1508,7 +1508,11 @@ impl LlvmDebugInfo {
                 // Keep the repository-relative path in the filename and
                 // use "." as the directory. LLVM otherwise combines the source
                 // parent with its compile directory and addr2line duplicates it.
-                let filename = source.path.replace('\\', "/");
+                let normalized_path = source.path.replace('\\', "/");
+                let filename = normalized_path
+                    .strip_prefix("./")
+                    .unwrap_or(&normalized_path)
+                    .to_owned();
                 let directory = ".".to_owned();
                 let file = unsafe {
                     LLVMDIBuilderCreateFile(

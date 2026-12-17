@@ -2781,6 +2781,9 @@ jobs:
               assert "OGM64_RUST_HOST_OK" not in item["resolved_source"]
               assert "ogma_ogm63_fn0" in item["resolved_source"]
               assert "benchmarks/dual-backend/sources/branch.js:" in item["resolved_source"]
+              resolved_location = item["resolved_source"].splitlines()[-1]
+              assert resolved_location.startswith("./benchmarks/dual-backend/sources/branch.js:")
+              assert "././" not in resolved_location
               assert "sources/benchmarks/dual-backend/sources/" not in item["resolved_source"]
               assert re.fullmatch(r"0x[0-9a-f]+", item["symbol_address"])
               assert re.fullmatch(r"0x[0-9a-f]+", item["source_address"])
