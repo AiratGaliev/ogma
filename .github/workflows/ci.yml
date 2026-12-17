@@ -2782,6 +2782,7 @@ jobs:
               assert "ogma_ogm63_fn0" in item["resolved_source"]
               assert "branch.js:" in item["resolved_source"]
               assert re.fullmatch(r"0x[0-9a-f]+", item["symbol_address"])
+              assert re.fullmatch(r"0x[0-9a-f]+", item["source_address"])
               assert item["source_ranges"] >= 3
 
               manifest_path = Path(item["manifest"])
@@ -2851,7 +2852,7 @@ jobs:
               assert "error:" not in dwarf.stdout.lower()
 
               resolved = __import__("subprocess").run(
-                  ["addr2line", "-f", "-C", "-e", str(stripped), item["symbol_address"]],
+                  ["addr2line", "-f", "-C", "-e", str(stripped), item["source_address"]],
                   check=True, text=True, capture_output=True
               ).stdout
               assert "ogma_ogm63_fn0" in resolved

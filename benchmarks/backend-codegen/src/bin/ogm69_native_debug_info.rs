@@ -98,9 +98,10 @@ fn run_host_and_split_symbols(
     backend: &str,
     object_path: &Path,
     dwarf_sidecar: Option<&Path>,
+    function_size: u32,
     output_dir: &Path,
     repository_root: &Path,
-) -> Result<(PathBuf, PathBuf, String, u64)> {
+) -> Result<(PathBuf, PathBuf, String, u64, u64)> {
     let host_bin = format!("ogma-ogm64-native-host-{backend}");
     let configured_target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -215,6 +216,16 @@ fn run_host_and_split_symbols(
         .next()
         .context("native exported function symbol is absent from the post-mortem symbol file")?;
 
+    ensure!(
+        function_size > 1,
+        "native function is too small for an in-function source lookup"
+    );
+    // The ELF symbol address may point at an unannotated machine prologue.
+    // Resolve an address in the middle of this verified function body instead.
+    // This fixture's Core IR spans all refer to branch.js line 1.
+    let source_address = address
+        .checked_add(u64::from(function_size / 2))
+        .context("native source lookup address overflow")?;
     let resolved = output_text(
         run(
             "addr2line",
@@ -223,7 +234,7 @@ fn run_host_and_split_symbols(
                 "-C".to_owned(),
                 "-e".to_owned(),
                 stripped_path.display().to_string(),
-                format!("0x{address:x}"),
+                format!("0x{source_address:x}"),
             ],
             repository_root,
         )?,
@@ -250,6 +261,7 @@ fn run_host_and_split_symbols(
         symbols_path,
         resolved.trim().to_owned(),
         address,
+        source_address,
     ))
 }
 
@@ -359,13 +371,15 @@ fn candidate(
         other => bail!("unknown OGM-69 backend {other}"),
     };
 
-    let (stripped, symbols, resolved_source, symbol_address) = run_host_and_split_symbols(
-        backend,
-        &code_path,
-        (backend == "cranelift").then_some(debug_path.as_path()),
-        &backend_dir,
-        repository_root,
-    )?;
+    let (stripped, symbols, resolved_source, symbol_address, source_address) =
+        run_host_and_split_symbols(
+            backend,
+            &code_path,
+            (backend == "cranelift").then_some(debug_path.as_path()),
+            code_size,
+            &backend_dir,
+            repository_root,
+        )?;
     let capabilities = if backend == "llvm" {
         DebugCapabilities {
             line_tables: true,
@@ -434,6 +448,7 @@ fn candidate(
         "stripped_executable": stripped.display().to_string(),
         "postmortem_symbols": symbols.display().to_string(),
         "symbol_address": format!("0x{symbol_address:x}"),
+        "source_address": format!("0x{source_address:x}"),
         "resolved_source": resolved_source,
         "deterministic_reemission": true,
         "parameter_locations": capabilities.parameter_locations,
