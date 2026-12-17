@@ -297,9 +297,7 @@ fn is_host_capability_id(value: &str) -> bool {
 
 fn is_native_service_id(value: &str) -> bool {
     value.strip_prefix("native.").is_some_and(|service| {
-        !service.is_empty()
-            && !value.contains('\0')
-            && !value.chars().any(char::is_whitespace)
+        !service.is_empty() && !value.contains('\0') && !value.chars().any(char::is_whitespace)
     })
 }
 
