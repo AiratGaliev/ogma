@@ -35,6 +35,15 @@ pub const NATIVE_DEBUG_VERSION: &str = "1.0.0";
 pub const OGMA_DWARF_LANGUAGE: u32 = 0x8000;
 const LLVM_DWARF_C89_LANGUAGE: u16 = 0x0001;
 
+fn normalize_llvm_source_path(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut relative_path = normalized.as_str();
+    while let Some(remainder) = relative_path.strip_prefix("./") {
+        relative_path = remainder;
+    }
+    relative_path.to_owned()
+}
+
 type SourceFileContents<'a> = HashMap<String, (&'a SourceFile, String)>;
 type SourceLocation<'a> = (
     &'a str,
@@ -533,6 +542,22 @@ mod llvm_language_patch_tests {
             0, // end of abbreviation table
         ];
         (info, abbrev)
+    }
+
+    #[test]
+    fn llvm_source_paths_drop_all_redundant_current_directory_prefixes() {
+        assert_eq!(
+            normalize_llvm_source_path("././benchmarks/dual-backend/sources/branch.js"),
+            "benchmarks/dual-backend/sources/branch.js"
+        );
+        assert_eq!(
+            normalize_llvm_source_path(".\\.\\benchmarks\\dual-backend\\sources\\branch.js"),
+            "benchmarks/dual-backend/sources/branch.js"
+        );
+        assert_eq!(
+            normalize_llvm_source_path("benchmarks/dual-backend/sources/branch.js"),
+            "benchmarks/dual-backend/sources/branch.js"
+        );
     }
 
     #[test]
@@ -1508,11 +1533,7 @@ impl LlvmDebugInfo {
                 // Keep the repository-relative path in the filename and
                 // use "." as the directory. LLVM otherwise combines the source
                 // parent with its compile directory and addr2line duplicates it.
-                let normalized_path = source.path.replace('\\', "/");
-                let filename = normalized_path
-                    .strip_prefix("./")
-                    .unwrap_or(&normalized_path)
-                    .to_owned();
+                let filename = normalize_llvm_source_path(&source.path);
                 let directory = ".".to_owned();
                 let file = unsafe {
                     LLVMDIBuilderCreateFile(
