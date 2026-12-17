@@ -3508,6 +3508,71 @@ mod tests {
     }
 
     #[test]
+    fn builder_rejects_ogmb_bytes_from_a_different_function() {
+        let mut input = base_input(ProfileMode::InterpreterOnly, None);
+        let dynamic = input
+            .functions
+            .iter()
+            .find(|item| item.function_name == "dynamicFallback")
+            .unwrap()
+            .clone();
+        let other_bytes = input
+            .portable_artifacts
+            .iter()
+            .find(|item| item.function_id != dynamic.function_id)
+            .unwrap()
+            .bytes
+            .clone();
+        let selected_artifact = input
+            .portable_artifacts
+            .iter_mut()
+            .find(|item| item.id == dynamic.portable_artifact_id)
+            .unwrap();
+        selected_artifact.bytes = other_bytes;
+
+        assert!(
+            build_manifest(input).is_err(),
+            "manifest producer must bind the verified OGMB payload to its embedded function id/name"
+        );
+    }
+
+    #[test]
+    fn artifact_loader_rejects_rehashed_ogmb_bytes_from_a_different_function() {
+        let input = base_input(ProfileMode::InterpreterOnly, None);
+        let mut manifest = build_manifest(input.clone()).unwrap();
+        let dynamic = manifest
+            .functions
+            .iter()
+            .find(|item| item.function_name == "dynamicFallback")
+            .unwrap()
+            .clone();
+        let wrong_bytes = input
+            .portable_artifacts
+            .iter()
+            .find(|item| item.function_id != dynamic.function_id)
+            .unwrap()
+            .bytes
+            .clone();
+        let artifact = manifest
+            .portable_artifacts
+            .iter_mut()
+            .find(|item| item.id == dynamic.portable_fallback_artifact_id)
+            .unwrap();
+        let relative_path = artifact.relative_path.clone();
+        artifact.size_bytes = wrong_bytes.len() as u64;
+        artifact.sha256 = sha256_hex(&wrong_bytes);
+
+        let directory = TempArtifactDirectory::create();
+        let manifest_path = write_artifact_bundle(&input, &manifest, directory.path());
+        fs::write(directory.path().join(relative_path), wrong_bytes).unwrap();
+
+        assert!(
+            validate_manifest_path(&manifest_path).is_err(),
+            "loader must reject a different valid OGMB even when its replacement digest and size match"
+        );
+    }
+
+    #[test]
     fn portable_fallback_name_must_match_module_local_function_identity() {
         let mut input = base_input(ProfileMode::InterpreterOnly, None);
         input.portable_artifacts[0].function_name = "forged-name".to_owned();
@@ -3521,6 +3586,52 @@ mod tests {
         assert!(
             manifest.validate_contract().is_err(),
             "manifest loader must reject a fallback whose function name disagrees with its selection"
+        );
+    }
+
+    #[test]
+    fn retained_host_modules_require_non_empty_specifiers_versions_and_dependencies() {
+        let mut input = base_input(ProfileMode::InterpreterOnly, None);
+        let module = HostModuleDefinition::host(
+            "ogma:versioned-host",
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        input.module_graph.roots.insert(module.specifier.clone());
+        input.module_graph.modules.push(module);
+        let mut manifest = build_manifest(input).unwrap();
+
+        manifest.module_graph.included_modules[0].version.clear();
+        assert!(
+            manifest.validate_contract().is_err(),
+            "manifest loader must reject a retained host module without a version"
+        );
+
+        let mut manifest = {
+            let mut input = base_input(ProfileMode::InterpreterOnly, None);
+            let module = HostModuleDefinition::host(
+                "ogma:versioned-host",
+                "1.0.0",
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+            );
+            input.module_graph.roots.insert(module.specifier.clone());
+            input.module_graph.modules.push(module);
+            build_manifest(input).unwrap()
+        };
+        manifest.module_graph.included_modules[0]
+            .dependencies
+            .insert(String::new());
+        assert!(
+            manifest.validate_contract().is_err(),
+            "manifest loader must reject an empty declared dependency"
         );
     }
 
@@ -3600,6 +3711,38 @@ mod tests {
         assert!(
             build_manifest(invalid_native).is_err(),
             "native service IDs must use the native.* namespace"
+        );
+    }
+
+    #[test]
+    fn native_entry_signatures_must_be_versioned() {
+        let (bytes, symbol) = executable_object();
+        let mut input = base_input(
+            ProfileMode::HybridCandidate,
+            Some(BackendCandidate::Cranelift),
+        );
+        enable_native_runtime_features(&mut input);
+        input.target_triple = "x86_64-unknown-linux-gnu".to_owned();
+        input.native_objects.push(NativeObjectInput {
+            id: "candidate".to_owned(),
+            relative_path: "native/candidate.o".to_owned(),
+            bytes,
+        });
+        let function = input
+            .functions
+            .iter_mut()
+            .find(|item| item.function_name == "nativeFallback")
+            .unwrap();
+        function.native_candidate = Some(NativeEntryCandidate {
+            object_id: "candidate".to_owned(),
+            symbol,
+            calling_convention: "C".to_owned(),
+            signature: "ogma.native.test".to_owned(),
+        });
+        function.selection_override = SelectionOverride::ForceNativeCandidate;
+        assert!(
+            build_manifest(input).is_err(),
+            "native function ABIs must identify their signature version"
         );
     }
 
