@@ -1,0 +1,1574 @@
+//! OGM-69 native debug metadata and artifact provenance.
+//!
+//! This module is compiled only into the isolated backend-codegen evidence crate.
+//! It does not add either native backend to the production dependency graph.
+
+use anyhow::{Context as _, Result, bail, ensure};
+use gimli::{
+    DW_LANG_lo_user, Encoding, LineEncoding, LittleEndian, constants,
+    write::{
+        Address, AttributeValue, DwarfUnit, EndianVec, FileId, LineProgram, LineString,
+        RelocateWriter, Relocation as DwarfRelocation, RelocationTarget as DwarfRelocationTarget,
+        Sections,
+    },
+};
+use object::write::{
+    Object, Relocation, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, Symbol,
+    SymbolFlags, SymbolKind, SymbolScope, SymbolSection,
+};
+use ogma_core_ir::{
+    FunctionDocument, Source, SourceFile, SourceFrame, SourceLanguage, SourcePosition,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use super::{NativeCodeRange, NativeFunction};
+
+pub const NATIVE_DEBUG_FORMAT: &str = "ogma.native-debug";
+pub const NATIVE_DEBUG_VERSION: &str = "1.0.0";
+pub const OGMA_DWARF_LANGUAGE: u32 = 0x8000;
+
+type SourceFileContents<'a> = HashMap<String, (&'a SourceFile, String)>;
+type SourceLocation<'a> = (
+    &'a str,
+    SourcePosition,
+    SourcePosition,
+    Option<&'a str>,
+    &'a [String],
+    &'a [SourceFrame],
+);
+
+/// One source file whose exact bytes were used to create debug metadata.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DebugSourceFile {
+    pub id: String,
+    pub path: String,
+    pub language: String,
+    pub sha256: String,
+}
+
+/// A native artifact bound to its exact bytes and target.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DebugArtifact {
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+    pub sections: Vec<String>,
+}
+
+/// Backend capabilities are explicit; unsupported entries are not inferred from
+/// the presence of a debug section.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DebugCapabilities {
+    pub line_tables: bool,
+    pub function_symbols: bool,
+    pub lexical_scopes: bool,
+    pub parameter_locations: bool,
+    pub local_variable_locations: bool,
+    pub inline_frames: bool,
+    pub tail_call_frames: bool,
+    pub unwind_and_exception_metadata: bool,
+    pub separate_postmortem_symbols: bool,
+}
+
+/// Source mapping retained alongside the native artifacts.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DebugSourceRange {
+    /// Function-relative code offset when the backend exposes it before final linking.
+    /// LLVM leaves these unresolved here; its relocated DWARF line table is authoritative.
+    pub start: Option<u32>,
+    pub end: Option<u32>,
+    pub source_id: String,
+    pub file_id: String,
+    pub path: String,
+    pub line: u32,
+    pub column_utf16: u32,
+    pub dwarf_column: u64,
+    pub end_line: u32,
+    pub end_column_utf16: u32,
+    pub end_column_dwarf: u64,
+    pub scope: Option<String>,
+    pub bindings: Vec<String>,
+    pub inline_chain: Vec<SourceFrame>,
+}
+
+/// Compiler-generated range with an explicit reason and no fabricated user span.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DebugGeneratedRange {
+    /// Function-relative code offset when exposed by the backend.
+    pub start: Option<u32>,
+    pub end: Option<u32>,
+    pub source_id: String,
+    pub reason: String,
+    pub scope: Option<String>,
+    pub bindings: Vec<String>,
+    pub inline_chain: Vec<SourceFrame>,
+}
+
+/// Versioned debug-artifact manifest. It binds symbols and source spans to the
+/// exact code bytes, source bytes, target and compiler revision.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct NativeDebugManifest {
+    pub format: String,
+    pub version: String,
+    pub backend: String,
+    pub target_triple: String,
+    pub source_revision: String,
+    pub compiler: String,
+    pub core_ir_contract: String,
+    pub native_abi: NativeAbiVersion,
+    pub optimization_profile: String,
+    pub dwarf_version: u16,
+    pub dwarf_language: String,
+    pub function_id: String,
+    pub function_name: String,
+    pub linkage_name: String,
+    pub code: DebugArtifact,
+    pub debug: DebugArtifact,
+    pub linked_executable: DebugArtifact,
+    pub postmortem_symbols: DebugArtifact,
+    pub source_files: Vec<DebugSourceFile>,
+    pub source_ranges: Vec<DebugSourceRange>,
+    pub generated_ranges: Vec<DebugGeneratedRange>,
+    pub capabilities: DebugCapabilities,
+}
+
+/// Native ABI identity embedded in the debug manifest.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NativeAbiVersion {
+    pub major: u16,
+    pub minor: u16,
+    pub patch: u16,
+}
+
+impl NativeDebugManifest {
+    pub fn validate(
+        &self,
+        code_path: &Path,
+        debug_path: &Path,
+        executable_path: &Path,
+        symbols_path: &Path,
+    ) -> Result<()> {
+        ensure!(
+            self.format == NATIVE_DEBUG_FORMAT,
+            "unsupported native debug manifest format"
+        );
+        ensure!(
+            self.version == NATIVE_DEBUG_VERSION,
+            "unsupported native debug manifest version"
+        );
+        ensure!(
+            !self.source_revision.is_empty(),
+            "native debug manifest has no source revision"
+        );
+        ensure!(
+            !self.compiler.is_empty(),
+            "native debug manifest has no compiler identity"
+        );
+        ensure!(
+            self.core_ir_contract == "ogma.core-ir/1.0.0",
+            "unsupported Core IR contract in debug manifest"
+        );
+        ensure!(
+            !self.optimization_profile.is_empty(),
+            "native debug manifest has no optimization profile"
+        );
+        ensure!(
+            self.target_triple == "x86_64-unknown-linux-gnu",
+            "OGM-69 proof target mismatch"
+        );
+        validate_artifact(&self.code, code_path)?;
+        validate_artifact(&self.debug, debug_path)?;
+        validate_artifact(&self.linked_executable, executable_path)?;
+        validate_artifact(&self.postmortem_symbols, symbols_path)?;
+        ensure!(
+            self.capabilities.line_tables,
+            "native debug manifest claims no line tables"
+        );
+        ensure!(
+            self.capabilities.function_symbols,
+            "native debug manifest claims no function symbols"
+        );
+        ensure!(
+            self.capabilities.separate_postmortem_symbols,
+            "post-mortem symbols are not preserved separately"
+        );
+        ensure!(
+            !self.source_files.is_empty(),
+            "native debug manifest has no source files"
+        );
+        ensure!(
+            !self.source_ranges.is_empty(),
+            "native debug manifest has no source ranges"
+        );
+        for range in &self.source_ranges {
+            match (range.start, range.end) {
+                (Some(start), Some(end)) => {
+                    ensure!(start < end, "invalid native debug source range")
+                }
+                (None, None) => {}
+                _ => bail!("native debug source range has only one code offset"),
+            }
+            ensure!(range.line > 0, "native debug source line is not one-based");
+            ensure!(
+                self.source_files
+                    .iter()
+                    .any(|file| file.id == range.file_id && file.path == range.path),
+                "native debug range refers to an unknown source file"
+            );
+            for frame in &range.inline_chain {
+                ensure!(
+                    self.source_files.iter().any(|file| file.id == frame.file),
+                    "native debug inline frame references an unknown source file"
+                );
+            }
+        }
+        for range in &self.generated_ranges {
+            match (range.start, range.end) {
+                (Some(start), Some(end)) => {
+                    ensure!(start < end, "invalid generated native code range")
+                }
+                (None, None) => {}
+                _ => bail!("generated native code range has only one code offset"),
+            }
+            ensure!(
+                !range.reason.trim().is_empty(),
+                "generated native code range has no reason"
+            );
+            for frame in &range.inline_chain {
+                ensure!(
+                    self.source_files.iter().any(|file| file.id == frame.file),
+                    "generated range inline frame references an unknown source file"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn artifact(path: &Path) -> Result<DebugArtifact> {
+    use object::{Object as _, ObjectSection as _};
+
+    let bytes =
+        fs::read(path).with_context(|| format!("read native debug artifact {}", path.display()))?;
+    let parsed = object::File::parse(bytes.as_slice())
+        .with_context(|| format!("parse native artifact {}", path.display()))?;
+    let mut sections = parsed
+        .sections()
+        .map(|section| section.name().map(str::to_owned))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("read native artifact sections {}", path.display()))?;
+    sections.sort();
+    sections.dedup();
+    Ok(DebugArtifact {
+        file: path
+            .file_name()
+            .context("artifact path has no filename")?
+            .to_string_lossy()
+            .into_owned(),
+        size: bytes.len() as u64,
+        sha256: sha256(&bytes),
+        sections,
+    })
+}
+
+fn validate_artifact(record: &DebugArtifact, path: &Path) -> Result<()> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("read {} for manifest validation", path.display()))?;
+    ensure!(
+        record.file
+            == path
+                .file_name()
+                .context("artifact path has no filename")?
+                .to_string_lossy(),
+        "artifact filename mismatch"
+    );
+    ensure!(
+        record.size == bytes.len() as u64,
+        "artifact size does not match manifest"
+    );
+    ensure!(
+        record.sha256 == sha256(&bytes),
+        "artifact SHA-256 does not match manifest"
+    );
+    Ok(())
+}
+
+fn language_name(language: SourceLanguage) -> &'static str {
+    match language {
+        SourceLanguage::Javascript => "javascript",
+        SourceLanguage::Typescript => "typescript",
+        SourceLanguage::Json => "json",
+        SourceLanguage::Synthetic => "synthetic",
+    }
+}
+
+fn source_file_records(
+    document: &FunctionDocument,
+    repository_root: &Path,
+) -> Result<Vec<DebugSourceFile>> {
+    document
+        .function
+        .source_files
+        .iter()
+        .map(|source| {
+            let absolute =
+                repository_root.join(source.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let bytes = fs::read(&absolute)
+                .with_context(|| format!("read source file {}", absolute.display()))?;
+            let actual_hash = sha256(&bytes);
+            if let Some(expected) = &source.sha256 {
+                ensure!(
+                    expected == &actual_hash,
+                    "source SHA-256 mismatch for {}",
+                    source.path
+                );
+            }
+            Ok(DebugSourceFile {
+                id: source.id.clone(),
+                path: source.path.clone(),
+                language: language_name(source.language).to_owned(),
+                sha256: actual_hash,
+            })
+        })
+        .collect()
+}
+
+/// Convert Core IR's zero-based UTF-16 column into DWARF's byte-based, one-based
+/// column. Column zero remains DWARF's explicit left-edge value.
+pub fn utf16_column_to_dwarf(source: &str, position: SourcePosition) -> Result<u64> {
+    ensure!(position.line > 0, "Core IR source lines are one-based");
+    let line = source
+        .lines()
+        .nth((position.line - 1) as usize)
+        .with_context(|| format!("source line {} does not exist", position.line))?;
+    if position.column == 0 {
+        return Ok(0);
+    }
+    let mut utf16_units = 0_u32;
+    let mut byte_offset = 0_usize;
+    for character in line.chars() {
+        if utf16_units == position.column {
+            break;
+        }
+        let units = character.len_utf16() as u32;
+        ensure!(
+            utf16_units + units <= position.column,
+            "UTF-16 column {} splits a surrogate pair on line {}",
+            position.column,
+            position.line
+        );
+        utf16_units += units;
+        byte_offset += character.len_utf8();
+    }
+    ensure!(
+        utf16_units == position.column,
+        "UTF-16 column {} is past the end of line {}",
+        position.column,
+        position.line
+    );
+    Ok(byte_offset as u64 + 1)
+}
+
+fn source_position<'a>(
+    source: &'a Source,
+    files: &'a SourceFileContents<'a>,
+) -> Result<SourceLocation<'a>> {
+    match source {
+        Source::User {
+            file,
+            start,
+            end,
+            scope,
+            bindings,
+            inline_chain,
+            ..
+        } => {
+            let (file, _) = files
+                .get(file)
+                .context("source map references an unknown file ID")?;
+            Ok((
+                &file.path,
+                *start,
+                *end,
+                scope.as_deref(),
+                bindings,
+                inline_chain,
+            ))
+        }
+        Source::Generated { .. } => bail!("generated source has no user-authored source span"),
+    }
+}
+
+type DwarfRelocationList = Arc<Mutex<Vec<(gimli::SectionId, DwarfRelocation)>>>;
+type DwarfSections = Sections<RelocatingWriter>;
+
+#[derive(Clone)]
+struct RelocatingWriter {
+    inner: EndianVec<LittleEndian>,
+    section: gimli::SectionId,
+    relocations: DwarfRelocationList,
+}
+
+impl RelocatingWriter {
+    fn new(section: gimli::SectionId, relocations: DwarfRelocationList) -> Self {
+        Self {
+            inner: EndianVec::new(LittleEndian),
+            section,
+            relocations,
+        }
+    }
+}
+
+impl RelocateWriter for RelocatingWriter {
+    type Writer = EndianVec<LittleEndian>;
+
+    fn writer(&self) -> &Self::Writer {
+        &self.inner
+    }
+    fn writer_mut(&mut self) -> &mut Self::Writer {
+        &mut self.inner
+    }
+
+    fn relocate(&mut self, relocation: DwarfRelocation) {
+        self.relocations
+            .lock()
+            .expect("DWARF relocation lock poisoned")
+            .push((self.section, relocation));
+    }
+}
+
+fn make_sections() -> (DwarfSections, DwarfRelocationList) {
+    let relocations = Arc::new(Mutex::new(Vec::new()));
+    let mut sections = Sections::new(RelocatingWriter::new(
+        gimli::SectionId::DebugAbbrev,
+        relocations.clone(),
+    ));
+    sections.debug_abbrev.0.section = gimli::SectionId::DebugAbbrev;
+    sections.debug_info.0.section = gimli::SectionId::DebugInfo;
+    sections.debug_line.0.section = gimli::SectionId::DebugLine;
+    sections.debug_line_str.0.section = gimli::SectionId::DebugLineStr;
+    sections.debug_ranges.0.section = gimli::SectionId::DebugRanges;
+    sections.debug_rnglists.0.section = gimli::SectionId::DebugRngLists;
+    sections.debug_loc.0.section = gimli::SectionId::DebugLoc;
+    sections.debug_loclists.0.section = gimli::SectionId::DebugLocLists;
+    sections.debug_str.0.section = gimli::SectionId::DebugStr;
+    sections.debug_frame.0.section = gimli::SectionId::DebugFrame;
+    sections.eh_frame.0.section = gimli::SectionId::EhFrame;
+    (sections, relocations)
+}
+
+fn add_debug_section(
+    object: &mut Object<'_>,
+    dwarf_id: gimli::SectionId,
+    data: Vec<u8>,
+    section_map: &mut HashMap<gimli::SectionId, object::write::SectionId>,
+) {
+    if data.is_empty() {
+        return;
+    }
+    let id = object.add_section(
+        Vec::new(),
+        dwarf_id.name().as_bytes().to_vec(),
+        SectionKind::Debug,
+    );
+    object.set_section_data(id, data, 1);
+    section_map.insert(dwarf_id, id);
+}
+
+fn emit_dwarf_object(
+    output: &Path,
+    symbol_name: &str,
+    sections: DwarfSections,
+    relocations: DwarfRelocationList,
+) -> Result<Vec<String>> {
+    let mut object = Object::new(
+        object::BinaryFormat::Elf,
+        object::Architecture::X86_64,
+        object::Endianness::Little,
+    );
+    let mut section_map = HashMap::new();
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugAbbrev,
+        sections.debug_abbrev.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugInfo,
+        sections.debug_info.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugLine,
+        sections.debug_line.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugLineStr,
+        sections.debug_line_str.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugRanges,
+        sections.debug_ranges.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugRngLists,
+        sections.debug_rnglists.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugLoc,
+        sections.debug_loc.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugLocLists,
+        sections.debug_loclists.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugStr,
+        sections.debug_str.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::DebugFrame,
+        sections.debug_frame.0.inner.into_vec(),
+        &mut section_map,
+    );
+    add_debug_section(
+        &mut object,
+        gimli::SectionId::EhFrame,
+        sections.eh_frame.0.inner.into_vec(),
+        &mut section_map,
+    );
+
+    let symbol = object.add_symbol(Symbol {
+        name: symbol_name.as_bytes().to_vec(),
+        value: 0,
+        // This is an undefined relocation target. The defining code object owns
+        // the final symbol size and address.
+        size: 0,
+        kind: SymbolKind::Text,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Undefined,
+        flags: SymbolFlags::None,
+    });
+
+    let mut debug_names = Vec::new();
+    for (dwarf_section, relocation) in relocations
+        .lock()
+        .expect("DWARF relocation lock poisoned")
+        .iter()
+    {
+        let section = *section_map.get(dwarf_section).with_context(|| {
+            format!("DWARF relocation references missing section {dwarf_section:?}")
+        })?;
+        let target = match relocation.target {
+            DwarfRelocationTarget::Symbol(0) => symbol,
+            DwarfRelocationTarget::Section(target) => {
+                let target_section = *section_map.get(&target).with_context(|| {
+                    format!("DWARF relocation references missing target section {target:?}")
+                })?;
+                object.section_symbol(target_section)
+            }
+            other => bail!("unsupported DWARF relocation target {other:?}"),
+        };
+        ensure!(
+            matches!(relocation.size, 4 | 8),
+            "unsupported DWARF relocation width {}",
+            relocation.size
+        );
+        object
+            .add_relocation(
+                section,
+                Relocation {
+                    offset: relocation.offset as u64,
+                    symbol: target,
+                    addend: relocation.addend,
+                    flags: RelocationFlags::Generic {
+                        kind: RelocationKind::Absolute,
+                        encoding: RelocationEncoding::Generic,
+                        size: relocation.size * 8,
+                    },
+                },
+            )
+            .context("add DWARF relocation")?;
+    }
+    debug_names.extend(section_map.keys().map(|section| section.name().to_owned()));
+    fs::write(
+        output,
+        object
+            .write()
+            .context("serialize DWARF relocatable object")?,
+    )
+    .with_context(|| format!("write {}", output.display()))?;
+    Ok(debug_names)
+}
+
+/// Emit a DWARF 5 sidecar object from actual Cranelift machine-code ranges.
+pub fn emit_cranelift_dwarf(
+    output: &Path,
+    function: &NativeFunction,
+    document: &FunctionDocument,
+    ranges: &[NativeCodeRange],
+    code_size: u32,
+    repository_root: &Path,
+) -> Result<(Vec<DebugSourceRange>, Vec<DebugGeneratedRange>)> {
+    ensure!(code_size > 0, "native function has empty machine code");
+    ensure!(!ranges.is_empty(), "Cranelift source map is empty");
+
+    let mut files = HashMap::<String, (&SourceFile, String)>::new();
+    for file in &document.function.source_files {
+        let path = repository_root.join(file.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let contents = fs::read_to_string(&path)
+            .with_context(|| format!("read source file {}", path.display()))?;
+        files.insert(file.id.clone(), (file, contents));
+    }
+
+    let mut debug_ranges = Vec::new();
+    let mut generated_ranges = Vec::new();
+    let mut line_rows = BTreeMap::<u32, (FileId, u64, u64)>::new();
+    let mut file_ids = HashMap::<String, FileId>::new();
+
+    let first_file = document
+        .function
+        .source_files
+        .first()
+        .context("Core IR function has no source files")?;
+    let first_path = Path::new(&first_file.path);
+    let primary_name = first_path
+        .file_name()
+        .context("source path has no filename")?
+        .to_string_lossy()
+        .into_owned();
+    let primary_directory = first_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_string_lossy()
+        .replace('\\', "/");
+    let encoding = Encoding {
+        format: gimli::Format::Dwarf32,
+        version: 5,
+        address_size: 8,
+    };
+    let mut line_program = LineProgram::new(
+        encoding,
+        LineEncoding::default(),
+        LineString::String(b".".to_vec()),
+        Some(LineString::String(primary_directory.as_bytes().to_vec())),
+        LineString::String(primary_name.as_bytes().to_vec()),
+        None,
+    );
+    let primary_id = line_program
+        .files()
+        .next()
+        .map(|(id, _, _)| id)
+        .context("DWARF line program has no primary source file")?;
+    file_ids.insert(first_file.id.clone(), primary_id);
+
+    for file in document.function.source_files.iter().skip(1) {
+        let path = Path::new(&file.path);
+        let filename = path
+            .file_name()
+            .context("source path has no filename")?
+            .to_string_lossy()
+            .into_owned();
+        let directory = path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_string_lossy()
+            .replace('\\', "/");
+        let directory_id = line_program.add_directory(LineString::String(directory.into_bytes()));
+        let id = line_program.add_file(
+            LineString::String(filename.into_bytes()),
+            directory_id,
+            None,
+        );
+        file_ids.insert(file.id.clone(), id);
+    }
+
+    for range in ranges {
+        if let Source::Generated {
+            reason,
+            scope,
+            bindings,
+            inline_chain,
+            ..
+        } = &range.source
+        {
+            ensure!(
+                !reason.trim().is_empty(),
+                "generated source range has no reason"
+            );
+            for frame in inline_chain {
+                let (_, frame_contents) = files.get(&frame.file).with_context(|| {
+                    format!(
+                        "generated inline frame references unknown source file {}",
+                        frame.file
+                    )
+                })?;
+                utf16_column_to_dwarf(frame_contents, frame.start)?;
+                utf16_column_to_dwarf(frame_contents, frame.end)?;
+            }
+            generated_ranges.push(DebugGeneratedRange {
+                start: Some(range.start),
+                end: Some(range.end),
+                source_id: range.source_id.clone(),
+                reason: reason.clone(),
+                scope: scope.clone(),
+                bindings: bindings.clone(),
+                inline_chain: inline_chain.clone(),
+            });
+            // DWARF line 0 explicitly marks compiler/backend-generated code.
+            // Do not let an earlier user row's line number bleed into this range.
+            line_rows.insert(range.start, (primary_id, 0, 0));
+            continue;
+        }
+        let (path, start, end, scope, bindings, inline_chain) =
+            source_position(&range.source, &files)?;
+        let Source::User { file, .. } = &range.source else {
+            unreachable!()
+        };
+        let file_id = *file_ids
+            .get(file)
+            .context("source file is absent from DWARF line table")?;
+        let source_contents = &files.get(file).context("source file content is missing")?.1;
+        for frame in inline_chain {
+            let (_, frame_contents) = files.get(&frame.file).with_context(|| {
+                format!("inline frame references unknown source file {}", frame.file)
+            })?;
+            utf16_column_to_dwarf(frame_contents, frame.start)?;
+            utf16_column_to_dwarf(frame_contents, frame.end)?;
+        }
+        let column = utf16_column_to_dwarf(source_contents, start)?;
+        let end_column = utf16_column_to_dwarf(source_contents, end)?;
+        debug_ranges.push(DebugSourceRange {
+            start: Some(range.start),
+            end: Some(range.end),
+            source_id: range.source_id.clone(),
+            file_id: file.clone(),
+            path: path.to_owned(),
+            line: start.line,
+            column_utf16: start.column,
+            dwarf_column: column,
+            end_line: end.line,
+            end_column_utf16: end.column,
+            end_column_dwarf: end_column,
+            scope: scope.map(str::to_owned),
+            bindings: bindings.to_vec(),
+            inline_chain: inline_chain.to_vec(),
+        });
+        line_rows.insert(range.start, (file_id, u64::from(start.line), column));
+    }
+
+    ensure!(
+        !line_rows.is_empty(),
+        "no user source ranges were available for DWARF line table"
+    );
+    line_program.begin_sequence(Some(Address::Symbol {
+        symbol: 0,
+        addend: 0,
+    }));
+    for (offset, (file, line, column)) in line_rows {
+        ensure!(
+            offset < code_size,
+            "DWARF row starts past the end of the native function"
+        );
+        line_program.set_address(Address::Symbol {
+            symbol: 0,
+            addend: i64::from(offset),
+        });
+        let row = line_program.row();
+        row.file = file;
+        row.line = line;
+        row.column = column;
+        row.is_statement = line > 0;
+        line_program.generate_row();
+    }
+    line_program.end_sequence(u64::from(code_size));
+
+    let (mut sections, relocations) = make_sections();
+    let mut dwarf = DwarfUnit::new(encoding);
+    dwarf.unit.line_program = line_program;
+    let root = dwarf.unit.root();
+    {
+        let cu = dwarf.unit.get_mut(root);
+        cu.set(
+            constants::DW_AT_name,
+            AttributeValue::String(first_file.path.as_bytes().to_vec()),
+        );
+        cu.set(
+            constants::DW_AT_comp_dir,
+            AttributeValue::String(b".".to_vec()),
+        );
+        cu.set(
+            constants::DW_AT_producer,
+            AttributeValue::String(b"Ogma OGM-69 Cranelift debug emitter".to_vec()),
+        );
+        cu.set(
+            constants::DW_AT_language,
+            AttributeValue::Language(DW_LANG_lo_user),
+        );
+    }
+    let first_source_range = debug_ranges.first().context("no first source range")?;
+    let declaration_file = *file_ids
+        .get(&first_source_range.file_id)
+        .context("DWARF declaration file is missing from the line table")?;
+    let subprogram = dwarf.unit.add(root, constants::DW_TAG_subprogram);
+    {
+        let entry = dwarf.unit.get_mut(subprogram);
+        entry.set(
+            constants::DW_AT_name,
+            AttributeValue::String(function.name.as_bytes().to_vec()),
+        );
+        entry.set(
+            constants::DW_AT_linkage_name,
+            AttributeValue::String(function.symbol.as_bytes().to_vec()),
+        );
+        entry.set(
+            constants::DW_AT_decl_file,
+            AttributeValue::FileIndex(Some(declaration_file)),
+        );
+        entry.set(
+            constants::DW_AT_decl_line,
+            AttributeValue::Udata(u64::from(first_source_range.line)),
+        );
+        entry.set(
+            constants::DW_AT_decl_column,
+            AttributeValue::Udata(first_source_range.dwarf_column),
+        );
+        entry.set(constants::DW_AT_external, AttributeValue::Flag(true));
+        entry.set(
+            constants::DW_AT_low_pc,
+            AttributeValue::Address(Address::Symbol {
+                symbol: 0,
+                addend: 0,
+            }),
+        );
+        entry.set(
+            constants::DW_AT_high_pc,
+            AttributeValue::Udata(u64::from(code_size)),
+        );
+    }
+    dwarf
+        .write(&mut sections)
+        .context("write DWARF 5 sections")?;
+    emit_dwarf_object(output, &function.symbol, sections, relocations)?;
+
+    Ok((debug_ranges, generated_ranges))
+}
+
+/// Map Core IR source entries into distinct user and compiler-generated records.
+pub fn ranges_from_core_ir(
+    function: &NativeFunction,
+    document: &FunctionDocument,
+    repository_root: &Path,
+) -> Result<(Vec<DebugSourceRange>, Vec<DebugGeneratedRange>)> {
+    let mut files = HashMap::<String, (&SourceFile, String)>::new();
+    for file in &document.function.source_files {
+        let path = repository_root.join(file.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let contents = fs::read_to_string(&path)
+            .with_context(|| format!("read source file {}", path.display()))?;
+        files.insert(file.id.clone(), (file, contents));
+    }
+
+    let mut user_ranges = Vec::new();
+    let mut generated_ranges = Vec::new();
+    for entry in &function.source_map {
+        match &entry.source {
+            Source::User { file, .. } => {
+                let (path, start, end, scope, bindings, inline_chain) =
+                    source_position(&entry.source, &files)
+                        .with_context(|| format!("source-map entry {}", entry.id))?;
+                let source_contents = &files.get(file).context("source file content is missing")?.1;
+                for frame in inline_chain {
+                    let (_, frame_contents) = files.get(&frame.file).with_context(|| {
+                        format!("inline frame references unknown source file {}", frame.file)
+                    })?;
+                    utf16_column_to_dwarf(frame_contents, frame.start)?;
+                    utf16_column_to_dwarf(frame_contents, frame.end)?;
+                }
+                user_ranges.push(DebugSourceRange {
+                    start: None,
+                    end: None,
+                    source_id: entry.id.clone(),
+                    file_id: file.clone(),
+                    path: path.to_owned(),
+                    line: start.line,
+                    column_utf16: start.column,
+                    dwarf_column: utf16_column_to_dwarf(source_contents, start)?,
+                    end_line: end.line,
+                    end_column_utf16: end.column,
+                    end_column_dwarf: utf16_column_to_dwarf(source_contents, end)?,
+                    scope: scope.map(str::to_owned),
+                    bindings: bindings.to_vec(),
+                    inline_chain: inline_chain.to_vec(),
+                });
+            }
+            Source::Generated {
+                reason,
+                scope,
+                bindings,
+                inline_chain,
+                ..
+            } => {
+                ensure!(
+                    !reason.trim().is_empty(),
+                    "generated source entry has no reason"
+                );
+                for frame in inline_chain {
+                    let (_, frame_contents) = files.get(&frame.file).with_context(|| {
+                        format!(
+                            "generated inline frame references unknown source file {}",
+                            frame.file
+                        )
+                    })?;
+                    utf16_column_to_dwarf(frame_contents, frame.start)?;
+                    utf16_column_to_dwarf(frame_contents, frame.end)?;
+                }
+                generated_ranges.push(DebugGeneratedRange {
+                    start: None,
+                    end: None,
+                    source_id: entry.id.clone(),
+                    reason: reason.clone(),
+                    scope: scope.clone(),
+                    bindings: bindings.clone(),
+                    inline_chain: inline_chain.clone(),
+                });
+            }
+        }
+    }
+    ensure!(!user_ranges.is_empty(), "Core IR has no user source ranges");
+    Ok((user_ranges, generated_ranges))
+}
+
+/// Inputs for a versioned native debug manifest.
+pub struct NativeDebugBuild<'a> {
+    pub backend: &'a str,
+    pub revision: &'a str,
+    pub compiler: &'a str,
+    pub abi: NativeAbiVersion,
+    pub code_path: &'a Path,
+    pub debug_path: &'a Path,
+    pub executable_path: &'a Path,
+    pub symbols_path: &'a Path,
+    pub function: &'a NativeFunction,
+    pub document: &'a FunctionDocument,
+    pub source_ranges: Vec<DebugSourceRange>,
+    pub generated_ranges: Vec<DebugGeneratedRange>,
+    pub repository_root: &'a Path,
+    pub capabilities: DebugCapabilities,
+}
+
+/// Construct the manifest after native and split post-mortem artifacts have been emitted.
+pub fn build_manifest(build: NativeDebugBuild<'_>) -> Result<NativeDebugManifest> {
+    let source_files = source_file_records(build.document, build.repository_root)?;
+    ensure!(
+        !build.revision.is_empty(),
+        "source revision must not be empty"
+    );
+    Ok(NativeDebugManifest {
+        format: NATIVE_DEBUG_FORMAT.to_owned(),
+        version: NATIVE_DEBUG_VERSION.to_owned(),
+        backend: build.backend.to_owned(),
+        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        source_revision: build.revision.to_owned(),
+        compiler: build.compiler.to_owned(),
+        core_ir_contract: "ogma.core-ir/1.0.0".to_owned(),
+        native_abi: build.abi,
+        optimization_profile: "native-speed; DWARF 5; split post-mortem symbols".to_owned(),
+        dwarf_version: 5,
+        dwarf_language: "DW_LANG_lo_user (Ogma ECMAScript/TypeScript)".to_owned(),
+        function_id: build.function.id.clone(),
+        function_name: build.function.name.clone(),
+        linkage_name: build.function.symbol.clone(),
+        code: artifact(build.code_path)?,
+        debug: artifact(build.debug_path)?,
+        linked_executable: artifact(build.executable_path)?,
+        postmortem_symbols: artifact(build.symbols_path)?,
+        source_files,
+        source_ranges: build.source_ranges,
+        generated_ranges: build.generated_ranges,
+        capabilities: build.capabilities,
+    })
+}
+
+pub fn write_manifest(path: &Path, manifest: &NativeDebugManifest) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(manifest).context("serialize native debug manifest")?;
+    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_columns_are_converted_to_one_based_utf8_columns() {
+        let source = "aé😀z";
+        assert_eq!(
+            utf16_column_to_dwarf(source, SourcePosition { line: 1, column: 0 }).unwrap(),
+            0
+        );
+        assert_eq!(
+            utf16_column_to_dwarf(source, SourcePosition { line: 1, column: 1 }).unwrap(),
+            2
+        );
+        assert_eq!(
+            utf16_column_to_dwarf(source, SourcePosition { line: 1, column: 2 }).unwrap(),
+            4
+        );
+        assert_eq!(
+            utf16_column_to_dwarf(source, SourcePosition { line: 1, column: 4 }).unwrap(),
+            8
+        );
+    }
+
+    #[test]
+    fn utf16_columns_reject_surrogate_splits_and_out_of_range_positions() {
+        let source = "a😀z";
+        assert!(utf16_column_to_dwarf(source, SourcePosition { line: 1, column: 2 }).is_err());
+        assert!(utf16_column_to_dwarf(source, SourcePosition { line: 1, column: 9 }).is_err());
+    }
+
+    #[test]
+    fn source_range_manifest_preserves_inline_provenance_without_reinterpreting_it() {
+        let range = DebugSourceRange {
+            start: Some(4),
+            end: Some(8),
+            source_id: "instruction-1".to_owned(),
+            file_id: "source-1".to_owned(),
+            path: "src/example.ts".to_owned(),
+            line: 3,
+            column_utf16: 2,
+            dwarf_column: 3,
+            end_line: 3,
+            end_column_utf16: 6,
+            end_column_dwarf: 7,
+            scope: Some("scope-1".to_owned()),
+            bindings: vec!["binding-1".to_owned()],
+            inline_chain: vec![SourceFrame {
+                function: "inlinedFunction".to_owned(),
+                file: "source-2".to_owned(),
+                start: SourcePosition { line: 8, column: 1 },
+                end: SourcePosition { line: 8, column: 5 },
+            }],
+        };
+        let value = serde_json::to_value(range).unwrap();
+        assert_eq!(value["inline_chain"][0]["function"], "inlinedFunction");
+        assert_eq!(value["inline_chain"][0]["file"], "source-2");
+        assert_eq!(value["inline_chain"][0]["start"]["column"], 1);
+        assert_eq!(value["inline_chain"][0]["end"]["column"], 5);
+    }
+
+    #[test]
+    fn generated_ranges_record_reason_without_inventing_a_user_file_or_line() {
+        let range = DebugGeneratedRange {
+            start: Some(12),
+            end: Some(16),
+            source_id: "generated-1".to_owned(),
+            reason: "lowering-generated conversion".to_owned(),
+            scope: Some("scope-1".to_owned()),
+            bindings: vec!["binding-1".to_owned()],
+            inline_chain: Vec::new(),
+        };
+        let value = serde_json::to_value(range).unwrap();
+        assert_eq!(value["reason"], "lowering-generated conversion");
+        assert_eq!(value["start"], 12);
+        assert_eq!(value["end"], 16);
+        assert!(value.get("file_id").is_none());
+        assert!(value.get("line").is_none());
+    }
+
+    #[test]
+    fn native_debug_manifest_rejects_tampered_artifact_bytes() {
+        let directory = std::env::temp_dir().join(format!("ogm69-manifest-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let code = directory.join("code.o");
+        let debug = directory.join("debug.o");
+        fs::write(&code, b"code").unwrap();
+        fs::write(&debug, b"debug").unwrap();
+        let code_record = DebugArtifact {
+            file: "code.o".to_owned(),
+            size: 4,
+            sha256: sha256(b"code"),
+            sections: Vec::new(),
+        };
+        let debug_record = DebugArtifact {
+            file: "debug.o".to_owned(),
+            size: 5,
+            sha256: sha256(b"debug"),
+            sections: Vec::new(),
+        };
+        fs::write(&debug, b"tampered").unwrap();
+        assert!(validate_artifact(&debug_record, &debug).is_err());
+        validate_artifact(&code_record, &code).unwrap();
+        let _ = fs::remove_dir_all(directory);
+    }
+}
+
+use super::NativeType;
+use inkwell::{
+    builder::Builder,
+    context::{AsContextRef, Context},
+    module::{FlagBehavior, Module},
+    values::{AsValueRef, FunctionValue},
+};
+use llvm_sys::{
+    core::{LLVMGetFirstInstruction, LLVMSetCurrentDebugLocation2},
+    debuginfo::{
+        LLVMCreateDIBuilder, LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateDebugLocation,
+        LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile, LLVMDIBuilderCreateFunction,
+        LLVMDIBuilderCreateLexicalBlockFile, LLVMDIBuilderCreateParameterVariable,
+        LLVMDIBuilderCreateSubroutineType, LLVMDIBuilderFinalize, LLVMDIBuilderInsertDbgValueAtEnd,
+        LLVMDIBuilderInsertDbgValueBefore, LLVMDebugMetadataVersion, LLVMDisposeDIBuilder,
+        LLVMSetSubprogram,
+    },
+    prelude::{LLVMContextRef, LLVMDIBuilderRef, LLVMMetadataRef},
+};
+
+unsafe extern "C" {
+    // LLVM's C API models DWARF language as a C enum. Passing the raw u32 value
+    // through this ABI avoids transmuting an unknown discriminant into llvm-sys's
+    // closed Rust enum. 0x8000 is the standard DW_LANG_lo_user extension point.
+    #[link_name = "LLVMDIBuilderCreateCompileUnit"]
+    fn ogma_llvm_create_compile_unit(
+        builder: LLVMDIBuilderRef,
+        language: u32,
+        file: LLVMMetadataRef,
+        producer: *const std::ffi::c_char,
+        producer_len: usize,
+        is_optimized: i32,
+        flags: *const std::ffi::c_char,
+        flags_len: usize,
+        runtime_version: u32,
+        split_name: *const std::ffi::c_char,
+        split_name_len: usize,
+        emission_kind: u32,
+        dwo_id: u32,
+        split_debug_inlining: i32,
+        debug_info_for_profiling: i32,
+        sysroot: *const std::ffi::c_char,
+        sysroot_len: usize,
+        sdk: *const std::ffi::c_char,
+        sdk_len: usize,
+    ) -> LLVMMetadataRef;
+}
+
+/// LLVM DIBuilder wrapper using DW_LANG_lo_user for JavaScript/TypeScript source.
+/// Source-language identity remains explicit in the Ogma manifest as well.
+pub struct LlvmDebugInfo {
+    builder: LLVMDIBuilderRef,
+    context: LLVMContextRef,
+    compile_unit: LLVMMetadataRef,
+    subprogram: LLVMMetadataRef,
+    primary_file: LLVMMetadataRef,
+    file_by_id: HashMap<String, LLVMMetadataRef>,
+    file_contents: HashMap<String, String>,
+    finalized: bool,
+}
+
+impl LlvmDebugInfo {
+    pub fn attach<'ctx>(
+        context: &'ctx Context,
+        module: &Module<'ctx>,
+        native_function_value: FunctionValue<'ctx>,
+        function: &NativeFunction,
+        document: &FunctionDocument,
+        repository_root: &Path,
+    ) -> Result<Self> {
+        ensure!(
+            !document.function.source_files.is_empty(),
+            "LLVM debug metadata requires at least one source file"
+        );
+        let debug_builder = unsafe { LLVMCreateDIBuilder(module.as_mut_ptr()) };
+        ensure!(!debug_builder.is_null(), "LLVM failed to create DIBuilder");
+
+        let result = (|| {
+            let mut file_by_id = HashMap::new();
+            let mut file_contents = HashMap::new();
+            for source in &document.function.source_files {
+                let absolute =
+                    repository_root.join(source.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let contents = fs::read_to_string(&absolute)
+                    .with_context(|| format!("read LLVM debug source {}", absolute.display()))?;
+                let filename = Path::new(&source.path)
+                    .file_name()
+                    .context("LLVM debug source path has no filename")?
+                    .to_string_lossy()
+                    .into_owned();
+                let directory = Path::new(&source.path)
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let file = unsafe {
+                    LLVMDIBuilderCreateFile(
+                        debug_builder,
+                        filename.as_ptr().cast(),
+                        filename.len(),
+                        directory.as_ptr().cast(),
+                        directory.len(),
+                    )
+                };
+                ensure!(
+                    !file.is_null(),
+                    "LLVM failed to create DIFile for {}",
+                    source.path
+                );
+                file_by_id.insert(source.id.clone(), file);
+                file_contents.insert(source.id.clone(), contents);
+            }
+
+            let primary_source = document
+                .function
+                .source_files
+                .first()
+                .context("LLVM primary source file is missing")?;
+            let primary_file = *file_by_id
+                .get(&primary_source.id)
+                .context("LLVM primary source DIFile is missing")?;
+            let version = unsafe { LLVMDebugMetadataVersion() };
+            module.add_basic_value_flag(
+                "Debug Info Version",
+                FlagBehavior::Warning,
+                context.i32_type().const_int(u64::from(version), false),
+            );
+            module.add_basic_value_flag(
+                "Dwarf Version",
+                FlagBehavior::Warning,
+                context.i32_type().const_int(5, false),
+            );
+            let producer = b"Ogma OGM-69 LLVM debug emitter";
+            let empty = b"";
+            let compile_unit = unsafe {
+                ogma_llvm_create_compile_unit(
+                    debug_builder,
+                    OGMA_DWARF_LANGUAGE,
+                    primary_file,
+                    producer.as_ptr().cast(),
+                    producer.len(),
+                    1,
+                    empty.as_ptr().cast(),
+                    0,
+                    0,
+                    empty.as_ptr().cast(),
+                    0,
+                    1,
+                    0,
+                    1,
+                    0,
+                    empty.as_ptr().cast(),
+                    0,
+                    empty.as_ptr().cast(),
+                    0,
+                )
+            };
+            ensure!(
+                !compile_unit.is_null(),
+                "LLVM failed to create Ogma DWARF compile unit"
+            );
+
+            let return_type = create_llvm_debug_type(debug_builder, function.return_type)?;
+            let mut parameter_types = vec![return_type];
+            for parameter in &function.parameters {
+                parameter_types.push(create_llvm_debug_type(debug_builder, parameter.value_type)?);
+            }
+            let function_type = unsafe {
+                LLVMDIBuilderCreateSubroutineType(
+                    debug_builder,
+                    primary_file,
+                    parameter_types.as_mut_ptr(),
+                    u32::try_from(parameter_types.len())
+                        .context("too many LLVM debug parameter types")?,
+                    0,
+                )
+            };
+            ensure!(
+                !function_type.is_null(),
+                "LLVM failed to create DISubroutineType"
+            );
+
+            let first_user_span = function
+                .source_map
+                .iter()
+                .find_map(|entry| match &entry.source {
+                    Source::User { file, start, .. } => Some((file, *start)),
+                    Source::Generated { .. } => None,
+                })
+                .context("LLVM debug function has no user source span")?;
+            let debug_file = *file_by_id
+                .get(first_user_span.0)
+                .context("LLVM debug function source file is missing")?;
+            let linkage = function.symbol.as_bytes();
+            let name = function.name.as_bytes();
+            let subprogram = unsafe {
+                LLVMDIBuilderCreateFunction(
+                    debug_builder,
+                    compile_unit,
+                    name.as_ptr().cast(),
+                    name.len(),
+                    linkage.as_ptr().cast(),
+                    linkage.len(),
+                    debug_file,
+                    first_user_span.1.line,
+                    function_type,
+                    0,
+                    1,
+                    first_user_span.1.line,
+                    0,
+                    1,
+                )
+            };
+            ensure!(!subprogram.is_null(), "LLVM failed to create DISubprogram");
+            unsafe {
+                LLVMSetSubprogram(native_function_value.as_value_ref(), subprogram);
+            }
+
+            let mut info = Self {
+                builder: debug_builder,
+                context: context.as_ctx_ref(),
+                compile_unit,
+                subprogram,
+                primary_file,
+                file_by_id,
+                file_contents,
+                finalized: false,
+            };
+
+            info.emit_parameter_locations(native_function_value, function, document)?;
+            Ok(info)
+        })();
+
+        match result {
+            Ok(info) => Ok(info),
+            Err(error) => {
+                unsafe {
+                    LLVMDIBuilderFinalize(debug_builder);
+                    LLVMDisposeDIBuilder(debug_builder);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn emit_parameter_locations(
+        &mut self,
+        native_function_value: FunctionValue,
+        function: &NativeFunction,
+        document: &FunctionDocument,
+    ) -> Result<()> {
+        let first_source = function
+            .source_map
+            .iter()
+            .find(|entry| matches!(entry.source, Source::User { .. }))
+            .context("LLVM parameter locations require at least one source span")?;
+        let location = self.location(&first_source.source)?;
+        let Source::User { file, start, .. } = &first_source.source else {
+            unreachable!("first LLVM debug source must be user-authored")
+        };
+        let parameter_file = *self
+            .file_by_id
+            .get(file)
+            .with_context(|| format!("LLVM parameter source file {file} is missing"))?;
+        let entry_block = native_function_value
+            .get_first_basic_block()
+            .context("LLVM function has no entry block for parameter locations")?;
+        let first_instruction = unsafe { LLVMGetFirstInstruction(entry_block.as_mut_ptr()) };
+        let expression =
+            unsafe { LLVMDIBuilderCreateExpression(self.builder, std::ptr::null_mut(), 0) };
+        ensure!(
+            !expression.is_null(),
+            "LLVM failed to create empty DIExpression"
+        );
+
+        for (index, parameter) in function.parameters.iter().enumerate() {
+            let source_parameter = document
+                .function
+                .parameters
+                .get(index)
+                .context("Core IR parameter metadata is incomplete")?;
+            if source_parameter.name.is_empty() {
+                continue;
+            }
+            let parameter_value = native_function_value
+                .get_nth_param(index as u32)
+                .context("LLVM parameter value missing")?;
+            let parameter_type = create_llvm_debug_type(self.builder, parameter.value_type)?;
+            let name = source_parameter.name.as_bytes();
+            let variable = unsafe {
+                LLVMDIBuilderCreateParameterVariable(
+                    self.builder,
+                    self.subprogram,
+                    name.as_ptr().cast(),
+                    name.len(),
+                    u32::try_from(index + 1).context("LLVM parameter index overflow")?,
+                    parameter_file,
+                    start.line,
+                    parameter_type,
+                    1,
+                    0,
+                )
+            };
+            ensure!(
+                !variable.is_null(),
+                "LLVM failed to create parameter variable"
+            );
+            unsafe {
+                if first_instruction.is_null() {
+                    LLVMDIBuilderInsertDbgValueAtEnd(
+                        self.builder,
+                        parameter_value.as_value_ref(),
+                        variable,
+                        expression,
+                        location,
+                        entry_block.as_mut_ptr(),
+                    );
+                } else {
+                    LLVMDIBuilderInsertDbgValueBefore(
+                        self.builder,
+                        parameter_value.as_value_ref(),
+                        variable,
+                        expression,
+                        location,
+                        first_instruction,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn location(&mut self, source: &Source) -> Result<LLVMMetadataRef> {
+        let Source::User { file, start, .. } = source else {
+            // A line-zero row explicitly prevents compiler-generated instructions
+            // from inheriting a preceding user source location in the line table.
+            let location = unsafe {
+                LLVMDIBuilderCreateDebugLocation(
+                    self.context,
+                    0,
+                    0,
+                    self.subprogram,
+                    std::ptr::null_mut(),
+                )
+            };
+            ensure!(
+                !location.is_null(),
+                "LLVM failed to create a generated-code DILocation"
+            );
+            return Ok(location);
+        };
+        let file_ref = *self
+            .file_by_id
+            .get(file)
+            .with_context(|| format!("LLVM source map references unknown file ID {file}"))?;
+        let contents = self
+            .file_contents
+            .get(file)
+            .context("LLVM source file contents missing")?;
+        let column = utf16_column_to_dwarf(contents, *start)?;
+        let scope = if file_ref == self.primary_file {
+            self.subprogram
+        } else {
+            unsafe {
+                LLVMDIBuilderCreateLexicalBlockFile(self.builder, self.subprogram, file_ref, 0)
+            }
+        };
+        // Core IR currently carries inline function/source spans without an
+        // explicit caller callsite relation or frame ordering contract. Preserve
+        // that provenance in the manifest, but do not fabricate DWARF inlined_at.
+        let location = unsafe {
+            LLVMDIBuilderCreateDebugLocation(
+                self.context,
+                start.line,
+                u32::try_from(column).context("source column exceeds LLVM limit")?,
+                scope,
+                std::ptr::null_mut(),
+            )
+        };
+        ensure!(
+            !location.is_null(),
+            "LLVM failed to create source DILocation"
+        );
+        Ok(location)
+    }
+
+    pub fn set_location(&mut self, builder: &Builder, source: &Source) -> Result<()> {
+        let location = self.location(source)?;
+        unsafe { LLVMSetCurrentDebugLocation2(builder.as_mut_ptr(), location) };
+        Ok(())
+    }
+
+    pub fn finalize(&mut self) {
+        if !self.finalized {
+            unsafe { LLVMDIBuilderFinalize(self.builder) };
+            self.finalized = true;
+        }
+    }
+}
+
+impl Drop for LlvmDebugInfo {
+    fn drop(&mut self) {
+        if !self.builder.is_null() {
+            if !self.finalized {
+                unsafe { LLVMDIBuilderFinalize(self.builder) };
+            }
+            unsafe { LLVMDisposeDIBuilder(self.builder) };
+            self.builder = std::ptr::null_mut();
+        }
+    }
+}
+
+fn create_llvm_debug_type(
+    builder: LLVMDIBuilderRef,
+    native_type: NativeType,
+) -> Result<LLVMMetadataRef> {
+    let (name, size, encoding) = match native_type {
+        NativeType::F64 => (b"number".as_slice(), 64_u64, 0x04_u32),
+        NativeType::I1 => (b"boolean".as_slice(), 1_u64, 0x02_u32),
+        NativeType::GcRef => {
+            let name = b"opaque JavaScript reference";
+            let value = unsafe {
+                llvm_sys::debuginfo::LLVMDIBuilderCreateUnspecifiedType(
+                    builder,
+                    name.as_ptr().cast(),
+                    name.len(),
+                )
+            };
+            ensure!(
+                !value.is_null(),
+                "LLVM failed to create opaque-reference DIType"
+            );
+            return Ok(value);
+        }
+    };
+    let value = unsafe {
+        LLVMDIBuilderCreateBasicType(builder, name.as_ptr().cast(), name.len(), size, encoding, 0)
+    };
+    ensure!(!value.is_null(), "LLVM failed to create primitive DIType");
+    Ok(value)
+}

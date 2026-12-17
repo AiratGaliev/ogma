@@ -16,7 +16,7 @@ pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
-        AbiParam, Block, InstBuilder, UserFuncName, Value as ClifValue,
+        AbiParam, Block, InstBuilder, SourceLoc, UserFuncName, Value as ClifValue,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -49,6 +49,8 @@ use std::{
 
 #[path = "native_gc_liveness.rs"]
 pub mod native_gc_liveness;
+#[path = "ogm69_native_debug_info.rs"]
+pub mod ogm69_native_debug_info;
 use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
 
 /// Physical type emitted by this deliberately narrow first native profile.
@@ -279,6 +281,19 @@ pub struct SourceMapEntry {
     /// Original instruction identity or block terminator identity.
     pub id: String,
     /// Original Core IR source record.
+    pub source: Source,
+}
+
+/// Machine-code byte range that retains an exact Core IR source-map entry.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeCodeRange {
+    /// Inclusive byte offset from the start of the native function.
+    pub start: u32,
+    /// Exclusive byte offset from the start of the native function.
+    pub end: u32,
+    /// Stable Core IR instruction or terminator identity.
+    pub source_id: String,
+    /// Exact source provenance retained by Core IR.
     pub source: Source,
 }
 
@@ -2941,6 +2956,22 @@ fn verify_native_edge(
 
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
+    compile_cranelift_inner(function, path, false).map(|(elapsed, _, _)| elapsed)
+}
+
+/// Compile Cranelift code while retaining the backend's real machine-code source ranges.
+pub fn compile_cranelift_with_source_locations(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
+    compile_cranelift_inner(function, path, true)
+}
+
+fn compile_cranelift_inner(
+    function: &NativeFunction,
+    path: &Path,
+    collect_source_locations: bool,
+) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
         bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
@@ -2970,6 +3001,31 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
     context.func.name = UserFuncName::user(0, function_id.as_u32());
     context.func.signature = entry_signature;
     let mut builder_context = FunctionBuilderContext::new();
+    let mut source_loc_by_id = HashMap::<String, SourceLoc>::new();
+    let mut source_by_loc = HashMap::<u32, SourceMapEntry>::new();
+    if collect_source_locations {
+        for entry in &function.source_map {
+            let next = u32::try_from(source_loc_by_id.len() + 1)
+                .context("Cranelift source-location index overflow")?;
+            ensure!(
+                next < 0x7fff_ffff,
+                "Cranelift source-location index exhausted"
+            );
+            let source_loc = SourceLoc::new(next);
+            ensure!(
+                source_loc_by_id
+                    .insert(entry.id.clone(), source_loc)
+                    .is_none(),
+                "duplicate Cranelift source-map identity {}",
+                entry.id
+            );
+            source_by_loc.insert(next, entry.clone());
+        }
+        ensure!(
+            !source_loc_by_id.is_empty(),
+            "native function has no Core IR source locations to emit"
+        );
+    }
 
     {
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
@@ -3015,6 +3071,18 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
             let target = *clif_blocks.get(&block.id).unwrap();
             builder.switch_to_block(target);
             for instruction in &block.instructions {
+                if collect_source_locations {
+                    let source_loc = source_loc_by_id
+                        .get(&instruction.id)
+                        .copied()
+                        .with_context(|| {
+                            format!(
+                                "Cranelift source map missing instruction {}",
+                                instruction.id
+                            )
+                        })?;
+                    builder.set_srcloc(source_loc);
+                }
                 let value = match &instruction.operation {
                     NativeOperation::Constant {
                         constant: NativeConstant::F64 { bits },
@@ -3126,6 +3194,17 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
                 values.insert(instruction.result.clone(), value);
             }
 
+            if collect_source_locations {
+                let terminator_id = format!("{}:terminator", block.id);
+                let source_loc =
+                    source_loc_by_id
+                        .get(&terminator_id)
+                        .copied()
+                        .with_context(|| {
+                            format!("Cranelift source map missing terminator {terminator_id}")
+                        })?;
+                builder.set_srcloc(source_loc);
+            }
             match &block.terminator {
                 NativeTerminator::Jump {
                     target, arguments, ..
@@ -3210,9 +3289,71 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
         builder.finalize(module.target_config());
     }
     module.define_function(function_id, &mut context)?;
+    let mut code_ranges = Vec::new();
+    let code_size = if collect_source_locations {
+        let compiled = context
+            .compiled_code()
+            .context("Cranelift did not retain its compiled machine-code buffer")?;
+        let size = u32::try_from(compiled.code_buffer().len())
+            .context("Cranelift machine-code function exceeds 32-bit debug range")?;
+        let base = context.func.params.base_srcloc();
+        for range in compiled.buffer.get_srclocs_sorted() {
+            let location = if range.loc.is_abs() {
+                range.loc.as_abs()
+            } else {
+                range.loc.relocate(base)
+            };
+            let generated_entry;
+            let entry = if location.is_default() {
+                generated_entry = SourceMapEntry {
+                    id: format!("backend-generated:{}-{}", range.start, range.end),
+                    source: Source::Generated {
+                        reason: "backend-emitted machine code without a Core IR source location"
+                            .to_owned(),
+                        scope: None,
+                        bindings: Vec::new(),
+                        suspension: None,
+                        inline_chain: Vec::new(),
+                    },
+                };
+                &generated_entry
+            } else {
+                source_by_loc.get(&location.bits()).with_context(|| {
+                    format!(
+                        "Cranelift emitted unknown source-location id {}",
+                        location.bits()
+                    )
+                })?
+            };
+            ensure!(
+                range.start < range.end && range.end <= size,
+                "Cranelift emitted an invalid source range {}..{} for {} bytes",
+                range.start,
+                range.end,
+                size
+            );
+            code_ranges.push(NativeCodeRange {
+                start: range.start,
+                end: range.end,
+                source_id: entry.id.clone(),
+                source: entry.source.clone(),
+            });
+        }
+        ensure!(
+            !code_ranges.is_empty(),
+            "Cranelift emitted no machine-code source ranges"
+        );
+        (size, code_ranges)
+    } else {
+        (0, Vec::new())
+    };
     module.clear_context(&mut context);
     fs::write(path, module.finish().emit()?)?;
-    Ok(started.elapsed().as_nanos() as u64)
+    Ok((
+        started.elapsed().as_nanos() as u64,
+        code_size.0,
+        code_size.1,
+    ))
 }
 
 /// Compile one shared native plan into an LLVM PIC object.
@@ -3414,10 +3555,29 @@ pub fn compile_llvm(function: &NativeFunction, path: &Path) -> Result<u64> {
     compile_llvm_with_passes(function, path, None)
 }
 
+/// Compile LLVM code with DWARF locations and parameter locations.
+pub fn compile_llvm_with_debug(
+    function: &NativeFunction,
+    document: &FunctionDocument,
+    repository_root: &Path,
+    path: &Path,
+) -> Result<u64> {
+    compile_llvm_inner(function, path, None, Some((document, repository_root)))
+}
+
 pub fn compile_llvm_with_passes(
     function: &NativeFunction,
     path: &Path,
     pass_pipeline: Option<&str>,
+) -> Result<u64> {
+    compile_llvm_inner(function, path, pass_pipeline, None)
+}
+
+fn compile_llvm_inner(
+    function: &NativeFunction,
+    path: &Path,
+    pass_pipeline: Option<&str>,
+    debug_document: Option<(&FunctionDocument, &Path)>,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -3467,6 +3627,18 @@ pub fn compile_llvm_with_passes(
         );
     }
     let builder = context.create_builder();
+    let mut debug_info = debug_document
+        .map(|(document, repository_root)| {
+            ogm69_native_debug_info::LlvmDebugInfo::attach(
+                &context,
+                &module,
+                native_function,
+                function,
+                document,
+                repository_root,
+            )
+        })
+        .transpose()?;
     let mut values = HashMap::<String, BasicValueEnum>::new();
     for (index, parameter) in function.parameters.iter().enumerate() {
         let value = native_function
@@ -3493,6 +3665,16 @@ pub fn compile_llvm_with_passes(
         let current = *llvm_blocks.get(&block.id).context("LLVM block missing")?;
         builder.position_at_end(current);
         for instruction in &block.instructions {
+            if let Some(debug_info) = debug_info.as_mut() {
+                let source = function
+                    .source_map
+                    .iter()
+                    .find(|entry| entry.id == instruction.id)
+                    .with_context(|| {
+                        format!("LLVM source map missing instruction {}", instruction.id)
+                    })?;
+                debug_info.set_location(&builder, &source.source)?;
+            }
             let value: BasicValueEnum = match &instruction.operation {
                 NativeOperation::Constant {
                     constant: NativeConstant::F64 { bits },
@@ -3625,6 +3807,15 @@ pub fn compile_llvm_with_passes(
             values.insert(instruction.result.clone(), value);
         }
 
+        if let Some(debug_info) = debug_info.as_mut() {
+            let terminator_id = format!("{}:terminator", block.id);
+            let source = function
+                .source_map
+                .iter()
+                .find(|entry| entry.id == terminator_id)
+                .with_context(|| format!("LLVM source map missing terminator {terminator_id}"))?;
+            debug_info.set_location(&builder, &source.source)?;
+        }
         match &block.terminator {
             NativeTerminator::Jump {
                 target, arguments, ..
@@ -3685,6 +3876,9 @@ pub fn compile_llvm_with_passes(
                 builder.build_unreachable()?;
             }
         }
+    }
+    if let Some(debug_info) = debug_info.as_mut() {
+        debug_info.finalize();
     }
     module
         .verify()
