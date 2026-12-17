@@ -2744,6 +2744,53 @@ jobs:
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["production_backend_selected"] is False
           assert report["core_ir_contract"] == "ogma.core-ir/1.0.0"
+
+          # Bind the split-symbol proof to the checked-in hybrid-native Release
+          # profile: interactive tooling is excluded while source maps, debug
+          # symbols and crash artifacts remain externally retainable.
+          profile_set = json.loads(
+              Path("contracts/runtime-profiles/v1/profiles.json").read_text(encoding="utf-8")
+          )
+          release_profile = next(
+              item for item in profile_set["profiles"] if item["id"] == "hybrid-native-release"
+          )
+          assert release_profile["buildMode"] == "release"
+          assert release_profile["executionBackend"] == "hybrid-native"
+          assert all(value is False for value in release_profile["tooling"].values())
+          assert release_profile["metadata"] == {
+              "sourceDebugMetadata": "stripped",
+              "sourceMaps": "external",
+              "debugSymbols": "external",
+              "crashArtifacts": "external",
+          }
+          assert release_profile["rustBuild"]["debug"] is True
+          assert release_profile["rustBuild"]["strip"] == "debuginfo"
+          assert release_profile["aotBuild"] == {
+              "enabled": True,
+              "optimization": "aggressive",
+              "debugInfo": "full",
+              "symbols": "external",
+          }
+          assert "dap-transport" in release_profile["excludeComponents"]
+          assert "runtime-inspector" in release_profile["excludeComponents"]
+          assert "tools.dap-transport" not in release_profile["featureFlags"]
+          assert report["release_profile"] == {
+              "id": "hybrid-native-release",
+              "build_mode": "release",
+              "execution_backend": "hybrid-native",
+              "interactive_debugger": False,
+              "dap_transport": False,
+              "inspector": False,
+              "source_debug_metadata": "stripped",
+              "source_maps": "external",
+              "debug_symbols": "external",
+              "crash_artifacts": "external",
+              "rust_strip_policy": "debuginfo",
+              "aot_debug_info": "full",
+              "aot_symbols": "external",
+              "policy_verified": True,
+          }
+
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
 
@@ -2794,7 +2841,8 @@ jobs:
               assert manifest_path.is_file()
               manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
               assert manifest["format"] == "ogma.native-debug"
-              assert manifest["version"] == "1.0.0"
+              assert manifest["version"] == "1.1.0"
+              assert manifest["release_profile"] == "hybrid-native-release"
               assert manifest["backend"] == backend
               assert manifest["target_triple"] == report["target"]
               assert manifest["source_revision"] == report["source_revision"]

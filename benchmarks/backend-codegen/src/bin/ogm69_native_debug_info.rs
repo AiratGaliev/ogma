@@ -12,7 +12,8 @@ use core_ir_lowering::{
     compile_llvm_with_debug, lower_function,
     ogm69_native_debug_info::{
         DebugCapabilities, NativeAbiVersion, NativeDebugBuild, build_manifest,
-        emit_cranelift_dwarf, ranges_from_core_ir, write_manifest,
+        emit_cranelift_dwarf, ranges_from_core_ir, validate_hybrid_native_release_profile,
+        write_manifest,
     },
 };
 use ogma_core_ir::{FunctionDocument, parse_and_verify};
@@ -474,6 +475,9 @@ fn main() -> Result<()> {
         "OGM-69 proof supports only {TARGET}, got {}",
         target_lexicon::HOST
     );
+    // Fail closed unless the repository's actual Hybrid Native Release profile
+    // disables interactive debugger tooling and routes AOT symbols externally.
+    let release_profile = validate_hybrid_native_release_profile(&root)?;
     let document = load_document(&root)?;
     let function = lower(&document)?;
     ensure!(
@@ -517,6 +521,7 @@ fn main() -> Result<()> {
         "target": TARGET,
         "proof_scope": "host-native x86_64 Linux DWARF and post-mortem symbol proof; no production backend selected",
         "production_backend_selected": false,
+        "release_profile": release_profile,
         "source_revision": revision,
         "core_ir_contract": "ogma.core-ir/1.0.0",
         "native_abi": { "major": abi.major, "minor": abi.minor, "patch": abi.patch },

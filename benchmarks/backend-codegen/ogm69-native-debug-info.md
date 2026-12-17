@@ -8,7 +8,7 @@ It does not select a production backend, add code generation to the interpreter/
 
 ## Artifact contract
 
-Each backend produces a versioned `ogma.native-debug/1.0.0` manifest. It binds the Core IR function and native ABI to:
+Each backend produces a versioned `ogma.native-debug/1.1.0` manifest. It binds the Core IR function, native ABI and `hybrid-native-release` profile to:
 
 - source revision, compiler/toolchain identity, target and optimization profile;
 - exact SHA-256 and size for the native code object, debug object, linked stripped executable and external post-mortem symbols;
@@ -38,9 +38,11 @@ LLVM object code contains its relocatable DWARF sections. Function-relative addr
 
 The proof links each object into the existing Cargo-managed Ogma native host, executes the exported C ABI function, extracts a separate debug file with GNU `objcopy --only-keep-debug`, strips the executable with `strip --strip-all`, and attaches the external file with `.gnu_debuglink`.
 
-The proof-only Rust host link explicitly uses `-C strip=none` so the repository's portable-interpreter Release strip policy cannot discard native sidecar DWARF before extraction. The runner then deliberately strips the executable after saving its external symbols. It checks that the stripped executable still runs and resolves an in-function address through `addr2line` using the separate symbols. CI independently inspects ELF sections, decoded line tables, DWARF validity, generated-range records, parameter locations and post-mortem address resolution.
+The proof-only Rust host link explicitly uses `-C strip=none` as the symbol-extraction stage: the runner first emits the external debug/symbol file, then strips the linked executable and adds `.gnu_debuglink`. It checks that the stripped executable still runs and resolves an in-function address through `addr2line` using the separate symbols.
 
-The workspace Release profile intentionally continues to strip symbols from its portable-interpreter baseline. This proof demonstrates a separate-symbol packaging path for native artifacts; integrating that lifecycle into a production AOT release profile belongs with the future production native-artifact pipeline.
+Before building either candidate, the runner reads the checked-in `hybrid-native-release` entry from `contracts/runtime-profiles/v1/profiles.json` and fails closed unless the profile disables the debugger API, interpreter hooks, DAP, Inspector, REPL, profiler and Hot Reload; strips embedded source/debug metadata; retains source maps, debug symbols and crash artifacts externally; and requests full AOT debug information with external symbols. The generated proof report records this exact profile policy, and CI independently compares the report against the checked-in profile document. The final proof executable is stripped more aggressively (`strip --strip-all`) than the profile's Rust-runtime strip setting (`debuginfo`); successful address resolution therefore demonstrates that the external symbol file remains usable even after the symbol table is removed from the executable.
+
+The root Cargo `release` profile remains the portable-interpreter baseline. This task verifies the hybrid-native Release profile contract and the native artifact split-symbol lifecycle, but does not wire a production application packager to consume the profile; that integration belongs to the production native-artifact pipeline.
 
 ## Capability matrix
 

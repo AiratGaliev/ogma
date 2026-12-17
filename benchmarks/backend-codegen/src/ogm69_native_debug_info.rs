@@ -20,6 +20,7 @@ use ogma_core_ir::{
     FunctionDocument, Source, SourceFile, SourceFrame, SourceLanguage, SourcePosition,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value as JsonValue, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -31,9 +32,150 @@ use std::{
 use super::{NativeCodeRange, NativeFunction};
 
 pub const NATIVE_DEBUG_FORMAT: &str = "ogma.native-debug";
-pub const NATIVE_DEBUG_VERSION: &str = "1.0.0";
+pub const NATIVE_DEBUG_VERSION: &str = "1.1.0";
 pub const OGMA_DWARF_LANGUAGE: u32 = 0x8000;
 const LLVM_DWARF_C89_LANGUAGE: u16 = 0x0001;
+pub const HYBRID_NATIVE_RELEASE_PROFILE_ID: &str = "hybrid-native-release";
+
+/// Validate the configured hybrid-native Release policy before producing
+/// post-mortem artifacts. This keeps the proof tied to the repository profile
+/// instead of silently exercising an unrelated ad-hoc strip configuration.
+pub fn validate_hybrid_native_release_profile(repository_root: &Path) -> Result<JsonValue> {
+    let path = repository_root.join("contracts/runtime-profiles/v1/profiles.json");
+    let contents = fs::read(&path)
+        .with_context(|| format!("read runtime profile contract {}", path.display()))?;
+    let profile_set: JsonValue =
+        serde_json::from_slice(&contents).context("parse runtime profile contract")?;
+    validate_hybrid_native_release_profile_document(&profile_set)
+}
+
+fn validate_hybrid_native_release_profile_document(profile_set: &JsonValue) -> Result<JsonValue> {
+    let profiles = profile_set
+        .get("profiles")
+        .and_then(JsonValue::as_array)
+        .context("runtime profile contract has no profiles array")?;
+    let profile = profiles
+        .iter()
+        .find(|profile| {
+            profile.get("id").and_then(JsonValue::as_str) == Some(HYBRID_NATIVE_RELEASE_PROFILE_ID)
+        })
+        .context("runtime profile contract is missing hybrid-native-release")?;
+
+    ensure!(
+        profile.get("buildMode").and_then(JsonValue::as_str) == Some("release"),
+        "hybrid-native-release must use release build mode"
+    );
+    ensure!(
+        profile.get("executionBackend").and_then(JsonValue::as_str) == Some("hybrid-native"),
+        "hybrid-native-release must select the hybrid-native execution backend"
+    );
+
+    let tooling = profile
+        .get("tooling")
+        .context("hybrid-native-release has no tooling policy")?;
+    for key in [
+        "debuggerApi",
+        "interpreterHooks",
+        "dapTransport",
+        "inspector",
+        "inspectorUi",
+        "repl",
+        "profilerHooks",
+        "hotReload",
+    ] {
+        ensure!(
+            tooling.get(key).and_then(JsonValue::as_bool) == Some(false),
+            "hybrid-native-release must disable interactive tooling {key}"
+        );
+    }
+
+    let metadata = profile
+        .get("metadata")
+        .context("hybrid-native-release has no metadata policy")?;
+    for (key, expected) in [
+        ("sourceDebugMetadata", "stripped"),
+        ("sourceMaps", "external"),
+        ("debugSymbols", "external"),
+        ("crashArtifacts", "external"),
+    ] {
+        ensure!(
+            metadata.get(key).and_then(JsonValue::as_str) == Some(expected),
+            "hybrid-native-release metadata policy {key} must be {expected}"
+        );
+    }
+
+    let rust_build = profile
+        .get("rustBuild")
+        .context("hybrid-native-release has no Rust build policy")?;
+    ensure!(
+        rust_build.get("debug").and_then(JsonValue::as_bool) == Some(true)
+            && rust_build.get("strip").and_then(JsonValue::as_str) == Some("debuginfo"),
+        "hybrid-native-release must retain Rust symbols while extracting external debug information"
+    );
+
+    let aot_build = profile
+        .get("aotBuild")
+        .context("hybrid-native-release has no AOT build policy")?;
+    ensure!(
+        aot_build.get("enabled").and_then(JsonValue::as_bool) == Some(true)
+            && aot_build.get("optimization").and_then(JsonValue::as_str) == Some("aggressive")
+            && aot_build.get("debugInfo").and_then(JsonValue::as_str) == Some("full")
+            && aot_build.get("symbols").and_then(JsonValue::as_str) == Some("external"),
+        "hybrid-native-release must emit full debug information and external AOT symbols"
+    );
+
+    let excluded = profile
+        .get("excludeComponents")
+        .and_then(JsonValue::as_array)
+        .context("hybrid-native-release has no excluded component list")?;
+    for component in [
+        "debugger-api",
+        "interpreter-debug-hooks",
+        "dap-transport",
+        "runtime-inspector",
+        "inspector-ui",
+        "repl",
+        "profiler-hooks",
+        "hot-reload",
+    ] {
+        ensure!(
+            excluded.iter().any(|item| item.as_str() == Some(component)),
+            "hybrid-native-release must exclude interactive component {component}"
+        );
+    }
+
+    let feature_flags = profile
+        .get("featureFlags")
+        .and_then(JsonValue::as_array)
+        .context("hybrid-native-release has no feature flag list")?;
+    for flag in [
+        "debug.api",
+        "debug.interpreter-hooks",
+        "tools.dap-transport",
+    ] {
+        ensure!(
+            !feature_flags.iter().any(|item| item.as_str() == Some(flag)),
+            "hybrid-native-release must not enable interactive feature {flag}"
+        );
+    }
+
+    Ok(json!({
+        "id": HYBRID_NATIVE_RELEASE_PROFILE_ID,
+        "build_mode": "release",
+        "execution_backend": "hybrid-native",
+        "interactive_debugger": false,
+        "dap_transport": false,
+        "inspector": false,
+        "source_debug_metadata": "stripped",
+        "source_maps": "external",
+        "debug_symbols": "external",
+        "crash_artifacts": "external",
+        "rust_strip_policy": "debuginfo",
+        "aot_debug_info": "full",
+        "aot_symbols": "external",
+        "policy_verified": true
+    }))
+}
 
 fn normalize_llvm_source_path(path: &str) -> String {
     let normalized = path.replace('\\', "/");
@@ -144,6 +286,7 @@ pub struct NativeDebugManifest {
     pub core_ir_contract: String,
     pub native_abi: NativeAbiVersion,
     pub optimization_profile: String,
+    pub release_profile: String,
     pub dwarf_version: u16,
     pub dwarf_language: String,
     pub function_id: String,
@@ -198,6 +341,10 @@ impl NativeDebugManifest {
         ensure!(
             !self.optimization_profile.is_empty(),
             "native debug manifest has no optimization profile"
+        );
+        ensure!(
+            self.release_profile == HYBRID_NATIVE_RELEASE_PROFILE_ID,
+            "native debug manifest is not bound to the verified hybrid-native Release profile"
         );
         ensure!(
             self.target_triple == "x86_64-unknown-linux-gnu",
@@ -1360,6 +1507,7 @@ pub fn build_manifest(build: NativeDebugBuild<'_>) -> Result<NativeDebugManifest
         core_ir_contract: "ogma.core-ir/1.0.0".to_owned(),
         native_abi: build.abi,
         optimization_profile: "native-speed; DWARF 5; split post-mortem symbols".to_owned(),
+        release_profile: HYBRID_NATIVE_RELEASE_PROFILE_ID.to_owned(),
         dwarf_version: 5,
         dwarf_language: "DW_LANG_lo_user (Ogma ECMAScript/TypeScript)".to_owned(),
         function_id: build.function.id.clone(),
@@ -1384,6 +1532,94 @@ pub fn write_manifest(path: &Path, manifest: &NativeDebugManifest) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hybrid_native_release_profile_fixture() -> JsonValue {
+        json!({
+            "profiles": [{
+                "id": HYBRID_NATIVE_RELEASE_PROFILE_ID,
+                "buildMode": "release",
+                "executionBackend": "hybrid-native",
+                "tooling": {
+                    "debuggerApi": false,
+                    "interpreterHooks": false,
+                    "dapTransport": false,
+                    "inspector": false,
+                    "inspectorUi": false,
+                    "repl": false,
+                    "profilerHooks": false,
+                    "hotReload": false
+                },
+                "metadata": {
+                    "sourceDebugMetadata": "stripped",
+                    "sourceMaps": "external",
+                    "debugSymbols": "external",
+                    "crashArtifacts": "external"
+                },
+                "rustBuild": { "debug": true, "strip": "debuginfo" },
+                "aotBuild": {
+                    "enabled": true,
+                    "optimization": "aggressive",
+                    "debugInfo": "full",
+                    "symbols": "external"
+                },
+                "excludeComponents": [
+                    "debugger-api",
+                    "interpreter-debug-hooks",
+                    "dap-transport",
+                    "runtime-inspector",
+                    "inspector-ui",
+                    "repl",
+                    "profiler-hooks",
+                    "hot-reload"
+                ],
+                "featureFlags": [
+                    "execution.native-aot",
+                    "execution.native-root-maps"
+                ]
+            }]
+        })
+    }
+
+    #[test]
+    fn hybrid_native_release_profile_disables_interactive_tools_and_keeps_external_symbols() {
+        let evidence = validate_hybrid_native_release_profile_document(
+            &hybrid_native_release_profile_fixture(),
+        )
+        .unwrap();
+        assert_eq!(evidence["id"], HYBRID_NATIVE_RELEASE_PROFILE_ID);
+        assert!(!evidence["interactive_debugger"].as_bool().unwrap());
+        assert!(!evidence["dap_transport"].as_bool().unwrap());
+        assert_eq!(evidence["source_debug_metadata"], "stripped");
+        assert_eq!(evidence["debug_symbols"], "external");
+        assert_eq!(evidence["crash_artifacts"], "external");
+        assert_eq!(evidence["aot_debug_info"], "full");
+        assert_eq!(evidence["aot_symbols"], "external");
+        assert!(evidence["policy_verified"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn hybrid_native_release_profile_rejects_enabled_dap_transport() {
+        let mut profile = hybrid_native_release_profile_fixture();
+        profile["profiles"][0]["tooling"]["dapTransport"] = json!(true);
+        assert!(
+            validate_hybrid_native_release_profile_document(&profile)
+                .unwrap_err()
+                .to_string()
+                .contains("dapTransport")
+        );
+    }
+
+    #[test]
+    fn hybrid_native_release_profile_rejects_embedded_aot_symbols() {
+        let mut profile = hybrid_native_release_profile_fixture();
+        profile["profiles"][0]["aotBuild"]["symbols"] = json!("embedded");
+        assert!(
+            validate_hybrid_native_release_profile_document(&profile)
+                .unwrap_err()
+                .to_string()
+                .contains("external AOT symbols")
+        );
+    }
 
     #[test]
     fn utf16_columns_are_converted_to_one_based_utf8_columns() {
