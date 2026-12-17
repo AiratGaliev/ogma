@@ -714,6 +714,7 @@ dependencies = [
  "ogma-frontend",
  "ogma-gc-comparison-proof",
  "ogma-host-execution-scope-proof",
+ "ogma-hybrid-artifacts",
  "ogma-interpreter",
  "ogma-isolate-allocator-proof",
  "ogma-native-runtime-boundary-proof",
@@ -799,6 +800,19 @@ name = "ogma-host-execution-scope-proof"
 version = "0.1.0"
 
 [[package]]
+name = "ogma-hybrid-artifacts"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "object",
+ "ogma-bytecode",
+ "ogma-embedding",
+ "ogma-node-compat",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ogma-interpreter"
 version = "0.1.0"
 dependencies = [
@@ -813,6 +827,14 @@ version = "0.1.0"
 [[package]]
 name = "ogma-native-runtime-boundary-proof"
 version = "0.1.0"
+
+[[package]]
+name = "ogma-node-compat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ogma-runtime"

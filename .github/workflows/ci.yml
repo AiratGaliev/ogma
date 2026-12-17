@@ -2661,8 +2661,8 @@ jobs:
 
 
   ogm65-native-gc-root-proof:
-    name: OGM-65/66/67 native GC and execution-budget proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions') || startsWith(github.head_ref, 'feat/ogm-67-enforce-execution-budgets-and-cancellation-polls'))
+    name: OGM-65/66/67/68 hybrid, native GC and execution-budget proof
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions') || startsWith(github.head_ref, 'feat/ogm-67-enforce-execution-budgets-and-cancellation-polls') || startsWith(github.head_ref, 'feat/ogm-68-hybrid-artifact-selection'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -2736,6 +2736,7 @@ jobs:
             benchmarks/backend-codegen/src/native_execution_codegen.rs
             benchmarks/backend-codegen/src/ogma_native_gc_host.rs
             benchmarks/backend-codegen/src/bin/ogm65_native_gc_link.rs
+            crates/ogma-hybrid-artifacts/src/lib.rs
           )
           rustfmt --edition 2024 --config skip_children=true "${files[@]}"
           for file in "${files[@]}"; do
@@ -2744,6 +2745,12 @@ jobs:
             printf '\nOGM65_FORMATTED_END:%s\n' "$file"
           done
           cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/ogma-hybrid-artifacts/Cargo.toml -- --check
+
+      - name: Run OGM-68 hybrid manifest tests and Clippy
+        run: |
+          cargo clippy --manifest-path crates/ogma-hybrid-artifacts/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/ogma-hybrid-artifacts/Cargo.toml --locked
 
       - name: Run OGM-65/66/67 backend proof Clippy
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
@@ -2758,18 +2765,19 @@ jobs:
             --bin ogma-ogm65-native-gc-link -- \
             --output-dir "$RUNNER_TEMP/ogm65-native-gc"
 
-      - name: Validate OGM-65/66/67 root maps, shared execution budgets and linked objects
+      - name: Validate OGM-65/66/67/68 hybrid artifacts, transitions and linked objects
         shell: bash
         run: |
           set -euo pipefail
           python3 - "$RUNNER_TEMP/ogm65-native-gc/ogm65-native-gc-report.json" <<'PY'
+          import hashlib
           import json
           import re
           import sys
           from pathlib import Path
 
           report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          assert report["task"] == "OGM-67"
+          assert report["task"] == "OGM-68"
           assert report["result"] == "passed"
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
@@ -2778,9 +2786,115 @@ jobs:
           assert report["native_execution_poll_feature"] is True
           assert report["ogm66_transition_proof_scope"].startswith("bounded generated Cranelift/LLVM entry")
           assert "general Core IR js.call/host.call lowering remains fail-closed" in report["ogm66_transition_proof_scope"]
-          assert report["proof_scope"].startswith("generated host-native OGM-65/66/67 objects linked into the real Engine")
+          assert report["proof_scope"].startswith("generated host-native OGM-65/66/67/68 objects linked into the real Engine")
+          assert report["ogm68_hybrid_proof_scope"].startswith("per-function manifest selection")
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
+          for backend, item in candidates.items():
+              manifest_path = Path(item["ogm68_hybrid_manifest_file"])
+              assert manifest_path.name.endswith(".ogma-manifest")
+              assert manifest_path.is_file()
+              manifest_bytes = manifest_path.read_bytes()
+              assert hashlib.sha256(manifest_bytes).hexdigest() == item["ogm68_hybrid_manifest_sha256"]
+              manifest = json.loads(manifest_bytes)
+              assert json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode() == manifest_bytes
+              assert manifest["format"] == "ogma.hybrid-artifacts"
+              assert manifest["version"] == "1.0.0"
+              assert manifest["profile_mode"] == "hybrid_candidate"
+              assert manifest["backend_candidate"] == backend
+              assert manifest["target"]["triple"] == report["target"]
+              assert manifest["target"]["architecture"] == "X86_64"
+              assert manifest["target"]["object_format"] == "Elf"
+              assert manifest["target"]["pointer_width_bits"] == 64
+              assert manifest["target"]["endianness"] == "little"
+              assert manifest["target"]["support_status"] == "host-proof-only"
+              assert manifest["runtime_abi"]["major"] == report["runtime_abi"]["major"]
+              assert manifest["runtime_abi"]["minimum_minor"] == report["runtime_abi"]["minor"]
+              assert manifest["build"]["production_backend_selected"] is False
+              assert len(manifest["build"]["compiler_revision"]) in (40, 64)
+              assert all(character in "0123456789abcdefABCDEF" for character in manifest["build"]["compiler_revision"])
+              assert len(manifest["build"]["required_runtime_revision"]) in (40, 64)
+              assert all(character in "0123456789abcdefABCDEF" for character in manifest["build"]["required_runtime_revision"])
+              assert manifest["build"]["backend_candidate"] == backend
+              assert manifest["build"]["native_root_protocol_version"] == report["native_root_protocol_version"]
+              assert len(manifest["functions"]) == item["ogm68_hybrid_manifest_function_count"]
+              functions = {function["function_name"]: function for function in manifest["functions"]}
+              native_functions = [
+                  function for function in manifest["functions"]
+                  if function["primary_path"]["kind"] == "native_aot"
+              ]
+              assert len(native_functions) == 1
+              native = native_functions[0]
+              assert native["primary_path"]["object_id"] == "ogm65-native-gc"
+              assert native["primary_path"]["symbol"] == "ogma_ogm65_gc_probe"
+              assert native["fallback_policy"] == "portable_on_guard_failure"
+              assert native["selection_reason"] == "override.force_native_candidate_diagnostic_only"
+              assert native["source_uri"]
+              assert len(native["source_sha256"]) == 64
+              dynamic = functions["dynamicFallback"]
+              assert dynamic["primary_path"]["kind"] == "portable_interpreter"
+              assert dynamic["primary_path"]["artifact_id"] == dynamic["portable_fallback_artifact_id"]
+              assert dynamic["fallback_policy"] == "portable_only"
+              assert dynamic["source_uri"]
+              assert len(dynamic["source_sha256"]) == 64
+              assert "native.dynamic_add_fallback" in dynamic["selection_reason"]
+              assert "native.dynamic_add_fallback" in dynamic["native_ineligibility_reasons"]
+              portable = {artifact["id"]: artifact for artifact in manifest["portable_artifacts"]}
+              assert native["portable_fallback_artifact_id"] in portable
+              assert dynamic["portable_fallback_artifact_id"] in portable
+              for artifact in manifest["portable_artifacts"]:
+                  artifact_path = manifest_path.parent / artifact["relative_path"]
+                  assert artifact_path.is_file()
+                  artifact_bytes = artifact_path.read_bytes()
+                  assert len(artifact_bytes) == artifact["size_bytes"]
+                  assert hashlib.sha256(artifact_bytes).hexdigest() == artifact["sha256"]
+              objects = {obj["id"]: obj for obj in manifest["native_objects"]}
+              assert set(objects) == {"ogm65-native-gc", "ogm66-native-transition"}
+              for native_object in manifest["native_objects"]:
+                  object_path = manifest_path.parent / native_object["relative_path"]
+                  assert object_path.is_file()
+                  object_bytes = object_path.read_bytes()
+                  assert len(object_bytes) == native_object["size_bytes"]
+                  assert hashlib.sha256(object_bytes).hexdigest() == native_object["sha256"]
+              transition_entries = manifest["native_module_entries"]
+              assert len(transition_entries) == 1
+              transition = transition_entries[0]
+              assert transition == {
+                  "module_id": "ogma:runtime.native-interpreter-transition",
+                  "object_id": "ogm66-native-transition",
+                  "export_name": "call",
+                  "symbol": "ogma_ogm66_native_call_probe",
+                  "calling_convention": "C",
+                  "signature": "ogma.runtime.native-interpreter-transition.v1",
+              }
+              modules = {module["specifier"]: module for module in manifest["module_graph"]["included_modules"]}
+              assert "node:module" in modules
+              assert "node:module" in manifest["module_graph"]["roots"]
+              assert modules["node:module"]["kind"] == "node_compatibility"
+              assert modules["node:module"]["node_profile"]["profile_version"]
+              assert modules["node:module"]["node_profile"]["selected_exports"]
+              assert any(
+                  reference["from"] == "application"
+                  and reference["specifier"] == "node:module"
+                  and "isBuiltin" in reference["imported_names"]
+                  for reference in manifest["module_graph"]["runtime_imports"]
+              )
+              assert "ogma:runtime.native-interpreter-transition" in modules
+              assert "ogma:runtime.native-interpreter-transition" in manifest["module_graph"]["roots"]
+              assert any(
+                  reference["specifier"] == "ogma:runtime.native-interpreter-transition"
+                  and "call" in reference["imported_names"]
+                  for reference in manifest["module_graph"]["native_module_references"]
+              )
+              assert not manifest["module_graph"]["required_capabilities"] or all(
+                  capability for capability in manifest["module_graph"]["required_capabilities"]
+              )
+              assert item["ogm68_hybrid_manifest_validation"] == "passed"
+              assert item["ogm68_hybrid_runtime_validation"] == "passed"
+              assert "OGM68_HYBRID_RUNTIME_OK" in item["host_stdout"]
+              assert "string_result=value:42" in item["host_stdout"]
+              assert "number_result=42" in item["host_stdout"]
+              assert "OGM66_NATIVE_INTERPRETER_OK" in item["host_stdout"]
           expected_allocation_maps = [
               (0, [0]),     # FunctionEntry: managed input
               (1, [0]),     # Before js.object_create: input remains rooted
@@ -2919,7 +3033,7 @@ jobs:
               assert "mixed_native_delta=50" in item["host_stdout"]
               assert Path(item["ogm67_execution_object_file"]).is_file()
               assert Path(item["host_executable"]).is_file()
-          print("Validated Cranelift/LLVM OGM-65 root maps/CFG transfers, OGM-66 interpreter-call objects and OGM-67 shared execution-budget/cancellation objects, relocations, deterministic re-emission, poll overhead and linked Runtime-host execution.")
+          print("Validated OGM-68 hybrid manifests and fallbacks plus Cranelift/LLVM OGM-65 root maps/CFG transfers, OGM-66 interpreter-call objects and OGM-67 shared execution-budget/cancellation objects, relocations, deterministic re-emission, poll overhead and linked Runtime-host execution.")
           PY
           for object in "$RUNNER_TEMP"/ogm65-native-gc/*/ogma-native-*.o; do
             readelf -h "$object"

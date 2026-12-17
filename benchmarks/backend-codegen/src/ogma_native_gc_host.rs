@@ -3,7 +3,7 @@
 #[path = "core_ir_lowering.rs"]
 mod core_ir_lowering;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
@@ -21,17 +21,24 @@ use ogma_embedding::{
     ogma_native_frame_retain_root,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_hybrid_artifacts::{
+    FallbackPolicy, PrimaryExecutionPath, ProfileMode, sha256_hex, validate_manifest_path,
+};
 use ogma_interpreter::CancellationToken;
 use ogma_runtime::ValueType;
 use oxc_allocator::Allocator;
 use std::{
     ffi::c_void,
+    fs,
     mem::size_of,
+    path::Path,
     ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
+
+const OGM65_NATIVE_GC_ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -244,7 +251,10 @@ fn validate_linked_execution_metadata(
         value.max_work_units_per_poll == core_ir_lowering::MAX_NATIVE_WORK_UNITS_PER_POLL,
         "native metadata max-work chunk differs from the generated poll sites"
     );
-    ensure!(value.reserved == 0, "OGM-67 metadata reserved word must be zero");
+    ensure!(
+        value.reserved == 0,
+        "OGM-67 metadata reserved word must be zero"
+    );
     let expected = [
         execution_safepoint_id(function, "FunctionEntry", Some("entry"), None, None)?,
         execution_safepoint_id(
@@ -1121,8 +1131,110 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
-pub fn run(backend: &str) -> Result<()> {
+pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
+    // The manifest is re-read and every object/OGMB digest and verifier result is
+    // checked before the Runtime accepts either execution path.
+    let manifest = validate_manifest_path(manifest_path).with_context(|| {
+        format!(
+            "validate OGM-68 hybrid manifest {}",
+            manifest_path.display()
+        )
+    })?;
+    ensure!(
+        manifest.profile_mode == ProfileMode::HybridCandidate,
+        "OGM-68 Runtime proof requires an explicit hybrid candidate profile"
+    );
+    let backend_matches = matches!(
+        (backend, manifest.backend_candidate),
+        (
+            "cranelift",
+            Some(ogma_hybrid_artifacts::BackendCandidate::Cranelift)
+        ) | ("llvm", Some(ogma_hybrid_artifacts::BackendCandidate::Llvm))
+    );
+    ensure!(
+        backend_matches,
+        "linked backend {backend} does not match hybrid manifest candidate {:?}",
+        manifest.backend_candidate
+    );
+    ensure!(
+        manifest.target.triple == target_lexicon::HOST.to_string(),
+        "hybrid manifest target {} does not match running host {}",
+        manifest.target.triple,
+        target_lexicon::HOST
+    );
+    ensure!(
+        manifest.build.native_root_protocol_version == NATIVE_ROOT_PROTOCOL_VERSION,
+        "hybrid manifest native root protocol does not match Runtime"
+    );
     let abi = ogma_abi_version();
+    let negotiated = ogma_embedding::negotiate_abi(
+        manifest.runtime_abi.major,
+        manifest.runtime_abi.minimum_minor,
+        manifest.runtime_abi.feature_bits,
+    )
+    .map_err(|error| anyhow::anyhow!("hybrid manifest Runtime ABI is incompatible: {error:?}"))?;
+    ensure!(negotiated.major == abi.major && negotiated.minor == abi.minor);
+    let native_probe = manifest
+        .functions
+        .iter()
+        .find(|item| {
+            matches!(
+                &item.primary_path,
+                PrimaryExecutionPath::NativeAot { object_id, symbol, .. }
+                    if object_id == "ogm65-native-gc" && symbol == OGM65_NATIVE_GC_ENTRY_SYMBOL
+            )
+        })
+        .context("hybrid manifest does not select the linked OGM-65 native entry")?;
+    ensure!(
+        native_probe.fallback_policy == FallbackPolicy::PortableOnGuardFailure,
+        "native OGM-65 entry must retain its portable guard-failure fallback"
+    );
+    let transition_object = manifest
+        .native_objects
+        .iter()
+        .find(|item| item.id == "ogm66-native-transition")
+        .context("hybrid manifest omits the linked OGM-66 transition object")?;
+    ensure!(
+        transition_object.relative_path == "ogma-native-interpreter-transition.o",
+        "manifest OGM-66 transition object does not match the linked object path"
+    );
+    let transition_entry = manifest.native_module_entries.iter()
+        .find(|item|
+            item.module_id == "ogma:runtime.native-interpreter-transition"
+                && item.export_name == "call"
+                && item.object_id == "ogm66-native-transition"
+                && item.symbol == "ogma_ogm66_native_call_probe"
+        )
+        .context("hybrid manifest does not bind OGM-66 native transition export to its linked entry point")?;
+    ensure!(
+        transition_entry.calling_convention == "C"
+            && transition_entry.signature == "ogma.runtime.native-interpreter-transition.v1",
+        "OGM-66 native transition entry ABI metadata is incompatible"
+    );
+    let dynamic_fallback = manifest
+        .functions
+        .iter()
+        .find(|item| item.function_name == "dynamicFallback")
+        .context("hybrid manifest omits the dynamic fallback function")?;
+    let dynamic_artifact_id = match &dynamic_fallback.primary_path {
+        PrimaryExecutionPath::PortableInterpreter { artifact_id } => artifact_id,
+        PrimaryExecutionPath::NativeAot { .. } => {
+            anyhow::bail!("dynamicFallback must remain on the portable interpreter")
+        }
+    };
+    ensure!(
+        dynamic_fallback.fallback_policy == FallbackPolicy::PortableOnly
+            && dynamic_fallback
+                .selection_reason
+                .contains("native.dynamic_add_fallback"),
+        "dynamicFallback does not preserve the native lowerer's portable-fallback decision"
+    );
+    let dynamic_artifact = manifest
+        .portable_artifacts
+        .iter()
+        .find(|item| &item.id == dynamic_artifact_id)
+        .context("dynamicFallback OGMB artifact is missing from the manifest")?;
+    ensure!(dynamic_artifact.function_id == dynamic_fallback.function_id);
     ensure!(abi.major == ABI_VERSION && abi.minor == ABI_MINOR);
     ensure!(
         abi.features & (1 << 5) != 0,
@@ -1177,6 +1289,154 @@ pub fn run(backend: &str) -> Result<()> {
     let mut context = runtime
         .create_context()
         .map_err(|error| anyhow::anyhow!("create Context: {error:?}"))?;
+
+    // Load precisely the OGMB artifact selected by the validated manifest. This
+    // executes a dynamic operation deliberately rejected by native lowering.
+    let artifact_root = manifest_path
+        .parent()
+        .context("hybrid manifest has no artifact root")?;
+    let native_fallback_artifact = manifest
+        .portable_artifacts
+        .iter()
+        .find(|item| item.id == native_probe.portable_fallback_artifact_id)
+        .context("native AOT function has no matching portable OGMB fallback")?;
+    ensure!(native_fallback_artifact.function_id == native_probe.function_id);
+    let native_fallback_path = artifact_root.join(&native_fallback_artifact.relative_path);
+    let native_fallback_bytes = fs::read(&native_fallback_path).with_context(|| {
+        format!(
+            "read selected native-function fallback {}",
+            native_fallback_path.display()
+        )
+    })?;
+    ensure!(native_fallback_bytes.len() as u64 == native_fallback_artifact.size_bytes);
+    ensure!(sha256_hex(&native_fallback_bytes) == native_fallback_artifact.sha256);
+    let native_fallback_module_id = context
+        .load_module_with_id([native_fallback_bytes])
+        .map_err(|error| {
+            anyhow::anyhow!("load selected native-function OGMB fallback: {error:?}")
+        })?;
+    let native_fallback_functions = context
+        .functions_in_module(native_fallback_module_id)
+        .map_err(|error| anyhow::anyhow!("enumerate native-function OGMB fallback: {error:?}"))?;
+    let native_fallback_id = native_fallback_functions
+        .iter()
+        .find(|item| item.id == native_probe.function_id && item.name == native_probe.function_name)
+        .context("native-function fallback is not the function selected by the manifest")?
+        .id
+        .clone();
+    let native_fallback_report = context
+        .execute_in_module(
+            native_fallback_module_id,
+            &native_fallback_id,
+            &[],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute selected native-function OGMB fallback: {error:?}")
+        })?;
+    ensure!(
+        matches!(native_fallback_report.completion, ExecutionCompletion::Return(value) if value.value_type() == ValueType::Object),
+        "native-function portable fallback did not preserve its object result: {:?}",
+        native_fallback_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "native-function portable fallback left native frame roots active"
+    );
+
+    let mut dynamic_module_artifacts = Vec::new();
+    let mut selected_dynamic_artifact_loaded = false;
+    for artifact in manifest
+        .portable_artifacts
+        .iter()
+        .filter(|item| item.module_id == dynamic_artifact.module_id)
+    {
+        let path = artifact_root.join(&artifact.relative_path);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("read dynamic module OGMB {}", path.display()))?;
+        ensure!(bytes.len() as u64 == artifact.size_bytes);
+        ensure!(
+            sha256_hex(&bytes) == artifact.sha256,
+            "dynamic module OGMB {} failed its manifest digest",
+            artifact.id
+        );
+        selected_dynamic_artifact_loaded |= artifact.id == *dynamic_artifact_id;
+        dynamic_module_artifacts.push(bytes);
+    }
+    ensure!(
+        selected_dynamic_artifact_loaded && dynamic_module_artifacts.len() >= 2,
+        "dynamic fallback must be loaded with its complete module compilation unit and parent environment"
+    );
+    let dynamic_module_id = context
+        .load_module_with_id(dynamic_module_artifacts)
+        .map_err(|error| {
+            anyhow::anyhow!("load manifest-selected dynamic fallback module OGMB unit: {error:?}")
+        })?;
+    let dynamic_functions = context
+        .functions_in_module(dynamic_module_id)
+        .map_err(|error| anyhow::anyhow!("enumerate dynamic fallback module OGMB: {error:?}"))?;
+    let dynamic_function_id = dynamic_functions
+        .iter()
+        .find(|item| {
+            item.id == dynamic_fallback.function_id && item.name == dynamic_fallback.function_name
+        })
+        .context("manifest-selected dynamic fallback function is absent from loaded OGMB module")?
+        .id
+        .clone();
+    let string_left = context
+        .create_string("value:")
+        .map_err(|error| anyhow::anyhow!("create dynamic fallback String input: {error:?}"))?;
+    let string_report = context
+        .execute_in_module(
+            dynamic_module_id,
+            &dynamic_function_id,
+            &[string_left, Value::number(42.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute manifest-selected dynamic String fallback: {error:?}")
+        })?;
+    let string_result = match string_report.completion {
+        ExecutionCompletion::Return(value) => value,
+        completion => {
+            anyhow::bail!("dynamic String fallback returned unexpected completion {completion:?}")
+        }
+    };
+    ensure!(
+        string_result.value_type() == ValueType::String,
+        "dynamic String addition changed its ECMAScript result type"
+    );
+    let string_result = String::from_utf16(&context.read_string_utf16(string_result)?)
+        .context("decode dynamic fallback String result")?;
+    ensure!(
+        string_result == "value:42",
+        "dynamic portable fallback changed ECMAScript addition semantics: {string_result:?}"
+    );
+
+    let number_report = context
+        .execute_in_module(
+            dynamic_module_id,
+            &dynamic_function_id,
+            &[Value::number(19.0), Value::number(23.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute manifest-selected dynamic numeric fallback: {error:?}")
+        })?;
+    ensure!(
+        matches!(number_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)),
+        "dynamic numeric fallback changed ECMAScript addition semantics: {:?}",
+        number_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "portable fallback left native frames or roots active"
+    );
+
     // Function identifiers are module-local. Keep this token because the same
     // Context loads the OGM-66 transition module later; never resolve these
     // JS helper IDs through the mutable active-module selection.
@@ -1303,7 +1563,12 @@ pub fn run(backend: &str) -> Result<()> {
         .resolve(normal_function)
         .map_err(|error| anyhow::anyhow!("resolve normal callback: {error:?}"))?;
     let report = context
-        .execute_in_module(js_dispatch_module_id, &function_id, &[callback], ExecutionRequest::default())
+        .execute_in_module(
+            js_dispatch_module_id,
+            &function_id,
+            &[callback],
+            ExecutionRequest::default(),
+        )
         .map_err(|error| {
             anyhow::anyhow!(
                 "execute linked native code through the production interpreter: {error:?}"
@@ -1335,7 +1600,12 @@ pub fn run(backend: &str) -> Result<()> {
             .resolve(callback_handle)
             .map_err(|error| anyhow::anyhow!("resolve CFG-{branch_label} callback: {error:?}"))?;
         let report = context
-            .execute_in_module(js_dispatch_module_id, &function_id, &[callback], ExecutionRequest::default())
+            .execute_in_module(
+                js_dispatch_module_id,
+                &function_id,
+                &[callback],
+                ExecutionRequest::default(),
+            )
             .map_err(|error| {
                 anyhow::anyhow!("execute linked native CFG-{branch_label} callback: {error:?}")
             })?;
@@ -1359,7 +1629,12 @@ pub fn run(backend: &str) -> Result<()> {
         .resolve(failure_function)
         .map_err(|error| anyhow::anyhow!("resolve failure callback: {error:?}"))?;
     let failed = context
-        .execute_in_module(js_dispatch_module_id, &function_id, &[failure], ExecutionRequest::default())
+        .execute_in_module(
+            js_dispatch_module_id,
+            &function_id,
+            &[failure],
+            ExecutionRequest::default(),
+        )
         .map_err(|error| {
             anyhow::anyhow!("execute callback that exits with a registered native frame: {error:?}")
         })?;
@@ -1374,7 +1649,9 @@ pub fn run(backend: &str) -> Result<()> {
     let transport_error = context
         .resolve(transport_error_function)
         .map_err(|error| anyhow::anyhow!("resolve transport-error callback: {error:?}"))?;
-    let transport_error_result = context.execute_in_module(js_dispatch_module_id, &function_id,
+    let transport_error_result = context.execute_in_module(
+        js_dispatch_module_id,
+        &function_id,
         &[transport_error],
         ExecutionRequest::default(),
     );
@@ -1397,7 +1674,12 @@ pub fn run(backend: &str) -> Result<()> {
     let panic = context
         .resolve(panic_function)
         .map_err(|error| anyhow::anyhow!("resolve panic callback: {error:?}"))?;
-    let panic_result = context.execute_in_module(js_dispatch_module_id, &function_id, &[panic], ExecutionRequest::default());
+    let panic_result = context.execute_in_module(
+        js_dispatch_module_id,
+        &function_id,
+        &[panic],
+        ExecutionRequest::default(),
+    );
     ensure!(
         matches!(
             panic_result,
@@ -1514,7 +1796,9 @@ pub fn run(backend: &str) -> Result<()> {
 
     let before_transition = context.heap_stats();
     let transition_report = context
-        .execute_in_module(transition_module_id, &run_transition,
+        .execute_in_module(
+            transition_module_id,
+            &run_transition,
             &[native_bridge_value],
             ExecutionRequest::default(),
         )
@@ -1543,7 +1827,9 @@ pub fn run(backend: &str) -> Result<()> {
     );
 
     let throw_report = context
-        .execute_in_module(transition_module_id, &run_transition_throw,
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_throw,
             &[native_bridge_value],
             ExecutionRequest::default(),
         )
@@ -1570,7 +1856,9 @@ pub fn run(backend: &str) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("collect after OGM-66 transition proof: {error:?}"))?;
 
     let cancel_report = context
-        .execute_in_module(transition_module_id, &run_transition_cancel,
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_cancel,
             &[native_bridge_value],
             ExecutionRequest {
                 cancellation: Some(cancellation.clone()),
@@ -1635,7 +1923,9 @@ pub fn run(backend: &str) -> Result<()> {
     // Measure the complete poll protocol against the equivalent unpolled loop.
     // Each sample includes Runtime frame enter/leave and exact root-map publication.
     let measure_report = context
-        .execute_in_module(js_dispatch_module_id, &run_execution_id,
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_execution_id,
             &[
                 native_execution_measure_value,
                 Value::number(0.0),
@@ -1665,7 +1955,9 @@ pub fn run(backend: &str) -> Result<()> {
     // Mixed interpreter/native fairness: changing only native loop iterations
     // must charge exactly five additional Core IR units per completed iteration.
     let short_report = context
-        .execute_in_module(js_dispatch_module_id, &run_execution_id,
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1676,7 +1968,9 @@ pub fn run(backend: &str) -> Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("execute empty OGM-67 loop: {error:?}"))?;
     let mixed_report = context
-        .execute_in_module(js_dispatch_module_id, &run_execution_id,
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1710,7 +2004,9 @@ pub fn run(backend: &str) -> Result<()> {
     // Exhaust the shared fuel from inside generated native code. A one-unit
     // poll interval proves no more than one canonical work unit can be overshot.
     let budget_report = context
-        .execute_in_module(js_dispatch_module_id, &run_execution_id,
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1757,7 +2053,9 @@ pub fn run(backend: &str) -> Result<()> {
         worker_cancellation.cancel();
     });
     let cancellation_report = context
-        .execute_in_module(js_dispatch_module_id, &run_execution_id,
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_execution_id,
             &[
                 native_execution_callback_value,
                 Value::number(0.0),
@@ -1854,6 +2152,13 @@ pub fn run(backend: &str) -> Result<()> {
         budget_report.instructions_executed.saturating_sub(80),
         cancellation_report.instructions_executed,
         deadline_report.instructions_executed
+    );
+
+    println!(
+        "OGM68_HYBRID_RUNTIME_OK backend={backend} native_function_id={} dynamic_fallback_function_id={} string_result=value:42 number_result=42 manifest_functions={}",
+        native_probe.function_id,
+        dynamic_fallback.function_id,
+        manifest.functions.len()
     );
 
     context

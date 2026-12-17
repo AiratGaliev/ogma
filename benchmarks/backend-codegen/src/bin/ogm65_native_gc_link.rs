@@ -12,10 +12,19 @@ mod native_gc_codegen;
 use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+use ogma_compiler::bytecode::compile_function;
 use ogma_core_ir::parse_and_verify;
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_hybrid_artifacts::{
+    BackendCandidate, FunctionSelectionInput, HostModuleDefinition, HybridBuildInput,
+    ModuleGraphInput, ModuleReference, NativeEntryCandidate, NativeModuleEntryRecord,
+    NativeObjectInput, PortableArtifactInput, ProfileMode, RuntimeAbiRecord, SelectionOverride,
+    build_manifest, initial_node_module_definition, sha256_hex,
+};
+use oxc_allocator::Allocator;
 use serde_json::{Value as JsonValue, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -87,6 +96,270 @@ fn output_directory() -> PathBuf {
         }
     }
     output.unwrap_or_else(|| env::temp_dir().join("ogma-ogm65-native-gc"))
+}
+
+fn build_hybrid_manifest(
+    backend: &str,
+    backend_dir: &Path,
+    root: &Path,
+    allocation_object: &Path,
+    transition_object: &Path,
+) -> Result<(PathBuf, String, usize)> {
+    let backend_candidate = match backend {
+        "cranelift" => BackendCandidate::Cranelift,
+        "llvm" => BackendCandidate::Llvm,
+        _ => anyhow::bail!("unknown hybrid backend candidate {backend}"),
+    };
+
+    let allocation_source = include_str!("../../fixtures/ogm65-native-gc-allocation.json");
+    let allocation_document = parse_and_verify(allocation_source).map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-65 portable fallback Core IR: {diagnostics:?}")
+    })?;
+    let allocation_function = compile_function(&allocation_document).map_err(|diagnostics| {
+        anyhow::anyhow!("compile OGM-65 portable fallback OGMB: {diagnostics:?}")
+    })?;
+
+    let dynamic_source = include_str!("../../fixtures/ogm68-hybrid.js");
+    let dynamic_uri = "memory:///ogm68-hybrid.js";
+    let allocator = Allocator::default();
+    let source = SourceFile::new("ogm68-hybrid", dynamic_uri, None, dynamic_source)
+        .context("create OGM-68 dynamic fallback source")?;
+    let parsed =
+        parse(&allocator, &source, ParseRequestOptions::default()).map_err(|diagnostics| {
+            anyhow::anyhow!("parse OGM-68 dynamic fallback source: {diagnostics:?}")
+        })?;
+    let core_ir = ogma_compiler::compile(&parsed).map_err(|diagnostics| {
+        anyhow::anyhow!("lower OGM-68 dynamic fallback source: {diagnostics:?}")
+    })?;
+    let dynamic_document = core_ir
+        .functions
+        .iter()
+        .find(|document| document.function.name == "dynamicFallback")
+        .context("OGM-68 dynamicFallback Core IR function is missing")?;
+    let ineligibility_reasons = match lower_function(dynamic_document)? {
+        LoweringDecision::PortableFallback { reasons } => reasons
+            .into_iter()
+            .map(|item| item.code)
+            .collect::<Vec<_>>(),
+        LoweringDecision::Native { .. } => {
+            anyhow::bail!("dynamicFallback unexpectedly entered native lowering")
+        }
+    };
+    ensure!(
+        ineligibility_reasons
+            .iter()
+            .any(|code| code == "native.dynamic_add_fallback"),
+        "dynamicFallback did not preserve the native.dynamic_add_fallback diagnostic: {ineligibility_reasons:?}"
+    );
+    // Compile the complete source unit, not only dynamicFallback in isolation.
+    // Its OGMB record references the module's parent lexical environment, so the
+    // root/program artifact and all sibling function artifacts must be loaded as
+    // one compilation unit by Runtime.
+    let dynamic_module = core_ir.emit_bytecode().map_err(|error| {
+        anyhow::anyhow!("compile OGM-68 dynamic fallback module to OGMB: {error:?}")
+    })?;
+    let dynamic_function = dynamic_module
+        .functions
+        .iter()
+        .find(|function| function.name == "dynamicFallback")
+        .context("OGM-68 dynamicFallback OGMB function is missing")?;
+
+    let allocation_module_id = "ogm65-native-gc";
+    let dynamic_module_id = "ogm68-hybrid";
+    let allocation_relative_path = "portable/ogm65-native-gc/ogm65-native-gc-allocation.ogmb";
+    let dynamic_relative_path = "portable/ogm68-hybrid/ogm68-dynamic-fallback.ogmb";
+    let allocation_artifact_path = backend_dir.join(allocation_relative_path);
+    fs::create_dir_all(
+        allocation_artifact_path
+            .parent()
+            .context("allocation artifact has no parent")?,
+    )?;
+    fs::write(
+        &allocation_artifact_path,
+        &allocation_function.artifact.bytes,
+    )?;
+
+    let mut dynamic_portable_artifacts = Vec::with_capacity(dynamic_module.functions.len());
+    let mut dynamic_function_selections = Vec::with_capacity(dynamic_module.functions.len());
+    for (index, function) in dynamic_module.functions.iter().enumerate() {
+        let artifact_id = format!("ogmb:{dynamic_module_id}:{}", function.id);
+        let relative_path = if function.id == dynamic_function.id {
+            dynamic_relative_path.to_owned()
+        } else {
+            format!("portable/ogm68-hybrid/module-function-{index:03}.ogmb")
+        };
+        let artifact_path = backend_dir.join(&relative_path);
+        fs::create_dir_all(
+            artifact_path
+                .parent()
+                .context("dynamic module artifact has no parent")?,
+        )?;
+        fs::write(&artifact_path, &function.artifact.bytes)?;
+        dynamic_portable_artifacts.push(PortableArtifactInput {
+            id: artifact_id.clone(),
+            module_id: dynamic_module_id.to_owned(),
+            function_id: function.id.clone(),
+            function_name: function.name.clone(),
+            relative_path,
+            bytes: function.artifact.bytes.clone(),
+        });
+
+        let is_dynamic_fallback = function.id == dynamic_function.id;
+        dynamic_function_selections.push(FunctionSelectionInput {
+            module_id: dynamic_module_id.to_owned(),
+            function_id: function.id.clone(),
+            function_name: function.name.clone(),
+            portable_artifact_id: artifact_id,
+            native_candidate: None,
+            native_ineligibility_reasons: if is_dynamic_fallback {
+                ineligibility_reasons.clone()
+            } else {
+                Vec::new()
+            },
+            profitability: None,
+            selection_override: if is_dynamic_fallback {
+                SelectionOverride::Auto
+            } else {
+                SelectionOverride::ForceInterpreter
+            },
+            source_uri: dynamic_uri.to_owned(),
+            source_sha256: sha256_hex(dynamic_source.as_bytes()),
+        });
+    }
+    let allocation_object_bytes = fs::read(allocation_object).with_context(|| {
+        format!(
+            "read native allocation object {}",
+            allocation_object.display()
+        )
+    })?;
+    let transition_object_bytes = fs::read(transition_object).with_context(|| {
+        format!(
+            "read native transition object {}",
+            transition_object.display()
+        )
+    })?;
+
+    let mut module_graph = ModuleGraphInput::default();
+    let node_module = initial_node_module_definition("module", &["isBuiltin".to_owned()])?;
+    module_graph.roots.insert(node_module.specifier.clone());
+    module_graph.runtime_imports.push(ModuleReference {
+        from: "application".to_owned(),
+        specifier: node_module.specifier.clone(),
+        imported_names: BTreeSet::from(["isBuiltin".to_owned()]),
+    });
+    module_graph.modules.push(node_module);
+    let native_transition_module = HostModuleDefinition::host(
+        "ogma:runtime.native-interpreter-transition",
+        "1.0.0",
+        BTreeSet::new(),
+        BTreeSet::from(["call".to_owned()]),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    module_graph
+        .roots
+        .insert(native_transition_module.specifier.clone());
+    module_graph.modules.push(native_transition_module);
+    module_graph.native_module_references.push(ModuleReference {
+        from: "application".to_owned(),
+        specifier: "ogma:runtime.native-interpreter-transition".to_owned(),
+        imported_names: BTreeSet::from(["call".to_owned()]),
+    });
+
+    let abi = ogma_embedding::ogma_abi_version();
+    let source_revision = Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(root)
+        .output()
+        .context("read source revision for hybrid manifest")?;
+    ensure!(
+        source_revision.status.success(),
+        "git rev-parse HEAD failed"
+    );
+    let source_revision = String::from_utf8_lossy(&source_revision.stdout)
+        .trim()
+        .to_owned();
+
+    let allocation_id = format!("ogmb:{allocation_module_id}:{}", allocation_function.id);
+    let mut portable_artifacts = vec![PortableArtifactInput {
+        id: allocation_id.clone(),
+        module_id: allocation_module_id.to_owned(),
+        function_id: allocation_function.id.clone(),
+        function_name: allocation_function.name.clone(),
+        relative_path: allocation_relative_path.to_owned(),
+        bytes: allocation_function.artifact.bytes,
+    }];
+    portable_artifacts.extend(dynamic_portable_artifacts);
+
+    let mut functions = vec![FunctionSelectionInput {
+        module_id: allocation_module_id.to_owned(),
+        function_id: allocation_function.id.clone(),
+        function_name: allocation_function.name.clone(),
+        portable_artifact_id: allocation_id,
+        native_candidate: Some(NativeEntryCandidate {
+            object_id: "ogm65-native-gc".to_owned(),
+            symbol: native_gc_codegen::ENTRY_SYMBOL.to_owned(),
+            calling_convention: "C".to_owned(),
+            signature: "ogma.native.gc-object-probe.v1".to_owned(),
+        }),
+        native_ineligibility_reasons: Vec::new(),
+        profitability: None,
+        selection_override: SelectionOverride::ForceNativeCandidate,
+        source_uri: "benchmarks/backend-codegen/fixtures/ogm65-native-gc-allocation.json"
+            .to_owned(),
+        source_sha256: sha256_hex(allocation_source.as_bytes()),
+    }];
+    functions.extend(dynamic_function_selections);
+
+    let manifest = build_manifest(HybridBuildInput {
+        profile_mode: ProfileMode::HybridCandidate,
+        module_profile_modes: BTreeMap::new(),
+        backend_candidate: Some(backend_candidate),
+        compiler_revision: source_revision.clone(),
+        required_runtime_revision: source_revision,
+        target_triple: target_lexicon::HOST.to_string(),
+        runtime_abi: RuntimeAbiRecord {
+            major: abi.major,
+            minimum_minor: abi.minor,
+            patch: abi.patch,
+            feature_bits: ogma_embedding::FEATURE_NATIVE_ROOT_FRAMES
+                | ogma_embedding::FEATURE_NATIVE_EXECUTION_POLLS,
+        },
+        feature_flags: BTreeSet::new(),
+        module_graph,
+        native_objects: vec![
+            NativeObjectInput {
+                id: "ogm65-native-gc".to_owned(),
+                relative_path: "ogma-native-gc.o".to_owned(),
+                bytes: allocation_object_bytes,
+            },
+            NativeObjectInput {
+                id: "ogm66-native-transition".to_owned(),
+                relative_path: "ogma-native-interpreter-transition.o".to_owned(),
+                bytes: transition_object_bytes,
+            },
+        ],
+        native_module_entries: vec![NativeModuleEntryRecord {
+            module_id: "ogma:runtime.native-interpreter-transition".to_owned(),
+            object_id: "ogm66-native-transition".to_owned(),
+            export_name: "call".to_owned(),
+            symbol: native_gc_codegen::REENTRANT_CALL_ENTRY_SYMBOL.to_owned(),
+            calling_convention: "C".to_owned(),
+            signature: "ogma.runtime.native-interpreter-transition.v1".to_owned(),
+        }],
+        portable_artifacts,
+        functions,
+    })?;
+
+    let manifest_path = backend_dir.join("hybrid.ogma-manifest");
+    let manifest_bytes = manifest.to_deterministic_json()?;
+    fs::write(&manifest_path, &manifest_bytes)
+        .with_context(|| format!("write hybrid manifest {}", manifest_path.display()))?;
+    manifest.validate_artifacts(backend_dir)?;
+    let digest = sha256_hex(&manifest_bytes);
+    Ok((manifest_path, digest, manifest.functions.len()))
 }
 
 fn object_inventory_with_symbols(
@@ -221,6 +494,7 @@ fn link_and_run_host(
     cfg_join_object: &Path,
     transition_object: &Path,
     execution_object: &Path,
+    hybrid_manifest_path: &Path,
     root: &Path,
 ) -> Result<(PathBuf, String)> {
     let binary_name = match backend {
@@ -274,6 +548,7 @@ fn link_and_run_host(
     );
     let execution = Command::new(&executable)
         .arg(backend)
+        .arg(hybrid_manifest_path)
         .current_dir(root)
         .output()
         .with_context(|| format!("execute {backend} OGM-65 host"))?;
@@ -302,7 +577,8 @@ fn link_and_run_host(
     ensure!(
         stdout.contains("OGM65_NATIVE_GC_OK")
             && stdout.contains("OGM66_NATIVE_INTERPRETER_OK")
-            && stdout.contains("OGM67_NATIVE_EXECUTION_OK"),
+            && stdout.contains("OGM67_NATIVE_EXECUTION_OK")
+            && stdout.contains("OGM68_HYBRID_RUNTIME_OK"),
         "{backend} linked Runtime host failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     Ok((executable, stdout))
@@ -462,12 +738,21 @@ fn emit_candidate(
         })
         .collect::<Vec<_>>();
 
+    let (hybrid_manifest_path, hybrid_manifest_sha256, hybrid_function_count) =
+        build_hybrid_manifest(
+            backend,
+            &backend_dir,
+            root,
+            &object_path,
+            &transition_object_path,
+        )?;
     let (host, host_stdout) = link_and_run_host(
         backend,
         &object_path,
         &cfg_object_path,
         &transition_object_path,
         &execution_object_path,
+        &hybrid_manifest_path,
         root,
     )?;
     fs::remove_file(&repeated_path).ok();
@@ -477,6 +762,11 @@ fn emit_candidate(
     Ok(json!({
         "backend": backend,
         "target": target_lexicon::HOST.to_string(),
+        "ogm68_hybrid_manifest_file": hybrid_manifest_path.display().to_string(),
+        "ogm68_hybrid_manifest_sha256": hybrid_manifest_sha256,
+        "ogm68_hybrid_manifest_function_count": hybrid_function_count,
+        "ogm68_hybrid_manifest_validation": "passed",
+        "ogm68_hybrid_runtime_validation": "passed",
         "allocation_object_file": object_path.display().to_string(),
         "allocation_object_size_bytes": object_bytes.len(),
         "allocation_object_crc32": object_crc32,
@@ -568,10 +858,11 @@ fn main() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let abi = ogma_embedding::ogma_abi_version();
     let report = json!({
-        "task": "OGM-67",
+        "task": "OGM-68",
         "result": "passed",
-        "proof_scope": "generated host-native OGM-65/66/67 objects linked into the real Engine -> Runtime -> Context embedding host; shared fuel/cancellation/deadline and frame unwind proved on x86_64-unknown-linux-gnu only",
-        "prerequisite_proofs": ["OGM-65", "OGM-66"],
+        "proof_scope": "generated host-native OGM-65/66/67/68 objects linked into the real Engine -> Runtime -> Context embedding host; shared fuel/cancellation/deadline, mixed native/interpreter execution, dynamic portable fallback and frame unwind proved on x86_64-unknown-linux-gnu only",
+        "prerequisite_proofs": ["OGM-65", "OGM-66", "OGM-67"],
+        "ogm68_hybrid_proof_scope": "per-function manifest selection binds a native AOT function and its verified OGMB fallback, plus a native OGM-66 interpreter-transition module entry; the real Runtime executes both fallback paths and the linked native/interpreter transition; dynamic addition remains portable",
         "ogm66_transition_proof_scope": "bounded generated Cranelift/LLVM entry calls the public Runtime ABI 1.2 interpreter-call adapter while a precise native shadow-root frame is active; general Core IR js.call/host.call lowering remains fail-closed and out of scope",
         "ogm67_execution_proof_scope": "canonical verified Core IR Number/F64 loop with one canonical work unit per operation/CFG edge, entry/back-edge/safepoint polling and exact empty GC root maps; production backend selection remains disabled",
         "production_backend_selected": false,

@@ -1,0 +1,27 @@
+[package]
+name = "ogma-hybrid-artifacts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic Ogma hybrid artifact manifest, backend selection and portable fallback contract"
+
+[dependencies]
+anyhow.workspace = true
+object.workspace = true
+ogma-bytecode.workspace = true
+ogma-embedding.workspace = true
+ogma-node-compat.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+ogma-compiler.workspace = true
+ogma-frontend.workspace = true
+object = { workspace = true, features = ["write"] }
+oxc_allocator.workspace = true
+target-lexicon.workspace = true
+
+[lints]
+workspace = true

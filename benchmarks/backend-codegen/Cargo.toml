@@ -29,6 +29,7 @@ ogma-isolate-allocator-proof = { path = "../isolate-allocator" }
 regalloc2 = "=0.15.3"
 ogma-compiler = { path = "../../crates/ogma-compiler" }
 ogma-core-ir = { path = "../../crates/ogma-core-ir" }
+ogma-hybrid-artifacts = { path = "../../crates/ogma-hybrid-artifacts" }
 ogma-frontend = { path = "../../crates/ogma-frontend" }
 ogma-interpreter = { path = "../../crates/ogma-interpreter" }
 ogma-runtime = { path = "../../crates/ogma-runtime" }
