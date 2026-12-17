@@ -25,6 +25,8 @@ pub const CORE_IR_CONTRACT_VERSION: &str = "1.0.0";
 pub const OGMB_FORMAT_VERSION: &str = "1.0";
 /// Version of the native GC root-map protocol required by native entries.
 pub const NATIVE_ROOT_PROTOCOL_VERSION: u32 = 1;
+/// Reserved module-reference source identifying imports made by the application itself.
+pub const APPLICATION_MODULE_SENTINEL: &str = "application";
 
 /// Interpreter-only or evidence-only hybrid build profile.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -286,10 +288,19 @@ impl HostModuleDefinition {
     }
 }
 
+fn is_host_capability_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with("native.")
+        && !value.contains('\0')
+        && !value.chars().any(char::is_whitespace)
+}
+
 fn is_native_service_id(value: &str) -> bool {
-    value
-        .strip_prefix("native.")
-        .is_some_and(|service| !service.trim().is_empty())
+    value.strip_prefix("native.").is_some_and(|service| {
+        !service.is_empty()
+            && !value.contains('\0')
+            && !value.chars().any(char::is_whitespace)
+    })
 }
 
 fn builtin_owner_id(owner: BuiltinOwner) -> &'static str {
@@ -1810,7 +1821,7 @@ fn resolve_module_graph(input: ModuleGraphInput) -> Result<ModuleGraphRecord> {
             !reference.from.trim().is_empty() && !reference.specifier.trim().is_empty(),
             "module reference has an empty endpoint"
         );
-        if reference.from == "application" {
+        if reference.from == APPLICATION_MODULE_SENTINEL {
             roots.insert(reference.specifier.clone());
         }
     }
@@ -1825,7 +1836,7 @@ fn resolve_module_graph(input: ModuleGraphInput) -> Result<ModuleGraphRecord> {
         .iter()
         .chain(input.native_module_references.iter())
     {
-        if reference.from != "application" {
+        if reference.from != APPLICATION_MODULE_SENTINEL {
             ensure!(
                 included.contains(&reference.from),
                 "module reference source {} is stripped",
@@ -2074,6 +2085,10 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
     for module in &graph.included_modules {
         ensure!(
             !module.specifier.trim().is_empty() && !module.version.trim().is_empty(),
+            module.specifier != APPLICATION_MODULE_SENTINEL,
+            "retained host module cannot use the reserved application source sentinel"
+        );
+        ensure!(
             "retained host module specifier/version cannot be empty"
         );
         ensure!(
@@ -2107,7 +2122,8 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
         match (&module.kind, &module.node_profile) {
             (HostModuleKind::Host, None) => {
                 ensure!(
-                    !module.specifier.starts_with("node:")
+                    module.specifier != APPLICATION_MODULE_SENTINEL
+                        && !module.specifier.starts_with("node:")
                         && builtin_registry.resolve(&module.specifier).is_none(),
                     "Node builtin {} must use the canonical NodeCompatibility module record",
                     module.specifier
@@ -2116,7 +2132,7 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
                     module
                         .required_capabilities
                         .iter()
-                        .all(|item| !item.starts_with("native.")),
+                        .all(|item| is_host_capability_id(item)),
                     "host module {} encodes a native service as a host capability",
                     module.specifier
                 );
@@ -2257,7 +2273,7 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
         .runtime_imports
         .iter()
         .chain(graph.native_module_references.iter())
-        .filter(|reference| reference.from == "application")
+        .filter(|reference| reference.from == APPLICATION_MODULE_SENTINEL)
         .map(|reference| reference.specifier.clone())
         .collect::<BTreeSet<_>>();
     ensure!(
@@ -2273,7 +2289,7 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
             !reference.from.trim().is_empty() && !reference.specifier.trim().is_empty(),
             "module references cannot contain empty endpoints"
         );
-        if reference.from != "application" {
+        if reference.from != APPLICATION_MODULE_SENTINEL {
             ensure!(
                 modules.contains_key(reference.from.as_str()),
                 "module reference source {} is stripped",
@@ -2291,7 +2307,7 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
             "module reference to {} requires an unavailable export",
             reference.specifier
         );
-        if reference.from != "application" {
+        if reference.from != APPLICATION_MODULE_SENTINEL {
             let source = modules
                 .get(reference.from.as_str())
                 .context("module reference source disappeared during validation")?;
@@ -3013,12 +3029,12 @@ mod tests {
         first.module_graph.modules.push(dependency);
         first.module_graph.runtime_imports = vec![
             ModuleReference {
-                from: "application".to_owned(),
+                from: APPLICATION_MODULE_SENTINEL.to_owned(),
                 specifier: "ogma:reference-target".to_owned(),
                 imported_names: BTreeSet::from(["beta".to_owned()]),
             },
             ModuleReference {
-                from: "application".to_owned(),
+                from: APPLICATION_MODULE_SENTINEL.to_owned(),
                 specifier: "ogma:reference-target".to_owned(),
                 imported_names: BTreeSet::from(["alpha".to_owned()]),
             },
@@ -3071,7 +3087,7 @@ mod tests {
         );
         input.module_graph.modules = vec![root, leaf, unused];
         input.module_graph.runtime_imports.push(ModuleReference {
-            from: "application".to_owned(),
+            from: APPLICATION_MODULE_SENTINEL.to_owned(),
             specifier: "ogma:root".to_owned(),
             imported_names: BTreeSet::new(),
         });
@@ -3147,7 +3163,7 @@ mod tests {
         input.module_graph.modules.extend([root, dependency]);
         for specifier in ["ogma:application-root", "ogma:application-dependency"] {
             input.module_graph.runtime_imports.push(ModuleReference {
-                from: "application".to_owned(),
+                from: APPLICATION_MODULE_SENTINEL.to_owned(),
                 specifier: specifier.to_owned(),
                 imported_names: BTreeSet::new(),
             });
@@ -3221,7 +3237,7 @@ mod tests {
             .module_graph
             .native_module_references
             .push(ModuleReference {
-                from: "application".to_owned(),
+                from: APPLICATION_MODULE_SENTINEL.to_owned(),
                 specifier: "ogma:runtime.native-transition".to_owned(),
                 imported_names: BTreeSet::from(["call".to_owned()]),
             });
@@ -3458,7 +3474,7 @@ mod tests {
         let module = initial_node_module_definition("module", &["isBuiltin".to_owned()]).unwrap();
         input.module_graph.roots.insert(module.specifier.clone());
         input.module_graph.runtime_imports.push(ModuleReference {
-            from: "application".to_owned(),
+            from: APPLICATION_MODULE_SENTINEL.to_owned(),
             specifier: module.specifier.clone(),
             imported_names: BTreeSet::from(["isBuiltin".to_owned()]),
         });
@@ -3583,6 +3599,26 @@ mod tests {
     }
 
     #[test]
+    fn application_source_sentinel_cannot_be_a_host_module_identity() {
+        let mut input = base_input(ProfileMode::InterpreterOnly, None);
+        let module = HostModuleDefinition::host(
+            APPLICATION_MODULE_SENTINEL,
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        input.module_graph.roots.insert(module.specifier.clone());
+        input.module_graph.modules.push(module);
+        assert!(
+            build_manifest(input).is_err(),
+            "the application reference source sentinel cannot also identify a host module"
+        );
+    }
+
+    #[test]
     fn portable_fallback_name_must_match_module_local_function_identity() {
         let mut input = base_input(ProfileMode::InterpreterOnly, None);
         input.portable_artifacts[0].function_name = "forged-name".to_owned();
@@ -3699,6 +3735,33 @@ mod tests {
             "native service IDs cannot be smuggled through host capability grants"
         );
 
+        let mut invalid_capability_whitespace = base_input(ProfileMode::InterpreterOnly, None);
+        let capability_module = HostModuleDefinition::host(
+            "ogma:invalid-host-capability-whitespace",
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["storage.read permission".to_owned()]),
+            BTreeSet::new(),
+        );
+        invalid_capability_whitespace
+            .module_graph
+            .roots
+            .insert(capability_module.specifier.clone());
+        invalid_capability_whitespace
+            .module_graph
+            .modules
+            .push(capability_module);
+        invalid_capability_whitespace
+            .module_graph
+            .granted_capabilities
+            .insert("storage.read permission".to_owned());
+        assert!(
+            build_manifest(invalid_capability_whitespace).is_err(),
+            "host capability identifiers must follow the canonical no-whitespace grammar"
+        );
+
         let mut invalid_native = base_input(ProfileMode::InterpreterOnly, None);
         let native_module = HostModuleDefinition::host(
             "ogma:invalid-host-native",
@@ -3721,6 +3784,33 @@ mod tests {
         assert!(
             build_manifest(invalid_native).is_err(),
             "native service IDs must use the native.* namespace"
+        );
+
+        let mut invalid_native_whitespace = base_input(ProfileMode::InterpreterOnly, None);
+        let native_module = HostModuleDefinition::host(
+            "ogma:invalid-host-native-whitespace",
+            "1.0.0",
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            BTreeSet::from(["native.storage read".to_owned()]),
+        );
+        invalid_native_whitespace
+            .module_graph
+            .roots
+            .insert(native_module.specifier.clone());
+        invalid_native_whitespace
+            .module_graph
+            .modules
+            .push(native_module);
+        invalid_native_whitespace
+            .module_graph
+            .available_native_services
+            .insert("native.storage read".to_owned());
+        assert!(
+            build_manifest(invalid_native_whitespace).is_err(),
+            "native service identifiers must follow the canonical no-whitespace grammar"
         );
     }
 
