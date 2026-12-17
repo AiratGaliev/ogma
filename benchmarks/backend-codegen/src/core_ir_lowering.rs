@@ -3627,6 +3627,7 @@ fn compile_llvm_inner(
         );
     }
     let builder = context.create_builder();
+    let emits_debug_metadata = debug_document.is_some();
     let mut debug_info = debug_document
         .map(|(document, repository_root)| {
             ogm69_native_debug_info::LlvmDebugInfo::attach(
@@ -3913,6 +3914,9 @@ fn compile_llvm_inner(
     machine
         .write_to_file(&module, FileType::Object, path)
         .map_err(|error| anyhow!("LLVM object emission failed: {error}"))?;
+    if emits_debug_metadata {
+        ogm69_native_debug_info::patch_llvm_debug_language(path)?;
+    }
     Ok(started.elapsed().as_nanos() as u64)
 }
 

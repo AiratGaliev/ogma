@@ -28,7 +28,7 @@ A DWARF 5 sidecar object contains a compile unit, function DIE, line program and
 
 ### LLVM
 
-The LLVM DIBuilder path emits a DWARF 5 compile unit using the DWARF user-language range for Ogma JavaScript/TypeScript, function/subroutine metadata, source DILocations and parameter DIEs with `dbg.value` locations. Compiler-generated instructions receive explicit line-zero locations.
+The LLVM DIBuilder path emits a DWARF 5 compile unit, function/subroutine metadata, source DILocations and parameter DIEs with `dbg.value` locations. Because LLVM's C API accepts a closed source-language enum, the emitter passes a valid C89 placeholder to DIBuilder and then patches the emitted root `DW_AT_language` `data2` field to `DW_LANG_lo_user` (0x8000) using a strict DWARF32/v5 parser. The patcher rejects unexpected LLVM layouts or placeholder values. Source paths are stored relative to the repository root to avoid duplicating the compile directory during address resolution. Compiler-generated instructions receive explicit line-zero locations.
 
 Core IR `SourceFrame` currently identifies an inlined function and source span, but does not define the caller/callee relationship or frame ordering needed to construct a correct DWARF `inlined_at` chain. The original frames are retained in the versioned source-range manifest for future use; neither backend claims native inline-frame reconstruction until that contract is explicit. This avoids inventing callsites or presenting a misleading stack.
 

@@ -2780,7 +2780,8 @@ jobs:
               assert item["resolved_runtime_call"] is True
               assert "OGM64_RUST_HOST_OK" not in item["resolved_source"]
               assert "ogma_ogm63_fn0" in item["resolved_source"]
-              assert "branch.js:" in item["resolved_source"]
+              assert "benchmarks/dual-backend/sources/branch.js:" in item["resolved_source"]
+              assert "sources/benchmarks/dual-backend/sources/" not in item["resolved_source"]
               assert re.fullmatch(r"0x[0-9a-f]+", item["symbol_address"])
               assert re.fullmatch(r"0x[0-9a-f]+", item["source_address"])
               assert item["source_ranges"] >= 3
@@ -2845,22 +2846,37 @@ jobs:
                   check=True, text=True, capture_output=True
               ).stdout
               assert "branch.js" in decoded
+
+              # Verify only the candidate's own DWARF object. The linked host
+              # also contains unrelated Rust standard-library compilation units.
+              debug_object = manifest_path.parent / manifest["debug"]["file"]
               dwarf = __import__("subprocess").run(
-                  ["llvm-dwarfdump-18", "--verify", str(symbols)],
-                  check=True, text=True, capture_output=True
+                  ["llvm-dwarfdump-18", "--verify", str(debug_object)],
+                  check=False, text=True, capture_output=True
               )
-              assert "error:" not in dwarf.stdout.lower()
+              assert dwarf.returncode == 0, (
+                  f"{backend} DWARF verification failed for {debug_object}:\n"
+                  f"{dwarf.stdout}\n{dwarf.stderr}"
+              )
+              debug_info_dump = __import__("subprocess").run(
+                  ["readelf", "--debug-dump=info", str(debug_object)],
+                  check=True, text=True, capture_output=True
+              ).stdout
+              assert re.search(r"DW_AT_language\s*:\s*(?:32768|.*0x8000)", debug_info_dump), (
+                  f"{backend} DWARF language is not DW_LANG_lo_user:\\n{debug_info_dump}"
+              )
 
               resolved = __import__("subprocess").run(
                   ["addr2line", "-f", "-C", "-e", str(stripped), item["source_address"]],
                   check=True, text=True, capture_output=True
               ).stdout
               assert "ogma_ogm63_fn0" in resolved
-              assert "branch.js:" in resolved
+              assert "benchmarks/dual-backend/sources/branch.js:" in resolved
+              assert "sources/benchmarks/dual-backend/sources/" not in resolved
 
               if backend == "llvm":
                   debug_info = __import__("subprocess").run(
-                      ["llvm-dwarfdump-18", "--debug-info", str(symbols)],
+                      ["llvm-dwarfdump-18", "--debug-info", str(debug_object)],
                       check=True, text=True, capture_output=True
                   ).stdout
                   parameter_dies = [

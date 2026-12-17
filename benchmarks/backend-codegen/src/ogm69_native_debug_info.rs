@@ -33,6 +33,7 @@ use super::{NativeCodeRange, NativeFunction};
 pub const NATIVE_DEBUG_FORMAT: &str = "ogma.native-debug";
 pub const NATIVE_DEBUG_VERSION: &str = "1.0.0";
 pub const OGMA_DWARF_LANGUAGE: u32 = 0x8000;
+const LLVM_DWARF_C89_LANGUAGE: u16 = 0x0001;
 
 type SourceFileContents<'a> = HashMap<String, (&'a SourceFile, String)>;
 type SourceLocation<'a> = (
@@ -281,6 +282,321 @@ fn artifact(path: &Path) -> Result<DebugArtifact> {
         sha256: sha256(&bytes),
         sections,
     })
+}
+
+/// Read one bounded ULEB128 value from a DWARF section.
+fn read_uleb128(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
+    let mut value = 0_u64;
+    for index in 0..10 {
+        let byte = *bytes
+            .get(*cursor)
+            .context("truncated DWARF ULEB128 value")?;
+        *cursor += 1;
+        if index == 9 {
+            ensure!(byte & 0xfe == 0, "DWARF ULEB128 value overflows u64");
+        }
+        value |= u64::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    bail!("overlong DWARF ULEB128 value")
+}
+
+fn skip_sleb128(bytes: &[u8], cursor: &mut usize) -> Result<()> {
+    for index in 0..10 {
+        let byte = *bytes
+            .get(*cursor)
+            .context("truncated DWARF SLEB128 value")?;
+        *cursor += 1;
+        if index == 9 {
+            ensure!(
+                byte == 0x00 || byte == 0x7f,
+                "DWARF SLEB128 value overflows i64"
+            );
+        }
+        if byte & 0x80 == 0 {
+            return Ok(());
+        }
+    }
+    bail!("overlong DWARF SLEB128 value")
+}
+
+fn llvm_root_language_offset(debug_info: &[u8], debug_abbrev: &[u8]) -> Result<usize> {
+    ensure!(
+        debug_info.len() >= 16,
+        "LLVM DWARF .debug_info section is too short"
+    );
+    let unit_length = u32::from_le_bytes(
+        debug_info[0..4]
+            .try_into()
+            .context("invalid DWARF32 unit length")?,
+    );
+    ensure!(
+        unit_length != 0 && unit_length != u32::MAX,
+        "LLVM DWARF patcher requires a non-empty DWARF32 compile unit"
+    );
+    let unit_end = 4_usize
+        .checked_add(unit_length as usize)
+        .context("DWARF compile-unit length overflow")?;
+    ensure!(
+        unit_end == debug_info.len(),
+        "LLVM debug object must contain exactly one complete compile unit"
+    );
+    let version = u16::from_le_bytes(debug_info[4..6].try_into()?);
+    ensure!(
+        version == 5,
+        "LLVM debug object is not DWARF 5 (version {version})"
+    );
+    ensure!(
+        debug_info[6] == 1,
+        "LLVM debug object does not contain a DWARF compile unit"
+    );
+    ensure!(
+        debug_info[7] == 8,
+        "LLVM debug object does not use 64-bit addresses"
+    );
+    let abbrev_offset = u32::from_le_bytes(debug_info[8..12].try_into()?) as usize;
+    ensure!(
+        abbrev_offset < debug_abbrev.len(),
+        "DWARF abbreviation offset is outside .debug_abbrev"
+    );
+
+    let mut die_cursor = 12;
+    let root_abbrev_code = read_uleb128(debug_info, &mut die_cursor)?;
+    ensure!(root_abbrev_code != 0, "DWARF compile unit has no root DIE");
+
+    let mut abbrev_cursor = abbrev_offset;
+    let root_attributes = loop {
+        let code = read_uleb128(debug_abbrev, &mut abbrev_cursor)?;
+        ensure!(code != 0, "root DWARF abbreviation was not found");
+        let tag = read_uleb128(debug_abbrev, &mut abbrev_cursor)?;
+        let children = *debug_abbrev
+            .get(abbrev_cursor)
+            .context("truncated DWARF abbreviation children flag")?;
+        ensure!(children <= 1, "invalid DWARF abbreviation children flag");
+        abbrev_cursor += 1;
+        let mut attributes = Vec::new();
+        loop {
+            let name = read_uleb128(debug_abbrev, &mut abbrev_cursor)?;
+            let form = read_uleb128(debug_abbrev, &mut abbrev_cursor)?;
+            if name == 0 && form == 0 {
+                break;
+            }
+            ensure!(
+                name != 0 && form != 0,
+                "malformed DWARF abbreviation attribute terminator"
+            );
+            if form == 0x21 {
+                skip_sleb128(debug_abbrev, &mut abbrev_cursor)?;
+            }
+            attributes.push((name, form));
+        }
+        if code == root_abbrev_code {
+            ensure!(tag == 0x11, "LLVM root DIE is not DW_TAG_compile_unit");
+            break attributes;
+        }
+    };
+
+    // LLVM 18 emits producer as DW_FORM_strx1 followed by language as
+    // DW_FORM_data2. Keep this deliberately strict: if LLVM changes the
+    // abbreviation contract, fail closed rather than patching an unknown field.
+    ensure!(
+        root_attributes.len() >= 2
+            && root_attributes[0] == (0x25, 0x25)
+            && root_attributes[1] == (0x13, 0x05),
+        "LLVM compile-unit attributes no longer match the expected producer/language DWARF forms"
+    );
+    ensure!(
+        root_attributes
+            .iter()
+            .filter(|(name, _)| *name == 0x13)
+            .count()
+            == 1,
+        "LLVM compile unit must contain exactly one DW_AT_language"
+    );
+    // DW_FORM_strx1 occupies one byte before DW_AT_language/data2.
+    ensure!(
+        debug_info.get(die_cursor).is_some(),
+        "truncated LLVM compile-unit producer index"
+    );
+    let language_offset = die_cursor
+        .checked_add(1)
+        .context("LLVM DW_AT_language offset overflow")?;
+    ensure!(
+        language_offset
+            .checked_add(2)
+            .is_some_and(|end| end <= unit_end),
+        "truncated LLVM compile-unit DW_AT_language value"
+    );
+    Ok(language_offset)
+}
+
+/// LLVM's DIBuilder C API accepts a closed source-language enum, so it cannot
+/// safely be passed DW_LANG_lo_user (0x8000). Replace the known LLVM 18
+/// placeholder in the emitted DWARF32 v5 compile-unit DIE with the standard
+/// user-language value, refusing unknown section layouts or prior mutations.
+pub fn patch_llvm_debug_language(path: &Path) -> Result<()> {
+    use object::{BinaryFormat, Object as _, ObjectSection as _};
+
+    let mut bytes =
+        fs::read(path).with_context(|| format!("read LLVM debug object {}", path.display()))?;
+    let (file_offset, file_size, mut debug_info, debug_abbrev) = {
+        let object = object::File::parse(bytes.as_slice())
+            .with_context(|| format!("parse LLVM debug object {}", path.display()))?;
+        ensure!(
+            object.format() == BinaryFormat::Elf && object.is_little_endian(),
+            "LLVM debug language patcher supports only little-endian ELF objects"
+        );
+        let info = object
+            .section_by_name(".debug_info")
+            .context("LLVM object has no .debug_info section")?;
+        let (offset, size) = info
+            .file_range()
+            .context("LLVM .debug_info section has no file range")?;
+        let info_data = info.data()?.to_vec();
+        ensure!(
+            size == info_data.len() as u64,
+            "compressed LLVM .debug_info sections are not supported by the language patcher"
+        );
+        let abbrev_data = object
+            .section_by_name(".debug_abbrev")
+            .context("LLVM object has no .debug_abbrev section")?
+            .data()?
+            .to_vec();
+        (offset, size, info_data, abbrev_data)
+    };
+    patch_llvm_debug_info_language(&mut debug_info, &debug_abbrev)?;
+
+    let start = usize::try_from(file_offset).context("ELF .debug_info file offset overflow")?;
+    let end = start
+        .checked_add(usize::try_from(file_size).context("ELF .debug_info size overflow")?)
+        .context("ELF .debug_info file range overflow")?;
+    ensure!(
+        end <= bytes.len() && debug_info.len() == end - start,
+        "ELF .debug_info file range does not match the emitted section"
+    );
+    bytes[start..end].copy_from_slice(&debug_info);
+    fs::write(path, bytes)
+        .with_context(|| format!("write patched LLVM DWARF language in {}", path.display()))?;
+    Ok(())
+}
+
+fn patch_llvm_debug_info_language(debug_info: &mut [u8], debug_abbrev: &[u8]) -> Result<()> {
+    let language_offset = llvm_root_language_offset(debug_info, debug_abbrev)?;
+    let current_language = u16::from_le_bytes(
+        debug_info[language_offset..language_offset + 2]
+            .try_into()
+            .context("invalid LLVM DW_AT_language encoding")?,
+    );
+    ensure!(
+        current_language == LLVM_DWARF_C89_LANGUAGE,
+        "unexpected LLVM DW_AT_language placeholder 0x{current_language:04x}"
+    );
+    let patched_language =
+        u16::try_from(OGMA_DWARF_LANGUAGE).context("Ogma DWARF language code exceeds data2")?;
+    debug_info[language_offset..language_offset + 2]
+        .copy_from_slice(&patched_language.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod llvm_language_patch_tests {
+    use super::*;
+
+    fn fixture() -> (Vec<u8>, Vec<u8>) {
+        // DWARF32 v5 compile unit with one root DIE:
+        // DW_AT_producer/strx1 followed by DW_AT_language/data2.
+        let info = vec![
+            12,
+            0,
+            0,
+            0, // unit length (not including this field)
+            5,
+            0, // DWARF version
+            1, // DW_UT_compile
+            8, // address size
+            0,
+            0,
+            0,
+            0, // abbreviation offset
+            1, // root abbreviation code
+            0, // producer string index
+            LLVM_DWARF_C89_LANGUAGE as u8,
+            0, // language data2 high byte
+        ];
+        let abbrev = vec![
+            1, 0x11, 1, // abbreviation 1: DW_TAG_compile_unit, has children
+            0x25, 0x25, // DW_AT_producer, DW_FORM_strx1
+            0x13, 0x05, // DW_AT_language, DW_FORM_data2
+            0, 0, // end of abbreviation attributes
+            0, // end of abbreviation table
+        ];
+        (info, abbrev)
+    }
+
+    #[test]
+    fn llvm_c89_enum_uses_the_documented_c_discriminant_and_dwarf_code() {
+        // The C API enum discriminant is zero; LLVM maps it to DW_LANG_C89
+        // (0x0001) when serializing DW_AT_language.
+        assert_eq!(
+            LLVMDWARFSourceLanguage::LLVMDWARFSourceLanguageC89 as u32,
+            0
+        );
+        assert_eq!(LLVM_DWARF_C89_LANGUAGE, 0x0001);
+    }
+
+    #[test]
+    fn patches_only_the_root_compile_unit_language_to_the_ogma_user_code() {
+        let (mut info, abbrev) = fixture();
+        let original_producer_index = info[13];
+        patch_llvm_debug_info_language(&mut info, &abbrev).unwrap();
+        assert_eq!(u16::from_le_bytes([info[14], info[15]]), 0x8000);
+        assert_eq!(info[13], original_producer_index);
+    }
+
+    #[test]
+    fn refuses_to_patch_an_unexpected_existing_language() {
+        let (mut info, abbrev) = fixture();
+        info[14..16].copy_from_slice(&0x1234_u16.to_le_bytes());
+        let error = patch_llvm_debug_info_language(&mut info, &abbrev).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected LLVM DW_AT_language placeholder")
+        );
+    }
+
+    #[test]
+    fn refuses_an_unrecognized_root_abbreviation_layout() {
+        let (info, mut abbrev) = fixture();
+        abbrev[6] = 0x06; // DW_FORM_data4 instead of DW_FORM_data2
+        let error = llvm_root_language_offset(&info, &abbrev).unwrap_err();
+        assert!(error.to_string().contains("attributes no longer match"));
+    }
+
+    #[test]
+    fn rejects_truncated_or_non_compile_unit_dwarf_headers() {
+        let (info, abbrev) = fixture();
+        assert!(llvm_root_language_offset(&info[..10], &abbrev).is_err());
+        let mut unsupported = info;
+        unsupported[6] = 2; // DW_UT_type
+        assert!(llvm_root_language_offset(&unsupported, &abbrev).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_and_overflowing_uleb128_values() {
+        let mut truncated_cursor = 0;
+        assert!(read_uleb128(&[0x80], &mut truncated_cursor).is_err());
+        let mut overflowing_cursor = 0;
+        assert!(
+            read_uleb128(
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02],
+                &mut overflowing_cursor
+            )
+            .is_err()
+        );
+    }
 }
 
 fn validate_artifact(record: &DebugArtifact, path: &Path) -> Result<()> {
@@ -1141,43 +1457,16 @@ use inkwell::{
 use llvm_sys::{
     core::{LLVMGetFirstInstruction, LLVMSetCurrentDebugLocation2},
     debuginfo::{
-        LLVMCreateDIBuilder, LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateDebugLocation,
-        LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile, LLVMDIBuilderCreateFunction,
-        LLVMDIBuilderCreateLexicalBlockFile, LLVMDIBuilderCreateParameterVariable,
-        LLVMDIBuilderCreateSubroutineType, LLVMDIBuilderFinalize, LLVMDIBuilderInsertDbgValueAtEnd,
-        LLVMDIBuilderInsertDbgValueBefore, LLVMDebugMetadataVersion, LLVMDisposeDIBuilder,
-        LLVMSetSubprogram,
+        LLVMCreateDIBuilder, LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateCompileUnit,
+        LLVMDIBuilderCreateDebugLocation, LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile,
+        LLVMDIBuilderCreateFunction, LLVMDIBuilderCreateLexicalBlockFile,
+        LLVMDIBuilderCreateParameterVariable, LLVMDIBuilderCreateSubroutineType,
+        LLVMDIBuilderFinalize, LLVMDIBuilderInsertDbgValueAtEnd, LLVMDIBuilderInsertDbgValueBefore,
+        LLVMDWARFEmissionKind, LLVMDWARFSourceLanguage, LLVMDebugMetadataVersion,
+        LLVMDisposeDIBuilder, LLVMSetSubprogram,
     },
     prelude::{LLVMContextRef, LLVMDIBuilderRef, LLVMMetadataRef},
 };
-
-unsafe extern "C" {
-    // LLVM's C API models DWARF language as a C enum. Passing the raw u32 value
-    // through this ABI avoids transmuting an unknown discriminant into llvm-sys's
-    // closed Rust enum. 0x8000 is the standard DW_LANG_lo_user extension point.
-    #[link_name = "LLVMDIBuilderCreateCompileUnit"]
-    fn ogma_llvm_create_compile_unit(
-        builder: LLVMDIBuilderRef,
-        language: u32,
-        file: LLVMMetadataRef,
-        producer: *const std::ffi::c_char,
-        producer_len: usize,
-        is_optimized: i32,
-        flags: *const std::ffi::c_char,
-        flags_len: usize,
-        runtime_version: u32,
-        split_name: *const std::ffi::c_char,
-        split_name_len: usize,
-        emission_kind: u32,
-        dwo_id: u32,
-        split_debug_inlining: i32,
-        debug_info_for_profiling: i32,
-        sysroot: *const std::ffi::c_char,
-        sysroot_len: usize,
-        sdk: *const std::ffi::c_char,
-        sdk_len: usize,
-    ) -> LLVMMetadataRef;
-}
 
 /// LLVM DIBuilder wrapper using DW_LANG_lo_user for JavaScript/TypeScript source.
 /// Source-language identity remains explicit in the Ogma manifest as well.
@@ -1216,16 +1505,11 @@ impl LlvmDebugInfo {
                     repository_root.join(source.path.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let contents = fs::read_to_string(&absolute)
                     .with_context(|| format!("read LLVM debug source {}", absolute.display()))?;
-                let filename = Path::new(&source.path)
-                    .file_name()
-                    .context("LLVM debug source path has no filename")?
-                    .to_string_lossy()
-                    .into_owned();
-                let directory = Path::new(&source.path)
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                // Keep the repository-relative path in the filename and
+                // use "." as the directory. LLVM otherwise combines the source
+                // parent with its compile directory and addr2line duplicates it.
+                let filename = source.path.replace('\\', "/");
+                let directory = ".".to_owned();
                 let file = unsafe {
                     LLVMDIBuilderCreateFile(
                         debug_builder,
@@ -1266,9 +1550,9 @@ impl LlvmDebugInfo {
             let producer = b"Ogma OGM-69 LLVM debug emitter";
             let empty = b"";
             let compile_unit = unsafe {
-                ogma_llvm_create_compile_unit(
+                LLVMDIBuilderCreateCompileUnit(
                     debug_builder,
-                    OGMA_DWARF_LANGUAGE,
+                    LLVMDWARFSourceLanguage::LLVMDWARFSourceLanguageC89,
                     primary_file,
                     producer.as_ptr().cast(),
                     producer.len(),
@@ -1278,7 +1562,7 @@ impl LlvmDebugInfo {
                     0,
                     empty.as_ptr().cast(),
                     0,
-                    1,
+                    LLVMDWARFEmissionKind::LLVMDWARFEmissionKindFull,
                     0,
                     1,
                     0,
