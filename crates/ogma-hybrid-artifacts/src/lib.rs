@@ -733,7 +733,9 @@ impl HybridManifest {
             "manifest backend toolchain does not match the selected candidate"
         );
         ensure!(
-            self.feature_flags.iter().all(|item| !item.trim().is_empty()),
+            self.feature_flags
+                .iter()
+                .all(|item| !item.trim().is_empty()),
             "manifest feature flags cannot contain empty identifiers"
         );
         ensure!(
@@ -1489,12 +1491,10 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
             "unsafe portable artifact path {}",
             item.relative_path
         );
-        verify_portable_artifact_identity(
-            &item.bytes,
-            &item.function_id,
-            &item.function_name,
-        )
-        .with_context(|| format!("OGMB artifact {} has mismatched function identity", item.id))?;
+        verify_portable_artifact_identity(&item.bytes, &item.function_id, &item.function_name)
+            .with_context(|| {
+                format!("OGMB artifact {} has mismatched function identity", item.id)
+            })?;
         portable_artifacts.push(PortableArtifactRecord {
             id: item.id,
             module_id: item.module_id,
@@ -2077,13 +2077,22 @@ fn validate_module_graph_record(graph: &ModuleGraphRecord) -> Result<()> {
             "retained host module specifier/version cannot be empty"
         );
         ensure!(
-            module.dependencies.iter().all(|item| !item.trim().is_empty()),
+            module
+                .dependencies
+                .iter()
+                .all(|item| !item.trim().is_empty()),
             "retained module {} has an empty dependency specifier",
             module.specifier
         );
         ensure!(
-            module.required_features.iter().all(|item| !item.trim().is_empty())
-                && module.required_capabilities.iter().all(|item| !item.trim().is_empty()),
+            module
+                .required_features
+                .iter()
+                .all(|item| !item.trim().is_empty())
+                && module
+                    .required_capabilities
+                    .iter()
+                    .all(|item| !item.trim().is_empty()),
             "retained module {} has an empty feature/capability identifier",
             module.specifier
         );
@@ -2365,8 +2374,9 @@ fn verify_portable_artifact_identity(
     expected_function_id: &str,
     expected_function_name: &str,
 ) -> Result<()> {
-    let verified = verify_register_artifact_from_manifest(bytes)
-        .map_err(|diagnostics| anyhow::anyhow!("OGMB verifier rejected artifact: {diagnostics:?}"))?;
+    let verified = verify_register_artifact_from_manifest(bytes).map_err(|diagnostics| {
+        anyhow::anyhow!("OGMB verifier rejected artifact: {diagnostics:?}")
+    })?;
     let function = verified
         .manifest
         .pointer("/metadata/function")
