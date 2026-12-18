@@ -442,7 +442,10 @@ dependencies = [
 name = "ogma-dap"
 version = "0.1.0"
 dependencies = [
+ "ogma-compiler",
  "ogma-embedding",
+ "ogma-frontend",
+ "oxc_allocator",
  "serde_json",
 ]
 

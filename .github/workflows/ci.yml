@@ -251,6 +251,18 @@ jobs:
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --all-features --locked
 
+      - name: Compile OGM-70 public C ABI 1.4 header as C11 and C++
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-70-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          cc --version
+          c++ --version
+          printf '#include "ogma_embedding_abi.h"\n' |
+            cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c -Icrates/ogma-embedding/include -
+          printf '#include "ogma_embedding_abi.h"\n' |
+            c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -x c++ -Icrates/ogma-embedding/include -
+
       - name: Run Rust export macro compile fixtures
         if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-55-') || startsWith(github.head_ref, 'feat/ogm-56-') || startsWith(github.head_ref, 'feat/ogm-57-') || startsWith(github.head_ref, 'feat/ogm-58-'))
         run: python tests/ogma-export/run_ui.py
@@ -3004,7 +3016,7 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Compile the OGM-67 public C ABI 1.3 header as C11 and C++
+      - name: Compile the OGM-70 public C ABI 1.4 header as C11 and C++
         shell: bash
         run: |
           set -euo pipefail

@@ -81,13 +81,16 @@ The host callback boundary already catches Rust panics before they can unwind th
 ## Determinism and compatibility
 
 The export-metadata schema remains **1.2** (EXPORT_METADATA_ABI_MAJOR = 1,
-EXPORT_METADATA_ABI_MINOR = 2). The Runtime embedding ABI is **1.3**
-(ABI_VERSION = 1, ABI_MINOR = 3). ABI 1.2 added the optional reentrant
+EXPORT_METADATA_ABI_MINOR = 2). The Runtime embedding ABI is **1.4**
+(ABI_VERSION = 1, ABI_MINOR = 4). ABI 1.2 added the optional reentrant
 execution-call feature and a separate fixed-layout completion record. ABI 1.3
-adds the optional shared native execution polling feature and its C helper; it
-does not change the layout or ownership/lifetime rules of any existing ABI
-record. Consumers negotiate optional feature bits explicitly; consumers that
-require only ABI 1.2 or earlier remain compatible.
+adds the optional shared native execution polling feature and its C helper.
+ABI 1.4 adds the optional FEATURE_NATIVE_DEBUGGER_POLLS capability and the
+ogma_native_frame_debug_poll helper for Debug/Development builds or explicit
+debugger feature builds. The new helper does not change existing ABI record
+layouts or the semantics of ogma_native_frame_poll. Consumers negotiate
+optional feature bits explicitly; consumers that require only ABI 1.3 or
+earlier remain compatible.
 
 Registration requires an exact metadata and Runtime ABI major version and rejects
 a descriptor whose minor version is newer than the consumer. Older minor

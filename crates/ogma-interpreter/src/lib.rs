@@ -27,8 +27,9 @@ pub use vm::{
 pub use vm::{
     Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
     DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject,
-    InspectedProperty, ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot,
-    StoppedEvent, VariableSnapshot,
+    InspectedProperty, NativeDebugBinding, NativeDebugFunction, NativeDebugRange,
+    NativeDebugSafepoint, NativeDebugTargetCapabilities, ScopeSnapshot, SourceLocation,
+    SourcePosition, StackFrameSnapshot, StoppedEvent, VariableSnapshot,
 };
 
 /// OGMB container version consumed by the interpreter.

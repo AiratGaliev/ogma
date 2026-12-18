@@ -292,9 +292,10 @@ reverse-order cleanup after callback error or Rust unwind.
 This ABI is a backend-neutral boundary and does not select a production AOT
 backend. It makes the interpreter/host transition executable from a C/Rust
 native callback and lets generated native entries use the same execution
-contract through the ABI 1.3 poll helper. General Core IR lowering, debugger
-integration, async continuations and production backend selection remain
-separately scoped; native frames must not cross suspension.
+contract through the ABI 1.3 poll helper. OGM-70 adds the optional Debugger API
+integration through ABI 1.4 without selecting a production backend; async
+continuations and general Core IR lowering remain separately scoped. Native
+frames must not cross suspension.
 
 
 ## Production ABI 1.3 — generated native execution polls (OGM-67)
@@ -345,3 +346,69 @@ Engine → Runtime → Context path, including mixed interpreter/native fuel,
 fuel exhaustion, cancellation, deadline expiry, frame cleanup and polling
 overhead measurement. This bounded candidate proof does not select a
 production AOT backend or establish general lowering of arbitrary Core IR.
+
+
+## Production ABI 1.4 — native Debugger safe-point polling (OGM-70)
+
+The embedding ABI advertises 1.4.0 and the optional
+FEATURE_NATIVE_DEBUGGER_POLLS bit only in Debug/Development configurations
+(debug_assertions) or when the embedding host explicitly enables the debugger
+feature. The default Release feature set does not advertise the bit. This is
+additive: the ABI 1.3 ogma_native_frame_poll remains the budget/cancellation-
+only path and all existing ABI records retain their layouts.
+
+The new ogma_native_frame_debug_poll helper accepts the same exact OGM-65
+frame/safepoint root set and OGM-67 completed-work accounting, plus a
+function-relative native code offset. It validates the active Context and top
+native frame, publishes the exact GC root map, charges the shared execution
+budget and checks cancellation/deadline before servicing Debugger commands.
+A pending interruption is returned to the native caller and does not enter
+the blocking debugger wait. Otherwise, the helper reaches the active
+DebuggerSession at the published safe point; the session validates the
+(function_id, safepoint_id, native_offset) tuple and compares the sorted
+NativeDebugSafepoint.expected_live_slots mirror with the exact active OGM-65
+Heap descriptor before resolving a source location or pausing. The Heap
+descriptor remains authoritative; a mirror mismatch fails closed and leaves
+the published root map and execution frame unchanged. Resume/step/detach
+commands are serialized on the Runtime owner thread. Native code must not
+call this helper before publishing roots or from a location that is not a
+declared safe point.
+
+Native metadata is registered before debugged execution. It is bound to the
+OGM-65 function identity and carries OGM-69 source identity/digest, verified
+function-relative source ranges, code-generation identity, root-slot bindings,
+the exact native offsets corresponding to root safepoint IDs and a sorted
+expected-live-slot mirror for each corresponding OGM-65 map. The mirror is
+checked against the Heap descriptor at every debugger poll; it is not a second
+root authority. Ranges are validated as ordered, non-overlapping and
+half-open. The Debugger never invents a machine-code offset or maps a source
+breakpoint to a nearby range.
+
+Native local inspection is descriptor-only and reads only a root slot named
+by the active safepoint's exact OGM-65 map. The corresponding metadata mirror
+must contain that slot and must match the Heap descriptor at the last debugger
+poll. Values without a valid location or currently live root slot are
+reported unavailable. The root-mapped-locals capability is not advertised
+merely because a frame reserves a slot. The Rust execution-frame bridge also
+rejects a supplied native function ID that differs from the function identity
+on its OGM-65 frame token, before changing the shared execution journal.
+Lexical scope trees,
+inline-frame reconstruction, tail-call frames and native unwind/exception
+metadata are not inferred from the presence of DWARF line tables.
+
+The capability matrix is declared per backend/target. The current OGM-69
+Cranelift candidate exposes function-relative ranges on its verified
+x86_64-unknown-linux-gnu proof target. The current LLVM candidate's source
+ranges have unresolved offsets and rely on relocated DWARF; until a DWARF
+address resolver is integrated, LLVM may expose native pause at declared
+safepoints but must report native source breakpoints and source stepping as
+unsupported. Neither candidate is a selected production backend: OGM-62
+remains NO-GO for production backend selection. No Windows, macOS or ARM64
+native-AOT support is implied.
+
+The DAP adapter exposes the backend/target matrix through the explicit
+ogma/nativeCapabilities request. It does not add capabilities to DAP
+initialize by guessing from the backend name. Live IDE-client acceptance,
+including VS Code, remains OGM-80; this engineering change is validated
+through contract, integration and protocol tests, not claimed as manual IDE
+acceptance.

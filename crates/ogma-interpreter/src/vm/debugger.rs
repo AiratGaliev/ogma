@@ -3,7 +3,8 @@
 //! The controller carries immutable DTOs over a bounded command queue. It never
 //! receives Runtime values, VM frames, registers, heap cells or GC handles.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -13,9 +14,15 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use ogma_bytecode::ArtifactJsonValue as JsonValue;
-use ogma_runtime::{CompletePropertyDescriptor, Heap, HeapError, HostHandle, Value, ValueType};
+use ogma_runtime::{
+    CallActivation, CompletePropertyDescriptor, Heap, HeapError, HostHandle,
+    MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS, NativeFrameToken,
+    Value, ValueType,
+};
 
-use super::{ExecutableModule, FunctionImage, InstructionLocation, RegisterValue, VmFrame};
+use super::{
+    ExecutableModule, ExecutionState, FunctionImage, InstructionLocation, RegisterValue, VmFrame,
+};
 
 const COMMAND_QUEUE_CAPACITY: usize = 64;
 const MAX_INSPECTION_PROPERTIES: usize = 128;
@@ -107,6 +114,97 @@ pub struct SourceLocation {
     pub binding_ids: Vec<String>,
     /// Inline call-chain metadata; empty for the register interpreter.
     pub inline_chain: Vec<InlineFrame>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// One source-address interval emitted by a native compiler.
+pub struct NativeDebugRange {
+    /// Inclusive function-relative machine-code offset.
+    pub start_offset: u32,
+    /// Exclusive function-relative machine-code offset.
+    pub end_offset: u32,
+    /// Verified source identity and span for this machine-code interval.
+    pub location: SourceLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Exact native machine-code offset associated with one OGM-65 root safepoint.
+pub struct NativeDebugSafepoint {
+    /// Stable function-local root-map identity used by the native frame descriptor.
+    pub safepoint_id: u32,
+    /// Function-relative machine-code offset at which the matching debugger poll runs.
+    pub native_offset: u32,
+    /// Exact sorted OGM-65 live-slot set copied from the native frame descriptor.
+    ///
+    /// The Runtime Heap remains authoritative. Every debugger poll compares this
+    /// metadata copy with the active descriptor before publishing a source stop.
+    pub expected_live_slots: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// A native binding whose managed reference is published in a precise GC root slot.
+pub struct NativeDebugBinding {
+    /// Stable Core IR binding identity.
+    pub id: String,
+    /// Source-level display name.
+    pub name: String,
+    /// Whether source metadata declares the binding mutable.
+    pub mutable: bool,
+    /// Native shadow-root slot containing the value at applicable safepoints.
+    /// None means that the compiler has no live, inspectable value location.
+    pub root_slot: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Verified native debug information registered before a debugged execution starts.
+pub struct NativeDebugFunction {
+    /// Stable numeric identity shared with the OGM-65 native frame descriptor.
+    pub function_id: u64,
+    /// Source-level function name.
+    pub function_name: String,
+    /// Native code-generation identity.
+    pub code_generation: CodeGeneration,
+    /// Backend identifier, for example cranelift or llvm.
+    pub backend: String,
+    /// Exact target triple the metadata was generated for.
+    pub target_triple: String,
+    /// Source files referenced by this function's ranges.
+    pub source_files: Vec<DebugSourceFile>,
+    /// Sorted, non-overlapping function-relative source-address ranges.
+    pub source_ranges: Vec<NativeDebugRange>,
+    /// Exact OGM-65 root safepoints that also perform debugger polling.
+    pub safepoints: Vec<NativeDebugSafepoint>,
+    /// Optional explicit binding-to-root-slot mappings.
+    pub bindings: Vec<NativeDebugBinding>,
+    /// The compiler emitted a separate post-mortem symbol artifact.
+    pub separate_postmortem_symbols: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Declared native debugging capabilities for one backend and target pair.
+pub struct NativeDebugTargetCapabilities {
+    /// Native compiler/backend identifier.
+    pub backend: String,
+    /// Exact target triple.
+    pub target_triple: String,
+    /// Native debugger polls can pause at published safe points.
+    pub native_pause: bool,
+    /// Native instruction ranges resolve to verified source lines.
+    pub source_breakpoints: bool,
+    /// Source stepping advances between mapped native safe points.
+    pub source_stepping: bool,
+    /// At least one binding has an explicit managed root-slot location.
+    pub root_mapped_locals: bool,
+    /// Optimized native lexical scope trees are available.
+    pub lexical_scopes: bool,
+    /// Native inline frames can be reconstructed accurately.
+    pub inline_frames: bool,
+    /// Tail-call frames can be reconstructed.
+    pub tail_call_frames: bool,
+    /// Native unwind and exception debug metadata is available.
+    pub unwind_and_exception_metadata: bool,
+    /// Separate post-mortem symbols exist for stripped native artifacts.
+    pub separate_postmortem_symbols: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -384,6 +482,7 @@ pub struct DebuggerHandle {
     finished: Arc<AtomicBool>,
     owner_thread: ThreadId,
     session_id: String,
+    native_capabilities: Arc<Mutex<Vec<NativeDebugTargetCapabilities>>>,
 }
 
 impl DebuggerHandle {
@@ -405,10 +504,43 @@ impl DebuggerHandle {
             ("safeInspection", self.active.load(Ordering::Acquire)),
             ("executionFinished", self.finished.load(Ordering::Acquire)),
             ("exceptionEvents", true),
+            ("nativeFrames", true),
+            (
+                "nativePause",
+                self.native_capabilities()
+                    .iter()
+                    .any(|item| item.native_pause),
+            ),
+            (
+                "nativeSourceBreakpoints",
+                self.native_capabilities()
+                    .iter()
+                    .any(|item| item.source_breakpoints),
+            ),
+            (
+                "nativeSourceStepping",
+                self.native_capabilities()
+                    .iter()
+                    .any(|item| item.source_stepping),
+            ),
+            (
+                "nativeRootMappedLocals",
+                self.native_capabilities()
+                    .iter()
+                    .any(|item| item.root_mapped_locals),
+            ),
         ]
         .into_iter()
         .map(|(name, enabled)| (name.to_owned(), enabled))
         .collect()
+    }
+
+    /// Returns native capabilities declared by registered backend/target pairs.
+    pub fn native_capabilities(&self) -> Vec<NativeDebugTargetCapabilities> {
+        self.native_capabilities
+            .lock()
+            .map(|items| items.clone())
+            .unwrap_or_default()
     }
 
     /// Unique identity of this execution session.
@@ -444,7 +576,7 @@ impl DebuggerHandle {
             .map_err(|_| DebuggerError::new("debugger owner thread dropped a command response"))?
     }
 
-    /// Requests a pause; it is applied at the next interpreter dispatch safe point.
+    /// Requests a pause at the next supported interpreter or native debugger safe point.
     pub fn request_pause(&self) -> Result<(), DebuggerError> {
         self.ensure_remote_thread()?;
         self.commands.send(Command::Pause).map_err(|_| {
@@ -613,6 +745,10 @@ pub trait DebuggerPort: Send + Sync {
     fn backend_name(&self) -> &'static str;
     /// Returns the capability map used by tooling for feature discovery.
     fn backend_capabilities(&self) -> BTreeMap<String, bool>;
+    /// Returns explicit native backend/target capability declarations.
+    fn native_capabilities(&self) -> Vec<NativeDebugTargetCapabilities> {
+        Vec::new()
+    }
     /// Returns the unique execution session identity.
     fn session_id(&self) -> &str;
     /// Adds a source breakpoint.
@@ -682,6 +818,9 @@ impl DebuggerPort for DebuggerHandle {
     }
     fn backend_capabilities(&self) -> BTreeMap<String, bool> {
         DebuggerHandle::backend_capabilities(self)
+    }
+    fn native_capabilities(&self) -> Vec<NativeDebugTargetCapabilities> {
+        DebuggerHandle::native_capabilities(self)
     }
     fn session_id(&self) -> &str {
         DebuggerHandle::session_id(self)
@@ -758,6 +897,13 @@ impl DebuggerPort for DebuggerHandle {
     }
 }
 
+/// Read-only view of a live interpreter activation for variable inspection.
+struct FrameInspection<'a> {
+    image: &'a FunctionImage,
+    activation: CallActivation,
+    registers: &'a [RegisterValue],
+}
+
 /// Owner-thread adapter state. Create it on the same thread that owns the Runtime.
 pub struct DebuggerSession {
     owner_thread: ThreadId,
@@ -771,6 +917,9 @@ pub struct DebuggerSession {
     source_files: HashMap<(String, String), SourceFile>,
     source_records: Vec<SourceRecord>,
     module_generations: HashMap<String, ModuleFunctionIdentity>,
+    native_functions: BTreeMap<u64, NativeDebugFunction>,
+    native_source_files: BTreeMap<String, DebugSourceFile>,
+    native_capabilities: Arc<Mutex<Vec<NativeDebugTargetCapabilities>>>,
     pause_requested: bool,
     step: Option<StepRequest>,
 
@@ -795,6 +944,7 @@ impl DebuggerSession {
         let (commands, receiver) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let (event_sender, event_receiver) = mpsc::channel();
         let owner_thread = thread::current().id();
+        let native_capabilities = Arc::new(Mutex::new(Vec::new()));
         let mut session = Self {
             owner_thread,
             commands: Some(receiver),
@@ -807,6 +957,9 @@ impl DebuggerSession {
             source_files: HashMap::new(),
             source_records: Vec::new(),
             module_generations: HashMap::new(),
+            native_functions: BTreeMap::new(),
+            native_source_files: BTreeMap::new(),
+            native_capabilities: Arc::clone(&native_capabilities),
             pause_requested: false,
             step: None,
 
@@ -822,12 +975,141 @@ impl DebuggerSession {
             active: session.active.clone(),
             finished: session.finished.clone(),
             owner_thread,
+            native_capabilities,
             session_id: format!(
                 "debug-{}",
                 NEXT_DEBUGGER_SESSION_ID.fetch_add(1, Ordering::Relaxed)
             ),
         };
         Ok((session, handle))
+    }
+
+    /// Registers one native function's verified line map before execution starts.
+    ///
+    /// The numeric function identity must match the OGM-65 native frame descriptor.
+    /// Ranges must come from final backend addresses, never inferred instruction order.
+    pub fn register_native_debug_function(
+        &mut self,
+        function: NativeDebugFunction,
+    ) -> Result<(), DebuggerError> {
+        self.ensure_owner()?;
+        if self.state != SessionState::Created {
+            return Err(DebuggerError::new(
+                "native debug metadata can only be registered before execution",
+            ));
+        }
+        validate_native_debug_function(&function, &self.native_source_files)?;
+        for file in &function.source_files {
+            if self.source_files.values().any(|existing| {
+                existing.canonical_id == file.source_id
+                    && (existing.path != file.path
+                        || existing.language != file.language
+                        || existing.sha256 != file.sha256)
+            }) {
+                return Err(DebuggerError::new(format!(
+                    "native SourceId {:?} conflicts with an interpreter source identity",
+                    file.source_id
+                )));
+            }
+        }
+        if self.native_functions.contains_key(&function.function_id) {
+            return Err(DebuggerError::new(format!(
+                "native debug metadata for function {} is already registered",
+                function.function_id
+            )));
+        }
+        // The native ranges are validated as sorted and non-overlapping, so a
+        // poll offset can resolve to at most one range. Keep registration and
+        // every later poll O(log ranges), not O(ranges × safepoints).
+        let mut mapped_range_indexes = BTreeSet::new();
+        let mut mapped_source_lines = HashSet::new();
+        let root_slots_by_binding = function
+            .bindings
+            .iter()
+            .filter_map(|binding| binding.root_slot.map(|slot| (binding.id.as_str(), slot)))
+            .collect::<HashMap<_, _>>();
+        let mut root_mapped_locals = false;
+        for point in &function.safepoints {
+            if let Some(index) =
+                native_source_range_index(&function.source_ranges, point.native_offset)
+            {
+                mapped_range_indexes.insert(index);
+                let range = &function.source_ranges[index];
+                if let (Some(source_id), Some(start)) =
+                    (range.location.source_id.as_deref(), range.location.start)
+                {
+                    mapped_source_lines.insert((source_id.to_owned(), start.line));
+                }
+                // A binding is inspectable only when its declared root slot is
+                // live in this exact published OGM-65 map, not merely reserved
+                // somewhere in the native frame's slot array.
+                root_mapped_locals |= range.location.binding_ids.iter().any(|binding_id| {
+                    root_slots_by_binding
+                        .get(binding_id.as_str())
+                        .is_some_and(|slot| point.expected_live_slots.binary_search(slot).is_ok())
+                });
+            }
+        }
+        let native_function_id = format!("native:{}", function.function_id);
+        let mut mapped_source_records = Vec::with_capacity(mapped_range_indexes.len());
+        for index in mapped_range_indexes {
+            let range = &function.source_ranges[index];
+            // A source range is executable for debugger purposes only when at
+            // least one registered native debugger poll can observe an offset
+            // inside it. Otherwise a breakpoint could be reported as verified
+            // but never hit.
+            mapped_source_records.push(SourceRecord {
+                function_id: native_function_id.clone(),
+                location: range.location.clone(),
+                code_generation: function.code_generation.clone(),
+            });
+        }
+        let capabilities = NativeDebugTargetCapabilities {
+            backend: function.backend.clone(),
+            target_triple: function.target_triple.clone(),
+            native_pause: !function.safepoints.is_empty(),
+            source_breakpoints: !mapped_source_records.is_empty(),
+            // One mapped poll can service breakpoints and pause, but cannot
+            // prove source-to-source stepping. Require two distinct source
+            // lines observed at registered native polls in this function.
+            source_stepping: mapped_source_lines.len() >= 2,
+            root_mapped_locals,
+            lexical_scopes: false,
+            inline_frames: false,
+            tail_call_frames: false,
+            unwind_and_exception_metadata: false,
+            separate_postmortem_symbols: function.separate_postmortem_symbols,
+        };
+        {
+            let mut matrix = self
+                .native_capabilities
+                .lock()
+                .map_err(|_| DebuggerError::new("native capability matrix is poisoned"))?;
+            if let Some(existing) = matrix.iter_mut().find(|item| {
+                item.backend == capabilities.backend
+                    && item.target_triple == capabilities.target_triple
+            }) {
+                existing.native_pause |= capabilities.native_pause;
+                existing.source_breakpoints |= capabilities.source_breakpoints;
+                existing.source_stepping |= capabilities.source_stepping;
+                existing.root_mapped_locals |= capabilities.root_mapped_locals;
+                existing.separate_postmortem_symbols |= capabilities.separate_postmortem_symbols;
+            } else {
+                matrix.push(capabilities);
+                matrix.sort_by(|left, right| {
+                    (&left.target_triple, &left.backend)
+                        .cmp(&(&right.target_triple, &right.backend))
+                });
+            }
+        }
+        self.source_records.extend(mapped_source_records);
+        for file in &function.source_files {
+            self.native_source_files
+                .entry(file.source_id.clone())
+                .or_insert_with(|| file.clone());
+        }
+        self.native_functions.insert(function.function_id, function);
+        Ok(())
     }
 
     /// Verifies that a session is attached to the exact code generations it indexed.
@@ -1196,6 +1478,11 @@ impl DebuggerSession {
                     sha256: file.sha256.clone(),
                 });
         }
+        for file in self.native_source_files.values() {
+            sources
+                .entry(file.source_id.clone())
+                .or_insert_with(|| file.clone());
+        }
         Ok(sources.into_values().collect())
     }
 
@@ -1233,7 +1520,8 @@ impl DebuggerSession {
             .source_files
             .values()
             .find(|file| file.canonical_id == source_id);
-        let mut verified = source_file.is_some();
+        let native_source_file = self.native_source_files.get(&source_id);
+        let mut verified = source_file.is_some() || native_source_file.is_some();
         let mut message = if verified {
             None
         } else {
@@ -1247,7 +1535,11 @@ impl DebuggerSession {
             if !valid {
                 verified = false;
                 message = Some("source digest must be lowercase SHA-256 hex".to_owned());
-            } else if source_file.and_then(|file| file.sha256.as_deref()) != Some(digest) {
+            } else if source_file
+                .and_then(|file| file.sha256.as_deref())
+                .or_else(|| native_source_file.and_then(|file| file.sha256.as_deref()))
+                != Some(digest)
+            {
                 verified = false;
                 message = Some("source digest does not match loaded source".to_owned());
             }
@@ -1285,7 +1577,8 @@ impl DebuggerSession {
             id: id.clone(),
             source_id,
             source_sha256: requested_sha
-                .or_else(|| source_file.and_then(|file| file.sha256.clone())),
+                .or_else(|| source_file.and_then(|file| file.sha256.clone()))
+                .or_else(|| native_source_file.and_then(|file| file.sha256.clone())),
             code_generation: generation,
             line,
             column,
@@ -1409,6 +1702,7 @@ impl DebuggerSession {
     pub(super) fn before_instruction(
         &mut self,
         heap: &mut Heap,
+        state: &ExecutionState,
         callers: &[VmFrame],
         current: &VmFrame,
         current_location: Option<&InstructionLocation>,
@@ -1419,7 +1713,7 @@ impl DebuggerSession {
             .as_ref()
             .and_then(|receiver| receiver.try_recv().ok())
         {
-            self.process_command(heap, callers, current, current_location, command)?;
+            self.process_command(heap, state, callers, current, current_location, command)?;
         }
         if self.state == SessionState::Detached {
             return Ok(());
@@ -1456,7 +1750,7 @@ impl DebuggerSession {
         {
             Some(("breakpoint", None))
         } else if let Some(step) = self.step.as_ref() {
-            let depth = callers.len() + 1;
+            let depth = state.call_stack.len();
             let source_changed = key.as_ref().is_some_and(|current| {
                 step.base_key
                     .as_ref()
@@ -1486,12 +1780,13 @@ impl DebuggerSession {
             };
             self.stop_with_event(DebuggerEvent::Stopped(event));
         }
-        self.wait_while_paused(heap, callers, current, current_location)
+        self.wait_while_paused(heap, state, callers, current, current_location)
     }
 
     pub(super) fn on_exception(
         &mut self,
         heap: &mut Heap,
+        state: &ExecutionState,
         callers: &[VmFrame],
         current: &VmFrame,
         current_location: Option<&InstructionLocation>,
@@ -1511,7 +1806,7 @@ impl DebuggerSession {
         };
         self.step = None;
         self.stop_with_event(DebuggerEvent::Exception(event));
-        self.wait_while_paused(heap, callers, current, current_location)
+        self.wait_while_paused(heap, state, callers, current, current_location)
     }
 
     fn stop_with_event(&mut self, event: DebuggerEvent) {
@@ -1523,6 +1818,7 @@ impl DebuggerSession {
     fn wait_while_paused(
         &mut self,
         heap: &mut Heap,
+        state: &ExecutionState,
         callers: &[VmFrame],
         current: &VmFrame,
         current_location: Option<&InstructionLocation>,
@@ -1531,7 +1827,7 @@ impl DebuggerSession {
             let command = self.commands.as_ref().map(Receiver::recv);
             match command {
                 Some(Ok(command)) => {
-                    self.process_command(heap, callers, current, current_location, command)?
+                    self.process_command(heap, state, callers, current, current_location, command)?
                 }
                 Some(Err(_)) | None => {
                     self.state = SessionState::Detached;
@@ -1547,6 +1843,7 @@ impl DebuggerSession {
     fn process_command(
         &mut self,
         heap: &mut Heap,
+        state: &ExecutionState,
         callers: &[VmFrame],
         current: &VmFrame,
         current_location: Option<&InstructionLocation>,
@@ -1581,12 +1878,12 @@ impl DebuggerSession {
                 let _ = reply.send(result);
             }
             Command::Step { mode, reply } => {
-                let result = self.begin_step(heap, callers, current, current_location, mode);
+                let result = self.begin_step(heap, state, current, current_location, mode);
                 let _ = reply.send(result);
             }
             Command::GetStack { reply } => {
                 let result = if self.state == SessionState::Paused {
-                    self.stack_snapshot(callers, current, current_location)
+                    self.execution_stack_snapshot(state)
                 } else {
                     Err(DebuggerError::new(
                         "call-stack inspection requires a paused execution",
@@ -1598,7 +1895,13 @@ impl DebuggerSession {
                 frame_id: requested,
                 reply,
             } => {
-                let result = self.scopes(heap, callers, current, current_location, &requested);
+                let result = if requested.starts_with("native-frame-") {
+                    self.native_scopes(heap, state, &requested)
+                } else if find_frame(callers, current, current_location, &requested).is_some() {
+                    self.scopes(heap, callers, current, current_location, &requested)
+                } else {
+                    self.interpreter_scopes_from_state(heap, state, &requested)
+                };
                 let _ = reply.send(result);
             }
             Command::GetVariables {
@@ -1606,15 +1909,20 @@ impl DebuggerSession {
                 scope_id,
                 reply,
             } => {
-                let result = self
-                    .scopes(heap, callers, current, current_location, &requested)
-                    .and_then(|scopes| {
-                        scopes
-                            .into_iter()
-                            .find(|scope| scope.id == scope_id)
-                            .map(|scope| scope.variables)
-                            .ok_or_else(|| DebuggerError::new("unknown lexical scope"))
-                    });
+                let scopes = if requested.starts_with("native-frame-") {
+                    self.native_scopes(heap, state, &requested)
+                } else if find_frame(callers, current, current_location, &requested).is_some() {
+                    self.scopes(heap, callers, current, current_location, &requested)
+                } else {
+                    self.interpreter_scopes_from_state(heap, state, &requested)
+                };
+                let result = scopes.and_then(|scopes| {
+                    scopes
+                        .into_iter()
+                        .find(|scope| scope.id == scope_id)
+                        .map(|scope| scope.variables)
+                        .ok_or_else(|| DebuggerError::new("unknown lexical scope"))
+                });
                 let _ = reply.send(result);
             }
             Command::EvaluateIdentifier {
@@ -1622,22 +1930,25 @@ impl DebuggerSession {
                 identifier,
                 reply,
             } => {
-                let result = self
-                    .scopes(heap, callers, current, current_location, &requested)
-                    .and_then(|scopes| {
-                        scopes
-                            .into_iter()
-                            .flat_map(|scope| scope.variables)
-                            .find(|variable| {
-                                variable.binding_id == identifier || variable.name == identifier
-                            })
-                            .map(|variable| variable.value)
-                            .ok_or_else(|| {
-                                DebuggerError::new(
-                                    "identifier is not available in the selected frame",
-                                )
-                            })
-                    });
+                let scopes = if requested.starts_with("native-frame-") {
+                    self.native_scopes(heap, state, &requested)
+                } else if find_frame(callers, current, current_location, &requested).is_some() {
+                    self.scopes(heap, callers, current, current_location, &requested)
+                } else {
+                    self.interpreter_scopes_from_state(heap, state, &requested)
+                };
+                let result = scopes.and_then(|scopes| {
+                    scopes
+                        .into_iter()
+                        .flat_map(|scope| scope.variables)
+                        .find(|variable| {
+                            variable.binding_id == identifier || variable.name == identifier
+                        })
+                        .map(|variable| variable.value)
+                        .ok_or_else(|| {
+                            DebuggerError::new("identifier is not available in the selected frame")
+                        })
+                });
                 let _ = reply.send(result);
             }
             Command::InspectObject {
@@ -1678,7 +1989,7 @@ impl DebuggerSession {
     fn begin_step(
         &mut self,
         heap: &mut Heap,
-        callers: &[VmFrame],
+        state: &ExecutionState,
         current: &VmFrame,
         current_location: Option<&InstructionLocation>,
         mode: StepMode,
@@ -1691,7 +2002,7 @@ impl DebuggerSession {
             .and_then(|item| self.parse_source_location(&current.image.id, item.source.as_ref()));
         self.step = Some(StepRequest {
             mode,
-            base_depth: callers.len() + 1,
+            base_depth: state.call_stack.len(),
             base_key: location
                 .as_ref()
                 .and_then(|item| source_key(&current.image.id, item)),
@@ -1748,61 +2059,505 @@ impl DebuggerSession {
         })
     }
 
-    fn stack_snapshot(
+    fn native_location(&self, function_id: u64, offset: u32) -> Option<SourceLocation> {
+        let ranges = &self.native_functions.get(&function_id)?.source_ranges;
+        let index = native_source_range_index(ranges, offset)?;
+        Some(ranges[index].location.clone())
+    }
+
+    fn native_function_for_frame(
         &self,
-        callers: &[VmFrame],
-        current: &VmFrame,
-        current_location: Option<&InstructionLocation>,
+        frame: &super::ActiveExecutionFrame,
+    ) -> Option<&NativeDebugFunction> {
+        let function_id = frame
+            .snapshot
+            .function_id
+            .strip_prefix("native:")?
+            .parse::<u64>()
+            .ok()?;
+        self.native_functions.get(&function_id)
+    }
+
+    fn execution_stack_snapshot(
+        &self,
+        state: &ExecutionState,
     ) -> Result<Vec<StackFrameSnapshot>, DebuggerError> {
-        let mut result = Vec::with_capacity(callers.len() + 1);
-        result.push(self.frame_snapshot(current, current_location)?);
-        for frame in callers.iter().rev() {
-            let location = frame
-                .last_offset
-                .and_then(|offset| frame.image.location(offset));
-            result.push(self.frame_snapshot(frame, location.as_ref())?);
+        let active = state
+            .exception_frames
+            .as_deref()
+            .unwrap_or(&state.call_stack);
+        let mut result = Vec::with_capacity(active.len());
+        for frame in active.iter().rev() {
+            match frame.snapshot.kind {
+                super::ExecutionFrameKind::Interpreter => {
+                    let generation = self
+                        .module_generations
+                        .get(&frame.snapshot.function_id)
+                        .map(|identity| identity.code_generation.clone())
+                        .unwrap_or_else(|| CodeGeneration {
+                            id: "interpreter-unmapped".to_owned(),
+                            version: "unknown".to_owned(),
+                        });
+                    let (location, scope_ids) =
+                        if let Some((image, offset)) = &frame.interpreter_location {
+                            let instruction = image.location(*offset);
+                            let location = instruction.as_ref().and_then(|item| {
+                                self.parse_source_location(
+                                    &frame.snapshot.function_id,
+                                    item.source.as_ref(),
+                                )
+                            });
+                            let mut scopes = instruction
+                                .into_iter()
+                                .flat_map(|item| item.lexical_scopes.clone())
+                                .filter_map(|scope| {
+                                    scope
+                                        .get("id")
+                                        .and_then(JsonValue::as_str)
+                                        .filter(|id| valid_api_id(id))
+                                        .map(str::to_owned)
+                                })
+                                .collect::<Vec<_>>();
+                            scopes.sort();
+                            scopes.dedup();
+                            (location, scopes)
+                        } else {
+                            (None, Vec::new())
+                        };
+                    result.push(StackFrameSnapshot {
+                        id: frame
+                            .vm_frame_id
+                            .map(|id| format!("frame-{id}"))
+                            .unwrap_or_else(|| format!("execution-frame-{}", frame.id)),
+                        function_id: frame.snapshot.function_id.clone(),
+                        function_name: frame.snapshot.function_name.clone(),
+                        code_generation: generation,
+                        location,
+                        scope_ids,
+                        backend: "interpreter".to_owned(),
+                    });
+                }
+                super::ExecutionFrameKind::Native => {
+                    let function = self.native_function_for_frame(frame);
+                    let function_id = frame
+                        .snapshot
+                        .function_id
+                        .strip_prefix("native:")
+                        .and_then(|id| id.parse::<u64>().ok());
+                    let mapped_native_location = function_id
+                        .zip(frame.native_offset)
+                        .and_then(|(id, offset)| self.native_location(id, offset));
+                    let location = mapped_native_location.clone().or_else(|| {
+                        frame
+                            .caller_function_id
+                            .as_deref()
+                            .zip(frame.snapshot.location.as_ref())
+                            .and_then(|(caller_id, item)| {
+                                self.parse_source_location(caller_id, item.source.as_ref())
+                            })
+                    });
+                    // A caller call-site fallback is trace metadata only. Its
+                    // scope/binding identities belong to the interpreter frame
+                    // and must never be advertised as native-local inspection.
+                    let mut scope_ids = mapped_native_location
+                        .as_ref()
+                        .and_then(|item| item.scope_id.clone())
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    if mapped_native_location
+                        .as_ref()
+                        .is_some_and(|item| !item.binding_ids.is_empty())
+                        && scope_ids.is_empty()
+                    {
+                        scope_ids.push("native-locals".to_owned());
+                    }
+                    result.push(StackFrameSnapshot {
+                        id: format!("native-frame-{}", frame.id),
+                        function_id: frame.snapshot.function_id.clone(),
+                        function_name: function
+                            .map(|item| item.function_name.clone())
+                            .unwrap_or_else(|| frame.snapshot.function_name.clone()),
+                        code_generation: function
+                            .map(|item| item.code_generation.clone())
+                            .unwrap_or_else(|| CodeGeneration {
+                                id: "native-unmapped".to_owned(),
+                                version: "unknown".to_owned(),
+                            }),
+                        location,
+                        scope_ids,
+                        backend: function
+                            .map(|item| item.backend.clone())
+                            .unwrap_or_else(|| "native".to_owned()),
+                    });
+                }
+                super::ExecutionFrameKind::HostCallback => {
+                    let location = frame
+                        .caller_function_id
+                        .as_deref()
+                        .zip(frame.snapshot.location.as_ref())
+                        .and_then(|(caller_id, item)| {
+                            self.parse_source_location(caller_id, item.source.as_ref())
+                        });
+                    result.push(StackFrameSnapshot {
+                        id: format!("host-frame-{}", frame.id),
+                        function_id: frame.snapshot.function_id.clone(),
+                        function_name: frame.snapshot.function_name.clone(),
+                        code_generation: CodeGeneration {
+                            id: "host-callback".to_owned(),
+                            version: "1".to_owned(),
+                        },
+                        location,
+                        scope_ids: Vec::new(),
+                        backend: "host-callback".to_owned(),
+                    });
+                }
+            }
         }
         Ok(result)
     }
 
-    fn frame_snapshot(
-        &self,
-        frame: &VmFrame,
-        location: Option<&InstructionLocation>,
-    ) -> Result<StackFrameSnapshot, DebuggerError> {
-        let generation = code_generation(&frame.image).ok_or_else(|| {
-            DebuggerError::new(format!(
-                "function {:?} has no valid Debugger API code-generation identity",
-                frame.image.id
-            ))
+    fn native_scopes(
+        &mut self,
+        heap: &mut Heap,
+        state: &ExecutionState,
+        requested_frame: &str,
+    ) -> Result<Vec<ScopeSnapshot>, DebuggerError> {
+        if self.state != SessionState::Paused {
+            return Err(DebuggerError::new(
+                "scope inspection requires a paused execution",
+            ));
+        }
+        let active = state
+            .exception_frames
+            .as_deref()
+            .unwrap_or(&state.call_stack);
+        let frame = active
+            .iter()
+            .find(|frame| format!("native-frame-{}", frame.id) == requested_frame)
+            .ok_or_else(|| DebuggerError::new("unknown native stack frame"))?;
+        let native_token = frame
+            .native_frame_token
+            .ok_or_else(|| DebuggerError::new("native frame has no active root token"))?;
+        let function = self
+            .native_function_for_frame(frame)
+            .cloned()
+            .ok_or_else(|| DebuggerError::new("native debug metadata is unavailable"))?;
+        let location = frame
+            .native_offset
+            .and_then(|offset| self.native_location(function.function_id, offset));
+        let Some(location) = location else {
+            return Ok(Vec::new());
+        };
+        if location.binding_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut variables = Vec::with_capacity(location.binding_ids.len());
+        for binding_id in &location.binding_ids {
+            let binding = function.bindings.iter().find(|item| item.id == *binding_id);
+            let (availability, value) = if let Some(slot) = binding.and_then(|item| item.root_slot)
+            {
+                match heap.native_frame_root(native_token, slot) {
+                    Ok(value) => ("available".to_owned(), self.debug_value(heap, value)?),
+                    Err(_) => ("unavailable".to_owned(), unavailable_value()),
+                }
+            } else {
+                ("unavailable".to_owned(), unavailable_value())
+            };
+            variables.push(VariableSnapshot {
+                binding_id: binding_id.clone(),
+                name: binding
+                    .map(|item| item.name.clone())
+                    .unwrap_or_else(|| binding_id.clone()),
+                mutable: binding.is_some_and(|item| item.mutable),
+                availability,
+                value,
+            });
+        }
+        Ok(vec![ScopeSnapshot {
+            id: location
+                .scope_id
+                .clone()
+                .unwrap_or_else(|| "native-locals".to_owned()),
+            name: "Native locals".to_owned(),
+            parent_id: None,
+            source_location: Some(location),
+            variables,
+        }])
+    }
+
+    pub(super) fn before_native_instruction(
+        &mut self,
+        heap: &mut Heap,
+        state: &mut ExecutionState,
+        native_token: NativeFrameToken,
+        function_id: u64,
+        safepoint_id: u32,
+        native_offset: u32,
+    ) -> Result<(), DebuggerError> {
+        self.ensure_owner()?;
+        if self.state == SessionState::Detached {
+            return Ok(());
+        }
+        let frame = state.call_stack.last_mut().ok_or_else(|| {
+            DebuggerError::new("native debugger poll has no active execution frame")
         })?;
-        let mut scope_ids = location
-            .into_iter()
-            .flat_map(|item| item.lexical_scopes.iter())
-            .filter_map(|scope| scope.get("id").and_then(JsonValue::as_str))
-            .filter(|id| valid_api_id(id))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        scope_ids.sort();
-        scope_ids.dedup();
-        let source_location = location
-            .and_then(|item| self.parse_source_location(&frame.image.id, item.source.as_ref()));
-        Ok(StackFrameSnapshot {
-            id: frame_id(frame),
-            function_id: frame.image.id.clone(),
-            function_name: {
-                let name = if frame.image.name.is_empty() {
-                    "(anonymous)"
-                } else {
-                    frame.image.name.as_str()
-                };
-                name.chars().take(512).collect()
-            },
-            code_generation: generation,
-            location: source_location,
-            scope_ids,
-            backend: "interpreter".to_owned(),
-        })
+        if frame.snapshot.kind != super::ExecutionFrameKind::Native
+            || frame.native_frame_token != Some(native_token)
+            || frame.snapshot.function_id != format!("native:{function_id}")
+        {
+            return Err(DebuggerError::new(
+                "native debugger poll does not match the active native frame",
+            ));
+        }
+        if heap.native_frame_function_id(native_token)? != function_id {
+            return Err(DebuggerError::new(
+                "native debugger poll function identity differs from its OGM-65 frame descriptor",
+            ));
+        }
+        if let Some(function) = self.native_functions.get(&function_id) {
+            let point = function
+                .safepoints
+                .iter()
+                .find(|point| {
+                    point.safepoint_id == safepoint_id && point.native_offset == native_offset
+                })
+                .ok_or_else(|| {
+                    DebuggerError::new(
+                        "native debugger poll does not match the registered root safepoint and code offset",
+                    )
+                })?;
+            let actual_live_slots = heap.native_safepoint_slots(native_token, safepoint_id)?;
+            if actual_live_slots != point.expected_live_slots.as_slice() {
+                return Err(DebuggerError::new(
+                    "native debugger metadata live-slot set differs from the active OGM-65 root map",
+                ));
+            }
+        }
+        frame.native_offset = Some(native_offset);
+        let frame_id = frame.id;
+        let function_name = frame.snapshot.function_name.clone();
+        let location = self.native_location(function_id, native_offset);
+        let key = location
+            .as_ref()
+            .and_then(|item| source_key(&format!("native:{function_id}"), item));
+        let previous = self
+            .last_instruction
+            .insert(frame_id, (native_offset as usize, key.clone()));
+        // A backward native-PC edge re-enters source code, even when a
+        // tight loop reaches the exact same safepoint offset again.
+        // Match the interpreter's loop-reentry breakpoint semantics.
+        let loop_reentry = previous
+            .as_ref()
+            .is_some_and(|(previous_offset, _)| (native_offset as usize) <= *previous_offset);
+        let previous_key = if loop_reentry {
+            None
+        } else {
+            previous.as_ref().and_then(|(_, key)| key.as_ref())
+        };
+        let stepping_same_source_line = self.step.as_ref().is_some_and(|step| {
+            key.as_ref()
+                .zip(step.base_key.as_ref())
+                .is_some_and(|(current, base)| same_source_file_line(current, base))
+        });
+        let stop_reason = if self.pause_requested {
+            self.pause_requested = false;
+            Some("pause")
+        } else if !stepping_same_source_line
+            && self.matches_breakpoint(
+                &format!("native:{function_id}"),
+                location.as_ref(),
+                previous_key,
+            )
+        {
+            Some("breakpoint")
+        } else if let Some(step) = self.step.as_ref() {
+            let source_changed = key.as_ref().is_some_and(|current| {
+                step.base_key
+                    .as_ref()
+                    .is_none_or(|base| !same_source_line(current, base))
+            });
+            let depth = state.call_stack.len();
+            let should_stop = match step.mode {
+                StepMode::Into => source_changed,
+                StepMode::Over => depth <= step.base_depth && source_changed,
+                StepMode::Out => depth < step.base_depth && source_changed,
+            };
+            should_stop.then_some("step")
+        } else {
+            None
+        };
+        if let Some(reason) = stop_reason {
+            self.step = None;
+            self.stop_with_event(DebuggerEvent::Stopped(StoppedEvent {
+                reason: reason.to_owned(),
+                frame_id: format!("native-frame-{frame_id}"),
+                location,
+                description: Some(function_name),
+            }));
+        }
+        self.wait_while_native_paused(heap, state)
+    }
+
+    fn wait_while_native_paused(
+        &mut self,
+        heap: &mut Heap,
+        state: &ExecutionState,
+    ) -> Result<(), DebuggerError> {
+        while self.state == SessionState::Paused {
+            let command = self.commands.as_ref().map(Receiver::recv);
+            match command {
+                Some(Ok(Command::Pause)) => self.pause_requested = true,
+                Some(Ok(Command::SetBreakpoint {
+                    source_id,
+                    line,
+                    column,
+                    sha256,
+                    code_generation,
+                    reply,
+                })) => {
+                    let _ = reply.send(self.create_breakpoint(
+                        source_id,
+                        line,
+                        column,
+                        sha256,
+                        code_generation,
+                    ));
+                }
+                Some(Ok(Command::RemoveBreakpoint { id, reply })) => {
+                    let _ = reply.send(Ok(self.breakpoints.remove(&id).is_some()));
+                }
+                Some(Ok(Command::ListBreakpoints { reply })) => {
+                    let _ = reply.send(Ok(self.breakpoints.values().cloned().collect()));
+                }
+                Some(Ok(Command::Resume { reply })) => {
+                    let _ = reply.send(self.resume_from_pause(heap));
+                }
+                Some(Ok(Command::Step { mode, reply })) => {
+                    let result = self.begin_native_step(heap, state, mode);
+                    let _ = reply.send(result);
+                }
+                Some(Ok(Command::GetStack { reply })) => {
+                    let result = self.execution_stack_snapshot(state);
+                    let _ = reply.send(result);
+                }
+                Some(Ok(Command::GetScopes { frame_id, reply })) => {
+                    let result = if frame_id.starts_with("native-frame-") {
+                        self.native_scopes(heap, state, &frame_id)
+                    } else if frame_id.starts_with("frame-") {
+                        self.interpreter_scopes_from_state(heap, state, &frame_id)
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    let _ = reply.send(result);
+                }
+                Some(Ok(Command::GetVariables {
+                    frame_id,
+                    scope_id,
+                    reply,
+                })) => {
+                    let scopes = if frame_id.starts_with("native-frame-") {
+                        self.native_scopes(heap, state, &frame_id)
+                    } else {
+                        self.interpreter_scopes_from_state(heap, state, &frame_id)
+                    };
+                    let result = scopes.and_then(|scopes| {
+                        scopes
+                            .into_iter()
+                            .find(|scope| scope.id == scope_id)
+                            .map(|scope| scope.variables)
+                            .ok_or_else(|| DebuggerError::new("unknown native lexical scope"))
+                    });
+                    let _ = reply.send(result);
+                }
+                Some(Ok(Command::EvaluateIdentifier {
+                    frame_id,
+                    identifier,
+                    reply,
+                })) => {
+                    let scopes = if frame_id.starts_with("native-frame-") {
+                        self.native_scopes(heap, state, &frame_id)
+                    } else {
+                        self.interpreter_scopes_from_state(heap, state, &frame_id)
+                    };
+                    let result = scopes.and_then(|scopes| {
+                        scopes
+                            .into_iter()
+                            .flat_map(|scope| scope.variables)
+                            .find(|variable| {
+                                variable.binding_id == identifier || variable.name == identifier
+                            })
+                            .map(|variable| variable.value)
+                            .ok_or_else(|| {
+                                DebuggerError::new(
+                                    "identifier is not available in the selected native frame",
+                                )
+                            })
+                    });
+                    let _ = reply.send(result);
+                }
+                Some(Ok(Command::InspectObject {
+                    object_id,
+                    limit,
+                    reply,
+                })) => {
+                    let _ = reply.send(self.inspect(heap, &object_id, limit));
+                }
+                Some(Ok(Command::EventMessage { reply })) => {
+                    let _ = reply.send(Ok(self.event.clone()));
+                }
+                Some(Ok(Command::Detach { reply })) => {
+                    let result = self.detach(heap);
+                    let _ = reply.send(result);
+                }
+                #[cfg(test)]
+                Some(Ok(Command::CollectGarbageForTest { reply })) => {
+                    let _ = reply.send(heap.collect().map(|_| ()).map_err(DebuggerError::from));
+                }
+                Some(Err(_)) | None => {
+                    self.state = SessionState::Detached;
+                    self.active.store(false, Ordering::Release);
+                    self.last_instruction.clear();
+                    self.release_object_handles(heap)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_native_step(
+        &mut self,
+        heap: &mut Heap,
+        state: &ExecutionState,
+        mode: StepMode,
+    ) -> Result<(), DebuggerError> {
+        if self.state != SessionState::Paused {
+            return Err(DebuggerError::new("execution is not paused"));
+        }
+        self.release_object_handles(heap)?;
+        let active = state
+            .call_stack
+            .last()
+            .ok_or_else(|| DebuggerError::new("native step has no active frame"))?;
+        let function_id = active
+            .snapshot
+            .function_id
+            .strip_prefix("native:")
+            .and_then(|id| id.parse::<u64>().ok());
+        let base_key = function_id
+            .zip(active.native_offset)
+            .and_then(|(id, offset)| self.native_location(id, offset))
+            .as_ref()
+            .and_then(|location| {
+                function_id.and_then(|id| source_key(&format!("native:{id}"), location))
+            });
+        self.step = Some(StepRequest {
+            mode,
+            base_depth: state.call_stack.len(),
+            base_key,
+        });
+        self.event = None;
+        self.state = SessionState::Running;
+        Ok(())
     }
 
     fn scopes(
@@ -1823,6 +2578,20 @@ impl DebuggerSession {
         let Some(location) = location else {
             return Ok(Vec::new());
         };
+        let inspection = FrameInspection {
+            image: &frame.image,
+            activation: frame.activation,
+            registers: &frame.registers,
+        };
+        self.scopes_for_inspection(heap, &inspection, &location)
+    }
+
+    fn scopes_for_inspection(
+        &mut self,
+        heap: &mut Heap,
+        frame: &FrameInspection<'_>,
+        location: &InstructionLocation,
+    ) -> Result<Vec<ScopeSnapshot>, DebuggerError> {
         let source_location = self.parse_source_location(&frame.image.id, location.source.as_ref());
         let mut result = Vec::new();
         for scope in &location.lexical_scopes {
@@ -1850,11 +2619,6 @@ impl DebuggerSession {
                 })
                 .unwrap_or_default();
 
-            // Capture IDs live in this function's closure environment, not in
-            // environment.bindings. The compiler records their canonical
-            // variable_locations separately as kind="capture". Expose them in
-            // the function root scope so the Inspector can resolve the alias
-            // through the active frame's capture table.
             if parent_id.is_none()
                 && let Some(captures) = frame
                     .image
@@ -1876,7 +2640,7 @@ impl DebuggerSession {
 
             let mut variables = Vec::with_capacity(binding_ids.len());
             for binding in &binding_ids {
-                variables.push(self.variable_snapshot(heap, frame, &location, binding)?);
+                variables.push(self.variable_snapshot(heap, frame, location, binding)?);
             }
             result.push(ScopeSnapshot {
                 id: id.to_owned(),
@@ -1889,10 +2653,52 @@ impl DebuggerSession {
         Ok(result)
     }
 
+    fn interpreter_scopes_from_state(
+        &mut self,
+        heap: &mut Heap,
+        state: &ExecutionState,
+        requested_frame: &str,
+    ) -> Result<Vec<ScopeSnapshot>, DebuggerError> {
+        if self.state != SessionState::Paused {
+            return Err(DebuggerError::new(
+                "scope inspection requires a paused execution",
+            ));
+        }
+        let active = state
+            .exception_frames
+            .as_deref()
+            .unwrap_or(&state.call_stack);
+        let frame = active
+            .iter()
+            .find(|frame| {
+                frame
+                    .vm_frame_id
+                    .is_some_and(|id| format!("frame-{id}") == requested_frame)
+            })
+            .ok_or_else(|| DebuggerError::new("unknown interpreter stack frame"))?;
+        let Some(saved) = frame.debugger_frame.as_ref() else {
+            return Err(DebuggerError::new(
+                "interpreter frame inspection snapshot was not captured at a call boundary",
+            ));
+        };
+        let Some((_, offset)) = frame.interpreter_location.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let Some(location) = saved.image.location(*offset) else {
+            return Ok(Vec::new());
+        };
+        let inspection = FrameInspection {
+            image: &saved.image,
+            activation: saved.activation,
+            registers: &saved.registers,
+        };
+        self.scopes_for_inspection(heap, &inspection, &location)
+    }
+
     fn variable_snapshot(
         &mut self,
         heap: &mut Heap,
-        frame: &VmFrame,
+        frame: &FrameInspection<'_>,
         location: &InstructionLocation,
         binding_id: &str,
     ) -> Result<VariableSnapshot, DebuggerError> {
@@ -1941,7 +2747,7 @@ impl DebuggerSession {
     fn read_binding(
         &self,
         heap: &Heap,
-        frame: &VmFrame,
+        frame: &FrameInspection<'_>,
         location: &InstructionLocation,
         binding_id: &str,
     ) -> Result<Option<Value>, DebuggerError> {
@@ -2158,6 +2964,205 @@ fn bounded_utf16_preview(units: &[u16], max_chars: usize) -> (String, bool) {
     (String::from_utf16_lossy(&units[..end]), end < units.len())
 }
 
+fn native_source_range_index(ranges: &[NativeDebugRange], offset: u32) -> Option<usize> {
+    // validate_native_debug_function guarantees sorted, non-overlapping ranges.
+    // partition_point finds the first range whose exclusive end is after offset.
+    let index = ranges.partition_point(|range| range.end_offset <= offset);
+    ranges
+        .get(index)
+        .filter(|range| range.start_offset <= offset)
+        .map(|_| index)
+}
+
+fn validate_native_debug_function(
+    function: &NativeDebugFunction,
+    existing_sources: &BTreeMap<String, DebugSourceFile>,
+) -> Result<(), DebuggerError> {
+    if function.function_id == 0
+        || function.function_name.is_empty()
+        || function.function_name.chars().count() > 512
+        || function.backend.is_empty()
+        || function.backend.len() > 64
+        || !function.backend.is_ascii()
+        || function.target_triple.is_empty()
+        || function.target_triple.len() > 128
+        || !function.target_triple.is_ascii()
+    {
+        return Err(DebuggerError::new(
+            "native debug function identity is invalid",
+        ));
+    }
+    if !valid_api_id(&function.code_generation.id)
+        || function.code_generation.version.is_empty()
+        || function.code_generation.version.chars().count() > 128
+    {
+        return Err(DebuggerError::new(
+            "native code-generation identity is invalid",
+        ));
+    }
+    if function.source_files.len() > 1024
+        || function.source_ranges.len() > 100_000
+        || function.safepoints.len() > MAX_NATIVE_SAFEPOINTS
+        || function.bindings.len() > 4096
+    {
+        return Err(DebuggerError::new(
+            "native debug metadata exceeds its bounded limits",
+        ));
+    }
+
+    let mut sources = BTreeMap::<&str, &DebugSourceFile>::new();
+    for file in &function.source_files {
+        if !valid_api_id(&file.source_id)
+            || file.path.is_empty()
+            || file.path.len() > 4096
+            || !matches!(file.language.as_str(), "javascript" | "typescript" | "json")
+            || !Path::new(&file.path).components().all(|component| {
+                !matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+            || file.path.starts_with('/')
+            || file.path.contains('\\')
+            || file.path.contains(':')
+            || file
+                .path
+                .split('/')
+                .any(|part| part == ".." || part == "." || part.is_empty())
+            || file
+                .sha256
+                .as_deref()
+                .is_none_or(|digest| !valid_sha256(digest))
+        {
+            return Err(DebuggerError::new(format!(
+                "native source file {:?} has invalid identity, path, language or digest",
+                file.source_id
+            )));
+        }
+        if sources.insert(&file.source_id, file).is_some() {
+            return Err(DebuggerError::new(format!(
+                "native debug function contains duplicate SourceId {:?}",
+                file.source_id
+            )));
+        }
+        if existing_sources
+            .get(&file.source_id)
+            .is_some_and(|existing| existing != file)
+        {
+            return Err(DebuggerError::new(format!(
+                "native SourceId {:?} conflicts with an already registered source",
+                file.source_id
+            )));
+        }
+    }
+
+    let mut previous_end = 0_u32;
+    for (index, range) in function.source_ranges.iter().enumerate() {
+        if range.start_offset >= range.end_offset
+            || (index > 0 && range.start_offset < previous_end)
+        {
+            return Err(DebuggerError::new(
+                "native source ranges must be non-empty, sorted and non-overlapping",
+            ));
+        }
+        previous_end = range.end_offset;
+        let location = &range.location;
+        if location.origin != "user" {
+            return Err(DebuggerError::new(
+                "native source ranges must reference user-authored locations",
+            ));
+        }
+        let source_id = location
+            .source_id
+            .as_deref()
+            .ok_or_else(|| DebuggerError::new("native source range is missing its SourceId"))?;
+        let source = sources.get(source_id).ok_or_else(|| {
+            DebuggerError::new(format!(
+                "native source range references unknown SourceId {source_id:?}"
+            ))
+        })?;
+        if location.start.is_none_or(|position| position.line == 0)
+            || location.end.is_none_or(|position| position.line == 0)
+            || location
+                .start
+                .zip(location.end)
+                .is_none_or(|(start, end)| (start.line, start.column) >= (end.line, end.column))
+            || location.source_path.as_deref() != Some(source.path.as_str())
+            || location.source_sha256.as_ref() != source.sha256.as_ref()
+            || !location.inline_chain.is_empty()
+        {
+            return Err(DebuggerError::new(
+                "native source range does not match verified source metadata or claims unsupported inline frames",
+            ));
+        }
+        if location
+            .scope_id
+            .as_deref()
+            .is_some_and(|id| !valid_api_id(id))
+            || location.binding_ids.iter().any(|id| !valid_api_id(id))
+            || {
+                let mut ids = HashSet::new();
+                location.binding_ids.iter().any(|id| {
+                    !ids.insert(id.as_str())
+                        || !function.bindings.iter().any(|binding| binding.id == *id)
+                })
+            }
+        {
+            return Err(DebuggerError::new(
+                "native source range contains an invalid scope or binding id",
+            ));
+        }
+    }
+
+    let mut safepoint_ids = HashSet::new();
+    let mut safepoint_offsets = HashSet::new();
+    let mut aggregate_live_slots = 0_usize;
+    for point in &function.safepoints {
+        aggregate_live_slots = aggregate_live_slots
+            .checked_add(point.expected_live_slots.len())
+            .ok_or_else(|| DebuggerError::new("native debugger live-slot count overflow"))?;
+        if !safepoint_ids.insert(point.safepoint_id)
+            || !safepoint_offsets.insert(point.native_offset)
+            || point.expected_live_slots.len() > MAX_NATIVE_ROOT_SLOTS
+            || aggregate_live_slots > MAX_NATIVE_ROOT_MAP_ENTRIES
+            || point
+                .expected_live_slots
+                .iter()
+                .any(|slot| *slot as usize >= MAX_NATIVE_ROOT_SLOTS)
+            || point
+                .expected_live_slots
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(DebuggerError::new(
+                "native debugger safepoints must have unique IDs/offsets and canonical bounded OGM-65 live-slot maps",
+            ));
+        }
+    }
+
+    let mut binding_ids = HashSet::new();
+    for binding in &function.bindings {
+        if !valid_api_id(&binding.id)
+            || binding.name.is_empty()
+            || binding.name.chars().count() > 512
+            || !binding_ids.insert(binding.id.as_str())
+            || binding
+                .root_slot
+                .is_some_and(|slot| slot as usize >= MAX_NATIVE_ROOT_SLOTS)
+        {
+            return Err(DebuggerError::new("native binding metadata is invalid"));
+        }
+    }
+    Ok(())
+}
+
+fn valid_sha256(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn same_source_file_identity(left: &SourceFile, right: &SourceFile) -> bool {
     left.path == right.path
         && left.language == right.language
@@ -2336,10 +3341,14 @@ fn find_frame<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
     use ogma_compiler::compile_to_bytecode;
     use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
-    use ogma_runtime::{HeapConfig, PropertyDescriptor, ValueType};
+    use ogma_runtime::{
+        HeapConfig, NativeFrameDescriptor, NativeSafepointMap, PropertyDescriptor, ValueType,
+    };
     use oxc_allocator::Allocator;
 
     #[test]
@@ -2534,6 +3543,1181 @@ mod tests {
     }
 
     #[test]
+    fn native_debug_poll_stops_with_mixed_stack_and_gc_rooted_locals() {
+        use ogma_runtime::{NativeFrameDescriptor, NativeSafepointMap};
+
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "ogm70-native-source",
+            "memory:///ogm70-native-source.ts",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("native debugger source is valid");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("native debugger source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("native debugger source compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module =
+            ExecutableModule::load(artifacts).expect("native debugger test module verifies");
+        let (mut session, handle) = module
+            .create_debugger_session()
+            .expect("debugger indexes interpreter source metadata");
+
+        let generation = CodeGeneration {
+            id: "native_codegen_ogm70".to_owned(),
+            version: "1.0.0".to_owned(),
+        };
+        let source_digest = "a".repeat(64);
+        let source_file = DebugSourceFile {
+            source_id: "native_source_ogm70".to_owned(),
+            path: "src/native.ts".to_owned(),
+            language: "typescript".to_owned(),
+            sha256: Some(source_digest.clone()),
+        };
+        let location = SourceLocation {
+            origin: "user".to_owned(),
+            source_id: Some(source_file.source_id.clone()),
+            source_path: Some(source_file.path.clone()),
+            source_language: Some(source_file.language.clone()),
+            source_sha256: source_file.sha256.clone(),
+            start: Some(SourcePosition {
+                line: 11,
+                column: 3,
+            }),
+            end: Some(SourcePosition {
+                line: 11,
+                column: 18,
+            }),
+            reason: None,
+            scope_id: Some("scope_native_ogm70".to_owned()),
+            binding_ids: vec!["binding_native_value".to_owned()],
+            inline_chain: Vec::new(),
+        };
+        let function = NativeDebugFunction {
+            function_id: 0x7001,
+            function_name: "native_worker".to_owned(),
+            code_generation: generation.clone(),
+            backend: "cranelift".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            source_files: vec![source_file.clone()],
+            source_ranges: vec![
+                NativeDebugRange {
+                    start_offset: 8,
+                    end_offset: 32,
+                    location,
+                },
+                NativeDebugRange {
+                    start_offset: 32,
+                    end_offset: 48,
+                    location: SourceLocation {
+                        origin: "user".to_owned(),
+                        source_id: Some(source_file.source_id.clone()),
+                        source_path: Some(source_file.path.clone()),
+                        source_language: Some(source_file.language.clone()),
+                        source_sha256: source_file.sha256.clone(),
+                        start: Some(SourcePosition {
+                            line: 12,
+                            column: 3,
+                        }),
+                        end: Some(SourcePosition {
+                            line: 12,
+                            column: 18,
+                        }),
+                        reason: None,
+                        scope_id: None,
+                        binding_ids: Vec::new(),
+                        inline_chain: Vec::new(),
+                    },
+                },
+            ],
+            safepoints: vec![
+                NativeDebugSafepoint {
+                    safepoint_id: 7,
+                    native_offset: 16,
+                    expected_live_slots: vec![0],
+                },
+                NativeDebugSafepoint {
+                    safepoint_id: 8,
+                    native_offset: 40,
+                    expected_live_slots: Vec::new(),
+                },
+            ],
+            bindings: vec![NativeDebugBinding {
+                id: "binding_native_value".to_owned(),
+                name: "nativeValue".to_owned(),
+                mutable: false,
+                root_slot: Some(0),
+            }],
+            separate_postmortem_symbols: true,
+        };
+        assert_eq!(native_source_range_index(&function.source_ranges, 7), None);
+        assert_eq!(
+            native_source_range_index(&function.source_ranges, 8),
+            Some(0)
+        );
+        assert_eq!(
+            native_source_range_index(&function.source_ranges, 31),
+            Some(0)
+        );
+        assert_eq!(
+            native_source_range_index(&function.source_ranges, 32),
+            Some(1)
+        );
+        assert_eq!(
+            native_source_range_index(&function.source_ranges, 47),
+            Some(1)
+        );
+        assert_eq!(native_source_range_index(&function.source_ranges, 48), None);
+        session
+            .register_native_debug_function(function.clone())
+            .expect("native source map and root-slot metadata are valid");
+        let capabilities = handle.native_capabilities();
+        assert_eq!(capabilities.len(), 1);
+        assert!(capabilities[0].native_pause);
+        assert!(capabilities[0].source_breakpoints);
+        assert!(capabilities[0].source_stepping);
+        assert!(capabilities[0].root_mapped_locals);
+        assert!(!capabilities[0].lexical_scopes);
+        assert!(!capabilities[0].inline_frames);
+        assert!(!capabilities[0].unwind_and_exception_metadata);
+        assert!(capabilities[0].separate_postmortem_symbols);
+
+        let breakpoint = session
+            .set_breakpoint(
+                source_file.source_id.clone(),
+                11,
+                None,
+                Some(source_digest.clone()),
+                Some(generation.clone()),
+            )
+            .expect("native source breakpoint is accepted");
+        assert!(breakpoint.verified, "{breakpoint:?}");
+
+        let mut with_unpolled_range = function.clone();
+        with_unpolled_range.function_id = 0x7006;
+        with_unpolled_range.source_ranges.push(NativeDebugRange {
+            start_offset: 64,
+            end_offset: 96,
+            location: SourceLocation {
+                origin: "user".to_owned(),
+                source_id: Some(source_file.source_id.clone()),
+                source_path: Some(source_file.path.clone()),
+                source_language: Some(source_file.language.clone()),
+                source_sha256: source_file.sha256.clone(),
+                start: Some(SourcePosition {
+                    line: 24,
+                    column: 3,
+                }),
+                end: Some(SourcePosition {
+                    line: 24,
+                    column: 18,
+                }),
+                reason: None,
+                scope_id: None,
+                binding_ids: Vec::new(),
+                inline_chain: Vec::new(),
+            },
+        });
+        session
+            .register_native_debug_function(with_unpolled_range)
+            .expect("unmapped portions of native code may remain without source-control polls");
+        let unpolled_breakpoint = session
+            .set_breakpoint(
+                source_file.source_id.clone(),
+                24,
+                None,
+                Some(source_digest.clone()),
+                Some(generation.clone()),
+            )
+            .expect("native source breakpoint request is accepted");
+        assert!(
+            !unpolled_breakpoint.verified,
+            "a source range without a matching debugger poll must not be advertised as an executable breakpoint"
+        );
+
+        // Aggregate capabilities are monotonic across functions for the same
+        // backend/target pair, including external post-mortem symbol support.
+        session
+            .register_native_debug_function(NativeDebugFunction {
+                function_id: 0x7007,
+                function_name: "native_without_symbols".to_owned(),
+                code_generation: generation.clone(),
+                backend: "cranelift".to_owned(),
+                target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+                source_files: Vec::new(),
+                source_ranges: Vec::new(),
+                safepoints: Vec::new(),
+                bindings: Vec::new(),
+                separate_postmortem_symbols: false,
+            })
+            .expect("additional function for an existing target");
+        assert!(
+            handle.native_capabilities()[0].separate_postmortem_symbols,
+            "one function without a separate symbol file must not erase target capability"
+        );
+
+        let invalid = NativeDebugFunction {
+            function_id: 0x7002,
+            source_files: vec![DebugSourceFile {
+                source_id: "source_traversal".to_owned(),
+                path: "../outside.ts".to_owned(),
+                language: "typescript".to_owned(),
+                sha256: None,
+            }],
+            ..function.clone()
+        };
+        assert!(
+            session.register_native_debug_function(invalid).is_err(),
+            "untrusted native metadata cannot register parent-directory paths"
+        );
+
+        let mut unsupported_inline = function.clone();
+        unsupported_inline.function_id = 0x7003;
+        unsupported_inline.source_ranges[0]
+            .location
+            .inline_chain
+            .push(InlineFrame {
+                function: "inlined_worker".to_owned(),
+                file: source_file.source_id.clone(),
+                start: SourcePosition {
+                    line: 11,
+                    column: 3,
+                },
+                end: SourcePosition {
+                    line: 11,
+                    column: 18,
+                },
+            });
+        assert!(
+            session
+                .register_native_debug_function(unsupported_inline)
+                .is_err(),
+            "optimized inline-frame metadata must fail closed until its frame ordering and scopes are supported"
+        );
+
+        let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+        let object = heap.allocate_object().expect("native rooted object");
+        let descriptor = NativeFrameDescriptor {
+            function_id: function.function_id,
+            root_slot_count: 1,
+            safepoints: vec![
+                NativeSafepointMap {
+                    id: 7,
+                    live_slots: vec![0],
+                },
+                NativeSafepointMap {
+                    id: 8,
+                    live_slots: Vec::new(),
+                },
+            ],
+        };
+        let native_token = heap
+            .enter_native_frame(descriptor, 7, &[(0, object)])
+            .expect("native frame publishes the exact entry root map");
+
+        let (caller_image, caller_offset, caller_location) = module
+            .functions
+            .values()
+            .find_map(|image| {
+                image.artifact.instructions.iter().find_map(|instruction| {
+                    image
+                        .location(instruction.offset)
+                        .map(|location| (Rc::clone(image), instruction.offset, location))
+                })
+            })
+            .expect("interpreter fixture contains a source-mapped instruction");
+        let interpreter_function_id = caller_image.id.clone();
+        let options = super::super::ExecutionOptions::default();
+        let mut state = super::super::ExecutionState::new(&options).expect("execution state");
+        let interpreter_frame = state
+            .push_frame(super::super::ExecutionFrameSnapshot {
+                kind: super::super::ExecutionFrameKind::Interpreter,
+                function_id: interpreter_function_id,
+                function_name: "run".to_owned(),
+                closure_context: None,
+                location: None,
+            })
+            .expect("interpreter activation");
+        state
+            .call_stack
+            .last_mut()
+            .expect("interpreter top frame")
+            .interpreter_location = Some((Rc::clone(&caller_image), caller_offset));
+        let callback_frame = state
+            .push_host_callback_frame(
+                "host:test".to_owned(),
+                "native callback".to_owned(),
+                Some(caller_location.clone()),
+            )
+            .expect("host callback activation");
+        let mut native_context = super::super::HostCallContext {
+            heap: &mut heap,
+            state: &mut state,
+            debugger: None,
+            options: &options,
+            parent_depth: 1,
+            this_value: Value::undefined(),
+            module: Some(&module),
+            reentrant_host: None,
+            reentrant_allowed: false,
+            call_site: None,
+            call_site_location: Some(caller_location),
+            call_site_cache: std::cell::OnceCell::new(),
+        };
+        let native_execution_frame = native_context
+            .push_native_execution_frame(function.function_id, native_token)
+            .expect("native activation uses the shared execution journal");
+        drop(native_context);
+
+        session.activate().expect("debugger session starts");
+        let controller = thread::spawn(move || {
+            let event = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("native stop event channel")
+                .expect("native source breakpoint stops execution");
+            assert!(matches!(
+                event,
+                DebuggerEvent::Stopped(StoppedEvent { reason, frame_id, location: Some(_), .. })
+                    if reason == "breakpoint" && frame_id.starts_with("native-frame-")
+            ));
+            handle
+                .collect_garbage_for_test()
+                .expect("native root stays live while debugger pauses at a GC safepoint");
+            let stack = handle
+                .get_stack()
+                .expect("mixed activation stack is available");
+            assert_eq!(stack.len(), 3);
+            assert_eq!(stack[0].backend, "cranelift");
+            assert_eq!(stack[1].backend, "host-callback");
+            assert_eq!(stack[2].backend, "interpreter");
+            assert_eq!(
+                stack[1].location, stack[2].location,
+                "the FFI transition frame retains the caller's verified source location"
+            );
+            assert_eq!(
+                stack[0]
+                    .location
+                    .as_ref()
+                    .and_then(|item| item.start)
+                    .map(|item| item.line),
+                Some(11),
+                "the native source range wins over the interpreter call-site fallback"
+            );
+            let scopes = handle
+                .get_scopes(stack[0].id.clone())
+                .expect("native scopes use published root slots only");
+            let native_value = scopes
+                .iter()
+                .flat_map(|scope| &scope.variables)
+                .find(|item| item.name == "nativeValue")
+                .expect("root-mapped native local is listed");
+            assert_eq!(native_value.availability, "available");
+            assert_eq!(native_value.value.value_type, "object");
+            handle
+                .resume()
+                .expect("resume the first native source breakpoint");
+            let loop_event = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("native loop breakpoint event channel")
+                .expect("the same source breakpoint triggers again on native-PC loop re-entry");
+            assert!(matches!(
+                loop_event,
+                DebuggerEvent::Stopped(StoppedEvent { reason, frame_id, location: Some(_), .. })
+                    if reason == "breakpoint" && frame_id.starts_with("native-frame-")
+            ));
+            handle
+                .step_over()
+                .expect("native source step-over is accepted while paused");
+
+            let event = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("native source step event channel")
+                .expect("step-over stops at the next mapped source line");
+            assert!(matches!(
+                event,
+                DebuggerEvent::Stopped(StoppedEvent {
+                    reason,
+                    frame_id,
+                    location: Some(SourceLocation {
+                        start: Some(SourcePosition { line: 12, .. }),
+                        ..
+                    }),
+                    ..
+                }) if reason == "step" && frame_id.starts_with("native-frame-")
+            ));
+            let stepped_stack = handle
+                .get_stack()
+                .expect("native stack remains available after source step-over");
+            assert_eq!(
+                stepped_stack[0]
+                    .location
+                    .as_ref()
+                    .and_then(|item| item.start)
+                    .map(|item| item.line),
+                Some(12)
+            );
+            assert!(
+                handle
+                    .get_scopes(stepped_stack[0].id.clone())
+                    .expect("unmapped native binding is not fabricated")
+                    .is_empty(),
+                "native scopes must remain empty when the current source range has no live binding metadata"
+            );
+            handle
+                .detach()
+                .expect("detach releases paused inspection handles");
+        });
+
+        session
+            .before_native_instruction(
+                &mut heap,
+                &mut state,
+                native_token,
+                function.function_id,
+                7,
+                16,
+            )
+            .expect("first native breakpoint resumes after the controller continues");
+        session
+            .before_native_instruction(
+                &mut heap,
+                &mut state,
+                native_token,
+                function.function_id,
+                7,
+                16,
+            )
+            .expect("the same native source breakpoint fires again on loop re-entry");
+        heap.publish_native_safepoint(native_token, 8, &[])
+            .expect("native step publishes the exact empty OGM-65 live-root map");
+        session
+            .before_native_instruction(
+                &mut heap,
+                &mut state,
+                native_token,
+                function.function_id,
+                8,
+                40,
+            )
+            .expect("native step-over returns after detach");
+
+        controller
+            .join()
+            .expect("native debugger controller completes");
+        session
+            .finish(&mut heap)
+            .expect("debugger finish releases inspection roots");
+        state
+            .pop_frame(native_execution_frame)
+            .expect("native frame leaves LIFO");
+        heap.leave_native_frame(native_token)
+            .expect("native GC root frame leaves");
+        state
+            .pop_frame(callback_frame)
+            .expect("callback frame leaves LIFO");
+        state
+            .pop_frame(interpreter_frame)
+            .expect("interpreter frame leaves LIFO");
+        assert!(heap.root_snapshot().native_frames == 0);
+        assert!(heap.root_snapshot().persistent_host_roots == 0);
+    }
+
+    #[test]
+    fn native_debugger_safe_point_overhead_is_measured_with_and_without_session() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        use ogma_runtime::{NativeFrameDescriptor, NativeSafepointMap};
+
+        const FUNCTION_ID: u64 = 0x7004;
+        const ITERATIONS: usize = 5_000;
+        const SAMPLES: usize = 9;
+
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "ogm70-native-overhead",
+            "memory:///ogm70-native-overhead.ts",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("overhead fixture source");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("overhead fixture parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("overhead fixture compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module = ExecutableModule::load(artifacts).expect("overhead module verifies");
+        let (mut session, _handle) = module
+            .create_debugger_session()
+            .expect("debugger session for overhead measurement");
+        let digest = "d".repeat(64);
+        let source_file = DebugSourceFile {
+            source_id: "source_native_overhead".to_owned(),
+            path: "src/native-overhead.ts".to_owned(),
+            language: "typescript".to_owned(),
+            sha256: Some(digest.clone()),
+        };
+        session
+            .register_native_debug_function(NativeDebugFunction {
+                function_id: FUNCTION_ID,
+                function_name: "native_overhead".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "native_overhead_codegen".to_owned(),
+                    version: "1".to_owned(),
+                },
+                backend: "benchmark-hook".to_owned(),
+                target_triple: "test-host".to_owned(),
+                source_files: vec![source_file.clone()],
+                source_ranges: vec![NativeDebugRange {
+                    start_offset: 0,
+                    end_offset: 32,
+                    location: SourceLocation {
+                        origin: "user".to_owned(),
+                        source_id: Some(source_file.source_id.clone()),
+                        source_path: Some(source_file.path.clone()),
+                        source_language: Some(source_file.language.clone()),
+                        source_sha256: Some(digest),
+                        start: Some(SourcePosition { line: 1, column: 1 }),
+                        end: Some(SourcePosition {
+                            line: 1,
+                            column: 20,
+                        }),
+                        reason: None,
+                        scope_id: None,
+                        binding_ids: Vec::new(),
+                        inline_chain: Vec::new(),
+                    },
+                }],
+                safepoints: vec![NativeDebugSafepoint {
+                    safepoint_id: 7,
+                    native_offset: 16,
+                    expected_live_slots: vec![0],
+                }],
+                bindings: Vec::new(),
+                separate_postmortem_symbols: false,
+            })
+            .expect("register native debugger benchmark metadata");
+
+        let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+        let live_root = heap.allocate_object().expect("native GC root value");
+        let roots = [(0, live_root)];
+        let native_token = heap
+            .enter_native_frame(
+                NativeFrameDescriptor {
+                    function_id: FUNCTION_ID,
+                    root_slot_count: 1,
+                    safepoints: vec![NativeSafepointMap {
+                        id: 7,
+                        live_slots: vec![0],
+                    }],
+                },
+                7,
+                &roots,
+            )
+            .expect("enter native benchmark frame with one live GC root");
+        let mut state =
+            super::super::ExecutionState::new(&super::super::ExecutionOptions::default())
+                .expect("execution state");
+        let execution_frame = state
+            .push_frame(super::super::ExecutionFrameSnapshot {
+                kind: super::super::ExecutionFrameKind::Native,
+                function_id: format!("native:{FUNCTION_ID}"),
+                function_name: "native_overhead".to_owned(),
+                closure_context: None,
+                location: None,
+            })
+            .expect("native execution frame");
+        state
+            .call_stack
+            .last_mut()
+            .expect("native frame top")
+            .native_frame_token = Some(native_token);
+
+        let run_sample = |with_debugger: bool,
+                          session: &mut DebuggerSession,
+                          heap: &mut Heap,
+                          state: &mut super::super::ExecutionState| {
+            let start = Instant::now();
+            for iteration in 0..ITERATIONS {
+                heap.publish_native_safepoint(native_token, 7, &roots)
+                    .expect("publish exact live root map");
+                let completed_work_units = black_box((iteration & 1) as u64);
+                state
+                    .poll_native_execution(completed_work_units, false, 1)
+                    .expect("shared budget-only poll");
+                let native_offset = black_box(16_u32);
+                if with_debugger {
+                    session
+                        .before_native_instruction(
+                            heap,
+                            state,
+                            native_token,
+                            FUNCTION_ID,
+                            7,
+                            native_offset,
+                        )
+                        .expect("non-blocking debugger safe point");
+                } else {
+                    state
+                        .call_stack
+                        .last_mut()
+                        .expect("native frame active")
+                        .native_offset = Some(native_offset);
+                }
+            }
+            black_box(state.instructions_executed);
+            start.elapsed().as_nanos() / ITERATIONS as u128
+        };
+
+        // Warm both code paths before collecting per-poll medians.
+        for _ in 0..3 {
+            black_box(run_sample(false, &mut session, &mut heap, &mut state));
+        }
+        session
+            .activate()
+            .expect("activate debugger for measured path");
+        for _ in 0..3 {
+            black_box(run_sample(true, &mut session, &mut heap, &mut state));
+        }
+        let mut disabled = Vec::with_capacity(SAMPLES);
+        let mut enabled = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            disabled.push(run_sample(false, &mut session, &mut heap, &mut state));
+            enabled.push(run_sample(true, &mut session, &mut heap, &mut state));
+        }
+        disabled.sort_unstable();
+        enabled.sort_unstable();
+        let disabled_median = disabled[SAMPLES / 2];
+        let enabled_median = enabled[SAMPLES / 2];
+        let delta = enabled_median.saturating_sub(disabled_median);
+        eprintln!(
+            "OGM-70 safe-point hook overhead (live root + charged work): disabled={} ns/poll, enabled={} ns/poll, delta={} ns/poll, ratio={:.2}x; {} samples x {} polls",
+            disabled_median,
+            enabled_median,
+            delta,
+            enabled_median as f64 / disabled_median.max(1) as f64,
+            SAMPLES,
+            ITERATIONS
+        );
+        assert!(disabled_median > 0);
+        assert!(enabled_median >= disabled_median);
+
+        session
+            .finish(&mut heap)
+            .expect("finish debugger measurement");
+        state
+            .pop_frame(execution_frame)
+            .expect("pop native execution frame");
+        heap.leave_native_frame(native_token)
+            .expect("leave native GC frame");
+        assert_eq!(heap.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn native_debug_metadata_allows_pause_only_without_resolved_source_offsets() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "ogm70-native-capabilities",
+            "memory:///ogm70-native-capabilities.js",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("test source is valid");
+        let parsed =
+            parse(&allocator, &source, ParseRequestOptions::default()).expect("test source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("test source compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module = ExecutableModule::load(artifacts).expect("artifacts verify");
+        let (mut session, handle) = module.create_debugger_session().expect("debugger session");
+        let function = NativeDebugFunction {
+            function_id: 0x7003,
+            function_name: "native_without_polls".to_owned(),
+            code_generation: CodeGeneration {
+                id: "native_codegen".to_owned(),
+                version: "1".to_owned(),
+            },
+            backend: "llvm".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            source_files: vec![DebugSourceFile {
+                source_id: "source_native_no_polls".to_owned(),
+                path: "src/no-polls.ts".to_owned(),
+                language: "typescript".to_owned(),
+                sha256: Some("c".repeat(64)),
+            }],
+            source_ranges: vec![NativeDebugRange {
+                start_offset: 0,
+                end_offset: 32,
+                location: SourceLocation {
+                    origin: "user".to_owned(),
+                    source_id: Some("source_native_no_polls".to_owned()),
+                    source_path: Some("src/no-polls.ts".to_owned()),
+                    source_language: Some("typescript".to_owned()),
+                    source_sha256: Some("c".repeat(64)),
+                    start: Some(SourcePosition { line: 1, column: 1 }),
+                    end: Some(SourcePosition {
+                        line: 1,
+                        column: 20,
+                    }),
+                    reason: None,
+                    scope_id: None,
+                    binding_ids: Vec::new(),
+                    inline_chain: Vec::new(),
+                },
+            }],
+            safepoints: vec![NativeDebugSafepoint {
+                safepoint_id: 1,
+                native_offset: 64,
+                expected_live_slots: Vec::new(),
+            }],
+            bindings: Vec::new(),
+            separate_postmortem_symbols: false,
+        };
+        session
+            .register_native_debug_function(function.clone())
+            .expect("metadata without debugger polls remains loadable");
+        let capability = handle
+            .native_capabilities()
+            .into_iter()
+            .next()
+            .expect("target capability");
+        assert!(capability.native_pause);
+        assert!(!capability.source_breakpoints);
+        assert!(!capability.source_stepping);
+        assert!(!capability.root_mapped_locals);
+        assert!(
+            !capability.source_stepping,
+            "one mapped source line permits breakpoints but does not prove source-to-source stepping"
+        );
+        assert_eq!(
+            handle.backend_capabilities().get("nativeSourceBreakpoints"),
+            Some(&false)
+        );
+
+        // An OGM-65 safepoint may pause native execution even when the backend
+        // cannot resolve a source range for that machine offset. In that case
+        // the debugger must retain the original interpreter call-site location
+        // on both the FFI transition and native frame, never invent a native PC.
+        let (caller_image, caller_offset, caller_location) = module
+            .functions
+            .values()
+            .find_map(|image| {
+                image.artifact.instructions.iter().find_map(|instruction| {
+                    image
+                        .location(instruction.offset)
+                        .map(|location| (Rc::clone(image), instruction.offset, location))
+                })
+            })
+            .expect("portable interpreter fixture contains a source-mapped instruction");
+        let caller_function_id = caller_image.id.clone();
+        let options = super::super::ExecutionOptions::default();
+        let mut heap = Heap::new(HeapConfig::default()).expect("pause-only Runtime heap");
+        let mut state =
+            super::super::ExecutionState::new(&options).expect("pause-only execution state");
+        let interpreter_frame = state
+            .push_frame(super::super::ExecutionFrameSnapshot {
+                kind: super::super::ExecutionFrameKind::Interpreter,
+                function_id: caller_function_id,
+                function_name: caller_image.name.clone(),
+                closure_context: None,
+                location: None,
+            })
+            .expect("interpreter caller frame");
+        state
+            .call_stack
+            .last_mut()
+            .expect("interpreter caller is active")
+            .interpreter_location = Some((Rc::clone(&caller_image), caller_offset));
+        let callback_frame = state
+            .push_host_callback_frame(
+                "host:pause-only".to_owned(),
+                "pause-only FFI callback".to_owned(),
+                Some(caller_location.clone()),
+            )
+            .expect("FFI transition frame");
+
+        let native_token = heap
+            .enter_native_frame(
+                NativeFrameDescriptor {
+                    function_id: function.function_id,
+                    root_slot_count: 0,
+                    safepoints: vec![NativeSafepointMap {
+                        id: 1,
+                        live_slots: Vec::new(),
+                    }],
+                },
+                1,
+                &[],
+            )
+            .expect("pause-only native root frame");
+        let mut native_context = super::super::HostCallContext {
+            heap: &mut heap,
+            state: &mut state,
+            debugger: None,
+            options: &options,
+            parent_depth: 1,
+            this_value: Value::undefined(),
+            module: Some(&module),
+            reentrant_host: None,
+            reentrant_allowed: false,
+            call_site: None,
+            call_site_location: Some(caller_location.clone()),
+            call_site_cache: std::cell::OnceCell::new(),
+        };
+        let native_execution_frame = native_context
+            .push_native_execution_frame(function.function_id, native_token)
+            .expect("native frame is linked to the nearest interpreter caller");
+        drop(native_context);
+
+        session
+            .request_pause()
+            .expect("pause can be requested before native execution starts");
+        session
+            .activate()
+            .expect("pause-only debugger session starts");
+        let controller = std::thread::spawn(move || {
+            let event = handle
+                .recv_event_timeout(std::time::Duration::from_secs(5))
+                .expect("pause-only native event channel")
+                .expect("unmapped native safepoint still pauses execution");
+            assert!(matches!(
+                event,
+                DebuggerEvent::Stopped(StoppedEvent { reason, frame_id, location: None, .. })
+                    if reason == "pause" && frame_id.starts_with("native-frame-")
+            ));
+            let stack = handle
+                .get_stack()
+                .expect("pause-only native execution keeps the shared stack inspectable");
+            assert_eq!(stack.len(), 3);
+            assert_eq!(stack[0].backend, "llvm");
+            assert_eq!(stack[1].backend, "host-callback");
+            assert_eq!(stack[2].backend, "interpreter");
+            assert_eq!(stack[0].location, stack[2].location);
+            assert_eq!(stack[1].location, stack[2].location);
+            assert!(
+                stack[0].scope_ids.is_empty(),
+                "a caller call-site fallback must not advertise interpreter bindings as native locals"
+            );
+            assert_eq!(
+                stack[0].location.as_ref(),
+                stack[2].location.as_ref(),
+                "native and FFI frames fall back to the verified interpreter call site"
+            );
+            assert!(
+                handle
+                    .get_scopes(stack[0].id.clone())
+                    .expect("unmapped native frame has no fabricated locals")
+                    .is_empty()
+            );
+            handle.resume().expect("resume pause-only native execution");
+        });
+
+        session
+            .before_native_instruction(
+                &mut heap,
+                &mut state,
+                native_token,
+                function.function_id,
+                1,
+                64,
+            )
+            .expect("unmapped native safepoint resumes cleanly");
+        controller.join().expect("pause-only controller joins");
+        session
+            .finish(&mut heap)
+            .expect("pause-only debugger session finishes");
+        state
+            .validate_top_frame(native_execution_frame)
+            .expect("native frame remains top through pause");
+        heap.leave_native_frame(native_token)
+            .expect("native shadow-root frame leaves after pause");
+        state
+            .pop_frame(native_execution_frame)
+            .expect("native execution frame leaves after root frame");
+        state
+            .pop_frame(callback_frame)
+            .expect("FFI transition frame leaves");
+        state
+            .pop_frame(interpreter_frame)
+            .expect("interpreter caller leaves");
+        assert_eq!(heap.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn native_debug_poll_rejects_metadata_that_disagrees_with_the_active_ogm65_live_slots() {
+        const FUNCTION_ID: u64 = 0x7010;
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "ogm70-native-live-map",
+            "memory:///ogm70-native-live-map.js",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("native live-map source");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("native live-map source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("native live-map caller compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module = ExecutableModule::load(artifacts).expect("native live-map module verifies");
+        let (mut session, handle) = module.create_debugger_session().expect("debugger session");
+        let source_file = DebugSourceFile {
+            source_id: "source_native_live_map".to_owned(),
+            path: "src/native-live-map.ts".to_owned(),
+            language: "typescript".to_owned(),
+            sha256: Some("d".repeat(64)),
+        };
+        let function = NativeDebugFunction {
+            function_id: FUNCTION_ID,
+            function_name: "native_live_map".to_owned(),
+            code_generation: CodeGeneration {
+                id: "native_live_map_codegen".to_owned(),
+                version: "1".to_owned(),
+            },
+            backend: "cranelift".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            source_files: vec![source_file.clone()],
+            source_ranges: vec![NativeDebugRange {
+                start_offset: 8,
+                end_offset: 32,
+                location: SourceLocation {
+                    origin: "user".to_owned(),
+                    source_id: Some(source_file.source_id.clone()),
+                    source_path: Some(source_file.path.clone()),
+                    source_language: Some(source_file.language.clone()),
+                    source_sha256: source_file.sha256.clone(),
+                    start: Some(SourcePosition { line: 7, column: 2 }),
+                    end: Some(SourcePosition {
+                        line: 7,
+                        column: 18,
+                    }),
+                    reason: None,
+                    scope_id: Some("scope_native_live_map".to_owned()),
+                    binding_ids: vec!["binding_native_live_map_value".to_owned()],
+                    inline_chain: Vec::new(),
+                },
+            }],
+            safepoints: vec![NativeDebugSafepoint {
+                safepoint_id: 1,
+                native_offset: 16,
+                // Intentionally disagrees with the active OGM-65 descriptor
+                // below: the metadata omits the slot that is actually live.
+                expected_live_slots: Vec::new(),
+            }],
+            bindings: vec![NativeDebugBinding {
+                id: "binding_native_live_map_value".to_owned(),
+                name: "nativeValue".to_owned(),
+                mutable: false,
+                root_slot: Some(0),
+            }],
+            separate_postmortem_symbols: false,
+        };
+        session
+            .register_native_debug_function(function.clone())
+            .expect("structurally valid metadata is registered");
+        assert!(
+            !handle.native_capabilities()[0].root_mapped_locals,
+            "a binding slot reserved by metadata is not inspectable unless a matching safe point marks it live"
+        );
+
+        let mut malformed = function.clone();
+        malformed.function_id += 1;
+        malformed.safepoints[0].expected_live_slots = vec![0, 0];
+        assert!(
+            session.register_native_debug_function(malformed).is_err(),
+            "duplicate expected OGM-65 root slots must be rejected at registration"
+        );
+
+        let mut oversized_maps = function.clone();
+        oversized_maps.function_id += 2;
+        let maximum_map = (0..MAX_NATIVE_ROOT_SLOTS as u32).collect::<Vec<_>>();
+        oversized_maps.safepoints = (0..257_u32)
+            .map(|index| NativeDebugSafepoint {
+                safepoint_id: index,
+                native_offset: 1_000 + index,
+                expected_live_slots: maximum_map.clone(),
+            })
+            .collect();
+        assert!(
+            session
+                .register_native_debug_function(oversized_maps)
+                .is_err(),
+            "the aggregate copied live-slot metadata must not exceed OGM-65's bounded root-map entry limit"
+        );
+
+        let mut oversized_safepoints = function.clone();
+        oversized_safepoints.function_id += 3;
+        oversized_safepoints.source_ranges.clear();
+        oversized_safepoints.bindings.clear();
+        oversized_safepoints.safepoints = (0..=MAX_NATIVE_SAFEPOINTS as u32)
+            .map(|index| NativeDebugSafepoint {
+                safepoint_id: index,
+                native_offset: 10_000 + index,
+                expected_live_slots: Vec::new(),
+            })
+            .collect();
+        assert!(
+            session
+                .register_native_debug_function(oversized_safepoints)
+                .is_err(),
+            "debug metadata must use the same safepoint limit as OGM-65 native frame descriptors"
+        );
+
+        let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
+        let live_value = heap.allocate_object().expect("native root value");
+        let native_token = heap
+            .enter_native_frame(
+                NativeFrameDescriptor {
+                    function_id: FUNCTION_ID,
+                    root_slot_count: 1,
+                    safepoints: vec![NativeSafepointMap {
+                        id: 1,
+                        live_slots: vec![0],
+                    }],
+                },
+                1,
+                &[(0, live_value)],
+            )
+            .expect("active OGM-65 frame publishes the actual live root");
+        let options = super::super::ExecutionOptions::default();
+        let mut state = super::super::ExecutionState::new(&options).expect("execution state");
+        let mut context = super::super::HostCallContext {
+            heap: &mut heap,
+            state: &mut state,
+            debugger: None,
+            options: &options,
+            parent_depth: 1,
+            this_value: Value::undefined(),
+            module: Some(&module),
+            reentrant_host: None,
+            reentrant_allowed: false,
+            call_site: None,
+            call_site_location: None,
+            call_site_cache: std::cell::OnceCell::new(),
+        };
+        let execution_frame = context
+            .push_native_execution_frame(FUNCTION_ID, native_token)
+            .expect("native execution frame matches the OGM-65 function identity");
+        drop(context);
+
+        session.activate().expect("debugger session starts");
+        let error = session
+            .before_native_instruction(&mut heap, &mut state, native_token, FUNCTION_ID, 1, 16)
+            .expect_err(
+                "debugger must reject source metadata before trusting a mismatched OGM-65 root map",
+            );
+        assert!(
+            error.to_string().contains("live-slot set differs"),
+            "wrong rejection reason: {error}"
+        );
+        assert_eq!(
+            state
+                .call_stack
+                .last()
+                .expect("native execution frame remains active")
+                .native_offset,
+            None,
+            "a mismatched map must be rejected before the source offset is published to the mixed stack"
+        );
+        assert!(
+            matches!(
+                heap.native_frame_root(native_token, 0),
+                Ok(value) if value.value_type() == ValueType::Object
+            ),
+            "the rejected poll must leave the original OGM-65 root published"
+        );
+
+        session
+            .finish(&mut heap)
+            .expect("failed debugger poll still allows normal debugger teardown");
+        state
+            .validate_top_frame(execution_frame)
+            .expect("native frame remains top after rejected metadata");
+        heap.leave_native_frame(native_token)
+            .expect("release the exact OGM-65 shadow roots");
+        state
+            .pop_frame(execution_frame)
+            .expect("pop the matching native execution frame");
+        assert_eq!(heap.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn llvm_native_pause_without_resolved_dwarf_offsets_disables_source_control() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "ogm70-llvm-unresolved",
+            "memory:///ogm70-llvm-unresolved.ts",
+            None,
+            "function run() { return 1; }",
+        )
+        .expect("LLVM source identity");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("LLVM test source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("LLVM test source compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module = ExecutableModule::load(artifacts).expect("LLVM test module verifies");
+        let (mut session, handle) = module.create_debugger_session().expect("debugger session");
+        session
+            .register_native_debug_function(NativeDebugFunction {
+                function_id: 0x7005,
+                function_name: "llvm_without_resolved_offsets".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "llvm_candidate_codegen".to_owned(),
+                    version: "1".to_owned(),
+                },
+                backend: "llvm".to_owned(),
+                target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+                source_files: vec![DebugSourceFile {
+                    source_id: "llvm_source".to_owned(),
+                    path: "src/llvm.ts".to_owned(),
+                    language: "typescript".to_owned(),
+                    sha256: Some("e".repeat(64)),
+                }],
+                source_ranges: Vec::new(),
+                safepoints: vec![NativeDebugSafepoint {
+                    safepoint_id: 3,
+                    native_offset: 0,
+                    expected_live_slots: Vec::new(),
+                }],
+                bindings: Vec::new(),
+                separate_postmortem_symbols: true,
+            })
+            .expect("unresolved DWARF line tables remain loadable for native pause");
+        let capability = handle
+            .native_capabilities()
+            .into_iter()
+            .next()
+            .expect("LLVM target capability");
+        assert!(capability.native_pause);
+        assert!(!capability.source_breakpoints);
+        assert!(!capability.source_stepping);
+        assert!(!capability.root_mapped_locals);
+        assert!(capability.separate_postmortem_symbols);
+        let reported = handle.backend_capabilities();
+        assert_eq!(reported.get("nativePause"), Some(&true));
+        assert_eq!(reported.get("nativeSourceBreakpoints"), Some(&false));
+        assert_eq!(reported.get("nativeSourceStepping"), Some(&false));
+    }
+
+    #[test]
     fn debugger_string_previews_are_bounded_without_splitting_surrogate_pairs() {
         let input = "A😀B".encode_utf16().collect::<Vec<_>>();
         let (preview, truncated) = bounded_utf16_preview(&input, 2);
@@ -2687,5 +4871,81 @@ mod tests {
             !session.last_instruction.contains_key(&completed_frame_id),
             "completed VM frames release debugger source-step tracking"
         );
+    }
+
+    #[test]
+    fn debugger_releases_instruction_tracking_for_every_vm_frame_unwound_by_throw() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "debugger-unwind-tracking",
+            "memory:///debugger-unwind-tracking.js",
+            None,
+            "function run() { function inner() { throw 42; } return inner(); }",
+        )
+        .expect("debugger unwind source is valid");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("debugger unwind source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("debugger unwind source compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module = ExecutableModule::load(artifacts).expect("debugger unwind module verifies");
+        let entry = module
+            .functions()
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run entry exists")
+            .id;
+        let (mut session, handle) = module
+            .create_debugger_session()
+            .expect("debugger session indexes the module");
+        session.activate().expect("debugger session activates");
+
+        let controller = thread::spawn(move || {
+            let event = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("exception event channel")
+                .expect("nested throw produces an exception event");
+            assert!(
+                matches!(event, DebuggerEvent::Exception(_)),
+                "unexpected debugger event: {event:?}"
+            );
+            handle.resume().expect("resume the exception pause");
+        });
+
+        let options = super::super::ExecutionOptions::default();
+        let mut state =
+            super::super::ExecutionState::new(&options).expect("default execution state is valid");
+        let mut heap = Heap::new(ogma_runtime::HeapConfig::default()).expect("Runtime heap");
+        let completion = module
+            .execute_with_state(
+                &mut heap,
+                &entry,
+                &[],
+                &mut super::super::NoHost,
+                &options,
+                &mut state,
+                1,
+                Some(&mut session),
+            )
+            .expect("debugged execution returns a JavaScript Throw completion");
+        controller.join().expect("exception controller completes");
+        assert!(matches!(
+            completion,
+            super::super::ExecutionCompletion::Throw(value) if value.as_number() == Some(42.0)
+        ));
+        assert!(
+            state.call_stack.is_empty(),
+            "all active frames were unwound"
+        );
+        assert!(
+            session.last_instruction.is_empty(),
+            "normal return and exceptional frame unwind both release per-frame debugger tracking"
+        );
+        session
+            .finish(&mut heap)
+            .expect("debugger cleanup completes after the unwind regression");
     }
 }

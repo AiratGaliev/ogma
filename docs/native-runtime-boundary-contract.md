@@ -332,3 +332,51 @@ security sandbox for arbitrary native instructions. Native code executes in
 the host process and can violate process memory outside the managed Heap if
 the code generator, ABI consumer or native extension is defective. Untrusted
 native code requires a separate OS sandbox/process isolation mechanism.
+
+
+## OGM-70 — Native Debugger safe points and mixed execution frames
+
+Runtime embedding ABI 1.4 adds FEATURE_NATIVE_DEBUGGER_POLLS and
+ogma_native_frame_debug_poll. The optional feature is advertised in Debug
+and Development builds (or with the explicit debugger feature); it is not
+part of default Release negotiation. The new entry point is additive and
+does not change the ABI 1.3 budget poll or the OGM-65 descriptor layout.
+
+The debug poll is valid only for the top active native frame. It copies and
+validates the supplied callback-scoped handles against the exact OGM-65
+safepoint live-slot map, publishes those roots, charges completed logical work
+through the same OGM-67 execution state and observes interruption. A pending
+fuel/cancellation/deadline interruption is returned without waiting for the
+IDE. Only after the map is published and budget checks pass does the helper
+notify the owner-thread DebuggerSession with the native function identity,
+safepoint identity and function-relative offset. Each registered
+NativeDebugSafepoint carries an exact sorted mirror of its OGM-65 live-slot
+set; the Debugger compares it with the active Heap descriptor on every poll.
+The Heap remains authoritative, and a mismatch fails closed before publishing
+a source location or servicing a pause. Root-mapped-locals capability is
+advertised only when a source binding's slot is live in at least one matching
+safe-point map, not merely reserved in the native frame.
+
+The shared Debugger API snapshots the existing execution journal in LIFO
+order: interpreter frames, Rust host callback frames and native shadow-root
+frames remain in one stack. A native PC mapping takes precedence for the
+native frame; if the current PC has no source range, the original interpreter
+call site remains a distinct transition-site fallback for stack traces, never
+as a guessed native breakpoint location. Native locals are exposed only when
+source metadata binds a binding ID to a root slot that is live at the active
+safepoint. Optimized-out or unmapped values are unavailable.
+
+The native capability matrix is per backend/target. Source stepping is
+advertised only when at least two distinct source lines in a function intersect
+registered debugger polls; a single mapped safe point is sufficient for pause
+and a source breakpoint, not for stepping. The Rust bridge also checks that
+the function identity passed to push_native_execution_frame matches the
+identity owned by its OGM-65 root token before publishing a mixed-stack frame.
+Current Cranelift OGM-69 candidate ranges can be used on the verified x86_64
+Linux target. LLVM's
+current manifest leaves source offsets unresolved; without a DWARF address
+resolver it must not claim source breakpoints or stepping. Lexical scopes,
+inline/tail-call reconstruction and native unwind/exception metadata remain
+unsupported. Neither candidate is selected as the production backend:
+OGM-62 remains NO-GO. This proof does not claim native-AOT execution on Windows,
+macOS or ARM64 and does not replace the OGM-80 real-IDE acceptance.
