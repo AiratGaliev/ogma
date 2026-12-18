@@ -1959,6 +1959,8 @@ jobs:
 
       - name: Run OGM-63 Core IR native lowering and fallback proof
         if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        env:
+          OGM63_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
           set -euo pipefail

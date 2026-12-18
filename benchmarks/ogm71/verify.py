@@ -52,6 +52,7 @@ def repository_file(relative_path: str) -> Path:
 def validate_manifest(manifest: dict[str, Any], target_triple: str) -> None:
     require(manifest.get("task") == "OGM-71", "manifest task must be OGM-71")
     require(manifest.get("schema") == "ogma.ogm71-equivalence-manifest", "unknown OGM-71 manifest schema")
+    require(manifest.get("core_ir_contract") == "ogma.core-ir/1.0.0", "OGM-71 Core IR contract version changed")
     require(manifest.get("production_backend_decision") == "NO_GO", "production backend decision changed; re-evaluate the target policy")
     require(manifest.get("production_backend") is None, "OGM-71 must not select a production backend")
     require(manifest.get("product_supported_targets") == [], "product target matrix must remain empty while OGM-62 is NO-GO")
@@ -64,6 +65,7 @@ def validate_manifest(manifest: dict[str, Any], target_triple: str) -> None:
     backend_ids = {item.get("id") for item in manifest.get("candidate_backends", [])}
     require(backend_ids == {"cranelift", "llvm"}, "expected exactly the two existing experimental candidate adapters")
     for item in manifest["candidate_backends"]:
+        require(item.get("classification") == "experimental-candidate", f"{item.get('id')} must remain an experimental candidate")
         profile = item.get("optimization_profile", {})
         require(profile.get("goal") == "throughput", f"{item.get('id')} optimization goal is not recorded")
         require(bool(profile.get("codegen_settings")), f"{item.get('id')} codegen settings are missing")
@@ -71,6 +73,16 @@ def validate_manifest(manifest: dict[str, Any], target_triple: str) -> None:
     core_ir_cases = manifest.get("canonical_core_ir_corpus", [])
     require(len(core_ir_cases) == 5, "the OGM-31 canonical Core IR corpus must contain five pinned fixtures")
     require(len({item.get("id") for item in core_ir_cases}) == len(core_ir_cases), "Core IR fixture IDs must be unique")
+    dual_manifest = load_json(repository_file("benchmarks/dual-backend/manifest.json"))
+    expected_corpus = {
+        item["id"]: (item["source"], item["core_ir"])
+        for item in dual_manifest.get("source_fixtures", [])
+    }
+    declared_corpus = {
+        item["id"]: (item["source"], item["core_ir"])
+        for item in core_ir_cases
+    }
+    require(declared_corpus == expected_corpus, "OGM-71 corpus differs from the executable OGM-31 manifest")
     source_cases = manifest.get("source_compiler_corpus", [])
     require(any(item.get("function") == "ogm63_source_branch" for item in source_cases), "source-compiled OGM-63 fixture is missing")
     ci_policy = manifest.get("ci_policy", {})
@@ -112,7 +124,8 @@ def validate_dual_backend_report(
     native_backends = report.get("native_backends", {})
     require(set(native_backends) == {"cranelift", "llvm"}, "OGM-31 report must contain Cranelift and LLVM candidate runs")
     for name, item in native_backends.items():
-        require(item.get("semantic_observations") == observations.get("portable_register"), f"{name} differs from the portable interpreter")
+        require(observations.get(name) == observations.get("portable_register"), f"{name} top-level differential observations differ from the portable interpreter")
+        require(item.get("semantic_observations") == observations.get(name), f"{name} backend report and top-level observations disagree")
         native_object = item.get("native_object", {})
         require(native_object.get("format") == "ELF relocatable object (.o)", f"{name} did not emit the proof-target object format")
         require(int(native_object.get("bytes", 0)) > 0, f"{name} native object is empty")
@@ -198,12 +211,13 @@ def validate_native_build_report(
 
 
 def validate_source_lowering_report(
-    report: dict[str, Any], manifest: dict[str, Any]
+    report: dict[str, Any], manifest: dict[str, Any], target_triple: str
 ) -> dict[str, Any]:
     require(report.get("task") == "OGM-63", "expected the OGM-63 source-generated lowering proof")
     target = report.get("target", {})
     require(target.get("architecture") == "x86_64", "OGM-63 source lowering ran on a different CPU architecture")
     require(target.get("operating_system") == "linux", "OGM-63 source lowering ran on a different operating system")
+    require(target.get("rust_host_triple") == target_triple, "OGM-63 source lowering target triple does not match the proof target")
     decision = report.get("decision", {})
     require(decision.get("production_backend") is None, "source proof must not imply a selected production backend")
     require(decision.get("production_codegen_crate_added") is False, "experimental proof must not add a production codegen crate")
@@ -343,9 +357,15 @@ def build_report(
     reproduction: dict[str, Any],
 ) -> dict[str, Any]:
     validate_manifest(manifest, target_triple)
+    source_revision = dual_report.get("source_revision")
+    require(isinstance(source_revision, str) and bool(source_revision.strip()), "OGM-31 source revision is missing")
+    require(dual_report.get("tested_revision") == source_revision, "OGM-31 report source and tested revisions differ")
+    require(native_build_report.get("source_revision") == source_revision, "OGM-30 build report was generated from a different source revision")
+    require(native_build_report.get("tested_revision") == source_revision, "OGM-30 build report tested a different source revision")
+    require(source_report.get("repository_revision") == source_revision, "OGM-63 source-lowering report was generated from a different source revision")
     dual_summary = validate_dual_backend_report(dual_report, target_triple, manifest)
     build_summary = validate_native_build_report(native_build_report, target_triple, manifest)
-    source_summary = validate_source_lowering_report(source_report, manifest)
+    source_summary = validate_source_lowering_report(source_report, manifest, target_triple)
     artifacts = inventory_artifacts(artifact_root, dual_report["native_backends"])
 
     backend_report_keys = {"cranelift": "cranelift", "llvm": "llvm_backend"}

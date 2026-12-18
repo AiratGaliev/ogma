@@ -13,13 +13,17 @@ The gate uses Ubuntu 24.04, Rust 1.100.0, Cranelift 0.137.2 and LLVM 18. The thr
 - OGM-31: the same five canonical Core IR fixtures execute through portable stack/register interpreters and both native candidates. The proof compares values, thrown completions, host traces and side effects; it checks unsupported-operation fallback, bytecode tampering, ABI callbacks and runtime-helper counts. The paired JavaScript files are traceability references, not parser inputs.
 - OGM-63: a real JavaScript source file is parsed by the production frontend and compiled by the production compiler. The resulting shared Core IR function is executed through the production interpreter and both native candidate lowerers. The source-derived profile is intentionally narrow (one Number/F64 branch); unsupported code remains on portable fallback.
 - Backend negative coverage: verifier/codegen tests, native-object manifest/target/ABI validation, unsupported ABI and entry-point rejection, and a real linker rejection of an object with an unresolved runtime symbol.
-- Reproduction inputs: the gate snapshots the canonical source/Core IR files and their SHA-256 hashes before execution so a failing CI run retains the exact bounded inputs. The current fixed fixtures are deterministic; this task does not add an automatic delta-debugging reducer, so newly discovered divergences must be minimized explicitly and committed as new fixtures.
+- Reproduction inputs: the gate snapshots the canonical source/Core IR files and their SHA-256 hashes before execution so a failing CI run retains the exact bounded inputs. The aggregate verifier requires the OGM-30, OGM-31 and OGM-63 reports to come from the same checked-out revision and checks that the OGM-63 host triple equals the declared proof target. The current fixed fixtures are deterministic; this task does not add an automatic delta-debugging reducer, so newly discovered divergences must be minimized explicitly and committed as new fixtures.
 
 ## Reproduction on the proof host
 
 Install the toolchain described in the repository workflow (Ubuntu 24.04, Rust 1.100.0, Python 3.12, LLVM 18, Clang and the system linker), then run:
 
 ```sh
+export GITHUB_SHA="$(git rev-parse HEAD)"
+export OGM31_SOURCE_SHA="$GITHUB_SHA"
+export OGM63_SOURCE_SHA="$GITHUB_SHA"
+
 python -m unittest discover -s benchmarks/ogm71 -p "test_*.py" -v
 python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check

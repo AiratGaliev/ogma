@@ -1524,11 +1524,13 @@ fn main() -> Result<()> {
         "schema": "ogma.ogm63.native-lowering-evidence",
         "version": 1,
         "task": "OGM-63",
-        "repository_revision": env::var("GITHUB_SHA").unwrap_or_else(|_| "local-checkout".to_owned()),
+        "repository_revision": env::var("OGM63_SOURCE_SHA")
+            .or_else(|_| env::var("GITHUB_SHA"))
+            .unwrap_or_else(|_| "local-checkout".to_owned()),
         "target": {
             "architecture": env::consts::ARCH,
             "operating_system": env::consts::OS,
-            "rust_host_triple": env::var("TARGET").unwrap_or_else(|_| "runner-host".to_owned())
+            "rust_host_triple": target_lexicon::HOST.to_string()
         },
         "decision": {
             "production_backend": null,

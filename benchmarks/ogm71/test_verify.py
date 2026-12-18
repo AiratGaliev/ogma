@@ -28,6 +28,18 @@ class OGM71ManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(verify.VerificationError, "not the declared proof target"):
             verify.validate_manifest(self.manifest, "aarch64-unknown-linux-gnu")
 
+    def test_manifest_rejects_promoting_an_experimental_candidate(self) -> None:
+        manifest = copy.deepcopy(self.manifest)
+        manifest["candidate_backends"][0]["classification"] = "production"
+        with self.assertRaisesRegex(verify.VerificationError, "must remain an experimental candidate"):
+            verify.validate_manifest(manifest, "x86_64-unknown-linux-gnu")
+
+    def test_manifest_requires_the_executable_ogm31_corpus(self) -> None:
+        manifest = copy.deepcopy(self.manifest)
+        manifest["canonical_core_ir_corpus"][0]["core_ir"] = "tests/core-ir/fixtures/another-fixture.json"
+        with self.assertRaisesRegex(verify.VerificationError, "corpus differs from the executable OGM-31 manifest"):
+            verify.validate_manifest(manifest, "x86_64-unknown-linux-gnu")
+
 
 class OGM71EvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -59,6 +71,7 @@ class OGM71EvidenceTests(unittest.TestCase):
             "task": "OGM-31",
             "target": "x86_64-unknown-linux-gnu",
             "source_revision": "abc123",
+            "tested_revision": "abc123",
             "differential_observations": {
                 "all_equal": True,
                 "portable_register": copy.deepcopy(self.observations),
@@ -99,6 +112,8 @@ class OGM71EvidenceTests(unittest.TestCase):
     def make_native_build_report(self) -> dict:
         return {
             "task": "OGM-30",
+            "source_revision": "abc123",
+            "tested_revision": "abc123",
             "native_target_triple": "x86_64-unknown-linux-gnu",
             "optimization_goal": "throughput",
             "build_configuration": "release; throughput goal; Cranelift opt_level=speed; LLVM OptimizationLevel::Default; host CPU/features matched; PIC",
@@ -139,7 +154,8 @@ class OGM71EvidenceTests(unittest.TestCase):
             })
         return {
             "task": "OGM-63",
-            "target": {"architecture": "x86_64", "operating_system": "linux", "rust_host_triple": "runner-host"},
+            "repository_revision": "abc123",
+            "target": {"architecture": "x86_64", "operating_system": "linux", "rust_host_triple": "x86_64-unknown-linux-gnu"},
             "decision": {
                 "production_backend": None,
                 "production_codegen_crate_added": False,
@@ -158,8 +174,17 @@ class OGM71EvidenceTests(unittest.TestCase):
 
     def test_dual_backend_rejects_any_candidate_observation_divergence(self) -> None:
         report = self.make_dual_report()
+        report["differential_observations"]["llvm"]["host_call"]["return"] = 0
         report["native_backends"]["llvm"]["semantic_observations"]["host_call"]["return"] = 0
-        with self.assertRaisesRegex(verify.VerificationError, "differs from the portable interpreter"):
+        with self.assertRaisesRegex(verify.VerificationError, "differential observations differ from the portable interpreter"):
+            verify.validate_dual_backend_report(
+                report, "x86_64-unknown-linux-gnu", verify.load_json(verify.MANIFEST_PATH)
+            )
+
+    def test_dual_backend_rejects_inconsistent_duplicate_native_observations(self) -> None:
+        report = self.make_dual_report()
+        report["native_backends"]["llvm"]["semantic_observations"]["host_call"]["return"] = 0
+        with self.assertRaisesRegex(verify.VerificationError, "backend report and top-level observations disagree"):
             verify.validate_dual_backend_report(
                 report, "x86_64-unknown-linux-gnu", verify.load_json(verify.MANIFEST_PATH)
             )
@@ -184,13 +209,21 @@ class OGM71EvidenceTests(unittest.TestCase):
         report = self.make_source_report()
         report["native_functions"][0]["candidates"][1]["verified_case_results"][0]["matches_interpreter"] = False
         with self.assertRaisesRegex(verify.VerificationError, "source-derived results differ"):
-            verify.validate_source_lowering_report(report, verify.load_json(verify.MANIFEST_PATH))
+            verify.validate_source_lowering_report(report, verify.load_json(verify.MANIFEST_PATH), "x86_64-unknown-linux-gnu")
+
+    def test_source_lowering_rejects_host_triple_mismatch(self) -> None:
+        report = self.make_source_report()
+        report["target"]["rust_host_triple"] = "aarch64-unknown-linux-gnu"
+        with self.assertRaisesRegex(verify.VerificationError, "target triple"):
+            verify.validate_source_lowering_report(
+                report, verify.load_json(verify.MANIFEST_PATH), "x86_64-unknown-linux-gnu"
+            )
 
     def test_source_lowering_requires_unsupported_function_fallback(self) -> None:
         report = self.make_source_report()
         report["source_compiler_fallbacks"] = []
         with self.assertRaisesRegex(verify.VerificationError, "dispatcher"):
-            verify.validate_source_lowering_report(report, verify.load_json(verify.MANIFEST_PATH))
+            verify.validate_source_lowering_report(report, verify.load_json(verify.MANIFEST_PATH), "x86_64-unknown-linux-gnu")
 
     def test_reproduction_snapshot_hashes_and_copies_canonical_inputs(self) -> None:
         manifest = verify.load_json(verify.MANIFEST_PATH)
@@ -256,6 +289,44 @@ class OGM71EvidenceTests(unittest.TestCase):
                     target_triple="x86_64-unknown-linux-gnu",
                     manifest=manifest,
                     reproduction=reproduction,
+                )
+
+    def test_full_report_rejects_mixed_source_revisions(self) -> None:
+        manifest = verify.load_json(verify.MANIFEST_PATH)
+        dual = self.make_dual_report()
+        native_build = self.make_native_build_report()
+        source = self.make_source_report()
+        native_build["tested_revision"] = "different-commit"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(verify.VerificationError, "tested a different source revision"):
+                verify.build_report(
+                    dual_report=dual,
+                    native_build_report=native_build,
+                    source_report=source,
+                    artifact_root=root / "missing-artifacts",
+                    target_triple="x86_64-unknown-linux-gnu",
+                    manifest=manifest,
+                    reproduction={},
+                )
+
+    def test_full_report_rejects_a_source_report_from_another_revision(self) -> None:
+        manifest = verify.load_json(verify.MANIFEST_PATH)
+        dual = self.make_dual_report()
+        native_build = self.make_native_build_report()
+        source = self.make_source_report()
+        source["repository_revision"] = "different-commit"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(verify.VerificationError, "OGM-63 source-lowering report"):
+                verify.build_report(
+                    dual_report=dual,
+                    native_build_report=native_build,
+                    source_report=source,
+                    artifact_root=root / "missing-artifacts",
+                    target_triple="x86_64-unknown-linux-gnu",
+                    manifest=manifest,
+                    reproduction={},
                 )
 
     def test_native_artifact_path_cannot_escape_the_ci_artifact_directory(self) -> None:
