@@ -1,0 +1,116 @@
+{
+  "schema": "ogma.ogm71-equivalence-manifest",
+  "version": 1,
+  "task": "OGM-71",
+  "core_ir_contract": "ogma.core-ir/1.0.0",
+  "production_backend_decision": "NO_GO",
+  "production_backend": null,
+  "product_supported_targets": [],
+  "proof_target": {
+    "triple": "x86_64-unknown-linux-gnu",
+    "runner": "ubuntu-24.04",
+    "classification": "experimental-proof-only"
+  },
+  "target_policy": {
+    "unlisted_target_status": "unsupported-or-unverified",
+    "reason": "OGM-62 selected no production backend and left the initial product target matrix empty. The x86_64 Linux job is proof infrastructure only and does not declare a supported product target."
+  },
+  "candidate_backends": [
+    {
+      "id": "cranelift",
+      "toolchain": "Cranelift 0.137.2",
+      "classification": "experimental-candidate",
+      "optimization_profile": {
+        "goal": "throughput",
+        "codegen_settings": "Cranelift opt_level=speed; host CPU/features matched; PIC"
+      }
+    },
+    {
+      "id": "llvm",
+      "toolchain": "LLVM 18",
+      "classification": "experimental-candidate",
+      "optimization_profile": {
+        "goal": "throughput",
+        "codegen_settings": "LLVM OptimizationLevel::Default; host CPU/features matched; PIC"
+      }
+    }
+  ],
+  "canonical_core_ir_corpus": [
+    {
+      "id": "branch",
+      "source": "benchmarks/dual-backend/sources/branch.js",
+      "core_ir": "tests/core-ir/fixtures/positive-ssa-branch.json",
+      "source_role": "traceability-reference; Core IR fixture is the actual input"
+    },
+    {
+      "id": "loop",
+      "source": "benchmarks/dual-backend/sources/loop-carried.js",
+      "core_ir": "tests/core-ir/fixtures/positive-loop-carried-values.json",
+      "source_role": "traceability-reference; Core IR fixture is the actual input"
+    },
+    {
+      "id": "dynamic_exception",
+      "source": "benchmarks/dual-backend/sources/dynamic-exception.js",
+      "core_ir": "tests/core-ir/fixtures/positive-dynamic-exception.json",
+      "source_role": "traceability-reference; Core IR fixture is the actual input"
+    },
+    {
+      "id": "call_boundary",
+      "source": "benchmarks/dual-backend/sources/call-boundary.js",
+      "core_ir": "tests/core-ir/fixtures/positive-call-boundary.json",
+      "source_role": "traceability-reference; Core IR fixture is the actual input"
+    },
+    {
+      "id": "host_call",
+      "source": "benchmarks/dual-backend/sources/host-call.js",
+      "core_ir": "tests/core-ir/fixtures/positive-host-call.json",
+      "source_role": "traceability-reference; Core IR fixture is the actual input"
+    }
+  ],
+  "source_compiler_corpus": [
+    {
+      "id": "ogm63_source_branch",
+      "source": "benchmarks/backend-codegen/sources/ogm63-source-branch.js",
+      "function": "ogm63_source_branch",
+      "pipeline": "ogma-frontend::parse -> ogma-compiler::compile -> shared FunctionDocument -> OGMB/register interpreter and both native candidate lowerers",
+      "profile": "one no-argument Number/F64 branch using numeric constants and strict equality"
+    }
+  ],
+  "negative_test_cases": {
+    "portable_and_dual_backend": [
+      "tampered_ogmb",
+      "unsupported_aot_operations_fail_closed",
+      "ABI version mismatch",
+      "signature mismatch",
+      "capability denial",
+      "Throw completion",
+      "execution cancellation"
+    ],
+    "native_object_metadata_and_linker": [
+      "manifest_header_rejects_runtime_abi_mismatch_before_linking",
+      "manifest_header_rejects_target_mismatch_before_linking",
+      "manifest_rejects_unknown_serialized_fields",
+      "manifest_rejects_object_size_fingerprint_and_inventory_changes",
+      "manifest_rejects_non_global_entry_points_and_unsupported_abis",
+      "linker_failure_diagnostics_retain_reproducible_inputs",
+      "linker_rejects_object_with_unresolved_runtime_symbol"
+    ],
+    "native_lowering": [
+      "production Core IR verifier rejects malformed documents",
+      "native plan verifier rejects invalid backend plans and metadata",
+      "unsupported dynamic/property/call/closure/exception/async forms select portable fallback"
+    ]
+  },
+  "reproduction": {
+    "snapshot_directory": "ogm71-reproduction",
+    "preserve_source_and_core_ir_hashes": true,
+    "note": "The committed fixtures are the deterministic regression inputs for this bounded proof and are copied with SHA-256 hashes into every proof run. The gate preserves the exact failing inputs but does not implement an automatic delta-debugging reducer; newly discovered divergences must be minimized explicitly and added as version-controlled fixtures."
+  },
+  "ci_policy": {
+    "fast_ci_target": "dev",
+    "proof_target_only": true,
+    "full_test262_on_topic_pr": false,
+    "full_differential_suite_on_topic_pr": false,
+    "promotion_acceptance_branch": "test"
+  }
+}

@@ -819,6 +819,76 @@ mod tests {
     }
 
     #[test]
+    fn linker_rejects_object_with_unresolved_runtime_symbol() {
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("ogm64-unresolved-link-{}-{id}", std::process::id());
+        let directory = std::env::temp_dir();
+        let source_path = directory.join(format!("{stem}.c"));
+        let object_path = directory.join(format!("{stem}.o"));
+        let library_path = directory.join(format!("{stem}.so"));
+        let source = concat!(
+            "extern double ogma_missing_runtime_symbol(double);\n",
+            "double ogma_unresolved_entry(double value) { ",
+            "return ogma_missing_runtime_symbol(value); }\n",
+        );
+        std::fs::write(&source_path, source).unwrap();
+
+        let compile = Command::new("cc")
+            .args(["-c", "-fPIC"])
+            .arg(&source_path)
+            .arg("-o")
+            .arg(&object_path)
+            .output()
+            .expect("C compiler is required by the native object proof toolchain");
+        assert!(
+            compile.status.success(),
+            "unresolved-symbol fixture compilation failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let link_command = format!(
+            "cc -shared -Wl,--no-undefined {} -o {}",
+            object_path.display(),
+            library_path.display()
+        );
+        let link = Command::new("cc")
+            .args(["-shared", "-Wl,--no-undefined"])
+            .arg(&object_path)
+            .arg("-o")
+            .arg(&library_path)
+            .output()
+            .expect("system linker is required by the native object proof toolchain");
+        assert!(
+            !link.status.success(),
+            "linker unexpectedly accepted an unresolved Runtime symbol"
+        );
+
+        let object = std::fs::read(&object_path).unwrap();
+        let rustc = Command::new("rustc")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_else(|_| "rustc version unavailable".to_owned());
+        let diagnostic = format_link_failure(
+            "cranelift",
+            &target_lexicon::HOST.to_string(),
+            &format!("{:08x}", crc32fast::hash(&object)),
+            &rustc,
+            &link_command,
+            &String::from_utf8_lossy(&link.stdout),
+            &String::from_utf8_lossy(&link.stderr),
+        );
+        assert!(diagnostic.contains("target:"));
+        assert!(diagnostic.contains("object CRC32:"));
+        assert!(diagnostic.contains("ogma_missing_runtime_symbol"));
+        assert!(diagnostic.contains(&link_command));
+
+        let _ = std::fs::remove_file(source_path);
+        let _ = std::fs::remove_file(object_path);
+        let _ = std::fs::remove_file(library_path);
+    }
+
+    #[test]
     fn object_inventory_records_real_external_symbol_relocations() {
         let nonce = format!(
             "{}-{}",
