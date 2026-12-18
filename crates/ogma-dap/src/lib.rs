@@ -3414,4 +3414,501 @@ mod tests {
         adapter.clear_references();
         assert!(!adapter.frame_refs.contains_key(&77));
     }
+
+    struct NativeWireWriter {
+        output: Arc<Mutex<Vec<u8>>>,
+        flushed: mpsc::Sender<()>,
+    }
+
+    impl Write for NativeWireWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output
+                .lock()
+                .map_err(|_| io::Error::other("native DAP test output lock is poisoned"))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = self.flushed.send(());
+            Ok(())
+        }
+    }
+
+    fn native_wire_messages(output: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
+        let bytes = output.lock().expect("native DAP output lock").clone();
+        let mut reader = Cursor::new(bytes);
+        let mut messages = Vec::new();
+        while let Ok(Some(message)) = read_message(&mut reader) {
+            messages.push(message);
+        }
+        messages
+    }
+
+    fn wait_native_wire_message(
+        flushed: &mpsc::Receiver<()>,
+        output: &Arc<Mutex<Vec<u8>>>,
+        predicate: impl Fn(&Value) -> bool,
+        description: &str,
+    ) -> Value {
+        loop {
+            if let Some(message) = native_wire_messages(output)
+                .into_iter()
+                .find(|message| predicate(message))
+            {
+                return message;
+            }
+            flushed
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("timed out waiting for {description}: {error}"));
+        }
+    }
+
+    fn wait_native_wire_response(
+        flushed: &mpsc::Receiver<()>,
+        output: &Arc<Mutex<Vec<u8>>>,
+        sequence: u64,
+        command: &str,
+    ) -> Value {
+        wait_native_wire_message(
+            flushed,
+            output,
+            |message| {
+                message["type"] == "response"
+                    && message["request_seq"] == sequence
+                    && message["command"] == command
+            },
+            &format!("{command} response #{sequence}"),
+        )
+    }
+
+    fn wait_native_stopped(
+        flushed: &mpsc::Receiver<()>,
+        output: &Arc<Mutex<Vec<u8>>>,
+        ordinal: usize,
+    ) -> Value {
+        loop {
+            let stopped = native_wire_messages(output)
+                .into_iter()
+                .filter(|message| message["type"] == "event" && message["event"] == "stopped")
+                .collect::<Vec<_>>();
+            if let Some(event) = stopped.get(ordinal.saturating_sub(1)) {
+                return event.clone();
+            }
+            flushed
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| {
+                    panic!("timed out waiting for stopped event #{ordinal}: {error}")
+                });
+        }
+    }
+
+    fn send_native_wire_request(
+        input: &mpsc::Sender<Vec<u8>>,
+        sequence: u64,
+        command: &str,
+        arguments: Value,
+    ) {
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &request(sequence, command, arguments))
+            .expect("encode native DAP request");
+        input.send(bytes).expect("send native DAP request");
+    }
+
+    #[test]
+    fn live_native_debugger_session_is_exposed_through_dap_wire_with_mixed_stack_and_locals() {
+        use ogma_compiler::compile_to_bytecode;
+        use ogma_embedding::{
+            Engine, EngineConfig, ExecutionCompletion, HostCallCompletion, HostError,
+            HostFunctionDescriptor, NativeDebugBinding, NativeDebugFunction, NativeDebugRange,
+            NativeDebugSafepoint, NativeFrameDescriptor, NativeSafepointMap, SourceLocation,
+            SourcePosition,
+        };
+        use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+        use oxc_allocator::Allocator;
+
+        const NATIVE_FUNCTION_ID: u64 = 0xDA7;
+        const NATIVE_CALLBACK_ID: u64 = 0xDA8;
+        const MAIN_SOURCE: &str = "function main() {\n  const target = { answer: 42 };\n  globalThis.nativeBridge(target);\n  return target.answer;\n}\n";
+
+        let allocator = Allocator::default();
+        let source = SourceFile::new("dap-live-main", "src/main.ts", None, MAIN_SOURCE)
+            .expect("test source");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("parse real interpreter caller");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("compile real interpreter caller")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+
+        let engine = Engine::new(EngineConfig::default()).expect("engine");
+        let mut context = engine
+            .create_owned_context()
+            .expect("owned Runtime/Context");
+        context
+            .load_module(artifacts)
+            .expect("load verified interpreter artifact");
+        let main_id = context
+            .functions()
+            .expect("function metadata")
+            .into_iter()
+            .find(|function| function.name == "main")
+            .expect("main entry")
+            .id;
+        let slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(NATIVE_CALLBACK_ID, "nativeBridge"),
+                |call, arguments| {
+                    let value = *arguments.first().ok_or(HostError::Denied)?;
+                    let native_frame = call
+                        .enter_native_frame(
+                            NativeFrameDescriptor {
+                                function_id: NATIVE_FUNCTION_ID,
+                                root_slot_count: 1,
+                                safepoints: vec![
+                                    NativeSafepointMap {
+                                        id: 1,
+                                        live_slots: vec![0],
+                                    },
+                                    NativeSafepointMap {
+                                        id: 2,
+                                        live_slots: Vec::new(),
+                                    },
+                                ],
+                            },
+                            1,
+                            &[(0, value)],
+                        )
+                        .map_err(HostError::Runtime)?;
+                    let execution_frame =
+                        match call.push_native_execution_frame(NATIVE_FUNCTION_ID, native_frame) {
+                            Ok(frame) => frame,
+                            Err(_) => {
+                                let _ = call.leave_native_frame(native_frame);
+                                return Err(HostError::CallbackFailed);
+                            }
+                        };
+
+                    // Exercise the same owner-thread native safepoint method used
+                    // by embedding backends, against a live OGM-65 shadow frame.
+                    let poll = call.debug_native_safepoint(NATIVE_FUNCTION_ID, 1, 16);
+                    let pop = call.pop_native_execution_frame(execution_frame);
+                    let leave = call.leave_native_frame(native_frame);
+                    poll.map_err(|_| HostError::CallbackFailed)?;
+                    pop.map_err(|_| HostError::CallbackFailed)?;
+                    leave.map_err(HostError::Runtime)?;
+                    Ok(HostCallCompletion::Normal(value))
+                },
+            )
+            .expect("register native callback");
+        let native_bridge = context
+            .create_host_function(slot)
+            .expect("create host Function");
+        let global = context.global_this().expect("globalThis");
+        let native_bridge_value = context
+            .resolve(native_bridge)
+            .expect("resolve host Function");
+        context
+            .define_own_data_property(global, "nativeBridge", native_bridge_value)
+            .expect("install host Function");
+
+        let (mut debugger, handle) = context
+            .create_debugger_session()
+            .expect("create production DebuggerSession");
+        let native_source = DebugSourceFile {
+            source_id: "native_source_dap_live".to_owned(),
+            path: "src/native.ts".to_owned(),
+            language: "typescript".to_owned(),
+            sha256: Some("a".repeat(64)),
+        };
+        let native_location = |line, start_column, end_column| SourceLocation {
+            origin: "user".to_owned(),
+            source_id: Some(native_source.source_id.clone()),
+            source_path: Some(native_source.path.clone()),
+            source_language: Some(native_source.language.clone()),
+            source_sha256: native_source.sha256.clone(),
+            start: Some(SourcePosition {
+                line,
+                column: start_column,
+            }),
+            end: Some(SourcePosition {
+                line,
+                column: end_column,
+            }),
+            reason: None,
+            scope_id: Some("native_scope".to_owned()),
+            binding_ids: if line == 1 {
+                vec!["native_target".to_owned()]
+            } else {
+                Vec::new()
+            },
+            inline_chain: Vec::new(),
+        };
+        debugger
+            .register_native_debug_function(NativeDebugFunction {
+                function_id: NATIVE_FUNCTION_ID,
+                function_name: "native_worker".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "dap_live_native_codegen".to_owned(),
+                    version: "1".to_owned(),
+                },
+                backend: "test-native-host".to_owned(),
+                target_triple: "x86_64-pc-windows-msvc".to_owned(),
+                source_files: vec![native_source.clone()],
+                source_ranges: vec![
+                    NativeDebugRange {
+                        start_offset: 8,
+                        end_offset: 32,
+                        location: native_location(1, 0, 14),
+                    },
+                    NativeDebugRange {
+                        start_offset: 32,
+                        end_offset: 48,
+                        location: native_location(2, 0, 14),
+                    },
+                ],
+                safepoints: vec![
+                    NativeDebugSafepoint {
+                        safepoint_id: 1,
+                        native_offset: 16,
+                        expected_live_slots: vec![0],
+                    },
+                    NativeDebugSafepoint {
+                        safepoint_id: 2,
+                        native_offset: 40,
+                        expected_live_slots: Vec::new(),
+                    },
+                ],
+                bindings: vec![NativeDebugBinding {
+                    id: "native_target".to_owned(),
+                    name: "nativeTarget".to_owned(),
+                    mutable: false,
+                    root_slot: Some(0),
+                }],
+                separate_postmortem_symbols: false,
+            })
+            .expect("register native source and safepoint metadata");
+        let sources = debugger
+            .source_files()
+            .expect("merged interpreter/native sources");
+        debugger
+            .request_pause()
+            .expect("request initial configuration pause");
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let (flushed_sender, flushed_receiver) = mpsc::channel();
+        let (input_sender, input_receiver) = mpsc::channel();
+        let server_output = Arc::clone(&output);
+        let source_root = std::env::temp_dir().join("ogma-dap-live-native");
+        // Recover the owner thread if an assertion in the wire client fails
+        // while execution is paused and waiting for a DAP command.
+        let recovery_handle = handle.clone();
+        let provider = AttachedDebuggeeProvider::new(AttachedDebuggeeSession::new(
+            handle,
+            sources,
+            source_root,
+            None,
+        ));
+        let server = thread::spawn(move || {
+            DapServer::new(provider).serve(
+                ChannelReader::new(input_receiver),
+                NativeWireWriter {
+                    output: server_output,
+                    flushed: flushed_sender,
+                },
+            )
+        });
+
+        send_native_wire_request(&input_sender, 1, "initialize", json!({}));
+        send_native_wire_request(&input_sender, 2, "attach", json!({}));
+        send_native_wire_request(&input_sender, 3, "configurationDone", json!({}));
+        wait_native_wire_response(&flushed_receiver, &output, 1, "initialize");
+        wait_native_wire_message(
+            &flushed_receiver,
+            &output,
+            |message| message["type"] == "event" && message["event"] == "initialized",
+            "initialized event",
+        );
+        wait_native_wire_response(&flushed_receiver, &output, 3, "configurationDone");
+        wait_native_wire_response(&flushed_receiver, &output, 2, "attach");
+
+        let client_output = Arc::clone(&output);
+        let client_flushed = flushed_receiver;
+        let client_input = input_sender.clone();
+        let (client_completed_sender, client_completed_receiver) = mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            if client_completed_receiver
+                .recv_timeout(Duration::from_secs(30))
+                .is_err()
+            {
+                let _ = recovery_handle.detach();
+            }
+        });
+        let client = thread::spawn(move || {
+            wait_native_stopped(&client_flushed, &client_output, 1);
+
+            send_native_wire_request(&client_input, 4, "ogma/nativeCapabilities", json!({}));
+            let capabilities = wait_native_wire_response(
+                &client_flushed,
+                &client_output,
+                4,
+                "ogma/nativeCapabilities",
+            );
+            assert_eq!(capabilities["success"], true, "{capabilities}");
+            let target = capabilities["body"]["targets"]
+                .as_array()
+                .and_then(|targets| {
+                    targets
+                        .iter()
+                        .find(|target| target["backend"] == "test-native-host")
+                })
+                .expect("live native target appears in DAP capability matrix");
+            assert_eq!(target["native_pause"], true);
+            assert_eq!(target["source_breakpoints"], true);
+            assert_eq!(target["source_stepping"], true);
+            assert_eq!(target["root_mapped_locals"], true);
+            assert_eq!(target["lexical_scopes"], false);
+            assert_eq!(target["inline_frames"], false);
+
+            send_native_wire_request(
+                &client_input,
+                5,
+                "setBreakpoints",
+                json!({
+                    "source":{"path":"src/native.ts"},
+                    "breakpoints":[{"line":1}]
+                }),
+            );
+            let breakpoints =
+                wait_native_wire_response(&client_flushed, &client_output, 5, "setBreakpoints");
+            assert_eq!(breakpoints["success"], true, "{breakpoints}");
+            assert_eq!(breakpoints["body"]["breakpoints"][0]["verified"], true);
+
+            send_native_wire_request(&client_input, 6, "continue", json!({"threadId":1}));
+            let continued =
+                wait_native_wire_response(&client_flushed, &client_output, 6, "continue");
+            assert_eq!(continued["success"], true, "{continued}");
+            wait_native_stopped(&client_flushed, &client_output, 2);
+
+            send_native_wire_request(&client_input, 7, "stackTrace", json!({"threadId":1}));
+            let stack = wait_native_wire_response(&client_flushed, &client_output, 7, "stackTrace");
+            assert_eq!(stack["success"], true, "{stack}");
+            let frames = stack["body"]["stackFrames"]
+                .as_array()
+                .expect("real DAP mixed stack");
+            assert_eq!(frames.len(), 3, "{frames:?}");
+            assert_eq!(frames[0]["name"], "native_worker");
+            assert_eq!(frames[0]["line"], 1);
+            assert_eq!(frames[0]["source"]["name"], "native.ts");
+            assert!(
+                frames[0]["source"]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("src/native.ts")),
+                "native frame source resolves through DAP sourceRoot: {}",
+                frames[0]["source"]
+            );
+            assert_eq!(frames[1]["name"], "nativeBridge");
+            assert_eq!(frames[2]["name"], "main");
+            assert!(frames[1]["line"].as_u64().is_some());
+            assert!(frames[2]["line"].as_u64().is_some());
+
+            let native_frame_id = frames[0]["id"].as_u64().expect("native DAP frame ID");
+            send_native_wire_request(
+                &client_input,
+                8,
+                "scopes",
+                json!({"frameId":native_frame_id}),
+            );
+            let scopes = wait_native_wire_response(&client_flushed, &client_output, 8, "scopes");
+            assert_eq!(scopes["success"], true, "{scopes}");
+            let native_scope = scopes["body"]["scopes"]
+                .as_array()
+                .and_then(|scopes| scopes.iter().find(|scope| scope["name"] == "Native locals"))
+                .expect("root-mapped native locals scope");
+            let variables_reference = native_scope["variablesReference"]
+                .as_u64()
+                .expect("native locals variables reference");
+
+            send_native_wire_request(
+                &client_input,
+                9,
+                "variables",
+                json!({"variablesReference":variables_reference}),
+            );
+            let variables =
+                wait_native_wire_response(&client_flushed, &client_output, 9, "variables");
+            assert_eq!(variables["success"], true, "{variables}");
+            let native_target = variables["body"]["variables"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["name"] == "nativeTarget"))
+                .expect("DAP exposes the live OGM-65 root binding");
+            assert_eq!(native_target["type"], "object");
+            let object_reference = native_target["variablesReference"]
+                .as_u64()
+                .filter(|reference| *reference > 0)
+                .expect("rooted native object can be expanded");
+
+            send_native_wire_request(
+                &client_input,
+                10,
+                "variables",
+                json!({"variablesReference":object_reference}),
+            );
+            let properties =
+                wait_native_wire_response(&client_flushed, &client_output, 10, "variables");
+            assert_eq!(properties["success"], true, "{properties}");
+            assert!(
+                properties["body"]["variables"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["name"] == "answer" && item["value"] == "42")
+                    }),
+                "DAP expands the rooted native object's properties: {properties}"
+            );
+
+            send_native_wire_request(&client_input, 11, "continue", json!({"threadId":1}));
+            let resumed =
+                wait_native_wire_response(&client_flushed, &client_output, 11, "continue");
+            assert_eq!(resumed["success"], true, "{resumed}");
+            send_native_wire_request(
+                &client_input,
+                12,
+                "disconnect",
+                json!({"terminateDebuggee":false}),
+            );
+            let disconnected =
+                wait_native_wire_response(&client_flushed, &client_output, 12, "disconnect");
+            assert_eq!(disconnected["success"], true, "{disconnected}");
+            client_completed_sender
+                .send(())
+                .expect("notify native DAP watchdog");
+        });
+
+        let execution = context
+            .execute_debugged(&main_id, &[], Default::default(), &mut debugger)
+            .expect("execute real interpreter/native mixed call under debugger");
+        assert!(
+            matches!(
+                execution.completion,
+                ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+            ),
+            "mixed execution completes normally: {:?}",
+            execution.completion
+        );
+        client
+            .join()
+            .expect("DAP client completes native debug session");
+        watchdog
+            .join()
+            .expect("native DAP watchdog exits after client completion");
+        drop(input_sender);
+        server
+            .join()
+            .expect("DAP server thread")
+            .expect("DAP server finishes normally");
+    }
 }

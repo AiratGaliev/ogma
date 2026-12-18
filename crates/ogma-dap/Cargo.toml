@@ -14,5 +14,10 @@ dap = ["dep:ogma-embedding", "dep:serde_json"]
 ogma-embedding = { workspace = true, features = ["debugger"], optional = true }
 serde_json = { workspace = true, optional = true }
 
+[dev-dependencies]
+ogma-compiler.workspace = true
+ogma-frontend.workspace = true
+oxc_allocator.workspace = true
+
 [lints]
 workspace = true

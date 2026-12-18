@@ -174,6 +174,15 @@ They do not prove a live IDE workflow. Full VS Code/IDE runtime acceptance,
 including real user-facing stepping workflows and target capability evidence,
 remains OGM-80.
 
+A targeted manual IDE smoke was also exercised with VS Code 1.147.0 against a
+temporary attach adapter and a host-backed OGM-65 native-frame fixture. VS Code
+started the DAP session, verified a native source breakpoint, observed the
+`native_worker -> nativeBridge -> main` stack, read a root-mapped native local
+and expanded its object property, then observed normal debug-session
+termination. This verifies the shared native-frame/DAP protocol with a real IDE
+client; it does not execute a production Ogma-generated AOT artifact or replace
+the broader OGM-80 IDE/GC/async/step acceptance.
+
 
 ## Safe-point hook overhead measurement
 
@@ -192,10 +201,10 @@ Local optimized-profile result (final implementation, Windows x86-64):
 
 | Metric | Result |
 |---|---:|
-| Disabled debugger hook (root publication + budget poll) | 10 ns/poll |
-| Enabled DebuggerSession hook | 639 ns/poll |
-| Incremental debugger hook cost | 629 ns/poll |
-| Enabled / disabled ratio | 63.90x |
+| Disabled debugger hook (root publication + budget poll) | 9 ns/poll |
+| Enabled DebuggerSession hook | 677 ns/poll |
+| Incremental debugger hook cost | 668 ns/poll |
+| Enabled / disabled ratio | 75.22x |
 
 Environment: AMD Ryzen 5 5600H, Windows 11 IoT Enterprise LTSC 10.0.26100,
 x86_64-pc-windows-msvc, rustc/cargo 1.100.0 (LLVM 23.1.5). The value is the

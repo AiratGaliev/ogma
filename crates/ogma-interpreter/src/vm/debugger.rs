@@ -16,7 +16,8 @@ use std::time::Duration;
 use ogma_bytecode::ArtifactJsonValue as JsonValue;
 use ogma_runtime::{
     CallActivation, CompletePropertyDescriptor, Heap, HeapError, HostHandle,
-    MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS, NativeFrameToken, Value, ValueType,
+    MAX_NATIVE_ROOT_MAP_ENTRIES, MAX_NATIVE_ROOT_SLOTS, MAX_NATIVE_SAFEPOINTS, NativeFrameToken,
+    Value, ValueType,
 };
 
 use super::{
@@ -2342,7 +2343,17 @@ impl DebuggerSession {
         let previous = self
             .last_instruction
             .insert(frame_id, (native_offset as usize, key.clone()));
-        let previous_key = previous.as_ref().and_then(|(_, key)| key.as_ref());
+        // A backward native-PC edge re-enters source code, even when a
+        // tight loop reaches the exact same safepoint offset again.
+        // Match the interpreter's loop-reentry breakpoint semantics.
+        let loop_reentry = previous
+            .as_ref()
+            .is_some_and(|(previous_offset, _)| (native_offset as usize) <= *previous_offset);
+        let previous_key = if loop_reentry {
+            None
+        } else {
+            previous.as_ref().and_then(|(_, key)| key.as_ref())
+        };
         let stepping_same_source_line = self.step.as_ref().is_some_and(|step| {
             key.as_ref()
                 .zip(step.base_key.as_ref())
@@ -2991,7 +3002,7 @@ fn validate_native_debug_function(
     }
     if function.source_files.len() > 1024
         || function.source_ranges.len() > 100_000
-        || function.safepoints.len() > 100_000
+        || function.safepoints.len() > MAX_NATIVE_SAFEPOINTS
         || function.bindings.len() > 4096
     {
         return Err(DebuggerError::new(
@@ -3908,6 +3919,18 @@ mod tests {
             assert_eq!(native_value.availability, "available");
             assert_eq!(native_value.value.value_type, "object");
             handle
+                .resume()
+                .expect("resume the first native source breakpoint");
+            let loop_event = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("native loop breakpoint event channel")
+                .expect("the same source breakpoint triggers again on native-PC loop re-entry");
+            assert!(matches!(
+                loop_event,
+                DebuggerEvent::Stopped(StoppedEvent { reason, frame_id, location: Some(_), .. })
+                    if reason == "breakpoint" && frame_id.starts_with("native-frame-")
+            ));
+            handle
                 .step_over()
                 .expect("native source step-over is accepted while paused");
 
@@ -3959,7 +3982,17 @@ mod tests {
                 7,
                 16,
             )
-            .expect("native breakpoint resumes into source step-over");
+            .expect("first native breakpoint resumes after the controller continues");
+        session
+            .before_native_instruction(
+                &mut heap,
+                &mut state,
+                native_token,
+                function.function_id,
+                7,
+                16,
+            )
+            .expect("the same native source breakpoint fires again on loop re-entry");
         heap.publish_native_safepoint(native_token, 8, &[])
             .expect("native step publishes the exact empty OGM-65 live-root map");
         session
@@ -4524,6 +4557,24 @@ mod tests {
                 .register_native_debug_function(oversized_maps)
                 .is_err(),
             "the aggregate copied live-slot metadata must not exceed OGM-65's bounded root-map entry limit"
+        );
+
+        let mut oversized_safepoints = function.clone();
+        oversized_safepoints.function_id += 3;
+        oversized_safepoints.source_ranges.clear();
+        oversized_safepoints.bindings.clear();
+        oversized_safepoints.safepoints = (0..=MAX_NATIVE_SAFEPOINTS as u32)
+            .map(|index| NativeDebugSafepoint {
+                safepoint_id: index,
+                native_offset: 10_000 + index,
+                expected_live_slots: Vec::new(),
+            })
+            .collect();
+        assert!(
+            session
+                .register_native_debug_function(oversized_safepoints)
+                .is_err(),
+            "debug metadata must use the same safepoint limit as OGM-65 native frame descriptors"
         );
 
         let mut heap = Heap::new(HeapConfig::default()).expect("Runtime heap");
