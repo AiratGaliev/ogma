@@ -24,8 +24,9 @@ mod debugger;
 pub use debugger::{
     Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
     DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InlineFrame, InspectedObject,
-    InspectedProperty, ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot,
-    StoppedEvent, VariableSnapshot,
+    InspectedProperty, NativeDebugBinding, NativeDebugFunction, NativeDebugRange,
+    NativeDebugSafepoint, NativeDebugTargetCapabilities, ScopeSnapshot, SourceLocation,
+    SourcePosition, StackFrameSnapshot, StoppedEvent, VariableSnapshot,
 };
 
 #[cfg(not(any(debug_assertions, feature = "debugger")))]
@@ -359,6 +360,7 @@ pub enum HostCallCompletion {
 pub struct HostCallContext<'a> {
     heap: &'a mut Heap,
     state: &'a mut ExecutionState,
+    debugger: Option<&'a mut DebuggerSession>,
     options: &'a ExecutionOptions,
     parent_depth: u32,
     this_value: Value,
@@ -544,6 +546,12 @@ impl HostCallContext<'_> {
             .as_ref()
     }
 
+    fn caller_function_id(&self) -> Option<String> {
+        self.call_site
+            .map(|(image, _)| image.id.clone())
+            .or_else(|| self.state.current_interpreter_function_id())
+    }
+
     /// Runs a short-lived owner-thread conversion context for an asynchronous host completion.
     ///
     /// This context has no active JavaScript activation and a zero nested-call
@@ -563,6 +571,7 @@ impl HostCallContext<'_> {
         let mut context = HostCallContext {
             heap,
             state: &mut state,
+            debugger: None,
             options: &options,
             parent_depth: 0,
             this_value: Value::undefined(),
@@ -803,14 +812,67 @@ impl HostCallContext<'_> {
     pub fn push_native_execution_frame(
         &mut self,
         function_id: u64,
+        native_frame: NativeFrameToken,
     ) -> Result<ExecutionFrameToken, InterpreterError> {
-        self.state.push_frame(ExecutionFrameSnapshot {
+        if self.heap.native_frame_function_id(native_frame)? != function_id {
+            return Err(InterpreterError::InvalidExecutionFrame);
+        }
+        // Reentrant C callbacks created by execute_callable_with_state retain
+        // their source location but do not carry a direct FunctionImage call_site.
+        // Recover the nearest active interpreter frame from the shared execution
+        // journal so native source fallback remains paired with its real caller.
+        let caller_function_id = self.caller_function_id();
+        let token = self.state.push_frame(ExecutionFrameSnapshot {
             kind: ExecutionFrameKind::Native,
             function_id: format!("native:{function_id}"),
             function_name: format!("native function {function_id}"),
             closure_context: None,
+            // A caller location is transition-site metadata, not a native PC mapping.
+            // Native PC breakpoints/stepping use the registered native source ranges only.
             location: self.call_site().cloned(),
-        })
+        })?;
+        let active = self
+            .state
+            .call_stack
+            .last_mut()
+            .ok_or(InterpreterError::InvalidExecutionFrame)?;
+        active.native_frame_token = Some(native_frame);
+        active.caller_function_id = caller_function_id;
+        Ok(token)
+    }
+
+    /// Services debugger control at an already-published native GC and budget safe point.
+    ///
+    /// Native code must publish the exact root map and complete the shared budget
+    /// poll before calling this method. The call may block while the IDE inspects
+    /// the mixed stack or resumes execution.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn debug_native_safepoint(
+        &mut self,
+        function_id: u64,
+        safepoint_id: u32,
+        native_offset: u32,
+    ) -> Result<(), InterpreterError> {
+        if let Some(debugger) = self.debugger.as_deref_mut() {
+            let native_frame = self
+                .state
+                .call_stack
+                .last()
+                .filter(|frame| frame.snapshot.kind == ExecutionFrameKind::Native)
+                .and_then(|frame| frame.native_frame_token)
+                .ok_or(InterpreterError::InvalidExecutionFrame)?;
+            debugger
+                .before_native_instruction(
+                    self.heap,
+                    self.state,
+                    native_frame,
+                    function_id,
+                    safepoint_id,
+                    native_offset,
+                )
+                .map_err(|error| InterpreterError::Debugger(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Verifies that a native activation is the current mixed-stack top.
@@ -829,7 +891,20 @@ impl HostCallContext<'_> {
         &mut self,
         token: ExecutionFrameToken,
     ) -> Result<(), InterpreterError> {
-        self.state.pop_frame(token)
+        self.state.validate_top_frame(token)?;
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        let frame_id = self
+            .state
+            .call_stack
+            .last()
+            .ok_or(InterpreterError::InvalidExecutionFrame)?
+            .id;
+        self.state.pop_frame(token)?;
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        if let Some(debugger) = self.debugger.as_deref_mut() {
+            debugger.frame_exited(frame_id);
+        }
+        Ok(())
     }
 
     /// Charges completed Runtime-helper or generated-native work to the
@@ -982,7 +1057,7 @@ impl HostCallContext<'_> {
             self.options,
             self.state,
             entry_depth,
-            None,
+            self.debugger.as_deref_mut(),
         )
     }
 
@@ -1034,6 +1109,7 @@ impl HostCallContext<'_> {
                             limit: self.options.max_call_depth,
                         },
                     )?,
+                    self.debugger.as_deref_mut(),
                 );
             }
         };
@@ -1052,6 +1128,7 @@ impl HostCallContext<'_> {
             self.options,
             self.state,
             entry_depth,
+            self.debugger.as_deref_mut(),
         )
     }
 
@@ -1638,6 +1715,7 @@ impl ExecutableModule {
         options: &ExecutionOptions,
         state: &mut ExecutionState,
         entry_depth: u32,
+        mut debugger: Option<&mut DebuggerSession>,
     ) -> Result<ExecutionCompletion, InterpreterError> {
         if entry_depth > options.max_call_depth {
             return Err(InterpreterError::CallDepthExceeded {
@@ -1670,22 +1748,19 @@ impl ExecutableModule {
                         "registered host function".to_owned(),
                     )
                 });
-            let trace_token = match state.push_frame(ExecutionFrameSnapshot {
-                kind: ExecutionFrameKind::HostCallback,
-                function_id,
-                function_name,
-                closure_context: None,
-                location: state.last_location(),
-            }) {
-                Ok(token) => token,
-                Err(error) => {
-                    let cleanup = heap.close_scope(scope);
-                    return match cleanup {
-                        Ok(()) => Err(error),
-                        Err(cleanup) => Err(InterpreterError::Runtime(cleanup)),
-                    };
-                }
-            };
+            let callback_location = state.last_location();
+            let trace_token =
+                match state.push_host_callback_frame(function_id, function_name, callback_location)
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        let cleanup = heap.close_scope(scope);
+                        return match cleanup {
+                            Ok(()) => Err(error),
+                            Err(cleanup) => Err(InterpreterError::Runtime(cleanup)),
+                        };
+                    }
+                };
             let reentrant_allowed = host.registered_function_may_reenter(token);
             let reentrant_host = reentrant_allowed
                 .then(|| host.clone_for_reentrant_execution())
@@ -1694,6 +1769,7 @@ impl ExecutableModule {
             let mut call_context = HostCallContext {
                 heap,
                 state,
+                debugger: debugger.as_deref_mut(),
                 options,
                 parent_depth: entry_depth,
                 this_value,
@@ -1825,7 +1901,7 @@ impl ExecutableModule {
         state.max_call_depth_reached = state.max_call_depth_reached.max(entry_depth);
         state.active_stack_bytes = requested_stack_bytes;
         state.max_stack_bytes_reached = state.max_stack_bytes_reached.max(requested_stack_bytes);
-        let completion = self.run_loop(heap, host, options, state, None, vec![root_frame]);
+        let completion = self.run_loop(heap, host, options, state, debugger, vec![root_frame]);
         state.active_stack_bytes = base_stack_bytes;
         completion
     }
@@ -1861,6 +1937,7 @@ impl ExecutableModule {
             let mut call_context = HostCallContext {
                 heap,
                 state: &mut state,
+                debugger: None,
                 options: &options,
                 parent_depth: 1,
                 this_value: Value::undefined(),
@@ -2244,13 +2321,16 @@ impl ExecutableModule {
             return Err(InterpreterError::Runtime(HeapError::AllocationFailed));
         }
         for frame in &frames {
-            if let Err(error) = state.push_frame(ExecutionFrameSnapshot {
-                kind: ExecutionFrameKind::Interpreter,
-                function_id: frame.image.id.clone(),
-                function_name: frame.image.name.clone(),
-                closure_context: Some(frame.image.environment_id.clone()),
-                location: None,
-            }) {
+            if let Err(error) = state
+                .push_frame(ExecutionFrameSnapshot {
+                    kind: ExecutionFrameKind::Interpreter,
+                    function_id: frame.image.id.clone(),
+                    function_name: frame.image.name.clone(),
+                    closure_context: Some(frame.image.environment_id.clone()),
+                    location: None,
+                })
+                .and_then(|_| state.bind_vm_frame_id(frame.debugger_frame_id()))
+            {
                 state.truncate_frames(trace_base);
                 self.unwind_frames(heap, &mut frames)?;
                 return Err(error);
@@ -2270,10 +2350,7 @@ impl ExecutableModule {
         debugger: Option<&mut DebuggerSession>,
         mut frames: Vec<VmFrame>,
     ) -> Result<ExecutionCompletion, InterpreterError> {
-        #[cfg(any(debug_assertions, feature = "debugger"))]
         let mut debugger = debugger;
-        #[cfg(not(any(debug_assertions, feature = "debugger")))]
-        let _ = debugger;
 
         loop {
             let Some(mut frame) = frames.pop() else {
@@ -2330,9 +2407,13 @@ impl ExecutableModule {
                 frame.last_offset = Some(instruction.offset);
                 if let Some(session) = debugger.as_deref_mut() {
                     let last_location = state.last_location();
-                    if let Err(error) =
-                        session.before_instruction(heap, &frames, &frame, last_location.as_ref())
-                    {
+                    if let Err(error) = session.before_instruction(
+                        heap,
+                        state,
+                        &frames,
+                        &frame,
+                        last_location.as_ref(),
+                    ) {
                         frames.push(frame);
                         self.unwind_frames(heap, &mut frames)?;
                         return Err(InterpreterError::Debugger(error.to_string()));
@@ -2340,16 +2421,30 @@ impl ExecutableModule {
                 }
             }
 
-            let step = self.dispatch(heap, host, options, state, &mut frame, scope, &instruction);
+            let step = self.dispatch(
+                heap,
+                host,
+                options,
+                state,
+                &mut frame,
+                scope,
+                &instruction,
+                debugger.as_deref_mut(),
+            );
 
             #[cfg(any(debug_assertions, feature = "debugger"))]
             if let Ok(Step::Complete(ExecutionCompletion::Throw(value))) = &step
                 && let Some(session) = debugger.as_deref_mut()
             {
                 let last_location = state.last_location();
-                if let Err(error) =
-                    session.on_exception(heap, &frames, &frame, last_location.as_ref(), *value)
-                {
+                if let Err(error) = session.on_exception(
+                    heap,
+                    state,
+                    &frames,
+                    &frame,
+                    last_location.as_ref(),
+                    *value,
+                ) {
                     frames.push(frame);
                     self.unwind_frames(heap, &mut frames)?;
                     return Err(InterpreterError::Debugger(error.to_string()));
@@ -2399,13 +2494,16 @@ impl ExecutableModule {
                     state.max_stack_bytes_reached =
                         state.max_stack_bytes_reached.max(requested_stack_bytes);
                     let child = *child;
-                    if let Err(error) = state.push_frame(ExecutionFrameSnapshot {
-                        kind: ExecutionFrameKind::Interpreter,
-                        function_id: child.image.id.clone(),
-                        function_name: child.image.name.clone(),
-                        closure_context: Some(child.image.environment_id.clone()),
-                        location: None,
-                    }) {
+                    if let Err(error) = state
+                        .push_frame(ExecutionFrameSnapshot {
+                            kind: ExecutionFrameKind::Interpreter,
+                            function_id: child.image.id.clone(),
+                            function_name: child.image.name.clone(),
+                            closure_context: Some(child.image.environment_id.clone()),
+                            location: None,
+                        })
+                        .and_then(|_| state.bind_vm_frame_id(child.debugger_frame_id()))
+                    {
                         let mut cleanup_error = heap
                             .close_scope(child.root_scope)
                             .err()
@@ -2527,6 +2625,7 @@ impl ExecutableModule {
         frame: &mut VmFrame,
         scope: ScopeToken,
         instruction: &DecodedRegisterInstruction,
+        debugger: Option<&mut DebuggerSession>,
     ) -> Result<Step, InterpreterError> {
         let next_pc = frame.pc + 1;
         match &instruction.operation {
@@ -2661,6 +2760,7 @@ impl ExecutableModule {
                 *kind,
                 sources,
                 instruction.offset,
+                debugger,
             ),
             RegisterOperation::Jump { target } => {
                 let target_pc = frame
@@ -2718,7 +2818,12 @@ impl ExecutableModule {
         kind: CallKind,
         sources: &[u16],
         offset: u32,
+        mut debugger: Option<&mut DebuggerSession>,
     ) -> Result<Step, InterpreterError> {
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        if debugger.is_some() {
+            state.capture_interpreter_frame(frame)?;
+        }
         match kind {
             CallKind::GlobalThis => {
                 let value = options.global_this;
@@ -2815,6 +2920,7 @@ impl ExecutableModule {
                     let mut call_context = HostCallContext {
                         heap,
                         state,
+                        debugger: debugger.as_deref_mut(),
                         options,
                         parent_depth: frame.depth,
                         this_value: this_arg,
@@ -2904,6 +3010,7 @@ impl ExecutableModule {
                     let mut call_context = HostCallContext {
                         heap,
                         state,
+                        debugger: debugger.as_deref_mut(),
                         options,
                         parent_depth: frame.depth,
                         this_value: instance,
@@ -2982,6 +3089,7 @@ impl ExecutableModule {
                 let mut call_context = HostCallContext {
                     heap,
                     state,
+                    debugger,
                     options,
                     parent_depth: frame.depth,
                     this_value: Value::undefined(),
@@ -3990,12 +4098,29 @@ struct ExecutionState {
     call_stack: Vec<ActiveExecutionFrame>,
     next_frame_id: u64,
     exception_stack: Option<Vec<ExecutionFrameSnapshot>>,
+    exception_frames: Option<Vec<ActiveExecutionFrame>>,
 }
 
+#[cfg(any(debug_assertions, feature = "debugger"))]
+#[derive(Clone)]
+struct InterpreterFrameInspection {
+    image: Rc<FunctionImage>,
+    activation: CallActivation,
+    registers: Vec<RegisterValue>,
+}
+
+#[derive(Clone)]
 struct ActiveExecutionFrame {
     id: u64,
     snapshot: ExecutionFrameSnapshot,
     interpreter_location: Option<(Rc<FunctionImage>, u32)>,
+    vm_frame_id: Option<u64>,
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    debugger_frame: Option<InterpreterFrameInspection>,
+    native_frame_token: Option<NativeFrameToken>,
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    native_offset: Option<u32>,
+    caller_function_id: Option<String>,
 }
 
 impl ExecutionState {
@@ -4005,13 +4130,27 @@ impl ExecutionState {
         function_name: String,
         location: Option<InstructionLocation>,
     ) -> Result<ExecutionFrameToken, InterpreterError> {
-        self.push_frame(ExecutionFrameSnapshot {
+        let caller_function_id = self.current_interpreter_function_id();
+        let token = self.push_frame(ExecutionFrameSnapshot {
             kind: ExecutionFrameKind::HostCallback,
             function_id,
             function_name,
             closure_context: None,
             location,
-        })
+        })?;
+        self.call_stack
+            .last_mut()
+            .ok_or(InterpreterError::InvalidExecutionFrame)?
+            .caller_function_id = caller_function_id;
+        Ok(token)
+    }
+
+    fn current_interpreter_function_id(&self) -> Option<String> {
+        self.call_stack
+            .iter()
+            .rev()
+            .find(|frame| frame.snapshot.kind == ExecutionFrameKind::Interpreter)
+            .map(|frame| frame.snapshot.function_id.clone())
     }
 
     fn new(options: &ExecutionOptions) -> Result<Self, InterpreterError> {
@@ -4042,6 +4181,7 @@ impl ExecutionState {
             call_stack: Vec::new(),
             next_frame_id: 1,
             exception_stack: None,
+            exception_frames: None,
         })
     }
 
@@ -4061,8 +4201,55 @@ impl ExecutionState {
             id,
             snapshot,
             interpreter_location: None,
+            vm_frame_id: None,
+            #[cfg(any(debug_assertions, feature = "debugger"))]
+            debugger_frame: None,
+            native_frame_token: None,
+            #[cfg(any(debug_assertions, feature = "debugger"))]
+            native_offset: None,
+            caller_function_id: None,
         });
         Ok(ExecutionFrameToken(id))
+    }
+
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    fn capture_interpreter_frame(&mut self, frame: &VmFrame) -> Result<(), InterpreterError> {
+        let mut registers = Vec::new();
+        registers
+            .try_reserve_exact(frame.registers.len())
+            .map_err(|_| InterpreterError::Runtime(HeapError::AllocationFailed))?;
+        for value in &frame.registers {
+            registers.push(match value {
+                RegisterValue::Value(_) | RegisterValue::Cell(_) => value.clone(),
+                RegisterValue::Uninitialized | RegisterValue::Token { .. } => {
+                    RegisterValue::Uninitialized
+                }
+            });
+        }
+        let active = self
+            .call_stack
+            .iter_mut()
+            .rev()
+            .find(|active| active.vm_frame_id == Some(frame.id))
+            .ok_or(InterpreterError::InvalidExecutionFrame)?;
+        active.debugger_frame = Some(InterpreterFrameInspection {
+            image: Rc::clone(&frame.image),
+            activation: frame.activation,
+            registers,
+        });
+        Ok(())
+    }
+
+    fn bind_vm_frame_id(&mut self, frame_id: Option<u64>) -> Result<(), InterpreterError> {
+        let frame = self
+            .call_stack
+            .last_mut()
+            .ok_or(InterpreterError::InvalidExecutionFrame)?;
+        if frame.snapshot.kind != ExecutionFrameKind::Interpreter || frame.vm_frame_id.is_some() {
+            return Err(InterpreterError::InvalidExecutionFrame);
+        }
+        frame.vm_frame_id = frame_id;
+        Ok(())
     }
 
     fn validate_top_frame(&self, token: ExecutionFrameToken) -> Result<(), InterpreterError> {
@@ -4095,6 +4282,7 @@ impl ExecutionState {
 
     fn capture_exception_stack(&mut self) {
         if self.exception_stack.is_none() {
+            self.exception_frames = Some(self.call_stack.clone());
             self.exception_stack = Some(
                 self.call_stack
                     .iter()
@@ -4112,6 +4300,7 @@ impl ExecutionState {
 
     fn clear_exception_stack(&mut self) {
         self.exception_stack = None;
+        self.exception_frames = None;
     }
 
     fn poll(&self, force: bool) -> Option<ExecutionInterruption> {
@@ -4231,6 +4420,17 @@ struct VmFrame {
 }
 
 impl VmFrame {
+    fn debugger_frame_id(&self) -> Option<u64> {
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        {
+            Some(self.id)
+        }
+        #[cfg(not(any(debug_assertions, feature = "debugger")))]
+        {
+            None
+        }
+    }
+
     fn estimated_stack_bytes(image: &FunctionImage) -> usize {
         let registers = image
             .register_count
@@ -4718,6 +4918,117 @@ fn format_number(number: f64) -> String {
 #[cfg(test)]
 mod native_execution_poll_tests {
     use super::*;
+
+    #[test]
+    fn native_execution_frame_rejects_a_function_id_that_disagrees_with_its_root_descriptor() {
+        let options = ExecutionOptions::default();
+        let mut heap = Heap::new(ogma_runtime::HeapConfig::default()).expect("Runtime heap");
+        let native_token = heap
+            .enter_native_frame(
+                ogma_runtime::NativeFrameDescriptor {
+                    function_id: 0x7001,
+                    root_slot_count: 0,
+                    safepoints: vec![ogma_runtime::NativeSafepointMap {
+                        id: 1,
+                        live_slots: Vec::new(),
+                    }],
+                },
+                1,
+                &[],
+            )
+            .expect("native root descriptor");
+        let mut state = ExecutionState::new(&options).expect("valid options");
+        let mut context = HostCallContext {
+            heap: &mut heap,
+            state: &mut state,
+            debugger: None,
+            options: &options,
+            parent_depth: 1,
+            this_value: Value::undefined(),
+            module: None,
+            reentrant_host: None,
+            reentrant_allowed: false,
+            call_site: None,
+            call_site_location: None,
+            call_site_cache: OnceCell::new(),
+        };
+
+        assert!(
+            matches!(
+                context.push_native_execution_frame(0x7002, native_token),
+                Err(InterpreterError::InvalidExecutionFrame)
+            ),
+            "a native source map must never be attached to a different OGM-65 root descriptor"
+        );
+        assert!(
+            context.state.call_stack.is_empty(),
+            "identity mismatch must be rejected before mutating the shared execution journal"
+        );
+        drop(context);
+        heap.leave_native_frame(native_token)
+            .expect("unmatched root descriptor is still cleanly releasable");
+    }
+
+    #[test]
+    fn native_frame_recovers_nearest_interpreter_caller_for_reentrant_callbacks() {
+        let options = ExecutionOptions::default();
+        let mut heap = Heap::new(ogma_runtime::HeapConfig::default()).expect("Runtime heap");
+        let mut state = ExecutionState::new(&options).expect("valid options");
+
+        state
+            .push_frame(ExecutionFrameSnapshot {
+                kind: ExecutionFrameKind::Interpreter,
+                function_id: "outer_entry".to_owned(),
+                function_name: "outer_entry".to_owned(),
+                closure_context: None,
+                location: None,
+            })
+            .expect("outer interpreter frame");
+        state
+            .push_host_callback_frame(
+                "host:outer".to_owned(),
+                "outer native callback".to_owned(),
+                None,
+            )
+            .expect("outer host callback frame");
+        state
+            .push_frame(ExecutionFrameSnapshot {
+                kind: ExecutionFrameKind::Interpreter,
+                function_id: "reentrant_closure".to_owned(),
+                function_name: "reentrant_closure".to_owned(),
+                closure_context: None,
+                location: None,
+            })
+            .expect("reentrant interpreter frame");
+        state
+            .push_host_callback_frame(
+                "host:inner".to_owned(),
+                "inner native callback".to_owned(),
+                None,
+            )
+            .expect("inner host callback frame");
+
+        let context = HostCallContext {
+            heap: &mut heap,
+            state: &mut state,
+            debugger: None,
+            options: &options,
+            parent_depth: 1,
+            this_value: Value::undefined(),
+            module: None,
+            reentrant_host: None,
+            reentrant_allowed: false,
+            call_site: None,
+            call_site_location: None,
+            call_site_cache: OnceCell::new(),
+        };
+
+        assert_eq!(
+            context.caller_function_id().as_deref(),
+            Some("reentrant_closure"),
+            "a reentrant native callback must bind its caller to the nearest interpreter activation, not the outer execution entry"
+        );
+    }
 
     #[test]
     fn native_work_uses_the_shared_fuel_and_bounds_poll_overshoot() {

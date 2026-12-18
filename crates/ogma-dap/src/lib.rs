@@ -871,6 +871,30 @@ impl RequestAdapter {
                         ServerCommand::None,
                     ))
                 }
+                "ogma/nativeCapabilities" => {
+                    let active = require_session(session)?;
+                    let targets = active
+                        .debugger()
+                        .native_capabilities()
+                        .into_iter()
+                        .map(|item| {
+                            json!({
+                                "backend": item.backend,
+                                "target_triple": item.target_triple,
+                                "native_pause": item.native_pause,
+                                "source_breakpoints": item.source_breakpoints,
+                                "source_stepping": item.source_stepping,
+                                "root_mapped_locals": item.root_mapped_locals,
+                                "lexical_scopes": item.lexical_scopes,
+                                "inline_frames": item.inline_frames,
+                                "tail_call_frames": item.tail_call_frames,
+                                "unwind_and_exception_metadata": item.unwind_and_exception_metadata,
+                                "separate_postmortem_symbols": item.separate_postmortem_symbols
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok((json!({"targets": targets}), ServerCommand::None))
+                }
                 "setBreakpoints" => {
                     if !*initialized {
                         return Err(DapError::new(
@@ -1931,6 +1955,7 @@ mod tests {
         next_breakpoint: Mutex<u64>,
         event: Arc<Mutex<Option<DebuggerEvent>>>,
         detached: Arc<AtomicBool>,
+        stack_override: Option<Vec<StackFrameSnapshot>>,
     }
 
     impl TestPort {
@@ -1940,6 +1965,7 @@ mod tests {
                 next_breakpoint: Mutex::new(1),
                 event,
                 detached,
+                stack_override: None,
             }
         }
     }
@@ -1953,6 +1979,36 @@ mod tests {
                 ("safeInspection".to_owned(), true),
                 ("executionFinished".to_owned(), false),
             ])
+        }
+        fn native_capabilities(&self) -> Vec<ogma_embedding::NativeDebugTargetCapabilities> {
+            vec![
+                ogma_embedding::NativeDebugTargetCapabilities {
+                    backend: "test-native-backend".to_owned(),
+                    target_triple: "test-target".to_owned(),
+                    native_pause: true,
+                    source_breakpoints: true,
+                    source_stepping: true,
+                    root_mapped_locals: false,
+                    lexical_scopes: false,
+                    inline_frames: false,
+                    tail_call_frames: false,
+                    unwind_and_exception_metadata: false,
+                    separate_postmortem_symbols: false,
+                },
+                ogma_embedding::NativeDebugTargetCapabilities {
+                    backend: "llvm".to_owned(),
+                    target_triple: "test-target".to_owned(),
+                    native_pause: true,
+                    source_breakpoints: false,
+                    source_stepping: false,
+                    root_mapped_locals: false,
+                    lexical_scopes: false,
+                    inline_frames: false,
+                    tail_call_frames: false,
+                    unwind_and_exception_metadata: false,
+                    separate_postmortem_symbols: true,
+                },
+            ]
         }
         fn session_id(&self) -> &str {
             "test-session"
@@ -2008,6 +2064,9 @@ mod tests {
             Ok(())
         }
         fn get_stack(&self) -> Result<Vec<StackFrameSnapshot>, ogma_embedding::DebuggerError> {
+            if let Some(frames) = &self.stack_override {
+                return Ok(frames.clone());
+            }
             Ok(vec![StackFrameSnapshot {
                 id: "frame-internal".to_owned(),
                 function_id: "function-1".to_owned(),
@@ -2196,6 +2255,120 @@ mod tests {
     }
 
     #[test]
+    fn dap_stack_trace_preserves_native_host_and_interpreter_frame_order_and_sources() {
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut session = TestSession::new(None, Arc::clone(&disconnected));
+        let location = |line| SourceLocation {
+            origin: "user".to_owned(),
+            source_id: Some("source-1".to_owned()),
+            source_path: Some("main.ts".to_owned()),
+            source_language: Some("typescript".to_owned()),
+            source_sha256: None,
+            start: Some(SourcePosition { line, column: 1 }),
+            end: Some(SourcePosition { line, column: 8 }),
+            reason: None,
+            scope_id: None,
+            binding_ids: Vec::new(),
+            inline_chain: Vec::new(),
+        };
+        session.port.stack_override = Some(vec![
+            StackFrameSnapshot {
+                id: "native-frame-3".to_owned(),
+                function_id: "native:26113".to_owned(),
+                function_name: "native_worker".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "native-test-generation".to_owned(),
+                    version: "1".to_owned(),
+                },
+                location: Some(location(12)),
+                scope_ids: vec!["native-locals".to_owned()],
+                backend: "test-native".to_owned(),
+            },
+            StackFrameSnapshot {
+                id: "host-frame-2".to_owned(),
+                function_id: "host:26113".to_owned(),
+                function_name: "ogma.native.reenter".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "host-callback".to_owned(),
+                    version: "1".to_owned(),
+                },
+                location: Some(location(8)),
+                scope_ids: Vec::new(),
+                backend: "host-callback".to_owned(),
+            },
+            StackFrameSnapshot {
+                id: "frame-1".to_owned(),
+                function_id: "function-1".to_owned(),
+                function_name: "main".to_owned(),
+                code_generation: CodeGeneration {
+                    id: "interpreter-generation".to_owned(),
+                    version: "1".to_owned(),
+                },
+                location: Some(location(4)),
+                scope_ids: vec!["scope-internal".to_owned()],
+                backend: "interpreter".to_owned(),
+            },
+        ]);
+        let mut provider = TestProvider {
+            session: Some(session),
+        };
+        let mut adapter = RequestAdapter::new();
+        let mut active = None;
+        let mut initialized = false;
+        let mut configured = false;
+
+        let (initialized_response, _) = adapter.handle_request(
+            &mut provider,
+            &request(1, "initialize", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(initialized_response["success"], true);
+        let (launch_response, _) = adapter.handle_request(
+            &mut provider,
+            &request(2, "attach", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(launch_response["success"], true);
+
+        let (stack_response, _) = adapter.handle_request(
+            &mut provider,
+            &request(3, "stackTrace", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        let frames = stack_response["body"]["stackFrames"]
+            .as_array()
+            .expect("mixed DAP stack frames");
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["name"], "native_worker");
+        assert_eq!(frames[0]["line"], 12);
+        assert_eq!(frames[0]["column"], 2);
+        assert_eq!(frames[1]["name"], "ogma.native.reenter");
+        assert_eq!(frames[1]["line"], 8);
+        assert_eq!(frames[2]["name"], "main");
+        assert_eq!(frames[2]["line"], 4);
+        assert_eq!(frames[0]["source"]["name"], "main.ts");
+        assert_eq!(frames[1]["source"]["name"], "main.ts");
+        assert_eq!(frames[2]["source"]["name"], "main.ts");
+
+        let native_dap_id = frames[0]["id"].as_u64().expect("native frame ID");
+        let (scopes_response, _) = adapter.handle_request(
+            &mut provider,
+            &request(4, "scopes", json!({"frameId":native_dap_id})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(scopes_response["success"], true);
+        assert_eq!(scopes_response["body"]["scopes"][0]["name"], "Local");
+    }
+
+    #[test]
     fn adapter_maps_breakpoints_stack_scopes_variables_and_identifier_evaluate() {
         let disconnected = Arc::new(AtomicBool::new(false));
         let session = TestSession::new(None, Arc::clone(&disconnected));
@@ -2284,6 +2457,36 @@ mod tests {
         );
         assert_eq!(response["success"], true);
         assert_eq!(status, ServerCommand::Launched);
+        let (native_capabilities, native_status) = adapter.handle_request(
+            &mut provider,
+            &request(40, "ogma/nativeCapabilities", json!({})),
+            &mut active,
+            &mut initialized,
+            &mut configured,
+        );
+        assert_eq!(native_status, ServerCommand::None);
+        assert_eq!(native_capabilities["success"], true);
+        assert_eq!(
+            native_capabilities["body"]["targets"][0]["backend"],
+            "test-native-backend"
+        );
+        assert_eq!(
+            native_capabilities["body"]["targets"][0]["lexical_scopes"], false,
+            "DAP must expose unsupported native features rather than infer them"
+        );
+        assert_eq!(native_capabilities["body"]["targets"][1]["backend"], "llvm");
+        assert_eq!(
+            native_capabilities["body"]["targets"][1]["native_pause"],
+            true
+        );
+        assert_eq!(
+            native_capabilities["body"]["targets"][1]["source_breakpoints"],
+            false
+        );
+        assert_eq!(
+            native_capabilities["body"]["targets"][1]["source_stepping"], false,
+            "unresolved LLVM line-table addresses must not be promoted to source control"
+        );
         assert_eq!(adapter.pending_breakpoint_events.len(), 1);
         assert_eq!(
             adapter.pending_breakpoint_events[0]["breakpoint"]["id"], provisional_id,

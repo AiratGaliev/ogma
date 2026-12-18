@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OGMA_ABI_MAJOR 1u
-#define OGMA_ABI_MINOR 3u
+#define OGMA_ABI_MINOR 4u
 #define OGMA_ABI_PATCH 0u
 #define OGMA_HOST_DESCRIPTOR_VERSION 1u
 
@@ -21,6 +21,8 @@ extern "C" {
 #define OGMA_FEATURE_NATIVE_ROOT_FRAMES   (UINT64_C(1) << 5)
 #define OGMA_FEATURE_EXECUTION_CALLS      (UINT64_C(1) << 6)
 #define OGMA_FEATURE_NATIVE_EXECUTION_POLLS (UINT64_C(1) << 7)
+/* Debug/development builds only; omitted from release ABI feature negotiation. */
+#define OGMA_FEATURE_NATIVE_DEBUGGER_POLLS (UINT64_C(1) << 8)
 #define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
 #define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
 
@@ -236,6 +238,21 @@ OgmaStatus ogma_native_frame_poll(
     size_t roots_len,
     uint64_t completed_work_units,
     uint32_t will_continue,
+    uint32_t *out_interruption);
+/*
+ * Debug/development builds only (OGMA_FEATURE_NATIVE_DEBUGGER_POLLS).
+ * Publishes roots and charges work before servicing a debugger pause at native_offset.
+ */
+OgmaStatus ogma_native_frame_debug_poll(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaNativeFrameHandle *frame,
+    uint32_t safepoint,
+    const OgmaNativeRootSlotV1 *roots,
+    size_t roots_len,
+    uint64_t completed_work_units,
+    uint32_t will_continue,
+    uint32_t native_offset,
     uint32_t *out_interruption);
 OgmaStatus ogma_native_frame_leave(
     const OgmaRuntime *runtime,

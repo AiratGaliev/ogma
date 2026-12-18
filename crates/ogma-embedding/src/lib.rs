@@ -63,8 +63,9 @@ pub use ogma_interpreter::{
 pub use ogma_interpreter::{
     Breakpoint, CodeGeneration, DebugSourceFile, DebugValue, DebuggerError, DebuggerEvent,
     DebuggerHandle, DebuggerPort, DebuggerSession, ExceptionEvent, InspectedObject,
-    InspectedProperty, ScopeSnapshot, SourceLocation, SourcePosition, StackFrameSnapshot,
-    StoppedEvent, VariableSnapshot,
+    InspectedProperty, NativeDebugBinding, NativeDebugFunction, NativeDebugRange,
+    NativeDebugSafepoint, NativeDebugTargetCapabilities, ScopeSnapshot, SourceLocation,
+    SourcePosition, StackFrameSnapshot, StoppedEvent, VariableSnapshot,
 };
 use ogma_interpreter::{ExecutionOptions, ModuleBindingLink};
 pub use ogma_runtime::{
@@ -80,7 +81,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 3;
+pub const ABI_MINOR: u16 = 4;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -100,6 +101,8 @@ pub const FEATURE_NATIVE_ROOT_FRAMES: u64 = 1 << 5;
 pub const FEATURE_EXECUTION_CALLS: u64 = 1 << 6;
 /// Feature bit for shared-budget and cancellation polls in generated native code.
 pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
+/// Feature bit for safe-point debugger polls in debug/development builds.
+pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
 
 /// All production ABI-v1 features implemented by the embedding boundary.
 pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
@@ -109,7 +112,12 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_COMPLETIONS
     | FEATURE_NATIVE_ROOT_FRAMES
     | FEATURE_EXECUTION_CALLS
-    | FEATURE_NATIVE_EXECUTION_POLLS;
+    | FEATURE_NATIVE_EXECUTION_POLLS
+    | if cfg!(any(debug_assertions, feature = "debugger")) {
+        FEATURE_NATIVE_DEBUGGER_POLLS
+    } else {
+        0
+    };
 
 const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
@@ -3045,6 +3053,8 @@ pub struct OgmaNativeRootSlotV1 {
 struct ActiveNativeFrame {
     token: NativeFrameToken,
     execution_frame: ExecutionFrameToken,
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    function_id: u64,
 }
 
 /// Distinguish an invalid frame handle from a valid outer frame blocked by LIFO order.
@@ -3606,7 +3616,7 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
         let token = host_context
             .enter_native_frame(descriptor, entry_safepoint, &values)
             .map_err(native_heap_status)?;
-        let execution_frame = match host_context.push_native_execution_frame(function_id) {
+        let execution_frame = match host_context.push_native_execution_frame(function_id, token) {
             Ok(frame) => frame,
             Err(_) => {
                 let _ = host_context.leave_native_frame(token);
@@ -3618,6 +3628,8 @@ pub unsafe extern "C" fn ogma_native_frame_enter(
             ActiveNativeFrame {
                 token,
                 execution_frame,
+                #[cfg(any(debug_assertions, feature = "debugger"))]
+                function_id,
             },
         );
         runtime
@@ -3783,6 +3795,113 @@ pub unsafe extern "C" fn ogma_native_frame_poll(
         Ok(Ok(())) => OgmaStatus::OK,
         Ok(Err(status)) => status,
         Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Publishes an exact native root map, charges the shared execution budget, then services
+/// a debugger safe point when no execution interruption was requested.
+///
+/// The native offset is relative to the exact function whose OGM-65 descriptor was entered.
+/// This API is available only in Debug/Development builds or when the embedding library is
+/// explicitly built with the debugger feature. The feature bit is omitted from default
+/// Release ABI negotiation. Pause is serviced only after the new root map is published and
+/// completed work has been charged.
+///
+/// # Safety
+/// runtime/context/frame must identify the active owner-thread callback and its top native
+/// frame. roots must contain exactly the selected safepoint's live root slots and remain
+/// readable for roots_len entries. out_interruption must be writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_native_frame_debug_poll(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    safepoint: u32,
+    roots: *const OgmaNativeRootSlotV1,
+    roots_len: usize,
+    completed_work_units: u64,
+    will_continue: u32,
+    native_offset: u32,
+    out_interruption: *mut u32,
+) -> OgmaStatus {
+    #[cfg(not(any(debug_assertions, feature = "debugger")))]
+    {
+        let _ = (
+            runtime,
+            context,
+            frame,
+            safepoint,
+            roots,
+            roots_len,
+            completed_work_units,
+            will_continue,
+            native_offset,
+            out_interruption,
+        );
+        return OgmaStatus::UNSUPPORTED_FEATURE;
+    }
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    {
+        if context.is_null() || frame.is_null() || out_interruption.is_null() || will_continue > 1 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: caller supplies readable Context and frame handles.
+            let context = unsafe { *context };
+            let frame = unsafe { *frame };
+            // SAFETY: supplied by the active callback.
+            let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+            require_top_native_frame(runtime, frame)?;
+            let native_frame = runtime
+                .active_native_frames
+                .borrow()
+                .get(&frame)
+                .copied()
+                .ok_or(OgmaStatus::STALE_HANDLE)?;
+            let values = {
+                let expected = host_context
+                    .native_safepoint_slots(native_frame.token, safepoint)
+                    .map_err(native_heap_status)?;
+                // SAFETY: caller supplies an exact, readable root-slot array.
+                unsafe {
+                    collect_native_root_values(
+                        runtime,
+                        host_context,
+                        context,
+                        roots,
+                        roots_len,
+                        expected,
+                    )?
+                }
+            };
+            host_context
+                .publish_native_safepoint(native_frame.token, safepoint, &values)
+                .map_err(native_heap_status)?;
+            let reason = host_context
+                .poll_native_execution(completed_work_units, will_continue != 0)
+                .map_err(|_| OgmaStatus::OUT_OF_RANGE)?;
+            let interruption = match reason {
+                None => EXECUTION_INTERRUPTION_NONE,
+                Some(ExecutionInterruption::FuelExhausted) => EXECUTION_INTERRUPTION_FUEL_EXHAUSTED,
+                Some(ExecutionInterruption::Cancelled) => EXECUTION_INTERRUPTION_CANCELLED,
+                Some(ExecutionInterruption::DeadlineExceeded) => {
+                    EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED
+                }
+            };
+            // SAFETY: caller supplied writable output storage.
+            unsafe { out_interruption.write(interruption) };
+            if reason.is_none() {
+                host_context
+                    .debug_native_safepoint(native_frame.function_id, safepoint, native_offset)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            Ok::<_, OgmaStatus>(())
+        }));
+        match result {
+            Ok(Ok(())) => OgmaStatus::OK,
+            Ok(Err(status)) => status,
+            Err(_) => OgmaStatus::PANIC,
+        }
     }
 }
 
@@ -6538,7 +6657,13 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 3);
+        assert_eq!(OgmaAbiVersion::current().minor, 4);
+        let debugger_poll_enabled = cfg!(any(debug_assertions, feature = "debugger"));
+        assert_eq!(
+            OgmaAbiVersion::current().features & FEATURE_NATIVE_DEBUGGER_POLLS != 0,
+            debugger_poll_enabled,
+            "native debugger-poll negotiation must match the build profile"
+        );
         assert_eq!(
             negotiate_abi(1, 0, FEATURE_NATIVE_ROOT_FRAMES | FEATURE_EXECUTION_CALLS),
             Ok(OgmaAbiVersion::current())
@@ -6565,10 +6690,34 @@ mod tests {
             negotiate_abi(1, 3, FEATURE_NATIVE_EXECUTION_POLLS),
             Ok(OgmaAbiVersion::current())
         );
-        assert_eq!(
-            negotiate_abi(1, 4, 0),
-            Err(AbiNegotiationError::IncompatibleVersion)
-        );
+        let debugger_poll_negotiation = negotiate_abi(1, 4, FEATURE_NATIVE_DEBUGGER_POLLS);
+        if debugger_poll_enabled {
+            assert_eq!(debugger_poll_negotiation, Ok(OgmaAbiVersion::current()));
+        } else {
+            assert_eq!(
+                debugger_poll_negotiation,
+                Err(AbiNegotiationError::UnsupportedFeatures {
+                    missing: FEATURE_NATIVE_DEBUGGER_POLLS
+                })
+            );
+            // The symbol remains available for a stable C header, but a default
+            // Release build must reject it before dereferencing any arguments.
+            let status = unsafe {
+                ogma_native_frame_debug_poll(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(status, OgmaStatus::UNSUPPORTED_FEATURE);
+        }
         assert_eq!(
             negotiate_abi(1, 0, 1 << 63),
             Err(AbiNegotiationError::UnsupportedFeatures { missing: 1 << 63 })
@@ -7188,6 +7337,7 @@ mod tests {
     #[derive(Default)]
     struct CNativeReentrantCapture {
         completion: Option<OgmaExecutionCompletionV1>,
+        debug_poll: bool,
     }
 
     unsafe extern "C-unwind" fn c_native_reentrant_call(
@@ -7201,6 +7351,19 @@ mod tests {
         if arguments.is_null() || out_completion.is_null() || arguments_len != 2 {
             return OgmaStatus::INVALID_ARGUMENT;
         }
+        let is_error_or_panic_marker = user_data
+            == std::ptr::addr_of!(NATIVE_CALLBACK_ERROR_MODE)
+                .cast_mut()
+                .cast::<c_void>()
+            || user_data
+                == std::ptr::addr_of!(NATIVE_CALLBACK_PANIC_MODE)
+                    .cast_mut()
+                    .cast::<c_void>();
+        let debug_poll = !user_data.is_null()
+            && !is_error_or_panic_marker
+            // SAFETY: non-null user_data other than the static error/panic sentinels
+            // is a live CNativeReentrantCapture owned by this synchronous test.
+            && unsafe { (*user_data.cast::<CNativeReentrantCapture>()).debug_poll };
         // SAFETY: the registry supplies a callback-scoped slice with two entries.
         let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
         let mut this_value = OgmaHandle::default();
@@ -7297,18 +7460,38 @@ mod tests {
         }
         let mut interruption = u32::MAX;
         // SAFETY: this is the same active frame and exact root-slot set.
-        let poll = unsafe {
-            ogma_native_frame_poll(
-                runtime,
-                &context,
-                &frame,
-                0,
-                roots.as_ptr(),
-                roots.len(),
-                0,
-                1,
-                &mut interruption,
-            )
+        let poll = if debug_poll {
+            // SAFETY: the debugger test registers the matching native function,
+            // safepoint and source map before execution and resumes from another thread.
+            unsafe {
+                ogma_native_frame_debug_poll(
+                    runtime,
+                    &context,
+                    &frame,
+                    0,
+                    roots.as_ptr(),
+                    roots.len(),
+                    0,
+                    1,
+                    16,
+                    &mut interruption,
+                )
+            }
+        } else {
+            // SAFETY: this is the same active frame and exact root-slot set.
+            unsafe {
+                ogma_native_frame_poll(
+                    runtime,
+                    &context,
+                    &frame,
+                    0,
+                    roots.as_ptr(),
+                    roots.len(),
+                    0,
+                    1,
+                    &mut interruption,
+                )
+            }
         };
         if poll != OgmaStatus::OK || interruption != EXECUTION_INTERRUPTION_NONE {
             return OgmaStatus::CALLBACK_ERROR;
@@ -7331,6 +7514,26 @@ mod tests {
             // The C-unwind callback boundary must catch this panic and run the
             // same reverse-order native-frame cleanup before returning to the VM.
             panic!("intentional native callback panic while native frame is active");
+        }
+
+        if debug_poll {
+            // The debugger resumes while the native shadow-root frame is still live.
+            // Force another owner-thread collection before re-entering JavaScript.
+            // SAFETY: the native frame and its exact OGM-65 root map remain active.
+            let collected_after_resume = unsafe {
+                ogma_native_frame_safepoint(
+                    runtime,
+                    &context,
+                    &frame,
+                    0,
+                    NATIVE_SAFEPOINT_COLLECT,
+                    roots.as_ptr(),
+                    roots.len(),
+                )
+            };
+            if collected_after_resume != OgmaStatus::OK {
+                return collected_after_resume;
+            }
         }
 
         let mut nested = OgmaExecutionCompletionV1::default();
@@ -7798,6 +8001,291 @@ mod tests {
                 .is_some_and(|frame| frame.closure_context.is_some()),
             "the nested closure environment identity must remain in the trace"
         );
+
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        {
+            // ABI 1.4 pauses inside the native C callback. The shared Debugger API
+            // exposes native locals and the suspended interpreter caller in one stack.
+            let mut debugger_capture = CNativeReentrantCapture {
+                debug_poll: true,
+                ..CNativeReentrantCapture::default()
+            };
+            let mut debug_descriptor = c_host_descriptor(
+                b"ogma.native.reenter-debug",
+                0x6606,
+                SIGNATURE_GENERIC,
+                SIGNATURE_ID_GENERIC,
+                None,
+                None,
+                c_native_reentrant_call,
+                std::ptr::addr_of_mut!(debugger_capture).cast::<c_void>(),
+            );
+            debug_descriptor.effects =
+                EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+            // SAFETY: callback and static mode marker outlive this registration.
+            let debug_slot = unsafe {
+                context
+                    .register_c_host_function(&debug_descriptor)
+                    .expect("register native debugger C callback")
+            };
+            let debug_bridge = context
+                .create_host_function(debug_slot)
+                .expect("create native debugger bridge");
+            let debug_bridge_value = context
+                .resolve(debug_bridge)
+                .expect("resolve native debugger bridge");
+            context
+                .define_own_data_property(global, "nativeBridge", debug_bridge_value)
+                .expect("install native debugger bridge");
+
+            let (mut debugger, debug_handle) = context
+                .create_debugger_session()
+                .expect("create owner-thread native debugger session");
+            let native_source = DebugSourceFile {
+                source_id: "native_source_ogm70".to_owned(),
+                path: "src/native-callback.ts".to_owned(),
+                language: "typescript".to_owned(),
+                sha256: Some("b".repeat(64)),
+            };
+            let native_generation = CodeGeneration {
+                id: "native_c_callback_codegen".to_owned(),
+                version: "1.0.0".to_owned(),
+            };
+            debugger
+                .register_native_debug_function(NativeDebugFunction {
+                    function_id: 0x6601,
+                    function_name: "native_reentrant_callback".to_owned(),
+                    code_generation: native_generation.clone(),
+                    backend: "test-native-callback".to_owned(),
+                    target_triple: "test-host".to_owned(),
+                    source_files: vec![native_source.clone()],
+                    source_ranges: vec![NativeDebugRange {
+                        start_offset: 0,
+                        end_offset: 32,
+                        location: SourceLocation {
+                            origin: "user".to_owned(),
+                            source_id: Some(native_source.source_id.clone()),
+                            source_path: Some(native_source.path.clone()),
+                            source_language: Some(native_source.language.clone()),
+                            source_sha256: native_source.sha256.clone(),
+                            start: Some(SourcePosition {
+                                line: 11,
+                                column: 1,
+                            }),
+                            end: Some(SourcePosition {
+                                line: 11,
+                                column: 30,
+                            }),
+                            reason: None,
+                            scope_id: Some("scope_native_callback".to_owned()),
+                            binding_ids: vec![
+                                "binding_native_callee".to_owned(),
+                                "binding_native_receiver".to_owned(),
+                            ],
+                            inline_chain: Vec::new(),
+                        },
+                    }],
+                    safepoints: vec![NativeDebugSafepoint {
+                        safepoint_id: 0,
+                        native_offset: 16,
+                        expected_live_slots: vec![0, 1],
+                    }],
+                    bindings: vec![
+                        NativeDebugBinding {
+                            id: "binding_native_callee".to_owned(),
+                            name: "callee".to_owned(),
+                            mutable: false,
+                            root_slot: Some(0),
+                        },
+                        NativeDebugBinding {
+                            id: "binding_native_receiver".to_owned(),
+                            name: "thisValue".to_owned(),
+                            mutable: false,
+                            root_slot: Some(1),
+                        },
+                    ],
+                    separate_postmortem_symbols: false,
+                })
+                .expect("register native function/safepoint/source mapping");
+            let native_breakpoint = debugger
+                .set_breakpoint(
+                    native_source.source_id.clone(),
+                    11,
+                    None,
+                    native_source.sha256.clone(),
+                    Some(native_generation),
+                )
+                .expect("register native source breakpoint");
+            assert!(native_breakpoint.verified, "{native_breakpoint:?}");
+
+            let debug_controller_handle = debug_handle.clone();
+            let expected_caller_function_id = caller.clone();
+            let debug_controller = std::thread::spawn(move || {
+                let event = debug_controller_handle
+                    .recv_event_timeout(Duration::from_secs(5))
+                    .expect("native breakpoint event channel")
+                    .expect("registered native source breakpoint stops at ABI 1.4 debug poll");
+                assert!(matches!(
+                    event,
+                    DebuggerEvent::Stopped(StoppedEvent {
+                        reason,
+                        frame_id,
+                        location: Some(_),
+                        ..
+                    }) if reason == "breakpoint" && frame_id.starts_with("native-frame-")
+                ));
+
+                let stack = debug_controller_handle
+                    .get_stack()
+                    .expect("native pause exposes the shared mixed execution stack");
+                assert_eq!(stack.len(), 3);
+                assert_eq!(stack[0].backend, "test-native-callback");
+                assert_eq!(stack[1].backend, "host-callback");
+                assert_eq!(stack[2].backend, "interpreter");
+                assert_eq!(
+                    stack[1].location, stack[2].location,
+                    "the C/Rust callback transition keeps its original JS call-site source map"
+                );
+
+                let native_scopes = debug_controller_handle
+                    .get_scopes(stack[0].id.clone())
+                    .expect("native root-mapped locals are inspectable");
+                let native_variables = native_scopes
+                    .iter()
+                    .flat_map(|scope| &scope.variables)
+                    .collect::<Vec<_>>();
+                assert!(native_variables.iter().any(|item| item.name == "callee"
+                    && item.availability == "available"
+                    && item.value.value_type == "function"));
+                assert!(native_variables.iter().any(|item| item.name == "thisValue"
+                    && item.availability == "available"
+                    && item.value.value_type == "object"));
+
+                let interpreter_scopes = debug_controller_handle
+                    .get_scopes(stack[2].id.clone())
+                    .expect("suspended interpreter caller remains inspectable at native pause");
+                let interpreter_variables = interpreter_scopes
+                    .iter()
+                    .flat_map(|scope| &scope.variables)
+                    .collect::<Vec<_>>();
+                assert!(
+                    interpreter_variables
+                        .iter()
+                        .any(|item| item.name == "target"
+                            && item.availability == "available"
+                            && item.value.value_type == "function"),
+                    "caller parameter remains rooted in the live VM activation"
+                );
+                assert!(
+                    interpreter_variables
+                        .iter()
+                        .any(|item| item.name == "receiver"
+                            && item.availability == "available"
+                            && item.value.value_type == "object"),
+                    "caller local remains readable while nested native code is paused"
+                );
+                let receiver = debug_controller_handle
+                    .evaluate_identifier(stack[2].id.clone(), "receiver")
+                    .expect("identifier inspection supports the suspended interpreter frame");
+                assert_eq!(receiver.value_type, "object");
+                debug_controller_handle
+                    .step_into()
+                    .expect("step into the re-entered JavaScript closure from native code");
+                let step_event = debug_controller_handle
+                    .recv_event_timeout(Duration::from_secs(5))
+                    .expect("native-to-interpreter step event channel")
+                    .expect("step-into stops in the re-entered JavaScript closure");
+                assert!(matches!(
+                    step_event,
+                    DebuggerEvent::Stopped(StoppedEvent {
+                        reason,
+                        frame_id,
+                        location: Some(_),
+                        ..
+                    }) if reason == "step" && frame_id.starts_with("frame-")
+                ));
+                let stepped_stack = debug_controller_handle
+                    .get_stack()
+                    .expect("stepped mixed stack remains inspectable");
+                assert_eq!(stepped_stack.len(), 4);
+                assert_eq!(
+                    stepped_stack[0].backend, "interpreter",
+                    "step-into must transfer control from the native callback to the JS closure"
+                );
+                assert_eq!(stepped_stack[1].backend, "test-native-callback");
+                assert_eq!(stepped_stack[2].backend, "host-callback");
+                assert_eq!(stepped_stack[3].backend, "interpreter");
+                debug_controller_handle.step_out().expect(
+                    "step out of the re-entered JavaScript closure across the native callback",
+                );
+                let step_out_event = debug_controller_handle
+                    .recv_event_timeout(Duration::from_secs(5))
+                    .expect("native callback step-out event channel")
+                    .expect("step-out returns to the original interpreter caller");
+                assert!(matches!(
+                    step_out_event,
+                    DebuggerEvent::Stopped(StoppedEvent {
+                        reason,
+                        frame_id,
+                        location: Some(_),
+                        ..
+                    }) if reason == "step" && frame_id.starts_with("frame-")
+                ));
+                let returned_stack = debug_controller_handle
+                    .get_stack()
+                    .expect("returned interpreter stack remains inspectable after native step-out");
+                assert!(
+                    !returned_stack.is_empty()
+                        && returned_stack
+                            .iter()
+                            .all(|frame| frame.backend == "interpreter"),
+                    "step-out must cross and remove the native/host transition frames: {returned_stack:?}"
+                );
+                assert_eq!(
+                    returned_stack[0].function_id, expected_caller_function_id,
+                    "step-out returns to the original caller function identity"
+                );
+                assert_eq!(returned_stack[0].function_name, "caller");
+                debug_controller_handle
+                    .resume()
+                    .expect("resume the original interpreter caller after native step-out");
+            });
+
+            let debug_target = context
+                .resolve_function(target)
+                .expect("resolve target for native debugger acceptance");
+            let debug_report = context
+                .execute_debugged(
+                    &caller,
+                    &[debug_target],
+                    ExecutionRequest::default(),
+                    &mut debugger,
+                )
+                .expect("debugged interpreter -> C native callback -> JavaScript closure");
+            debug_controller
+                .join()
+                .expect("native debugger controller joins");
+            assert!(matches!(
+                debug_report.completion,
+                ExecutionCompletion::Return(value) if value.as_number() == Some(47.0)
+            ));
+            assert_eq!(
+                debugger_capture
+                    .completion
+                    .expect("debug callback captures nested completion")
+                    .kind,
+                EXECUTION_COMPLETION_RETURN
+            );
+            context
+                .unregister_host_function(debug_slot)
+                .expect("unregister native debugger callback");
+            context
+                .release(debug_bridge)
+                .expect("release native debugger bridge");
+            context
+                .define_own_data_property(global, "nativeBridge", bridge_value)
+                .expect("restore non-debug native callback for remaining cleanup tests");
+        }
 
         // A C transport error after native entry must still unwind both the
         // Runtime shadow-root frame and the mixed execution-journal entry.

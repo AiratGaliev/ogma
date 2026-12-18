@@ -1047,6 +1047,18 @@ impl Heap {
         Ok(())
     }
 
+    /// Returns the function identity owned by the active native frame token.
+    ///
+    /// This validates the token and strict LIFO position without cloning the
+    /// frame descriptor or any of its root-map storage.
+    pub fn native_frame_function_id(&self, frame: NativeFrameToken) -> Result<u64, HeapError> {
+        self.check_native_frame(frame)?;
+        self.native_frames
+            .last()
+            .map(|current| current.descriptor.function_id)
+            .ok_or(HeapError::InvalidNativeFrame)
+    }
+
     /// Returns the exact live-slot set for a safepoint in the top native frame.
     pub fn native_safepoint_slots(
         &self,
