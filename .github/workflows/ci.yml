@@ -1878,8 +1878,8 @@ jobs:
           python -m unittest discover -s benchmarks/ogm71 -p "test_*.py" -v
           python benchmarks/ogm71/verify.py --snapshot-only --reproduction-dir "$RUNNER_TEMP/ogm71-reproduction"
 
-      - name: Build isolated production Runtime probe for OGM-62/63
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))
+      - name: Build isolated production Runtime probe for OGM-31/62/63/71
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
         run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
 
       - name: Run same-Core-IR dual-backend proof

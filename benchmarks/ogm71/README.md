@@ -25,6 +25,7 @@ python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml --all -- --check
 cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
 
 python benchmarks/ogm71/verify.py --snapshot-only --reproduction-dir /tmp/ogm71-reproduction
 python benchmarks/dual-backend/run.py --iterations 1000 \
