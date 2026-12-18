@@ -340,7 +340,7 @@ jobs:
         run: echo "::notice::This ref has no root Cargo.toml; root Rust workspace checks are not applicable."
 
       - name: Require OGM-71 native equivalence proof
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
         env:
           OGM71_PROOF_RESULT: ${{ needs.ogm31-dual-backend-execution-proof.result }}
         shell: bash
@@ -1776,7 +1776,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1872,7 +1872,7 @@ jobs:
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 
       - name: Prepare OGM-71 regression snapshot and verifier tests
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
         run: |
           set -euo pipefail
           python -m unittest discover -s benchmarks/ogm71 -p "test_*.py" -v
@@ -1958,7 +1958,7 @@ jobs:
           PY
 
       - name: Run OGM-63 Core IR native lowering and fallback proof
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci'))
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
         shell: bash
         run: |
           set -euo pipefail
@@ -2333,7 +2333,7 @@ jobs:
           PY
 
       - name: Validate OGM-71 interpreter/AOT equivalence and target evidence
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
         shell: bash
         run: |
           set -euo pipefail
@@ -2349,7 +2349,7 @@ jobs:
             --output "$RUNNER_TEMP/ogm71-equivalence-report.json"
 
       - name: Upload OGM-63 native lowering evidence
-        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci'))
+        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
         uses: actions/upload-artifact@v4
         with:
           name: ogm63-native-lowering-evidence
@@ -2358,7 +2358,7 @@ jobs:
           retention-days: 90
 
       - name: Upload OGM-71 equivalence and reproduction evidence
-        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
         uses: actions/upload-artifact@v4
         with:
           name: ogm71-interpreter-aot-equivalence
