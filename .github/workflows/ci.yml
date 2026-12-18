@@ -18,6 +18,8 @@ concurrency:
 jobs:
   fast:
     name: fast-checks
+    needs: [ogm31-dual-backend-execution-proof]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -336,6 +338,18 @@ jobs:
       - name: Report Rust checks are not applicable yet
         if: hashFiles('Cargo.toml') == ''
         run: echo "::notice::This ref has no root Cargo.toml; root Rust workspace checks are not applicable."
+
+      - name: Require OGM-71 native equivalence proof
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        env:
+          OGM71_PROOF_RESULT: ${{ needs.ogm31-dual-backend-execution-proof.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$OGM71_PROOF_RESULT" != "success" ]]; then
+            echo "::error::OGM-71 target-specific interpreter/AOT proof did not succeed (result=$OGM71_PROOF_RESULT)."
+            exit 1
+          fi
 
   parser-frontend-benchmark:
     name: OGM-14 parser frontend benchmark
@@ -1762,7 +1776,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1857,6 +1871,13 @@ jobs:
       - name: Run OGM-31 portable differential and negative-case tests
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 
+      - name: Prepare OGM-71 regression snapshot and verifier tests
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s benchmarks/ogm71 -p "test_*.py" -v
+          python benchmarks/ogm71/verify.py --snapshot-only --reproduction-dir "$RUNNER_TEMP/ogm71-reproduction"
+
       - name: Build isolated production Runtime probe for OGM-62/63
         if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering'))
         run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
@@ -1937,7 +1958,7 @@ jobs:
           PY
 
       - name: Run OGM-63 Core IR native lowering and fallback proof
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci'))
         shell: bash
         run: |
           set -euo pipefail
@@ -2311,12 +2332,43 @@ jobs:
           print("Validated OGM-63 shared native SSA lowering, Cranelift/LLVM execution, interpreter equivalence and fail-closed portable fallbacks.")
           PY
 
+      - name: Validate OGM-71 interpreter/AOT equivalence and target evidence
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$target"
+          python benchmarks/ogm71/verify.py \
+            --dual-backend-report "$RUNNER_TEMP/ogm31-dual-backend-report.json" \
+            --native-backend-report "$RUNNER_TEMP/ogm31-dual-backend-report-native-backends.json" \
+            --source-lowering-report "$RUNNER_TEMP/ogm63-native-lowering-report.json" \
+            --target-triple "$target" \
+            --artifact-dir "$RUNNER_TEMP/ogm31-artifacts" \
+            --reproduction-dir "$RUNNER_TEMP/ogm71-reproduction" \
+            --output "$RUNNER_TEMP/ogm71-equivalence-report.json"
+
       - name: Upload OGM-63 native lowering evidence
-        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering')
+        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci'))
         uses: actions/upload-artifact@v4
         with:
           name: ogm63-native-lowering-evidence
           path: ${{ runner.temp }}/ogm63-native-lowering-report.json
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Upload OGM-71 equivalence and reproduction evidence
+        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'test/ogm-71-interpreter-aot-equivalence-ci')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm71-interpreter-aot-equivalence
+          path: |
+            ${{ runner.temp }}/ogm71-equivalence-report.json
+            ${{ runner.temp }}/ogm71-reproduction/**
+            ${{ runner.temp }}/ogm31-dual-backend-report.json
+            ${{ runner.temp }}/ogm31-dual-backend-report-native-backends.json
+            ${{ runner.temp }}/ogm63-native-lowering-report.json
+            ${{ runner.temp }}/ogm31-artifacts/**
           if-no-files-found: warn
           retention-days: 90
 
