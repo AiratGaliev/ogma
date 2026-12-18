@@ -4872,4 +4872,80 @@ mod tests {
             "completed VM frames release debugger source-step tracking"
         );
     }
+
+    #[test]
+    fn debugger_releases_instruction_tracking_for_every_vm_frame_unwound_by_throw() {
+        let allocator = Allocator::default();
+        let source = SourceFile::new(
+            "debugger-unwind-tracking",
+            "memory:///debugger-unwind-tracking.js",
+            None,
+            "function run() { function inner() { throw 42; } return inner(); }",
+        )
+        .expect("debugger unwind source is valid");
+        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+            .expect("debugger unwind source parses");
+        let artifacts = compile_to_bytecode(&parsed)
+            .expect("debugger unwind source compiles")
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect::<Vec<_>>();
+        let module = ExecutableModule::load(artifacts).expect("debugger unwind module verifies");
+        let entry = module
+            .functions()
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run entry exists")
+            .id;
+        let (mut session, handle) = module
+            .create_debugger_session()
+            .expect("debugger session indexes the module");
+        session.activate().expect("debugger session activates");
+
+        let controller = thread::spawn(move || {
+            let event = handle
+                .recv_event_timeout(Duration::from_secs(5))
+                .expect("exception event channel")
+                .expect("nested throw produces an exception event");
+            assert!(
+                matches!(event, DebuggerEvent::Exception(_)),
+                "unexpected debugger event: {event:?}"
+            );
+            handle.resume().expect("resume the exception pause");
+        });
+
+        let options = super::super::ExecutionOptions::default();
+        let mut state =
+            super::super::ExecutionState::new(&options).expect("default execution state is valid");
+        let mut heap = Heap::new(ogma_runtime::HeapConfig::default()).expect("Runtime heap");
+        let completion = module
+            .execute_with_state(
+                &mut heap,
+                &entry,
+                &[],
+                &mut super::super::NoHost,
+                &options,
+                &mut state,
+                1,
+                Some(&mut session),
+            )
+            .expect("debugged execution returns a JavaScript Throw completion");
+        controller.join().expect("exception controller completes");
+        assert!(matches!(
+            completion,
+            super::super::ExecutionCompletion::Throw(value) if value.as_number() == Some(42.0)
+        ));
+        assert!(
+            state.call_stack.is_empty(),
+            "all active frames were unwound"
+        );
+        assert!(
+            session.last_instruction.is_empty(),
+            "normal return and exceptional frame unwind both release per-frame debugger tracking"
+        );
+        session
+            .finish(&mut heap)
+            .expect("debugger cleanup completes after the unwind regression");
+    }
 }

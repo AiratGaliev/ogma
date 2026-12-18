@@ -2311,12 +2311,12 @@ impl ExecutableModule {
         host: &mut H,
         options: &ExecutionOptions,
         state: &mut ExecutionState,
-        debugger: Option<&mut DebuggerSession>,
+        mut debugger: Option<&mut DebuggerSession>,
         mut frames: Vec<VmFrame>,
     ) -> Result<ExecutionCompletion, InterpreterError> {
         let trace_base = state.call_stack.len();
         if state.call_stack.try_reserve(frames.len()).is_err() {
-            let cleanup = self.unwind_frames(heap, &mut frames);
+            let cleanup = self.unwind_frames(heap, &mut frames, debugger.as_deref_mut());
             cleanup?;
             return Err(InterpreterError::Runtime(HeapError::AllocationFailed));
         }
@@ -2332,7 +2332,7 @@ impl ExecutableModule {
                 .and_then(|_| state.bind_vm_frame_id(frame.debugger_frame_id()))
             {
                 state.truncate_frames(trace_base);
-                self.unwind_frames(heap, &mut frames)?;
+                self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                 return Err(error);
             }
         }
@@ -2359,14 +2359,14 @@ impl ExecutableModule {
             if frame.entry_poll {
                 if let Some(reason) = state.poll(true) {
                     frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
+                    self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                     return Ok(ExecutionCompletion::Interrupted(reason));
                 }
                 frame.entry_poll = false;
             }
             if state.fuel_remaining == 0 {
                 frames.push(frame);
-                self.unwind_frames(heap, &mut frames)?;
+                self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                 return Ok(ExecutionCompletion::Interrupted(
                     ExecutionInterruption::FuelExhausted,
                 ));
@@ -2377,7 +2377,7 @@ impl ExecutableModule {
                 None => {
                     let offset = frame.image.artifact.code.len() as u32;
                     frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
+                    self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                     return Err(InterpreterError::InvalidControlFlow(offset));
                 }
             };
@@ -2390,7 +2390,7 @@ impl ExecutableModule {
                     .is_multiple_of(u64::from(options.interrupt_poll_interval));
             if let Some(reason) = state.poll(force_poll) {
                 frames.push(frame);
-                self.unwind_frames(heap, &mut frames)?;
+                self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                 return Ok(ExecutionCompletion::Interrupted(reason));
             }
 
@@ -2399,7 +2399,7 @@ impl ExecutableModule {
             let scope = frame.root_scope;
             if let Err(error) = heap.scope_clear(scope) {
                 frames.push(frame);
-                self.unwind_frames(heap, &mut frames)?;
+                self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                 return Err(error.into());
             }
             #[cfg(any(debug_assertions, feature = "debugger"))]
@@ -2415,7 +2415,7 @@ impl ExecutableModule {
                         last_location.as_ref(),
                     ) {
                         frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Err(InterpreterError::Debugger(error.to_string()));
                     }
                 }
@@ -2446,7 +2446,7 @@ impl ExecutableModule {
                     *value,
                 ) {
                     frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
+                    self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                     return Err(InterpreterError::Debugger(error.to_string()));
                 }
             }
@@ -2462,7 +2462,7 @@ impl ExecutableModule {
                         && let Some(reason) = state.poll(true)
                     {
                         frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Ok(ExecutionCompletion::Interrupted(reason));
                     }
                     frames.push(frame);
@@ -2484,7 +2484,7 @@ impl ExecutableModule {
                         heap.close_scope(child.root_scope)?;
                         heap.leave_function_call(child.activation)?;
                         frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Err(InterpreterError::StackQuotaExceeded {
                             limit_bytes: options.max_stack_bytes,
                             requested_bytes: requested_stack_bytes,
@@ -2512,7 +2512,9 @@ impl ExecutableModule {
                             cleanup_error.get_or_insert(InterpreterError::Runtime(cleanup));
                         }
                         frames.push(frame);
-                        if let Err(cleanup) = self.unwind_frames(heap, &mut frames) {
+                        if let Err(cleanup) =
+                            self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())
+                        {
                             cleanup_error.get_or_insert(cleanup);
                         }
                         return Err(cleanup_error.unwrap_or(error));
@@ -2532,16 +2534,16 @@ impl ExecutableModule {
                         && let Some(reason) = state.poll(true)
                     {
                         frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Ok(ExecutionCompletion::Interrupted(reason));
                     }
                     if let Err(error) = heap.close_scope(frame.root_scope) {
                         frames.push(frame);
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Err(error.into());
                     }
                     if let Err(error) = heap.leave_function_call(frame.activation) {
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Err(error.into());
                     }
                     #[cfg(any(debug_assertions, feature = "debugger"))]
@@ -2556,7 +2558,7 @@ impl ExecutableModule {
                     }) {
                         state.call_stack.pop();
                     } else {
-                        self.unwind_frames(heap, &mut frames)?;
+                        self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                         return Err(InterpreterError::InvalidExecutionFrame);
                     }
                     match completion {
@@ -2566,7 +2568,7 @@ impl ExecutableModule {
                             };
                             let Some(pending) = caller.pending_call.take() else {
                                 frames.push(caller);
-                                self.unwind_frames(heap, &mut frames)?;
+                                self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                                 return Err(InterpreterError::InvalidControlFlow(
                                     instruction.offset,
                                 ));
@@ -2591,24 +2593,24 @@ impl ExecutableModule {
                                 RegisterValue::Value(result),
                             ) {
                                 frames.push(caller);
-                                self.unwind_frames(heap, &mut frames)?;
+                                self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                                 return Err(error);
                             }
                             frames.push(caller);
                         }
                         ExecutionCompletion::Throw(value) => {
-                            self.unwind_frames(heap, &mut frames)?;
+                            self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                             return Ok(ExecutionCompletion::Throw(value));
                         }
                         ExecutionCompletion::Interrupted(reason) => {
-                            self.unwind_frames(heap, &mut frames)?;
+                            self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                             return Ok(ExecutionCompletion::Interrupted(reason));
                         }
                     }
                 }
                 Err(error) => {
                     frames.push(frame);
-                    self.unwind_frames(heap, &mut frames)?;
+                    self.unwind_frames(heap, &mut frames, debugger.as_deref_mut())?;
                     return Err(error);
                 }
             }
@@ -3447,9 +3449,16 @@ impl ExecutableModule {
         &self,
         heap: &mut Heap,
         frames: &mut Vec<VmFrame>,
+        _debugger: Option<&mut DebuggerSession>,
     ) -> Result<(), InterpreterError> {
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        let mut debugger = _debugger;
         let mut first_error = None;
         while let Some(frame) = frames.pop() {
+            #[cfg(any(debug_assertions, feature = "debugger"))]
+            if let Some(session) = debugger.as_deref_mut() {
+                session.frame_exited(frame.id);
+            }
             if let Err(error) = heap.close_scope(frame.root_scope) {
                 first_error.get_or_insert(InterpreterError::Runtime(error));
             }
