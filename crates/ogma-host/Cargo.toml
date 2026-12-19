@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Minimal self-contained Rust Runtime host for packaged Ogma applications"
 
+[lib]
+test = false
+
 [[bin]]
 name = "ogma-host"
 path = "src/main.rs"

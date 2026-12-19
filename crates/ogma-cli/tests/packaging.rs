@@ -993,3 +993,54 @@ fn build_fails_closed_for_native_profiles_missing_modules_and_target_mismatch() 
         String::from_utf8_lossy(&mismatched_target.stderr)
     );
 }
+
+#[test]
+fn bundled_host_library_rejects_runtime_abi_incompatibility() {
+    let current = ogma_embedding::OgmaAbiVersion::current();
+    let supported = serde_json::json!({
+        "major": current.major,
+        "minimum_minor": current.minor.saturating_sub(1),
+        "patch": 0,
+        "feature_bits": current.features & 0b111
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&supported, current).is_ok(),
+        "compatible ABI subset must be accepted"
+    );
+
+    let wrong_major = serde_json::json!({
+        "major": current.major.saturating_add(1),
+        "minimum_minor": 0,
+        "patch": 0,
+        "feature_bits": 0
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&wrong_major, current)
+            .unwrap_err()
+            .contains("ABI major")
+    );
+
+    let newer_minor = serde_json::json!({
+        "major": current.major,
+        "minimum_minor": current.minor.saturating_add(1),
+        "patch": 0,
+        "feature_bits": 0
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&newer_minor, current)
+            .unwrap_err()
+            .contains("ABI minor")
+    );
+
+    let unknown_features = serde_json::json!({
+        "major": current.major,
+        "minimum_minor": current.minor,
+        "patch": 0,
+        "feature_bits": 1_u64 << 63
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&unknown_features, current)
+            .unwrap_err()
+            .contains("feature bits")
+    );
+}

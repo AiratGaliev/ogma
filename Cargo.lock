@@ -419,6 +419,7 @@ dependencies = [
  "ogma-dap",
  "ogma-embedding",
  "ogma-frontend",
+ "ogma-host",
  "ogma-hybrid-artifacts",
  "ogma-node-compat",
  "ogma-packaging",

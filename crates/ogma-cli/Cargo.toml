@@ -33,5 +33,8 @@ oxc_allocator.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+ogma-host.workspace = true
+
 [lints]
 workspace = true

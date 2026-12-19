@@ -44,6 +44,7 @@ ogma-dap = { path = "crates/ogma-dap" }
 ogma-embedding = { path = "crates/ogma-embedding" }
 ogma-frontend = { path = "crates/ogma-frontend" }
 ogma-hybrid-artifacts = { path = "crates/ogma-hybrid-artifacts" }
+ogma-host = { path = "crates/ogma-host" }
 ogma-interpreter = { path = "crates/ogma-interpreter" }
 ogma-node-compat = { path = "crates/ogma-node-compat" }
 ogma-packaging = { path = "crates/ogma-packaging" }
