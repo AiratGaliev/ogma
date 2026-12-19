@@ -13,6 +13,7 @@ use ogma_frontend::{
     DiagnosticSeverity, ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse,
     parse_typescript,
 };
+use ogma_node_compat::NodePackageResolver;
 use oxc_allocator::Allocator;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ pub(crate) struct CompileOptions {
     pub(crate) goal: SourceGoal,
     pub(crate) language: SourceLanguage,
     pub(crate) emit: EmitFormat,
+    pub(crate) node_package_resolver: Option<NodePackageResolver>,
 }
 
 pub(crate) struct CompileSummary {
@@ -88,12 +90,23 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
     let source_parent = source_path
         .parent()
         .ok_or_else(|| format!("source {} has no parent directory", source_path.display()))?;
-    let source_root = fs::canonicalize(source_parent).map_err(|error| {
-        format!(
-            "cannot resolve source root {}: {error}",
-            source_parent.display()
-        )
-    })?;
+    let source_root = if let Some(resolver) = &options.node_package_resolver {
+        resolver.package_graph().project_root().to_path_buf()
+    } else {
+        fs::canonicalize(source_parent).map_err(|error| {
+            format!(
+                "cannot resolve source root {}: {error}",
+                source_parent.display()
+            )
+        })?
+    };
+    if !source_path.starts_with(&source_root) {
+        return Err(format!(
+            "source {} is outside the selected package graph root {}",
+            source_path.display(),
+            source_root.display()
+        ));
+    }
     let source_id = source_id(&source_root, &source_path)?;
     let uri = source_uri(&source_id, &source_path);
     let source = SourceFile::new(source_id.clone(), uri, None, source_text)
@@ -145,7 +158,13 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
         );
     }
     let (dependency_modules, resolved_requests) = if let Some(descriptor) = module_descriptor {
-        let graph = compile_dependency_graph(&source_path, &descriptor.id, &descriptor.requests)?;
+        let graph = compile_dependency_graph(
+            &source_root,
+            &source_path,
+            &descriptor.id,
+            &descriptor.requests,
+            options.node_package_resolver.as_ref(),
+        )?;
         (graph.modules, graph.resolved_requests)
     } else {
         (Vec::new(), Vec::new())

@@ -20,12 +20,16 @@ USAGE:
   ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script] [--emit ogmb|rust]
   ogma inspect <program.ogmb>
   ogma run <program.ogmb> [resource options]
+  ogma deps plan [options]        Validate pnpm v9 lockfile and emit a deterministic dependency plan.
+  ogma build <entry> -o <dir> --target <triple> --compiler-revision <sha> --runtime-revision <sha>
   ogma dap [--stdio]             Start the optional Debug Adapter Protocol server.
 
 COMMANDS:
   compile   Compile JavaScript or the pinned TypeScript subset through the production frontend/compiler to verified OGMB v1.
   inspect   Validate and display OGMB container, function and source/debug metadata.
   run       Verify persisted OGMB and execute it through the production Runtime/interpreter.
+  deps plan Validate pnpm 12.18.0/lockfile v9 and produce the target dependency graph.
+  build     Compile a minimal JS/TS application and package a verified OGMB interpreter bundle.
   dap       Serve DAP over stdio (requires --features dap-transport).
 
 COMPILE OPTIONS:
@@ -55,9 +59,10 @@ EXIT CODES:
 
 CURRENT LIMITS:
   Only the implemented JavaScript/Core IR subset and the pinned TypeScript type-erasure profile are supported.
-  ESM imports must use explicit relative .js/.mjs paths within the entry directory; package resolution belongs to OGM-59.
-  There is no Node.js package.json or CommonJS resolution. JSX, decorators, runtime enums/namespaces and TS parameter properties are rejected.
-  REPL, test runner and native AOT commands belong to later milestones.
+  ESM imports support explicit relative .js/.mjs paths and lockfile-authorized packages from an installed pnpm isolated node_modules graph.
+  Package exports/imports and import conditions use the OGM-59 resolver. CommonJS, Node builtins, assets and custom Node host modules remain unsupported by this interpreter-only build profile.
+  JSX, decorators, runtime enums/namespaces and TS parameter properties are rejected.
+  Production Native AOT remains gated by the accepted backend decision.
 "#;
 
 pub(crate) fn run(args: Vec<String>) -> u8 {
@@ -73,6 +78,8 @@ pub(crate) fn run(args: Vec<String>) -> u8 {
         "compile" => compile_command(&args[1..]),
         "inspect" => inspect_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "deps" => crate::packaging::deps_command(&args[1..]),
+        "build" => crate::packaging::build_command(&args[1..]),
         #[cfg(feature = "dap-transport")]
         "dap" => crate::dap::run(&args[1..]),
         #[cfg(not(feature = "dap-transport"))]
@@ -130,7 +137,7 @@ fn compile_command(args: &[String]) -> u8 {
     }
 }
 
-fn parse_compile_args(args: &[String]) -> Result<CompileOptions, String> {
+pub(crate) fn parse_compile_args(args: &[String]) -> Result<CompileOptions, String> {
     if args == ["--help"] || args == ["-h"] {
         println!(
             "ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script] [--emit ogmb|rust]"
@@ -220,6 +227,7 @@ fn parse_compile_args(args: &[String]) -> Result<CompileOptions, String> {
         goal: goal.unwrap_or(inferred_goal),
         language,
         emit: emit.unwrap_or_default(),
+        node_package_resolver: None,
     })
 }
 

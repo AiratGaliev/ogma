@@ -1,0 +1,19 @@
+[package]
+name = "ogma-packaging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic build-time application dependency planning for Ogma"
+
+[dependencies]
+ogma-bytecode.workspace = true
+ogma-embedding.workspace = true
+ogma-hybrid-artifacts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yaml_serde.workspace = true
+
+[lints]
+workspace = true

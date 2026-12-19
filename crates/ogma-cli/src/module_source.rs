@@ -7,6 +7,7 @@ use crate::artifact::{
 use crate::compiler::render_compile_failure;
 use ogma_compiler::compile_to_bytecode;
 use ogma_frontend::{ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse};
+use ogma_node_compat::{ModuleFormat, NodePackageResolver, ResolutionMode};
 use oxc_allocator::Allocator;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -27,22 +28,29 @@ pub(crate) struct CompiledDependencyGraph {
 
 /// Compiles the static dependency graph of one Module-goal entry source.
 ///
-/// Resolution is intentionally explicit: only relative .js/.mjs files below
-/// the entry directory are accepted. No Node or package-manager probing occurs.
+/// Relative imports use the bounded local-file resolver. Bare package and
+/// package-import specifiers require an explicitly supplied OGM-59 resolver
+/// backed by the exact pnpm-lockfile-authorized isolated package graph.
 pub(crate) fn compile_dependency_graph(
+    source_root: &Path,
     entry_path: &Path,
     entry_id: &str,
     requests: &[String],
+    package_resolver: Option<&NodePackageResolver>,
 ) -> Result<CompiledDependencyGraph, String> {
-    let root = entry_path
-        .parent()
-        .ok_or_else(|| "module entry source has no parent directory".to_owned())?;
-    let root = fs::canonicalize(root).map_err(|error| {
+    let root = fs::canonicalize(source_root).map_err(|error| {
         format!(
             "cannot resolve module source root {}: {error}",
-            root.display()
+            source_root.display()
         )
     })?;
+    if !entry_path.starts_with(&root) {
+        return Err(format!(
+            "module entry {} is outside the selected source root {}",
+            entry_path.display(),
+            root.display()
+        ));
+    }
     let entry_size = fs::metadata(entry_path)
         .map_err(|error| {
             format!(
@@ -69,7 +77,7 @@ pub(crate) fn compile_dependency_graph(
         let referrer_path = source_paths.get(&referrer).ok_or_else(|| {
             format!("module graph references unknown referrer identity {referrer:?}")
         })?;
-        let path = resolve_source(&root, referrer_path, &specifier)?;
+        let path = resolve_source(&root, referrer_path, &specifier, package_resolver)?;
         let module_id = source_id(&root, &path)?;
         resolved_requests.push(ResolvedModuleRequest {
             referrer: referrer.clone(),
@@ -106,13 +114,50 @@ pub(crate) fn compile_dependency_graph(
     })
 }
 
-fn resolve_source(root: &Path, referrer: &Path, specifier: &str) -> Result<PathBuf, String> {
+fn resolve_source(
+    root: &Path,
+    referrer: &Path,
+    specifier: &str,
+    package_resolver: Option<&NodePackageResolver>,
+) -> Result<PathBuf, String> {
+    if let Some(package_resolver) = package_resolver {
+        let resolved = package_resolver
+            .resolve(referrer, specifier, ResolutionMode::Import)
+            .map_err(|error| {
+                format!(
+                    "cannot resolve ESM import {specifier:?} from {} through the authorized pnpm package graph: {error}",
+                    referrer.display()
+                )
+            })?;
+        if resolved.format() != ModuleFormat::EcmaScript {
+            return Err(format!(
+                "module {specifier:?} resolves to {:?}; only ECMAScript modules can be compiled into portable Ogma artifacts",
+                resolved.format()
+            ));
+        }
+        let path = resolved.filename().ok_or_else(|| {
+            format!(
+                "module {specifier:?} resolved without a filesystem source; Node builtins require an explicit Host Module profile"
+            )
+        })?;
+        if !matches!(
+            path.extension().and_then(|value| value.to_str()),
+            Some("js" | "mjs")
+        ) {
+            return Err(format!(
+                "module {specifier:?} resolved to unsupported source extension in {}",
+                path.display()
+            ));
+        }
+        return Ok(path.to_path_buf());
+    }
+
     if !(specifier.starts_with("./") || specifier.starts_with("../"))
         || specifier.contains('\\')
         || specifier.contains('\0')
     {
         return Err(format!(
-            "M1 module resolver accepts only explicit relative specifiers with forward slashes; received {specifier:?}"
+            "bare package import {specifier:?} requires pnpm install and a lockfile-authorized isolated node_modules directory; builtins require a Host Module profile"
         ));
     }
     let parent = referrer.parent().ok_or_else(|| {
