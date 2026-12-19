@@ -1,7 +1,7 @@
 # Native Provider Architecture
 
-**Status:** Target architecture contract; not a production implementation claim.
-**Implementation owner:** [OGM-107](https://linear.app/ogma-engine/issue/OGM-107/resolve-logical-native-requirements-through-registered-rust-providers), planned M3 capability.
+**Status:** Target architecture contract; OGM-107 v1 implementation is present in `ogma-embedding` and `ogma-hybrid-artifacts`. Actual Cargo build/link orchestration remains in OGM-94.
+**Implementation owner:** [OGM-107](https://linear.app/ogma-engine/issue/OGM-107/resolve-logical-native-requirements-through-registered-rust-providers), M3 capability.
 
 **Architecture authority:** Ogma Notion specification, sections 7.4, 8.9.6, 11, 20.9 and 20.12.
 **Related contracts:** [Static Host Modules](static-host-modules-contract.md), [Rust Embedding Code Generation](rust-embedding-codegen-contract.md), [Runtime Feature Profiles](runtime-feature-profiles.md), [Compatibility Profile](compatibility-profile.md), [Rust Workspace](rust-workspace.md).
@@ -43,21 +43,42 @@ The existing v1 Host Module descriptor/profile proof remains the historical M0 c
 
 ## 3. Provider contract and resolution
 
-A production Native Provider descriptor must identify, at minimum:
+A v1 Native Provider descriptor identifies:
 
 - a stable provider ID and semantic version;
-- the supported OGM ABI major/minor range and host-service contract revisions;
+- the supported OGM ABI major/minor range;
 - target triples/architectures on which the compiled provider is available;
-- the logical Native requirement IDs it implements;
-- any logical Native requirements it itself consumes;
-- the linked Rust implementation identity and its build provenance as observed in the host Cargo graph;
-- provider-specific configuration requirements that the host must supply before registration.
+- the logical Native requirement IDs it implements and any requirements it consumes;
+- the exact Cargo package ID, library target and required Cargo features used by the implementation.
+
+The v1 descriptor deliberately does not invent provider-specific configuration schemas or a second Host Service version registry. Providers receive their initialization inputs from the host that constructs the implementation; their calls continue through the existing Host Function descriptors, capability checks and dispatch contract.
 
 A provider may implement several requirements. Several providers may implement the same requirement, but the build must select one deterministically. If more than one compatible provider is available and no explicit selection/default policy is declared, resolution fails as ambiguous; Ogma must not choose based on registration order or hash-map iteration.
 
 The provider resolver computes the transitive closure of required Native requirement IDs and maps every requirement to a compatible registered provider. It rejects missing providers, cycles, duplicate/conflicting implementations, unsupported targets, ABI mismatches and unavailable transitive requirements. Its output is an immutable, deterministic part of the application build plan.
 
 Provider metadata is declarative and validated before registration. Provider code itself is compiled Rust code and is trusted; a descriptor is not a sandbox or a way to execute arbitrary Cargo build scripts.
+
+### OGM-107 implementation contract
+
+The production Host Integration implementation lives in `ogma-embedding`:
+
+- `NativeProviderDescriptorV1` is the typed, versioned descriptor; `NativeProviderRegistry::register` validates it and rejects duplicate provider IDs.
+- `NativeProviderRegistry::resolve` computes a deterministic transitive closure. Multiple compatible implementations require an explicit requirement-to-provider selection; registration order is never a selection policy.
+- ABI compatibility is checked against the current Runtime ABI major/minor. Target support, Cargo target kind and required Cargo features are checked before a provider can enter the plan.
+- The Cargo graph model is supplied by the build host. A package must be reachable from an explicit application root through normal Cargo dependency edges. Dev/build-only dependencies do not qualify.
+- The immutable `NativeProviderBuildPlan` records root and transitive requirement mappings, unique providers, target/ABI, exact Cargo package provenance, and selected library target/artifact crate types.
+- A Provider registers one type-erased `Rc<T>` service implementation. Direct Rust consumers retrieve a typed clone of that same object; Host Function callbacks capture the same `Rc<T>` and bind existing `HostFunctionSlot` values. One implementation/slot can therefore serve multiple logical requirements and Host Module/API surfaces without another callback table or ABI.
+- Binding and lookup validate the owning Host Function registry, owner thread and slot generation. Provider unregistration drops its registry-owned implementation reference and returns slots no longer referenced by another provider binding; the host then unregisters those slots through the existing HostFunctionRegistry, preserving its active-dispatch/Busy and cleanup rules.
+- Synchronous and asynchronous callbacks continue through the existing Host Function dispatch path, including capability checks, PromiseJobs delivery, cancellation and Runtime-owned cleanup. Provider registration itself never changes granted capabilities. Provider-owned direct Rust entry points must call the same service object through the same provider policy wrapper; the registry does not invent a privileged direct-call path.
+
+The versioned JSON descriptor contract is `contracts/native-providers/v1/descriptor.schema.json`. The build-time parser rejects unknown fields, duplicate object keys and duplicate set values, then applies the same semantic validation used by typed runtime registration.
+
+`ogma-hybrid-artifacts` consumes the resolved plan rather than resolving providers itself. It requires the plan's root requirements to match the retained Host Module closure and records provider IDs/versions, requirement mappings, ABI, target, Cargo provenance and native library targets in Hybrid Manifest v1.2.0. It does not perform native linking or runtime loading; OGM-94 owns invoking Cargo and composing the final application build.
+
+The OGM-25 `enabledNativeDependencies` profile list remains a logical availability allow-list. The build planner checks that every Native requirement of the retained Host Module closure is allow-listed, but it never treats that list as a Provider identity or a Cargo package mapping. Allow-listed requirements belonging only to stripped modules do not pull providers into the build plan.
+
+The build planner also consumes the selected, passing OGM-28 runtime-profile validator report. It records the profile ID, included/stripped component closure, feature flags, report digest and source revision. A Provider plan is rejected unless the profile retains `host-abi` and `host-module-registry` and its logical feature flags are present in the manifest. This is a projection of the existing validated profile graph, not a second component resolver. Node Host Module closures additionally require the Node compatibility overlay and its resolver/API components.
 
 ## 4. Reuse the existing Host Module and ABI architecture
 
@@ -80,7 +101,7 @@ Pure/runtime-level modules such as path/string/Buffer utilities may have no Nati
 
 A provider is compiled into the Rust host/application through an explicit Cargo dependency or is implemented directly by the host application. The host's `Cargo.toml` and `Cargo.lock` remain authoritative for Rust package resolution, version selection, sources, checksums and target-specific dependency resolution.
 
-Ogma may inspect Cargo's resolved metadata and validate that the provider selected in its build plan is actually present in the locked host build graph for the requested target. Ogma must not independently resolve crate versions, reimplement Cargo feature unification, silently edit Cargo manifests, fetch arbitrary crates because an npm package imported a Node API, or create a parallel Rust lockfile format.
+Ogma may inspect Cargo's resolved metadata and validate that the provider selected in its build plan is actually present in the locked host build graph for the requested target. Cargo package IDs are opaque identifiers from the exact metadata response: preserve them verbatim and do not reconstruct or parse them from package name/version (current path package IDs use a different shape from older source-qualified IDs). Package name, version, source, target and enabled features are retained from the matching Cargo package/resolved node records. Ogma must not independently resolve crate versions, reimplement Cargo feature unification, silently edit Cargo manifests, fetch arbitrary crates because an npm package imported a Node API, or create a parallel Rust lockfile format.
 
 Cargo features remain Cargo build configuration, not a direct one-to-one mapping from Ogma logical profile flags. Provider feature requirements must be checked against the effective Cargo-resolved build graph; do not assume that declaring a feature on one dependency edge creates an isolated feature variant when Cargo unifies features for the same package.
 
@@ -105,7 +126,8 @@ A package importing `node:crypto` creates a JavaScript/runtime reference to the 
 ## 7. Capabilities, security and lifecycle
 
 - Importing a Host Module or registering a Provider never grants a capability.
-- Provider registration describes available implementation, not authority. The host explicitly grants capabilities and supplies constrained services/configuration.
+- Provider registration describes available implementation, not authority. The host explicitly grants capabilities and supplies constrained services/configuration during implementation construction. The v1 descriptor does not define a separate provider configuration-key schema.
+- Provider service bindings reuse existing HostFunctionSlot values. A slot may serve multiple requirements/API surfaces of one provider but cannot be claimed by a different provider, keeping cleanup unambiguous.
 - Direct Rust calls and JavaScript facade calls must share the applicable permission checks, quotas, cancellation, audit and error policy.
 - Filesystem access remains rooted in the host-provided VFS; networking remains endpoint/listen-policy controlled; cryptographic algorithms and key operations remain explicit.
 - Providers execute as compiled native code in the host process. Capability checks, ABI validation, bytecode verification and resource budgets do not sandbox a malicious or memory-unsafe provider.

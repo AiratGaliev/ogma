@@ -48,8 +48,15 @@ pub use ogma_bindgen::{OgmaExport, ogma_export};
 pub use typed_bindings::{FromOgmaValue, OgmaType, OgmaValue, ToOgmaValue};
 
 mod jobs;
+mod native_provider;
 pub use jobs::{JobPumpOutcome, JobPumpReport, JobQueueError, JobQueueState};
 use jobs::{JobScheduler, PendingJob};
+pub use native_provider::{
+    CargoProviderTarget, CargoResolvedGraph, CargoResolvedPackage, MAX_NATIVE_PROVIDER_CLOSURE,
+    MAX_NATIVE_PROVIDER_DEPTH, NATIVE_PROVIDER_DESCRIPTOR_VERSION, NativeProviderBuildPlan,
+    NativeProviderCargoProvenance, NativeProviderDescriptorV1, NativeProviderError,
+    NativeProviderPlanEntry, NativeProviderRegistry, NativeRequirementProviderMapping,
+};
 
 pub use ogma_interpreter::{
     CancellationToken, ExecutableFunctionInfo, ExecutableModule, ExecutionCompletion,
@@ -4667,6 +4674,23 @@ impl HostFunctionRegistry {
 
     pub(crate) fn registry_id(&self) -> u64 {
         self.inner.id
+    }
+
+    pub(crate) fn validate_slot(
+        &self,
+        slot: HostFunctionSlot,
+    ) -> Result<(), HostRegistrationError> {
+        self.ensure_owner_thread()?;
+        if slot.registry_id != self.inner.id {
+            return Err(HostRegistrationError::StaleSlot);
+        }
+        let state = self.inner.state.borrow();
+        let current = self.slot_for_index(&state, slot.slot_index as usize)?;
+        if current == slot {
+            Ok(())
+        } else {
+            Err(HostRegistrationError::StaleSlot)
+        }
     }
 
     pub(crate) fn pending_promise_reaction_count(&self) -> usize {

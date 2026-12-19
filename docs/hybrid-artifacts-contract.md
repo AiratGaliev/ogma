@@ -1,6 +1,6 @@
 # Hybrid artifact manifest contract
 
-**Status:** OGM-68 implementation contract, schema version `1.0.0`. Native backend selection remains experimental; this manifest is not a production-backend decision or a packaged-application format.
+**Status:** OGM-68 implementation contract, schema version `1.2.0` (Native Provider plan extension). Native backend selection remains experimental; this manifest is not a production-backend decision or a packaged-application format.
 
 ## Ownership and boundaries
 
@@ -15,7 +15,7 @@ The portable interpreter path remains independent of this crate. The crate depen
 The serialized JSON envelope uses:
 
 - `format = "ogma.hybrid-artifacts"`;
-- `version = "1.0.0"`;
+- `version = "1.2.0"`;
 - `core_ir_contract = "1.0.0"`;
 - `ogmb_format_version = "1.0"`;
 - a full Git revision for the compiler and a separate full Git revision for the required Runtime;
@@ -49,6 +49,8 @@ Runtime imports and native-module references are canonicalized by `(from, specif
 Node compatibility entries are constructed from the canonical `ogma-node-compat` builtin registry. Their recorded profile version, Node reference release, selected exports, stable owner identifiers, exact supported/partial status, adapter availability, capabilities and native requirements are checked against the canonical registry before acceptance. A manifest cannot relabel a deferred or unavailable export as supported. Deferred, unavailable or unimplemented exports fail closed. The manifest does not infer that importing a `node:*` specifier grants a capability.
 
 A native module entry additionally binds a retained module export and a declared native import edge to an exact object ID, externally visible text/function symbol, calling convention and signature. This describes the host/native entry contract; it does not itself perform linking or register a module in Runtime.
+
+Manifest v1.2.0 may include a Native Provider build-plan snapshot composed by `ogma-hybrid-artifacts`. The plan is resolved upstream by the existing Host Integration/Provider registry, and this crate validates the exact root/transitive requirement closure, provider mappings, ABI, target and Cargo provenance. Each selected provider is paired with one native library target and its required Cargo features. The manifest validator rejects mappings/providers outside the retained root closure; it does not re-resolve providers or Cargo packages. OGM-94 remains responsible for consuming the validated plan during application linking and packaging.
 
 ## Target and ABI policy
 
