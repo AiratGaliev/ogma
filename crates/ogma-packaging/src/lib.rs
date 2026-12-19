@@ -2085,12 +2085,8 @@ impl ApplicationArtifactReference {
     pub fn from_bytes(path: impl Into<String>, bytes: &[u8]) -> Result<Self, PackagingError> {
         let path = path.into();
         validate_bundle_relative_path(&path)?;
-        if bytes.is_empty() {
-            return Err(PackagingError::new(
-                "ERR_OGMA_APPLICATION_ARTIFACT",
-                format!("application artifact {path:?} cannot be empty"),
-            ));
-        }
+        // Empty regular files are valid assets. The application manifest rejects
+        // empty executable/manifest/OGMB references while allowing an empty asset.
         Ok(Self {
             path,
             size_bytes: bytes.len() as u64,
@@ -2158,6 +2154,8 @@ pub struct ApplicationManifest {
     pub hybrid_manifest: ApplicationArtifactReference,
     /// Original package.json copied into the bundle.
     pub package_manifest: ApplicationArtifactReference,
+    /// Runtime executable bundled with the application; launchers never resolve `ogma` from PATH.
+    pub runtime_host: ApplicationArtifactReference,
     /// Runtime compilation-unit entry artifact.
     pub entrypoint: ApplicationArtifactReference,
     /// Exact runtime-loaded compilation-unit sidecar files, including unit.json and helper OGMBs.
@@ -2166,7 +2164,7 @@ pub struct ApplicationManifest {
     pub portable_artifacts: Vec<ApplicationArtifactReference>,
     /// Application launch scripts.
     pub launchers: Vec<ApplicationArtifactReference>,
-    /// Additional application assets; empty until an asset owner supplies them.
+    /// User-supplied application assets copied under `assets/` and bound by digest.
     pub assets: Vec<ApplicationArtifactReference>,
     /// Build/startup lifecycle execution policy.
     pub lifecycle: ApplicationLifecyclePolicy,
@@ -2186,6 +2184,8 @@ pub struct ApplicationManifestInput<'a> {
     pub dependency_plan_bytes: &'a [u8],
     /// Original application package.json bytes.
     pub package_manifest_bytes: &'a [u8],
+    /// Bundled Rust-host executable.
+    pub runtime_host: ApplicationArtifactReference,
     /// Verified compilation-unit entry artifact.
     pub entrypoint: ApplicationArtifactReference,
     /// Runtime-loaded compilation-unit sidecar files.
@@ -2194,6 +2194,8 @@ pub struct ApplicationManifestInput<'a> {
     pub portable_artifacts: Vec<ApplicationArtifactReference>,
     /// Launch scripts.
     pub launchers: Vec<ApplicationArtifactReference>,
+    /// Copied application assets.
+    pub assets: Vec<ApplicationArtifactReference>,
 }
 
 impl ApplicationManifest {
@@ -2206,10 +2208,12 @@ impl ApplicationManifest {
             hybrid_manifest_bytes,
             dependency_plan_bytes,
             package_manifest_bytes,
+            runtime_host,
             entrypoint,
             runtime_sidecars,
             portable_artifacts,
             launchers,
+            assets,
         } = input;
         let dependency_plan: PnpmBuildPlan = serde_json::from_slice(dependency_plan_bytes)
             .map_err(|error| {
@@ -2327,11 +2331,13 @@ impl ApplicationManifest {
             hybrid_manifest.clone(),
             build_plan_reference.clone(),
             package_manifest.clone(),
+            runtime_host.clone(),
             entrypoint.clone(),
         ];
         all_references.extend(runtime_sidecars.iter().cloned());
         all_references.extend(portable_artifacts.iter().cloned());
         all_references.extend(launchers.iter().cloned());
+        all_references.extend(assets.iter().cloned());
         let mut seen = BTreeSet::new();
         for reference in &all_references {
             validate_bundle_relative_path(&reference.path)?;
@@ -2345,7 +2351,7 @@ impl ApplicationManifest {
 
         Ok(Self {
             format: "ogma.application-bundle".to_owned(),
-            version: "1.0.0".to_owned(),
+            version: "1.1.0".to_owned(),
             application: plan.application.clone(),
             target_triple: plan.target_triple.clone(),
             execution_profile: "interpreter_only".to_owned(),
@@ -2366,11 +2372,12 @@ impl ApplicationManifest {
             },
             hybrid_manifest,
             package_manifest,
+            runtime_host,
             entrypoint,
             runtime_sidecars,
             portable_artifacts,
             launchers,
-            assets: Vec::new(),
+            assets,
             lifecycle: ApplicationLifecyclePolicy {
                 execution: "never".to_owned(),
                 declared_scripts: plan.application.lifecycle_scripts.clone(),
@@ -2404,6 +2411,7 @@ impl ApplicationManifest {
         let hybrid_bytes = verify_application_reference(&root, &self.hybrid_manifest)?;
         let plan_bytes = verify_application_reference(&root, &self.package_graph.build_plan)?;
         let package_manifest_bytes = verify_application_reference(&root, &self.package_manifest)?;
+        verify_application_reference(&root, &self.runtime_host)?;
         verify_application_reference(&root, &self.entrypoint)?;
         for reference in &self.runtime_sidecars {
             verify_application_reference(&root, reference)?;
@@ -2488,7 +2496,7 @@ impl ApplicationManifest {
 
     /// Validates schema identifiers, required metadata, safe paths and unique artifact references.
     pub fn validate_contract(&self) -> Result<(), PackagingError> {
-        if self.format != "ogma.application-bundle" || self.version != "1.0.0" {
+        if self.format != "ogma.application-bundle" || self.version != "1.1.0" {
             return Err(PackagingError::new(
                 "ERR_OGMA_APPLICATION_MANIFEST",
                 "unsupported application manifest format/version",
@@ -2513,6 +2521,7 @@ impl ApplicationManifest {
         for reference in std::iter::once(&self.hybrid_manifest)
             .chain(std::iter::once(&self.package_graph.build_plan))
             .chain(std::iter::once(&self.package_manifest))
+            .chain(std::iter::once(&self.runtime_host))
             .chain(std::iter::once(&self.entrypoint))
             .chain(&self.runtime_sidecars)
             .chain(&self.portable_artifacts)
@@ -2520,12 +2529,13 @@ impl ApplicationManifest {
             .chain(&self.assets)
         {
             validate_bundle_relative_path(&reference.path)?;
+            let is_asset = self.assets.iter().any(|asset| asset.path == reference.path);
             if reference.sha256.len() != 64
                 || !reference
                     .sha256
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit())
-                || reference.size_bytes == 0
+                || (reference.size_bytes == 0 && !is_asset)
             {
                 return Err(PackagingError::new(
                     "ERR_OGMA_APPLICATION_MANIFEST",
@@ -2539,10 +2549,27 @@ impl ApplicationManifest {
                 ));
             }
         }
+        let expected_host = if self.target_triple.contains("windows") {
+            "ogma-host.exe"
+        } else {
+            "ogma-host"
+        };
+        let expected_launcher = if self.target_triple.contains("windows") {
+            "run.cmd"
+        } else {
+            "run.sh"
+        };
         if self.hybrid_manifest.path != "manifest.ogma.json"
             || self.package_graph.build_plan.path != "pnpm-build-plan.json"
             || self.package_manifest.path != "package.json"
             || self.package_graph.package_manifest != self.package_manifest
+            || self.runtime_host.path != expected_host
+            || self.launchers.len() != 1
+            || self.launchers[0].path != expected_launcher
+            || self
+                .assets
+                .iter()
+                .any(|asset| !asset.path.starts_with("assets/"))
             || !self
                 .runtime_sidecars
                 .iter()

@@ -490,6 +490,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ogma-host"
+version = "0.1.0"
+dependencies = [
+ "ogma-bytecode",
+ "ogma-embedding",
+ "ogma-packaging",
+ "ogma-runtime",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ogma-hybrid-artifacts"
 version = "0.1.0"
 dependencies = [

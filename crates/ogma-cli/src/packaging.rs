@@ -1,3 +1,6 @@
+#[path = "packaging_config.rs"]
+mod packaging_config;
+
 use crate::artifact::{read_artifact, read_unit};
 use crate::cli::{
     EXIT_ARTIFACT, EXIT_COMPILE, EXIT_IO, EXIT_SUCCESS, EXIT_USAGE, parse_compile_args,
@@ -18,6 +21,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static BUILD_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -188,7 +192,7 @@ pub(crate) fn build_command(args: &[String]) -> u8 {
         println!(
             "ogma build <entry.js|entry.mjs|entry.ts|entry.tsx> -o <bundle-dir> \\
              --target <triple> --compiler-revision <full-git-sha> --runtime-revision <full-git-sha> \\
-             [--package-json package.json] [--lockfile pnpm-lock.yaml] [--importer .] [--include-dev] [--profile interpreter-only]"
+             [--package-json package.json] [--lockfile pnpm-lock.yaml] [--importer .] [--include-dev] [--assets <directory>] [--profile interpreter-only]"
         );
         return EXIT_SUCCESS;
     }
@@ -238,6 +242,10 @@ struct BuildOptions {
     compiler_revision: String,
     runtime_revision: String,
     include_dev_dependencies: bool,
+    asset_directory: Option<PathBuf>,
+    module_graph: Option<PathBuf>,
+    runtime_profile_report: Option<PathBuf>,
+    runtime_profile: Option<String>,
 }
 
 struct BuildSummary {
@@ -261,6 +269,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
     let mut compiler_revision = None;
     let mut runtime_revision = None;
     let mut include_dev_dependencies = false;
+    let mut asset_directory = None;
+    let mut module_graph = None;
+    let mut runtime_profile_report = None;
+    let mut runtime_profile = None;
     let mut profile = "interpreter-only".to_owned();
     let mut index = 0;
 
@@ -274,6 +286,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
             | "--target"
             | "--compiler-revision"
             | "--runtime-revision"
+            | "--assets"
+            | "--module-graph"
+            | "--runtime-profile-report"
+            | "--runtime-profile"
             | "--profile" => {
                 let option = args[index].as_str();
                 index += 1;
@@ -302,6 +318,31 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
                     "--runtime-revision" => {
                         if runtime_revision.replace(value.clone()).is_some() {
                             return Err("--runtime-revision may be specified only once".to_owned());
+                        }
+                    }
+                    "--assets" => {
+                        if asset_directory.replace(PathBuf::from(value)).is_some() {
+                            return Err("--assets may be specified only once".to_owned());
+                        }
+                    }
+                    "--module-graph" => {
+                        if module_graph.replace(PathBuf::from(value)).is_some() {
+                            return Err("--module-graph may be specified only once".to_owned());
+                        }
+                    }
+                    "--runtime-profile-report" => {
+                        if runtime_profile_report
+                            .replace(PathBuf::from(value))
+                            .is_some()
+                        {
+                            return Err(
+                                "--runtime-profile-report may be specified only once".to_owned()
+                            );
+                        }
+                    }
+                    "--runtime-profile" => {
+                        if runtime_profile.replace(value.clone()).is_some() {
+                            return Err("--runtime-profile may be specified only once".to_owned());
                         }
                     }
                     "--profile" => profile = value.clone(),
@@ -339,6 +380,11 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
         runtime_revision.ok_or_else(|| "--runtime-revision is required".to_owned())?;
     validate_revision_argument("compiler revision", &compiler_revision)?;
     validate_revision_argument("Runtime revision", &runtime_revision)?;
+    if runtime_profile_report.is_some() != runtime_profile.is_some() {
+        return Err(
+            "--runtime-profile-report and --runtime-profile must be supplied together".to_owned(),
+        );
+    }
 
     Ok(BuildOptions {
         source: source.ok_or_else(|| "an entry source is required".to_owned())?,
@@ -350,6 +396,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
         compiler_revision,
         runtime_revision,
         include_dev_dependencies,
+        asset_directory,
+        module_graph,
+        runtime_profile_report,
+        runtime_profile,
     })
 }
 
@@ -500,6 +550,12 @@ fn build_application_staged(
             format!("cannot create application package staging directory: {error}"),
         )
     })?;
+    let (runtime_host_name, runtime_host_reference) =
+        stage_runtime_host(package_directory, &options.target_triple)?;
+    let asset_references = match &options.asset_directory {
+        Some(directory) => stage_asset_directory(directory, package_directory)?,
+        None => Vec::new(),
+    };
     let compiled_artifact = compile_directory.join("app.ogmb");
     let node_package_resolver = create_node_package_resolver(
         dependency_plan,
@@ -581,6 +637,38 @@ fn build_application_staged(
     write_runtime_compilation_unit(package_directory, &root_bytes, &unit)?;
     let runtime_sidecars = collect_runtime_sidecar_references(package_directory)?;
 
+    let runtime_component_profile =
+        match (&options.runtime_profile_report, &options.runtime_profile) {
+            (Some(report), Some(profile_id)) => Some(
+                packaging_config::load_runtime_profile(report, profile_id)
+                    .map_err(|error| (EXIT_ARTIFACT, error))?,
+            ),
+            (None, None) => None,
+            _ => {
+                return Err((
+                    EXIT_USAGE,
+                    "--runtime-profile-report and --runtime-profile must be supplied together"
+                        .to_owned(),
+                ));
+            }
+        };
+    let enabled_features = runtime_component_profile
+        .as_ref()
+        .map(|profile| profile.feature_flags.clone())
+        .unwrap_or_default();
+    let module_graph = match &options.module_graph {
+        Some(path) => packaging_config::load_module_graph(
+            path,
+            &options.target_triple,
+            enabled_features.clone(),
+        )
+        .map_err(|error| (EXIT_ARTIFACT, error))?,
+        None => ModuleGraphInput {
+            enabled_features: enabled_features.clone(),
+            ..ModuleGraphInput::default()
+        },
+    };
+
     let abi = ogma_embedding::OgmaAbiVersion::current();
     let hybrid_manifest = build_manifest(HybridBuildInput {
         profile_mode: ProfileMode::InterpreterOnly,
@@ -595,9 +683,9 @@ fn build_application_staged(
             patch: abi.patch,
             feature_bits: abi.features,
         },
-        feature_flags: BTreeSet::new(),
-        runtime_component_profile: None,
-        module_graph: ModuleGraphInput::default(),
+        feature_flags: enabled_features,
+        runtime_component_profile,
+        module_graph,
         native_objects: Vec::new(),
         native_module_entries: Vec::new(),
         portable_artifacts,
@@ -658,34 +746,49 @@ fn build_application_staged(
     })?;
 
     let runner_path = "app.ogmb";
-    let windows_launcher = format!(
-        "@echo off\r\nsetlocal\r\nset \"OGMA_DIR=%~dp0\"\r\nogma run \"%OGMA_DIR%{runner_path}\"\r\n"
-    );
-    fs::write(package_directory.join("run.cmd"), &windows_launcher).map_err(|error| {
-        (
-            EXIT_IO,
-            format!("cannot write Windows application launcher: {error}"),
-        )
-    })?;
-    let unix_launcher = format!(
-        "#!/bin/sh\nset -eu\nSCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec ogma run \"$SCRIPT_DIR/{runner_path}\"\n"
-    );
-    let unix_path = package_directory.join("run.sh");
-    fs::write(&unix_path, &unix_launcher).map_err(|error| {
-        (
-            EXIT_IO,
-            format!("cannot write Unix application launcher: {error}"),
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&unix_path, fs::Permissions::from_mode(0o755)).map_err(|error| {
+    let application_manifest_path = "application.ogma.json";
+    let mut launchers = Vec::new();
+    if options.target_triple.contains("windows") {
+        let windows_launcher = format!(
+            "@echo off\r\nsetlocal\r\nset \"OGMA_DIR=%~dp0\"\r\n\"%OGMA_DIR%{runtime_host_name}\" run \"%OGMA_DIR%{application_manifest_path}\"\r\n"
+        );
+        fs::write(package_directory.join("run.cmd"), &windows_launcher).map_err(|error| {
             (
                 EXIT_IO,
-                format!("cannot make Unix application launcher executable: {error}"),
+                format!("cannot write Windows application launcher: {error}"),
             )
         })?;
+        launchers.push(
+            ApplicationArtifactReference::from_bytes("run.cmd", windows_launcher.as_bytes())
+                .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?,
+        );
+    } else {
+        let unix_launcher = format!(
+            "#!/bin/sh\nset -eu\ncase \"$0\" in */*) SCRIPT_DIR=\"${{0%/*}}\" ;; *) SCRIPT_DIR=. ;; esac\nSCRIPT_DIR=$(CDPATH= cd -- \"$SCRIPT_DIR\" && pwd)\nexec \"$SCRIPT_DIR/{runtime_host_name}\" run \"$SCRIPT_DIR/{application_manifest_path}\"\n"
+        );
+        let unix_path = package_directory.join("run.sh");
+        fs::write(&unix_path, &unix_launcher).map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot write Unix application launcher: {error}"),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unix_path, fs::Permissions::from_mode(0o755)).map_err(
+                |error| {
+                    (
+                        EXIT_IO,
+                        format!("cannot make Unix application launcher executable: {error}"),
+                    )
+                },
+            )?;
+        }
+        launchers.push(
+            ApplicationArtifactReference::from_bytes("run.sh", unix_launcher.as_bytes())
+                .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?,
+        );
     }
 
     let entrypoint_reference = ApplicationArtifactReference::from_bytes(runner_path, &root_bytes)
@@ -715,15 +818,12 @@ fn build_application_staged(
         hybrid_manifest_bytes: &manifest_bytes,
         dependency_plan_bytes: &plan_bytes,
         package_manifest_bytes: package_json_contents.as_bytes(),
+        runtime_host: runtime_host_reference,
         entrypoint: entrypoint_reference,
         runtime_sidecars,
         portable_artifacts: portable_references,
-        launchers: vec![
-            ApplicationArtifactReference::from_bytes("run.cmd", windows_launcher.as_bytes())
-                .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?,
-            ApplicationArtifactReference::from_bytes("run.sh", unix_launcher.as_bytes())
-                .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?,
-        ],
+        launchers,
+        assets: asset_references,
     })
     .map_err(|error| {
         (
@@ -772,6 +872,700 @@ fn build_application_staged(
         hybrid_manifest_path: final_output.join("manifest.ogma.json"),
         entry_artifact: final_output.join(runner_path),
     })
+}
+
+fn stage_runtime_host(
+    package_directory: &Path,
+    target_triple: &str,
+) -> Result<(String, ApplicationArtifactReference), (u8, String)> {
+    let build_target = env!("OGMA_CLI_TARGET_TRIPLE");
+    if target_triple != build_target {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "self-contained application target {target_triple:?} differs from this ogma-host build target {build_target:?}; build ogma and ogma-host for the requested target before packaging"
+            ),
+        ));
+    }
+
+    let file_name = if target_triple.contains("windows") {
+        "ogma-host.exe"
+    } else {
+        "ogma-host"
+    };
+    let current_executable = std::env::current_exe().map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot resolve the running ogma executable: {error}"),
+        )
+    })?;
+    let host_source = resolve_runtime_host_path(&current_executable, file_name)?;
+    ensure_runtime_host_binary(&current_executable, &host_source, target_triple)?;
+    let host_metadata = fs::symlink_metadata(&host_source).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot inspect matching runtime host {}: {error}",
+                host_source.display()
+            ),
+        )
+    })?;
+    if host_metadata.file_type().is_symlink() || !host_metadata.is_file() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "runtime host {} must be a regular non-symlink file",
+                host_source.display()
+            ),
+        ));
+    }
+    validate_runtime_host_target(&host_source, target_triple)?;
+
+    let host_destination = package_directory.join(file_name);
+    fs::copy(&host_source, &host_destination).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot bundle Rust runtime host {}: {error}",
+                host_source.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&host_destination, permissions).map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot mark bundled runtime host executable: {error}"),
+            )
+        })?;
+    }
+    let bytes = fs::read(&host_destination).map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot read bundled runtime host for manifest: {error}"),
+        )
+    })?;
+    let reference = ApplicationArtifactReference::from_bytes(file_name, &bytes)
+        .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?;
+    Ok((file_name.to_owned(), reference))
+}
+
+fn resolve_runtime_host_path(
+    current_executable: &Path,
+    file_name: &str,
+) -> Result<PathBuf, (u8, String)> {
+    let executable_directory = current_executable.parent().ok_or_else(|| {
+        (
+            EXIT_IO,
+            "running ogma executable has no parent directory".to_owned(),
+        )
+    })?;
+    let sibling = executable_directory.join(file_name);
+    match fs::symlink_metadata(&sibling) {
+        Ok(_) => return Ok(sibling),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err((
+                EXIT_IO,
+                format!("cannot inspect runtime host {}: {error}", sibling.display()),
+            ));
+        }
+    }
+
+    // Integration-test and Cargo build-script executables live below
+    // target/<triple?>/<profile>/build/.../out. The shipped host is emitted
+    // at the profile root, not beside those temporary helper executables.
+    for ancestor in current_executable.ancestors() {
+        let profile = ancestor.file_name().and_then(|name| name.to_str());
+        if matches!(profile, Some("debug" | "release" | "development")) {
+            return Ok(ancestor.join(file_name));
+        }
+    }
+    Ok(sibling)
+}
+
+fn validate_runtime_host_target(
+    host_source: &Path,
+    target_triple: &str,
+) -> Result<(), (u8, String)> {
+    let output = Command::new(host_source)
+        .arg("--target-triple")
+        .output()
+        .map_err(|error| {
+            (
+                EXIT_IO,
+                format!(
+                    "cannot execute runtime host {} to verify its target: {error}",
+                    host_source.display()
+                ),
+            )
+        })?;
+    if !output.status.success() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "runtime host {} failed target self-identification (exit {:?}): {}",
+                host_source.display(),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let actual_target = String::from_utf8(output.stdout).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "runtime host {} returned a non-UTF-8 target triple: {error}",
+                host_source.display()
+            ),
+        )
+    })?;
+    if actual_target.trim() != target_triple {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "runtime host target {:?} does not match requested application target {:?}",
+                actual_target.trim(),
+                target_triple
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_runtime_host_binary(
+    current_executable: &Path,
+    host_source: &Path,
+    target_triple: &str,
+) -> Result<(), (u8, String)> {
+    match fs::symlink_metadata(host_source) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err((
+                    EXIT_IO,
+                    format!(
+                        "runtime host {} must be a regular non-symlink file",
+                        host_source.display()
+                    ),
+                ));
+            }
+            // A stale host binary may exist from an earlier version without the
+            // target identity marker. Rebuild it from this workspace instead of
+            // trusting mere file presence.
+            if validate_runtime_host_target(host_source, target_triple).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err((
+                EXIT_IO,
+                format!(
+                    "cannot inspect runtime host {}: {error}",
+                    host_source.display()
+                ),
+            ));
+        }
+    }
+
+    let mut workspace_root = None;
+    for ancestor in current_executable.ancestors() {
+        if ancestor.join("Cargo.toml").is_file()
+            && ancestor.join("crates/ogma-host/Cargo.toml").is_file()
+        {
+            workspace_root = Some(ancestor.to_path_buf());
+            break;
+        }
+    }
+    let Some(workspace_root) = workspace_root else {
+        return Err((
+            EXIT_IO,
+            format!(
+                "the matching {file_name} is missing or has an incompatible/stale target marker and no Ogma workspace was found; reinstall both binaries into the same directory (cargo install --locked --path crates/ogma-cli --bin ogma, then cargo install --locked --path crates/ogma-host --bin ogma-host)",
+                file_name = host_source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("ogma-host")
+            ),
+        ));
+    };
+
+    // Do not delete an invalid installed sibling if it cannot be rebuilt from
+    // a workspace. Keep user-installed files intact and fail with instructions.
+    match fs::symlink_metadata(host_source) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err((
+                    EXIT_IO,
+                    format!(
+                        "runtime host {} must be a regular non-symlink file",
+                        host_source.display()
+                    ),
+                ));
+            }
+            fs::remove_file(host_source).map_err(|error| {
+                (
+                    EXIT_IO,
+                    format!(
+                        "cannot remove stale runtime host {} before rebuilding it: {error}",
+                        host_source.display()
+                    ),
+                )
+            })?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err((
+                EXIT_IO,
+                format!(
+                    "cannot inspect stale runtime host {} before rebuilding: {error}",
+                    host_source.display()
+                ),
+            ));
+        }
+    }
+
+    let profile_directory = host_source.parent().ok_or_else(|| {
+        (
+            EXIT_IO,
+            "runtime host output path has no Cargo profile directory".to_owned(),
+        )
+    })?;
+    let profile_name = profile_directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            (
+                EXIT_IO,
+                "cannot infer Cargo profile from runtime host output path".to_owned(),
+            )
+        })?;
+    let profile_parent = profile_directory.parent().ok_or_else(|| {
+        (
+            EXIT_IO,
+            "cannot infer Cargo target directory from runtime host output path".to_owned(),
+        )
+    })?;
+    let explicit_target = profile_parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == target_triple);
+    let target_directory = if explicit_target {
+        profile_parent.parent().ok_or_else(|| {
+            (
+                EXIT_IO,
+                "cannot infer Cargo target root from cross-target executable path".to_owned(),
+            )
+        })?
+    } else {
+        profile_parent
+    };
+
+    // Cargo clean refuses to operate on a target directory without its standard
+    // cache tag. Create that marker only inside the derived Cargo target directory;
+    // then clean the single host package/profile/target, never the whole workspace.
+    ensure_cargo_target_cache_tag(target_directory)?;
+    let mut clean_arguments = vec![
+        "clean".to_owned(),
+        "--package".to_owned(),
+        "ogma-host".to_owned(),
+        "--profile".to_owned(),
+        if profile_name == "debug" {
+            "dev".to_owned()
+        } else {
+            profile_name.to_owned()
+        },
+        "--target-dir".to_owned(),
+        target_directory.to_string_lossy().into_owned(),
+        "--manifest-path".to_owned(),
+        workspace_root
+            .join("Cargo.toml")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    if explicit_target {
+        clean_arguments.extend(["--target".to_owned(), target_triple.to_owned()]);
+    }
+    let clean = Command::new("cargo")
+        .args(&clean_arguments)
+        .current_dir(&workspace_root)
+        .output()
+        .map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot clean stale Ogma Runtime host artifacts: {error}"),
+            )
+        })?;
+    if !clean.status.success() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "Cargo could not remove stale ogma-host artifacts (exit {:?}): {}",
+                clean.status.code(),
+                String::from_utf8_lossy(&clean.stderr).trim()
+            ),
+        ));
+    }
+
+    let mut arguments = vec![
+        "build".to_owned(),
+        "--locked".to_owned(),
+        "--package".to_owned(),
+        "ogma-host".to_owned(),
+    ];
+    if explicit_target {
+        arguments.extend(["--target".to_owned(), target_triple.to_owned()]);
+    }
+    match profile_name {
+        "debug" => {}
+        "release" => arguments.push("--release".to_owned()),
+        name => arguments.extend(["--profile".to_owned(), name.to_owned()]),
+    }
+    arguments.extend([
+        "--target-dir".to_owned(),
+        target_directory.to_string_lossy().into_owned(),
+        "--manifest-path".to_owned(),
+        workspace_root
+            .join("Cargo.toml")
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+
+    let output = Command::new("cargo")
+        .args(&arguments)
+        .current_dir(&workspace_root)
+        .output()
+        .map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot start Cargo to build the bundled runtime host: {error}"),
+            )
+        })?;
+    if !output.status.success() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "Cargo could not build the Ogma Runtime host for {target_triple} (exit {:?}). stdout: {}
+stderr: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let metadata = fs::symlink_metadata(host_source).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "Cargo reported success but runtime host {} is missing: {error}",
+                host_source.display()
+            ),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() == 0 {
+        return Err((
+            EXIT_IO,
+            format!(
+                "Cargo produced an invalid runtime host at {}",
+                host_source.display()
+            ),
+        ));
+    }
+    validate_runtime_host_target(host_source, target_triple)
+}
+
+fn ensure_cargo_target_cache_tag(target_directory: &Path) -> Result<(), (u8, String)> {
+    const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
+    fs::create_dir_all(target_directory).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot create Cargo target directory {}: {error}",
+                target_directory.display()
+            ),
+        )
+    })?;
+    let tag_path = target_directory.join("CACHEDIR.TAG");
+    match fs::symlink_metadata(&tag_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err((
+                    EXIT_IO,
+                    format!(
+                        "Cargo cache marker {} must be a regular non-symlink file",
+                        tag_path.display()
+                    ),
+                ));
+            }
+            let contents = fs::read_to_string(&tag_path).map_err(|error| {
+                (
+                    EXIT_IO,
+                    format!(
+                        "cannot read Cargo cache marker {}: {error}",
+                        tag_path.display()
+                    ),
+                )
+            })?;
+            if !contents.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n") {
+                return Err((
+                    EXIT_IO,
+                    format!(
+                        "Cargo target directory {} has an invalid CACHEDIR.TAG; refusing package cleanup",
+                        target_directory.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tag_path)
+                .map_err(|error| {
+                    (
+                        EXIT_IO,
+                        format!(
+                            "cannot create Cargo cache marker {}: {error}",
+                            tag_path.display()
+                        ),
+                    )
+                })?;
+            use std::io::Write as _;
+            file.write_all(CACHE_TAG.as_bytes()).map_err(|error| {
+                (
+                    EXIT_IO,
+                    format!(
+                        "cannot write Cargo cache marker {}: {error}",
+                        tag_path.display()
+                    ),
+                )
+            })
+        }
+        Err(error) => Err((
+            EXIT_IO,
+            format!(
+                "cannot inspect Cargo cache marker {}: {error}",
+                tag_path.display()
+            ),
+        )),
+    }
+}
+
+fn stage_asset_directory(
+    source: &Path,
+    package_directory: &Path,
+) -> Result<Vec<ApplicationArtifactReference>, (u8, String)> {
+    let source_metadata = fs::symlink_metadata(source).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot inspect asset directory {}: {error}",
+                source.display()
+            ),
+        )
+    })?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "--assets must name an existing regular directory, not a symlink: {}",
+                source.display()
+            ),
+        ));
+    }
+    let source_root = fs::canonicalize(source).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot resolve asset directory {}: {error}",
+                source.display()
+            ),
+        )
+    })?;
+    let package_root = fs::canonicalize(package_directory).map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot resolve package staging directory: {error}"),
+        )
+    })?;
+    if package_root.starts_with(&source_root) || source_root.starts_with(&package_root) {
+        return Err((
+            EXIT_USAGE,
+            "the asset directory and bundle staging directory must not contain one another"
+                .to_owned(),
+        ));
+    }
+
+    let destination_root = package_directory.join("assets");
+    fs::create_dir_all(&destination_root).map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot create bundled assets directory: {error}"),
+        )
+    })?;
+    let mut references = Vec::new();
+    let mut normalized_paths = BTreeSet::new();
+    collect_asset_files(
+        &source_root,
+        &source_root,
+        &destination_root,
+        &mut normalized_paths,
+        &mut references,
+    )?;
+    references.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(references)
+}
+
+fn collect_asset_files(
+    source_root: &Path,
+    directory: &Path,
+    destination_root: &Path,
+    normalized_paths: &mut BTreeSet<String>,
+    references: &mut Vec<ApplicationArtifactReference>,
+) -> Result<(), (u8, String)> {
+    let mut entries = fs::read_dir(directory)
+        .map_err(|error| {
+            (
+                EXIT_IO,
+                format!(
+                    "cannot enumerate asset directory {}: {error}",
+                    directory.display()
+                ),
+            )
+        })?
+        .map(|entry| {
+            entry.map_err(|error| {
+                (
+                    EXIT_IO,
+                    format!("cannot read asset directory entry: {error}"),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    for entry in entries {
+        let source_path = entry.path();
+        let metadata = fs::symlink_metadata(&source_path).map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot inspect asset {}: {error}", source_path.display()),
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err((
+                EXIT_ARTIFACT,
+                format!("asset tree contains a symlink: {}", source_path.display()),
+            ));
+        }
+        let canonical = fs::canonicalize(&source_path).map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot resolve asset {}: {error}", source_path.display()),
+            )
+        })?;
+        if !canonical.starts_with(source_root) {
+            return Err((
+                EXIT_ARTIFACT,
+                format!(
+                    "asset resolves outside its declared directory: {}",
+                    source_path.display()
+                ),
+            ));
+        }
+        if metadata.is_dir() {
+            collect_asset_files(
+                source_root,
+                &source_path,
+                destination_root,
+                normalized_paths,
+                references,
+            )?;
+            continue;
+        }
+        if !metadata.is_file() {
+            return Err((
+                EXIT_ARTIFACT,
+                format!("asset is not a regular file: {}", source_path.display()),
+            ));
+        }
+
+        let relative = source_path.strip_prefix(source_root).map_err(|error| {
+            (
+                EXIT_ARTIFACT,
+                format!("asset path is outside its source directory: {error}"),
+            )
+        })?;
+        if relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err((
+                EXIT_ARTIFACT,
+                format!(
+                    "asset has an unsafe relative path: {}",
+                    source_path.display()
+                ),
+            ));
+        }
+        let relative_text = relative.to_str().ok_or_else(|| {
+            (
+                EXIT_ARTIFACT,
+                format!("asset path is not valid Unicode: {}", source_path.display()),
+            )
+        })?;
+        let bundle_path = format!("assets/{}", relative_text.replace('\\', "/"));
+        let case_folded = bundle_path.to_lowercase();
+        if !normalized_paths.insert(case_folded) {
+            return Err((
+                EXIT_ARTIFACT,
+                format!(
+                    "asset path collides with another asset on a case-insensitive filesystem: {bundle_path:?}"
+                ),
+            ));
+        }
+        let destination = destination_root.join(relative);
+        let parent = destination.parent().ok_or_else(|| {
+            (
+                EXIT_IO,
+                format!("asset destination has no parent: {}", destination.display()),
+            )
+        })?;
+        fs::create_dir_all(parent).map_err(|error| {
+            (
+                EXIT_IO,
+                format!("cannot create asset destination directory: {error}"),
+            )
+        })?;
+        fs::copy(&source_path, &destination).map_err(|error| {
+            (
+                EXIT_IO,
+                format!(
+                    "cannot copy asset {} to {}: {error}",
+                    source_path.display(),
+                    destination.display()
+                ),
+            )
+        })?;
+        let bytes = fs::read(&destination).map_err(|error| {
+            (
+                EXIT_IO,
+                format!(
+                    "cannot read copied asset {}: {error}",
+                    destination.display()
+                ),
+            )
+        })?;
+        references.push(
+            ApplicationArtifactReference::from_bytes(bundle_path, &bytes)
+                .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?,
+        );
+    }
+    Ok(())
 }
 
 fn write_runtime_compilation_unit(

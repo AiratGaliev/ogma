@@ -21,7 +21,7 @@ USAGE:
   ogma inspect <program.ogmb>
   ogma run <program.ogmb> [resource options]
   ogma deps plan [options]        Validate pnpm v9 lockfile and emit a deterministic dependency plan.
-  ogma build <entry> -o <dir> --target <triple> --compiler-revision <sha> --runtime-revision <sha>
+  ogma build <entry> -o <dir> --target <triple> --compiler-revision <sha> --runtime-revision <sha> [--assets <dir>] [--runtime-profile-report <json> --runtime-profile <id>] [--module-graph <json>]
   ogma dap [--stdio]             Start the optional Debug Adapter Protocol server.
 
 COMMANDS:

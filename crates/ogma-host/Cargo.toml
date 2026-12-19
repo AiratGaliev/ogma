@@ -1,0 +1,23 @@
+[package]
+name = "ogma-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal self-contained Rust Runtime host for packaged Ogma applications"
+
+[[bin]]
+name = "ogma-host"
+path = "src/main.rs"
+
+[dependencies]
+ogma-bytecode.workspace = true
+ogma-embedding.workspace = true
+ogma-packaging.workspace = true
+ogma-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
