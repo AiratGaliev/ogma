@@ -2220,7 +2220,13 @@ fn normalize_module_references(references: Vec<ModuleReference>) -> Vec<ModuleRe
         .collect()
 }
 
-fn resolve_module_graph(
+/// Resolves the authoritative Host Module, capability, feature and Native Provider
+/// closure for a target-specific application dependency plan.
+///
+/// This is the same resolver used by OGM-68 manifest construction. Build planners may
+/// call it before native linking is available to inspect a deterministic dependency plan;
+/// an executable application must still link/register the corresponding host modules.
+pub fn resolve_module_graph(
     input: ModuleGraphInput,
     target_triple: &str,
     runtime_abi: RuntimeAbiRecord,

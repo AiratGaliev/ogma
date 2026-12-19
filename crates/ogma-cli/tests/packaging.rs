@@ -149,6 +149,162 @@ fn deps_plan_requires_an_explicit_target_and_rejects_unknown_options() {
 }
 
 #[test]
+fn deps_plan_composes_pnpm_runtime_profile_and_host_module_closure() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let profile_report = directory.path().join("runtime-profile.json");
+    let module_graph = directory.path().join("module-graph.json");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(
+        &profile_report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "portable-interpreter-release": {
+                    "buildMode": "release",
+                    "executionBackend": "portable-interpreter",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "runtime-core"],
+                    "strippedComponents": ["native-aot-execution"],
+                    "featureFlags": ["runtime.core"]
+                }
+            }
+        }"#,
+    )
+    .expect("write runtime profile report");
+    fs::write(
+        &module_graph,
+        r#"{
+            "format": "ogma.application-module-graph",
+            "version": 1,
+            "modules": [
+                {
+                    "specifier": "ogma:root",
+                    "version": "1.0.0",
+                    "kind": "host",
+                    "dependencies": ["ogma:leaf"],
+                    "exports": ["run"],
+                    "required_features": ["runtime.core"],
+                    "required_capabilities": [],
+                    "native_requirements": []
+                },
+                {
+                    "specifier": "ogma:leaf",
+                    "version": "1.0.0",
+                    "kind": "host",
+                    "dependencies": [],
+                    "exports": ["value"],
+                    "required_features": [],
+                    "required_capabilities": [],
+                    "native_requirements": []
+                },
+                {
+                    "specifier": "ogma:unused",
+                    "version": "1.0.0",
+                    "kind": "host",
+                    "dependencies": [],
+                    "exports": ["unused"],
+                    "required_features": [],
+                    "required_capabilities": [],
+                    "native_requirements": []
+                }
+            ],
+            "roots": ["ogma:root"],
+            "runtime_imports": [
+                {
+                    "from": "application",
+                    "specifier": "ogma:root",
+                    "imported_names": ["run"]
+                }
+            ],
+            "native_module_references": [],
+            "granted_capabilities": [],
+            "enabled_native_requirements": []
+        }"#,
+    )
+    .expect("write module graph");
+
+    let args = [
+        "deps",
+        "plan",
+        "--package-json",
+        package_json.to_str().expect("package path"),
+        "--lockfile",
+        lockfile.to_str().expect("lockfile path"),
+        "--target",
+        env!("OGMA_CLI_TARGET_TRIPLE"),
+        "--module-graph",
+        module_graph.to_str().expect("module graph path"),
+        "--runtime-profile-report",
+        profile_report.to_str().expect("profile report path"),
+        "--runtime-profile",
+        "portable-interpreter-release",
+    ];
+    let output = run_cli(&args);
+    assert!(
+        output.status.success(),
+        "composed dependency plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let plan: Value = serde_json::from_slice(&output.stdout).expect("composed build plan JSON");
+    assert_eq!(plan["format"], "ogma.application-build-plan");
+    assert_eq!(plan["version"], 1);
+    assert_eq!(plan["target_triple"], env!("OGMA_CLI_TARGET_TRIPLE"));
+    assert_eq!(plan["package_graph"]["format"], "ogma.pnpm-build-plan");
+    assert_eq!(
+        plan["package_graph"]["packages"].as_array().map(Vec::len),
+        Some(4)
+    );
+    assert_eq!(
+        plan["runtime_component_profile"]["profile_id"],
+        "portable-interpreter-release"
+    );
+    assert_eq!(
+        plan["module_graph"]["roots"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        plan["module_graph"]["included_modules"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        plan["module_graph"]["stripped_modules"],
+        serde_json::json!(["ogma:unused"])
+    );
+    assert_eq!(
+        plan["module_graph"]["required_features"],
+        serde_json::json!(["runtime.core"])
+    );
+
+    let repeated = run_cli(&args);
+    assert!(
+        repeated.status.success(),
+        "repeated composed plan failed: {}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert_eq!(
+        output.stdout, repeated.stdout,
+        "composed plan must be deterministic"
+    );
+}
+
+#[test]
 fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() {
     let directory = TestDirectory::new();
     let package_json = directory.path().join("package.json");

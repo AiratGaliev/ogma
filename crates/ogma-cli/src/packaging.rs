@@ -7,8 +7,9 @@ use crate::cli::{
 };
 use crate::compiler::compile_file;
 use ogma_hybrid_artifacts::{
-    FunctionSelectionInput, HybridBuildInput, ModuleGraphInput, PortableArtifactInput, ProfileMode,
-    RuntimeAbiRecord, SelectionOverride, build_manifest,
+    FunctionSelectionInput, HybridBuildInput, ModuleGraphInput, ModuleGraphRecord,
+    PortableArtifactInput, ProfileMode, RuntimeAbiRecord, RuntimeComponentProfileRecord,
+    SelectionOverride, build_manifest, resolve_module_graph,
 };
 use ogma_node_compat::{
     AuthorizedPackage, NodePackageResolver, PackageGraph, ResolverConfig, StdPackageFileSystem,
@@ -17,6 +18,7 @@ use ogma_packaging::{
     ApplicationArtifactReference, ApplicationManifest, ApplicationManifestInput, PnpmBuildPlan,
     PnpmLockfile, PnpmPlanOptions,
 };
+use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,10 +27,21 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static BUILD_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize)]
+struct ApplicationDependencyPlan<'a> {
+    format: &'static str,
+    version: u16,
+    target_triple: &'a str,
+    package_graph: &'a PnpmBuildPlan,
+    runtime_component_profile: Option<&'a RuntimeComponentProfileRecord>,
+    module_graph: &'a ModuleGraphRecord,
+}
+
 pub(crate) fn deps_command(args: &[String]) -> u8 {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!(
-            "ogma deps plan [--package-json package.json] [--lockfile pnpm-lock.yaml] \\\n             --target <triple> [--importer .] [--include-dev] [--output plan.json]"
+            "ogma deps plan [--package-json package.json] [--lockfile pnpm-lock.yaml] \\\n             --target <triple> [--importer .] [--include-dev] \\\n             [--module-graph graph.json] [--runtime-profile-report report.json --runtime-profile <id>] \\\n             [--output plan.json]"
         );
         return if args.is_empty() {
             EXIT_USAGE
@@ -49,7 +62,7 @@ pub(crate) fn deps_command(args: &[String]) -> u8 {
 fn deps_plan_command(args: &[String]) -> u8 {
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "ogma deps plan [--package-json package.json] [--lockfile pnpm-lock.yaml] \\\n             --target <triple> [--importer .] [--include-dev] [--output plan.json]"
+            "ogma deps plan [--package-json package.json] [--lockfile pnpm-lock.yaml] \\\n             --target <triple> [--importer .] [--include-dev] \\\n             [--module-graph graph.json] [--runtime-profile-report report.json --runtime-profile <id>] \\\n             [--output plan.json]"
         );
         return EXIT_SUCCESS;
     }
@@ -60,6 +73,9 @@ fn deps_plan_command(args: &[String]) -> u8 {
     let mut target = None;
     let mut output = None;
     let mut include_dev_dependencies = false;
+    let mut module_graph_path = None;
+    let mut runtime_profile_report = None;
+    let mut runtime_profile = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -72,7 +88,14 @@ fn deps_plan_command(args: &[String]) -> u8 {
                 }
                 include_dev_dependencies = true;
             }
-            "--package-json" | "--lockfile" | "--importer" | "--target" | "--output" => {
+            "--package-json"
+            | "--lockfile"
+            | "--importer"
+            | "--target"
+            | "--output"
+            | "--module-graph"
+            | "--runtime-profile-report"
+            | "--runtime-profile" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("error: missing value after {option}");
@@ -91,6 +114,27 @@ fn deps_plan_command(args: &[String]) -> u8 {
                     "--output" => {
                         if output.replace(PathBuf::from(value)).is_some() {
                             eprintln!("error: --output may be specified only once");
+                            return EXIT_USAGE;
+                        }
+                    }
+                    "--module-graph" => {
+                        if module_graph_path.replace(PathBuf::from(value)).is_some() {
+                            eprintln!("error: --module-graph may be specified only once");
+                            return EXIT_USAGE;
+                        }
+                    }
+                    "--runtime-profile-report" => {
+                        if runtime_profile_report
+                            .replace(PathBuf::from(value))
+                            .is_some()
+                        {
+                            eprintln!("error: --runtime-profile-report may be specified only once");
+                            return EXIT_USAGE;
+                        }
+                    }
+                    "--runtime-profile" => {
+                        if runtime_profile.replace(value.clone()).is_some() {
+                            eprintln!("error: --runtime-profile may be specified only once");
                             return EXIT_USAGE;
                         }
                     }
@@ -113,6 +157,13 @@ fn deps_plan_command(args: &[String]) -> u8 {
         eprintln!("error: deps plan requires --target; target selection must be explicit");
         return EXIT_USAGE;
     };
+
+    if runtime_profile_report.is_some() != runtime_profile.is_some() {
+        eprintln!(
+            "error: --runtime-profile-report and --runtime-profile must be supplied together"
+        );
+        return EXIT_USAGE;
+    }
 
     let package_json_contents = match fs::read_to_string(&package_json) {
         Ok(contents) => contents,
@@ -142,7 +193,7 @@ fn deps_plan_command(args: &[String]) -> u8 {
         &package_json_contents,
         &PnpmPlanOptions {
             importer,
-            target_triple,
+            target_triple: target_triple.clone(),
             include_dev_dependencies,
         },
     ) {
@@ -152,7 +203,75 @@ fn deps_plan_command(args: &[String]) -> u8 {
             return EXIT_ARTIFACT;
         }
     };
-    let serialized = match serde_json::to_vec_pretty(&plan) {
+    let composed_graph = module_graph_path.is_some() || runtime_profile_report.is_some();
+    let mut host_module_count = 0;
+    let mut stripped_module_count = 0;
+    let mut provider_count = 0;
+    let serialized = if composed_graph {
+        let runtime_component_profile = match (&runtime_profile_report, &runtime_profile) {
+            (Some(report), Some(profile_id)) => {
+                match packaging_config::load_runtime_profile(report, profile_id) {
+                    Ok(profile) => Some(profile),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return EXIT_ARTIFACT;
+                    }
+                }
+            }
+            (None, None) => None,
+            _ => unreachable!("paired runtime profile arguments were validated above"),
+        };
+        let enabled_features = runtime_component_profile
+            .as_ref()
+            .map(|profile| profile.feature_flags.clone())
+            .unwrap_or_default();
+        let graph_input = match &module_graph_path {
+            Some(path) => {
+                match packaging_config::load_module_graph(path, &target_triple, enabled_features) {
+                    Ok(graph) => graph,
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return EXIT_ARTIFACT;
+                    }
+                }
+            }
+            None => ModuleGraphInput::default(),
+        };
+        let abi = ogma_embedding::OgmaAbiVersion::current();
+        let module_graph = match resolve_module_graph(
+            graph_input,
+            &target_triple,
+            RuntimeAbiRecord {
+                major: abi.major,
+                minimum_minor: abi.minor,
+                patch: abi.patch,
+                feature_bits: abi.features,
+            },
+        ) {
+            Ok(graph) => graph,
+            Err(error) => {
+                eprintln!("cannot resolve application Host Module/Provider graph: {error:#}");
+                return EXIT_ARTIFACT;
+            }
+        };
+        host_module_count = module_graph.included_modules.len();
+        stripped_module_count = module_graph.stripped_modules.len();
+        provider_count = module_graph
+            .native_provider_plan
+            .as_ref()
+            .map_or(0, |provider_plan| provider_plan.providers.len());
+        serde_json::to_vec_pretty(&ApplicationDependencyPlan {
+            format: "ogma.application-build-plan",
+            version: 1,
+            target_triple: &target_triple,
+            package_graph: &plan,
+            runtime_component_profile: runtime_component_profile.as_ref(),
+            module_graph: &module_graph,
+        })
+    } else {
+        serde_json::to_vec_pretty(&plan)
+    };
+    let serialized = match serialized {
         Ok(serialized) => serialized,
         Err(error) => {
             eprintln!("cannot serialize dependency plan: {error}");
@@ -173,6 +292,10 @@ fn deps_plan_command(args: &[String]) -> u8 {
                 "packages": plan.packages.len(),
                 "edges": plan.edges.len(),
                 "lockfile_sha256": plan.lockfile_sha256,
+                "composed": composed_graph,
+                "host_modules": host_module_count,
+                "stripped_host_modules": stripped_module_count,
+                "native_providers": provider_count,
             })
         );
     } else {
@@ -668,6 +791,9 @@ fn build_application_staged(
             ..ModuleGraphInput::default()
         },
     };
+
+    packaging_config::ensure_runtime_graph_is_linked(&module_graph)
+        .map_err(|error| (EXIT_ARTIFACT, error))?;
 
     let abi = ogma_embedding::OgmaAbiVersion::current();
     let hybrid_manifest = build_manifest(HybridBuildInput {

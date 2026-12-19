@@ -155,17 +155,6 @@ pub(crate) fn load_module_graph(
         None => None,
     };
 
-    if !config.roots.is_empty()
-        || !config.runtime_imports.is_empty()
-        || !config.native_module_references.is_empty()
-        || native_provider_plan.is_some()
-    {
-        return Err(
-            "the bundled ogma-host currently has no statically registered Host Module table or linked Native Provider implementations; refusing to package a non-empty runtime host closure"
-                .to_owned(),
-        );
-    }
-
     Ok(ModuleGraphInput {
         modules: config.modules,
         roots: config.roots,
@@ -176,6 +165,20 @@ pub(crate) fn load_module_graph(
         enabled_native_requirements: config.enabled_native_requirements,
         native_provider_plan,
     })
+}
+
+pub(crate) fn ensure_runtime_graph_is_linked(graph: &ModuleGraphInput) -> Result<(), String> {
+    if !graph.roots.is_empty()
+        || !graph.runtime_imports.is_empty()
+        || !graph.native_module_references.is_empty()
+        || graph.native_provider_plan.is_some()
+    {
+        return Err(
+            "the bundled ogma-host currently has no statically registered Host Module table or linked Native Provider implementations; refusing to package a non-empty runtime host closure"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn resolve_config_file(root: &Path, path: &Path, label: &str) -> Result<PathBuf, String> {

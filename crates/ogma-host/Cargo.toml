@@ -10,6 +10,7 @@ description = "Minimal self-contained Rust Runtime host for packaged Ogma applic
 [[bin]]
 name = "ogma-host"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 ogma-bytecode.workspace = true

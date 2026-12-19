@@ -20,7 +20,7 @@ USAGE:
   ogma compile <source.js|source.mjs|source.ts|source.tsx> -o <program.ogmb> [--module|--script] [--emit ogmb|rust]
   ogma inspect <program.ogmb>
   ogma run <program.ogmb> [resource options]
-  ogma deps plan [options]        Validate pnpm v9 lockfile and emit a deterministic dependency plan.
+  ogma deps plan [options]        Validate pnpm and optionally compose OGM-28/Host Module/Provider/Cargo build graphs.
   ogma build <entry> -o <dir> --target <triple> --compiler-revision <sha> --runtime-revision <sha> [--assets <dir>] [--runtime-profile-report <json> --runtime-profile <id>] [--module-graph <json>]
   ogma dap [--stdio]             Start the optional Debug Adapter Protocol server.
 
@@ -28,7 +28,7 @@ COMMANDS:
   compile   Compile JavaScript or the pinned TypeScript subset through the production frontend/compiler to verified OGMB v1.
   inspect   Validate and display OGMB container, function and source/debug metadata.
   run       Verify persisted OGMB and execute it through the production Runtime/interpreter.
-  deps plan Validate pnpm 12.18.0/lockfile v9 and produce the target dependency graph.
+  deps plan Validate pnpm 12.18.0/lockfile v9; optional inputs compose the OGM-28 and Host Module/Provider/Cargo dependency graphs.
   build     Compile a minimal JS/TS application and package a verified OGMB interpreter bundle.
   dap       Serve DAP over stdio (requires --features dap-transport).
 
