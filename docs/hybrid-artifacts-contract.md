@@ -54,9 +54,9 @@ Manifest v1.2.0 may include a Native Provider build-plan snapshot composed by `o
 
 ## Target and ABI policy
 
-Portable-only manifests use the explicit `portable` target marker and contain no native objects or native module entries.
+Portable-only manifests without a Native Provider plan use the explicit `portable` target marker and contain no native objects or native module entries. When a static Native Provider plan is present but no AOT object has been emitted, the manifest records the concrete Cargo target triple with `support_status = provider-only`; architecture and object format are `not_emitted` because this inventory does not claim an AOT object. The provider plan target must match this persisted target during manifest validation.
 
-The only native target admitted by this initial evidence contract is `x86_64-unknown-linux-gnu` with 64-bit little-endian ELF objects. Its status is `host-proof-only`, not product support. Under the OGM-62 NO-GO decision, `production_backend_selected` must remain false.
+The only native AOT object target admitted by this initial evidence contract is `x86_64-unknown-linux-gnu` with 64-bit little-endian ELF objects. Its status is `host-proof-only`, not product support. A `provider-only` target records static Cargo provider selection, not a general native AOT support claim. Under the OGM-62 NO-GO decision, `production_backend_selected` must remain false.
 
 A native manifest must require both canonical Runtime ABI features:
 

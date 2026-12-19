@@ -673,7 +673,7 @@ pub struct RuntimeAbiRecord {
     pub feature_bits: u64,
 }
 
-/// Target facts decoded from the exact emitted object files.
+/// Target identity plus object facts decoded from exact emitted native objects when present.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetRecord {
@@ -687,7 +687,8 @@ pub struct TargetRecord {
     pub pointer_width_bits: u8,
     /// Endianness.
     pub endianness: String,
-    /// portable for OGMB-only profiles; host-proof-only for experimental native objects.
+    /// portable for OGMB-only profiles; provider-only when Cargo providers are selected
+    /// without emitted native objects; host-proof-only for experimental native objects.
     pub support_status: String,
 }
 
@@ -1133,12 +1134,10 @@ impl HybridManifest {
             "manifest feature flags omit a required host/module feature"
         );
         validate_native_provider_plan(&self.module_graph, self.runtime_abi)?;
-        if let Some(provider_plan) = &self.module_graph.native_provider_plan
-            && !self.native_objects.is_empty()
-        {
+        if let Some(provider_plan) = &self.module_graph.native_provider_plan {
             ensure!(
                 provider_plan.target_triple == self.target.triple,
-                "Native Provider Cargo target differs from the native object target"
+                "Native Provider Cargo target differs from the application target"
             );
         }
         validate_runtime_component_profile(
@@ -1187,15 +1186,27 @@ impl HybridManifest {
             "OGM-68 must not select a production backend"
         );
         if self.native_objects.is_empty() {
-            ensure!(
-                self.target.triple == "portable"
-                    && self.target.architecture == "portable"
-                    && self.target.object_format == "none"
-                    && self.target.pointer_width_bits == 0
-                    && self.target.endianness == "not_applicable"
-                    && self.target.support_status == "portable",
-                "portable-only target metadata is inconsistent"
-            );
+            if let Some(provider_plan) = &self.module_graph.native_provider_plan {
+                ensure!(
+                    self.target.triple == provider_plan.target_triple
+                        && self.target.architecture == "not_emitted"
+                        && self.target.object_format == "not_emitted"
+                        && self.target.pointer_width_bits == 0
+                        && self.target.endianness == "not_applicable"
+                        && self.target.support_status == "provider-only",
+                    "provider-only target metadata is inconsistent"
+                );
+            } else {
+                ensure!(
+                    self.target.triple == "portable"
+                        && self.target.architecture == "portable"
+                        && self.target.object_format == "none"
+                        && self.target.pointer_width_bits == 0
+                        && self.target.endianness == "not_applicable"
+                        && self.target.support_status == "portable",
+                    "portable-only target metadata is inconsistent"
+                );
+            }
         } else {
             ensure!(
                 self.target.triple == "x86_64-unknown-linux-gnu"
@@ -1832,13 +1843,26 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
             endianness: item.endianness.clone(),
             support_status: "host-proof-only".to_owned(),
         })
-        .unwrap_or_else(|| TargetRecord {
-            triple: "portable".to_owned(),
-            architecture: "portable".to_owned(),
-            object_format: "none".to_owned(),
-            pointer_width_bits: 0,
-            endianness: "not_applicable".to_owned(),
-            support_status: "portable".to_owned(),
+        .unwrap_or_else(|| {
+            if input.module_graph.native_provider_plan.is_some() {
+                TargetRecord {
+                    triple: input.target_triple.clone(),
+                    architecture: "not_emitted".to_owned(),
+                    object_format: "not_emitted".to_owned(),
+                    pointer_width_bits: 0,
+                    endianness: "not_applicable".to_owned(),
+                    support_status: "provider-only".to_owned(),
+                }
+            } else {
+                TargetRecord {
+                    triple: "portable".to_owned(),
+                    architecture: "portable".to_owned(),
+                    object_format: "none".to_owned(),
+                    pointer_width_bits: 0,
+                    endianness: "not_applicable".to_owned(),
+                    support_status: "portable".to_owned(),
+                }
+            }
         });
 
     let mut native_objects = Vec::new();
@@ -4289,6 +4313,28 @@ mod tests {
             provider_plan.root_requirements,
             BTreeSet::from(["native.storage.read".to_owned()])
         );
+        assert!(
+            manifest.native_objects.is_empty(),
+            "regression fixture must exercise provider plans before native objects are emitted"
+        );
+        assert_eq!(manifest.target.triple, target_lexicon::HOST.to_string());
+        assert_eq!(manifest.target.support_status, "provider-only");
+        assert_eq!(manifest.target.architecture, "not_emitted");
+        let mut mismatched_provider_target = manifest.clone();
+        let mismatched_plan = mismatched_provider_target
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap();
+        mismatched_plan.target_triple = "aarch64-unknown-linux-gnu".to_owned();
+        mismatched_plan.providers[0]
+            .supported_targets
+            .insert("aarch64-unknown-linux-gnu".to_owned());
+        assert!(
+            mismatched_provider_target.validate_contract().is_err(),
+            "provider Cargo target must match the application target even before native objects exist"
+        );
+
         let mut invalid_provider_plan = manifest.clone();
         invalid_provider_plan
             .module_graph
