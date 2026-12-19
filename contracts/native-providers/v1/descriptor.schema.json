@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ogma.dev/contracts/native-providers/v1/descriptor.schema.json",
+  "title": "Ogma Native Provider Descriptor v1",
+  "description": "Declarative metadata for a trusted statically linked Rust Native Provider. Cargo remains the Rust dependency resolver.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "descriptorVersion",
+    "providerId",
+    "version",
+    "abiMajor",
+    "minimumAbiMinor",
+    "maximumAbiMinor",
+    "supportedTargets",
+    "provides",
+    "requires",
+    "cargoPackageId",
+    "cargoTargetName",
+    "requiredCargoFeatures"
+  ],
+  "properties": {
+    "descriptorVersion": {
+      "const": 1
+    },
+    "providerId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9]*(?:[._-][a-z][a-z0-9]*)*$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$"
+    },
+    "abiMajor": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "minimumAbiMinor": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "maximumAbiMinor": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "supportedTargets": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 3,
+        "pattern": "^[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+$",
+        "maxLength": 128
+      }
+    },
+    "provides": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^native\\.[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?:\\.[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*)*$"
+      }
+    },
+    "requires": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^native\\.[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*(?:\\.[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*)*$"
+      }
+    },
+    "cargoPackageId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s\\u0000]+$"
+    },
+    "cargoTargetName": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "requiredCargoFeatures": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)[^\\s\\u0000]+$"
+      }
+    }
+  }
+}

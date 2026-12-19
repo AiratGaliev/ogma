@@ -7,6 +7,11 @@ use anyhow::{Context as _, Result, ensure};
 use object::{Object, ObjectSymbol};
 pub use ogma_bytecode::sha256_hex;
 use ogma_bytecode::verify_register_artifact_from_manifest;
+use ogma_embedding::{
+    CargoProviderTarget, CargoResolvedGraph, CargoResolvedPackage, MAX_NATIVE_PROVIDER_CLOSURE,
+    MAX_NATIVE_PROVIDER_DEPTH, NATIVE_PROVIDER_DESCRIPTOR_VERSION, NativeProviderBuildPlan,
+    NativeProviderDescriptorV1,
+};
 use ogma_node_compat::{AdapterAvailability, BuiltinOwner, BuiltinRegistry, ImplementationStatus};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +23,7 @@ use std::{
 /// Stable identifier for the hybrid artifact manifest format.
 pub const HYBRID_ARTIFACT_FORMAT: &str = "ogma.hybrid-artifacts";
 /// Version of the serialized hybrid artifact manifest schema.
-pub const HYBRID_ARTIFACT_VERSION: &str = "1.0.0";
+pub const HYBRID_ARTIFACT_VERSION: &str = "1.2.0";
 /// Version of the backend-neutral Core IR contract recorded in the manifest.
 pub const CORE_IR_CONTRACT_VERSION: &str = "1.0.0";
 /// Version of the portable OGMB container accepted as a fallback artifact.
@@ -455,8 +460,203 @@ pub struct ModuleGraphInput {
     pub enabled_features: BTreeSet<String>,
     /// Permissions granted by the host.
     pub granted_capabilities: BTreeSet<String>,
-    /// Native services made available by the upstream provider/build resolver.
-    pub available_native_services: BTreeSet<String>,
+    /// Logical Native requirement allow-list from the OGM-25 profile contract.
+    /// This is availability only; it never selects or identifies a Rust Provider.
+    pub enabled_native_requirements: BTreeSet<String>,
+    /// Provider closure resolved by the Host Integration registry against Cargo metadata.
+    /// Required Native services cannot be accepted from an unverified string allow-list.
+    pub native_provider_plan: Option<NativeProviderBuildPlan>,
+}
+
+/// Converts the JSON output of `cargo metadata --format-version 1 --filter-platform TARGET`
+/// into the exact package/feature/target inventory consumed by the Native Provider registry.
+///
+/// This function does not resolve packages or features. Cargo's `resolve.nodes` remains the
+/// source of truth, and packages omitted from that target-filtered graph cannot satisfy providers.
+pub fn cargo_resolved_graph_from_metadata_json(
+    metadata_json: &str,
+    target_triple: &str,
+    host_root_package_ids: BTreeSet<String>,
+) -> Result<CargoResolvedGraph> {
+    let metadata: serde_json::Value =
+        serde_json::from_str(metadata_json).context("Cargo metadata is not valid JSON")?;
+    let packages = metadata
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .context("Cargo metadata has no packages array")?;
+    let nodes = metadata
+        .get("resolve")
+        .and_then(|resolve| resolve.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+        .context("Cargo metadata has no resolved package nodes; run cargo metadata with a resolved workspace")?;
+
+    let mut resolved_features = BTreeMap::<String, (BTreeSet<String>, BTreeSet<String>)>::new();
+    for node in nodes {
+        let id = node
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("Cargo resolve node has no package ID")?;
+        let features = node
+            .get("features")
+            .and_then(serde_json::Value::as_array)
+            .context("Cargo resolve node has no feature list")?
+            .iter()
+            .map(|feature| {
+                feature
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("Cargo resolve node contains a non-string feature")
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        let dependencies = node
+            .get("deps")
+            .and_then(serde_json::Value::as_array)
+            .context("Cargo resolve node has no dependency list")?
+            .iter()
+            .map(|dependency| {
+                let package_id = dependency
+                    .get("pkg")
+                    .and_then(serde_json::Value::as_str)
+                    .context("Cargo dependency has no package ID")?;
+                let dep_kinds = dependency
+                    .get("dep_kinds")
+                    .and_then(serde_json::Value::as_array)
+                    .context("Cargo dependency has no dependency-kind list")?;
+                let is_normal = dep_kinds.iter().any(|kind| {
+                    kind.get("kind").is_some_and(|value| value.is_null())
+                        || kind.get("kind").and_then(serde_json::Value::as_str) == Some("normal")
+                });
+                Ok((package_id.to_owned(), is_normal))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(package_id, is_normal)| is_normal.then_some(package_id))
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            resolved_features
+                .insert(id.to_owned(), (features, dependencies))
+                .is_none(),
+            "Cargo metadata contains duplicate resolved node {id}"
+        );
+    }
+
+    let mut resolved_packages = Vec::with_capacity(resolved_features.len());
+    for (id, (enabled_features, dependencies)) in resolved_features {
+        let package = packages
+            .iter()
+            .find(|package| {
+                package.get("id").and_then(serde_json::Value::as_str) == Some(id.as_str())
+            })
+            .with_context(|| format!("Cargo resolved node {id} has no package record"))?;
+        let name = package
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .context("Cargo package has no name")?
+            .to_owned();
+        let version = package
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .context("Cargo package has no version")?
+            .to_owned();
+        let source = package
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let targets = package
+            .get("targets")
+            .and_then(serde_json::Value::as_array)
+            .context("Cargo package has no target list")?
+            .iter()
+            .map(|target| {
+                let name = target
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .context("Cargo target has no name")?
+                    .to_owned();
+                let crate_types = target
+                    .get("crate_types")
+                    .and_then(serde_json::Value::as_array)
+                    .context("Cargo target has no crate_types list")?
+                    .iter()
+                    .map(|kind| {
+                        kind.as_str()
+                            .map(str::to_owned)
+                            .context("Cargo target crate type is not a string")
+                    })
+                    .collect::<Result<BTreeSet<_>>>()?;
+                Ok(CargoProviderTarget { name, crate_types })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        resolved_packages.push(CargoResolvedPackage {
+            id,
+            name,
+            version,
+            source,
+            enabled_features,
+            targets,
+            dependencies,
+        });
+    }
+    CargoResolvedGraph::new(target_triple, host_root_package_ids, resolved_packages)
+        .map_err(Into::into)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeProviderDescriptorJson {
+    descriptor_version: u16,
+    provider_id: String,
+    version: String,
+    abi_major: u16,
+    minimum_abi_minor: u16,
+    maximum_abi_minor: u16,
+    supported_targets: Vec<String>,
+    provides: Vec<String>,
+    requires: Vec<String>,
+    cargo_package_id: String,
+    cargo_target_name: String,
+    required_cargo_features: Vec<String>,
+}
+
+fn unique_native_provider_values(field: &str, values: Vec<String>) -> Result<BTreeSet<String>> {
+    let result = values.iter().cloned().collect::<BTreeSet<_>>();
+    ensure!(
+        result.len() == values.len(),
+        "Native Provider field {field} contains duplicate values"
+    );
+    Ok(result)
+}
+
+/// Parses and validates a versioned Native Provider descriptor JSON document.
+///
+/// The typed serde contract rejects unknown fields and duplicate object keys. Array values
+/// are checked for uniqueness before constructing the typed Host Integration descriptor.
+/// Runtime registration performs semantic validation again, so JSON parsing is not a trust
+/// boundary.
+pub fn native_provider_descriptor_from_json(
+    descriptor_json: &str,
+) -> Result<NativeProviderDescriptorV1> {
+    let parsed: NativeProviderDescriptorJson = serde_json::from_str(descriptor_json)
+        .context("Native Provider descriptor is not valid JSON or violates its v1 JSON shape")?;
+    ensure!(
+        parsed.descriptor_version == NATIVE_PROVIDER_DESCRIPTOR_VERSION,
+        "unsupported Native Provider descriptor version"
+    );
+    let descriptor = NativeProviderDescriptorV1::new(
+        parsed.provider_id,
+        parsed.version,
+        parsed.abi_major,
+        parsed.minimum_abi_minor,
+        parsed.maximum_abi_minor,
+        unique_native_provider_values("supportedTargets", parsed.supported_targets)?,
+        unique_native_provider_values("provides", parsed.provides)?,
+        unique_native_provider_values("requires", parsed.requires)?,
+        parsed.cargo_package_id,
+        parsed.cargo_target_name,
+        unique_native_provider_values("requiredCargoFeatures", parsed.required_cargo_features)?,
+    );
+    descriptor.validate()?;
+    Ok(descriptor)
 }
 
 /// Runtime ABI version recorded by the application build.
@@ -473,7 +673,7 @@ pub struct RuntimeAbiRecord {
     pub feature_bits: u64,
 }
 
-/// Target facts decoded from the exact emitted object files.
+/// Target identity plus object facts decoded from exact emitted native objects when present.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetRecord {
@@ -487,7 +687,8 @@ pub struct TargetRecord {
     pub pointer_width_bits: u8,
     /// Endianness.
     pub endianness: String,
-    /// portable for OGMB-only profiles; host-proof-only for experimental native objects.
+    /// portable for OGMB-only profiles; provider-only when Cargo providers are selected
+    /// without emitted native objects; host-proof-only for experimental native objects.
     pub support_status: String,
 }
 
@@ -659,6 +860,92 @@ pub struct NativeModuleEntryRecord {
     pub signature: String,
 }
 
+/// One provider's Cargo provenance and linkable target retained in a manifest.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeProviderRecord {
+    /// Stable provider identity.
+    pub provider_id: String,
+    /// Provider semantic version.
+    pub version: String,
+    /// OGM ABI major supported by this provider.
+    pub abi_major: u16,
+    /// Minimum OGM ABI minor supported by this provider.
+    pub minimum_abi_minor: u16,
+    /// Maximum OGM ABI minor supported by this provider.
+    pub maximum_abi_minor: u16,
+    /// Target triples declared by the Provider descriptor.
+    pub supported_targets: BTreeSet<String>,
+    /// Logical Native requirements implemented by this Provider.
+    pub provides: BTreeSet<String>,
+    /// Logical Native requirements consumed by this Provider.
+    pub requires: BTreeSet<String>,
+    /// Cargo features declared as required by the Provider descriptor.
+    pub required_cargo_features: BTreeSet<String>,
+    /// Exact Cargo package ID.
+    pub cargo_package_id: String,
+    /// Cargo package name.
+    pub cargo_package_name: String,
+    /// Cargo-resolved package version.
+    pub cargo_package_version: String,
+    /// Cargo source identity; absent for local workspace packages.
+    pub cargo_source: Option<String>,
+    /// Features Cargo enabled for this package and target.
+    pub cargo_enabled_features: BTreeSet<String>,
+    /// Cargo library target selected for this provider.
+    pub cargo_target_name: String,
+    /// Crate types emitted by the selected Cargo target.
+    pub artifact_crate_types: BTreeSet<String>,
+}
+
+/// One logical requirement-to-provider mapping in the resolved closure.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRequirementProviderRecord {
+    /// Logical Native requirement ID.
+    pub requirement_id: String,
+    /// Selected provider ID.
+    pub provider_id: String,
+}
+
+/// One included native library target in the provider build plan.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeProviderArtifactRecord {
+    /// Provider that owns this artifact.
+    pub provider_id: String,
+    /// Exact Cargo package ID.
+    pub cargo_package_id: String,
+    /// Cargo library target name.
+    pub cargo_target_name: String,
+    /// Static library crate types selected for linking.
+    pub crate_types: BTreeSet<String>,
+    /// Cargo features required by the provider descriptor and verified as enabled.
+    pub required_features: BTreeSet<String>,
+}
+
+/// Deterministic Native Provider closure composed with the retained Host Module graph.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeProviderPlanRecord {
+    /// Version of the Native Provider descriptor/plan contract.
+    pub version: u16,
+    /// Rust target triple validated against Cargo metadata.
+    pub target_triple: String,
+    /// Runtime ABI major used for provider compatibility checks.
+    pub runtime_abi_major: u16,
+    /// Runtime ABI minor used for provider compatibility checks.
+    pub runtime_abi_minor: u16,
+    /// Native requirements declared by the retained Host Module closure.
+    pub root_requirements: BTreeSet<String>,
+    /// Complete root and transitive requirement mappings.
+    pub requirement_mappings: Vec<NativeRequirementProviderRecord>,
+    /// Unique selected providers in stable provider-ID order.
+    pub providers: Vec<NativeProviderRecord>,
+    /// Native Cargo library targets included by the plan.
+    pub native_artifacts: Vec<NativeProviderArtifactRecord>,
+}
+
 /// Complete validated module closure and feature-strip result.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -679,6 +966,97 @@ pub struct ModuleGraphRecord {
     pub required_capabilities: BTreeSet<String>,
     /// Required logical native services of the included closure.
     pub required_native_services: BTreeSet<String>,
+    /// Logical Native requirement allow-list supplied by the selected Host Module profile.
+    pub enabled_native_requirements: BTreeSet<String>,
+    /// Validated provider closure for those services, absent when none are required.
+    pub native_provider_plan: Option<NativeProviderPlanRecord>,
+}
+
+/// Resolved logical runtime-component profile snapshot produced by the OGM-28 validator.
+///
+/// Ogma consumes this projection; it does not reimplement the component dependency resolver.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeComponentProfileRecord {
+    /// Stable profile ID from contracts/runtime-profiles/v1/profiles.json.
+    pub profile_id: String,
+    /// Logical build mode.
+    pub build_mode: String,
+    /// Logical execution backend.
+    pub execution_backend: String,
+    /// Logical host-compatibility overlay.
+    pub host_compatibility: String,
+    /// Exact transitive component closure from the validator report.
+    pub included_components: BTreeSet<String>,
+    /// Components excluded by the validated profile.
+    pub stripped_components: BTreeSet<String>,
+    /// Logical feature flags derived by the validator from the included component closure.
+    pub feature_flags: BTreeSet<String>,
+    /// SHA-256 of the exact OGM-28 report used to construct this snapshot.
+    pub report_sha256: String,
+    /// Repository revision recorded by the profile validator, when available.
+    pub repository_revision: Option<String>,
+}
+
+/// Parses one already-validated profile plan from the OGM-28 validator report.
+pub fn runtime_component_profile_from_report_json(
+    report_json: &str,
+    profile_id: &str,
+) -> Result<RuntimeComponentProfileRecord> {
+    let report: serde_json::Value =
+        serde_json::from_str(report_json).context("runtime profile report is not valid JSON")?;
+    ensure!(
+        report.get("result").and_then(serde_json::Value::as_str) == Some("PASS")
+            && report
+                .get("contractVersion")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1),
+        "runtime profile report is not a passing v1 OGM-28 report"
+    );
+    let plan = report
+        .get("profilePlans")
+        .and_then(|plans| plans.get(profile_id))
+        .with_context(|| format!("runtime profile report has no profile {profile_id:?}"))?;
+    let string = |key: &str| -> Result<String> {
+        plan.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("runtime profile {profile_id} has no string field {key}"))
+    };
+    let string_set = |key: &str| -> Result<BTreeSet<String>> {
+        let values = plan
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| format!("runtime profile {profile_id} has no array field {key}"))?;
+        let parsed = values
+            .iter()
+            .map(|value| {
+                value.as_str().map(str::to_owned).with_context(|| {
+                    format!("runtime profile {profile_id} field {key} contains a non-string")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let set = parsed.iter().cloned().collect::<BTreeSet<_>>();
+        ensure!(
+            set.len() == parsed.len(),
+            "runtime profile {profile_id} field {key} contains duplicates"
+        );
+        Ok(set)
+    };
+    Ok(RuntimeComponentProfileRecord {
+        profile_id: profile_id.to_owned(),
+        build_mode: string("buildMode")?,
+        execution_backend: string("executionBackend")?,
+        host_compatibility: string("hostCompatibility")?,
+        included_components: string_set("includedComponents")?,
+        stripped_components: string_set("strippedComponents")?,
+        feature_flags: string_set("featureFlags")?,
+        report_sha256: sha256_hex(report_json.as_bytes()),
+        repository_revision: report
+            .get("repositoryRevision")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
 }
 
 /// Versioned hybrid manifest consumed/validated before linking or execution.
@@ -703,6 +1081,8 @@ pub struct HybridManifest {
     pub build: BuildRecord,
     /// Full host/Node dependency closure.
     pub module_graph: ModuleGraphRecord,
+    /// Resolved logical runtime-component profile used to validate Host Integration inclusion.
+    pub runtime_component_profile: Option<RuntimeComponentProfileRecord>,
     /// Native object inventory.
     pub native_objects: Vec<NativeObjectRecord>,
     /// Native entry points owned by retained host modules.
@@ -753,6 +1133,19 @@ impl HybridManifest {
                 .is_subset(&self.feature_flags),
             "manifest feature flags omit a required host/module feature"
         );
+        validate_native_provider_plan(&self.module_graph, self.runtime_abi)?;
+        if let Some(provider_plan) = &self.module_graph.native_provider_plan {
+            ensure!(
+                provider_plan.target_triple == self.target.triple,
+                "Native Provider Cargo target differs from the application target"
+            );
+        }
+        validate_runtime_component_profile(
+            self.runtime_component_profile.as_ref(),
+            &self.feature_flags,
+            self.module_graph.native_provider_plan.is_some(),
+            &self.module_graph,
+        )?;
         ensure!(
             self.functions
                 .windows(2)
@@ -793,15 +1186,27 @@ impl HybridManifest {
             "OGM-68 must not select a production backend"
         );
         if self.native_objects.is_empty() {
-            ensure!(
-                self.target.triple == "portable"
-                    && self.target.architecture == "portable"
-                    && self.target.object_format == "none"
-                    && self.target.pointer_width_bits == 0
-                    && self.target.endianness == "not_applicable"
-                    && self.target.support_status == "portable",
-                "portable-only target metadata is inconsistent"
-            );
+            if let Some(provider_plan) = &self.module_graph.native_provider_plan {
+                ensure!(
+                    self.target.triple == provider_plan.target_triple
+                        && self.target.architecture == "not_emitted"
+                        && self.target.object_format == "not_emitted"
+                        && self.target.pointer_width_bits == 0
+                        && self.target.endianness == "not_applicable"
+                        && self.target.support_status == "provider-only",
+                    "provider-only target metadata is inconsistent"
+                );
+            } else {
+                ensure!(
+                    self.target.triple == "portable"
+                        && self.target.architecture == "portable"
+                        && self.target.object_format == "none"
+                        && self.target.pointer_width_bits == 0
+                        && self.target.endianness == "not_applicable"
+                        && self.target.support_status == "portable",
+                    "portable-only target metadata is inconsistent"
+                );
+            }
         } else {
             ensure!(
                 self.target.triple == "x86_64-unknown-linux-gnu"
@@ -1327,6 +1732,8 @@ pub struct HybridBuildInput {
     pub runtime_abi: RuntimeAbiRecord,
     /// Enabled profile features.
     pub feature_flags: BTreeSet<String>,
+    /// Resolved logical runtime-component profile snapshot from the OGM-28 validator.
+    pub runtime_component_profile: Option<RuntimeComponentProfileRecord>,
     /// Already-resolved host/Node graph and grants.
     pub module_graph: ModuleGraphInput,
     /// Native object inputs.
@@ -1436,13 +1843,26 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
             endianness: item.endianness.clone(),
             support_status: "host-proof-only".to_owned(),
         })
-        .unwrap_or_else(|| TargetRecord {
-            triple: "portable".to_owned(),
-            architecture: "portable".to_owned(),
-            object_format: "none".to_owned(),
-            pointer_width_bits: 0,
-            endianness: "not_applicable".to_owned(),
-            support_status: "portable".to_owned(),
+        .unwrap_or_else(|| {
+            if input.module_graph.native_provider_plan.is_some() {
+                TargetRecord {
+                    triple: input.target_triple.clone(),
+                    architecture: "not_emitted".to_owned(),
+                    object_format: "not_emitted".to_owned(),
+                    pointer_width_bits: 0,
+                    endianness: "not_applicable".to_owned(),
+                    support_status: "provider-only".to_owned(),
+                }
+            } else {
+                TargetRecord {
+                    triple: "portable".to_owned(),
+                    architecture: "portable".to_owned(),
+                    object_format: "none".to_owned(),
+                    pointer_width_bits: 0,
+                    endianness: "not_applicable".to_owned(),
+                    support_status: "portable".to_owned(),
+                }
+            }
         });
 
     let mut native_objects = Vec::new();
@@ -1518,7 +1938,14 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
     }
     portable_artifacts.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let module_graph = resolve_module_graph(input.module_graph)?;
+    let module_graph =
+        resolve_module_graph(input.module_graph, &input.target_triple, input.runtime_abi)?;
+    validate_runtime_component_profile(
+        input.runtime_component_profile.as_ref(),
+        &input.feature_flags,
+        module_graph.native_provider_plan.is_some(),
+        &module_graph,
+    )?;
     let objects = native_objects
         .iter()
         .map(|item| (item.id.as_str(), item))
@@ -1655,6 +2082,7 @@ pub fn build_manifest(input: HybridBuildInput) -> Result<HybridManifest> {
             native_root_protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
         },
         module_graph,
+        runtime_component_profile: input.runtime_component_profile,
         native_objects,
         native_module_entries,
         portable_artifacts,
@@ -1792,7 +2220,11 @@ fn normalize_module_references(references: Vec<ModuleReference>) -> Vec<ModuleRe
         .collect()
 }
 
-fn resolve_module_graph(input: ModuleGraphInput) -> Result<ModuleGraphRecord> {
+fn resolve_module_graph(
+    input: ModuleGraphInput,
+    target_triple: &str,
+    runtime_abi: RuntimeAbiRecord,
+) -> Result<ModuleGraphRecord> {
     let mut catalogue = BTreeMap::new();
     for module in input.modules {
         ensure!(
@@ -1870,6 +2302,14 @@ fn resolve_module_graph(input: ModuleGraphInput) -> Result<ModuleGraphRecord> {
         let module = catalogue.get(specifier).expect("included module exists");
         required_features.extend(module.required_features.iter().cloned());
         required_capabilities.extend(module.required_capabilities.iter().cloned());
+        for requirement in &module.native_requirements {
+            ensure!(
+                is_native_service_id(requirement),
+                "production Host Module {} has invalid logical Native requirement ID {}",
+                module.specifier,
+                requirement
+            );
+        }
         required_native_services.extend(module.native_requirements.iter().cloned());
     }
     let missing_features = required_features
@@ -1888,14 +2328,49 @@ fn resolve_module_graph(input: ModuleGraphInput) -> Result<ModuleGraphRecord> {
         missing_capabilities.is_empty(),
         "required capabilities are not granted: {missing_capabilities:?}"
     );
-    let missing_native = required_native_services
-        .difference(&input.available_native_services)
+    let missing_native_allowlist = required_native_services
+        .difference(&input.enabled_native_requirements)
         .cloned()
         .collect::<Vec<_>>();
     ensure!(
-        missing_native.is_empty(),
-        "required native services are unavailable: {missing_native:?}"
+        missing_native_allowlist.is_empty(),
+        "logical Native requirements are not enabled by the Host Module profile: {missing_native_allowlist:?}"
     );
+    let native_provider_plan = match input.native_provider_plan {
+        Some(plan) => {
+            ensure!(
+                plan.target_triple() == target_triple,
+                "Native Provider plan target {} does not match application target {target_triple}",
+                plan.target_triple()
+            );
+            ensure!(
+                plan.runtime_abi_major() == runtime_abi.major
+                    && plan.runtime_abi_minor() >= runtime_abi.minimum_minor,
+                "Native Provider plan ABI {}.{} does not satisfy application Runtime ABI {}.{}+",
+                plan.runtime_abi_major(),
+                plan.runtime_abi_minor(),
+                runtime_abi.major,
+                runtime_abi.minimum_minor
+            );
+            let plan_roots = plan
+                .root_requirements()
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            ensure!(
+                plan_roots == required_native_services,
+                "Native Provider plan root requirements differ from retained Host Module requirements"
+            );
+            Some(native_provider_plan_record(&plan))
+        }
+        None => {
+            ensure!(
+                required_native_services.is_empty(),
+                "required native services need a resolved Native Provider plan: {required_native_services:?}"
+            );
+            None
+        }
+    };
 
     let included_modules = included
         .iter()
@@ -1917,7 +2392,379 @@ fn resolve_module_graph(input: ModuleGraphInput) -> Result<ModuleGraphRecord> {
         required_features,
         required_capabilities,
         required_native_services,
+        enabled_native_requirements: input.enabled_native_requirements,
+        native_provider_plan,
     })
+}
+
+fn native_provider_plan_record(plan: &NativeProviderBuildPlan) -> NativeProviderPlanRecord {
+    let providers = plan
+        .providers()
+        .iter()
+        .map(|provider| NativeProviderRecord {
+            provider_id: provider.provider_id.clone(),
+            version: provider.version.clone(),
+            abi_major: provider.abi_major,
+            minimum_abi_minor: provider.minimum_abi_minor,
+            maximum_abi_minor: provider.maximum_abi_minor,
+            supported_targets: provider.supported_targets.clone(),
+            provides: provider.provides.clone(),
+            requires: provider.requires.clone(),
+            required_cargo_features: provider.required_cargo_features.clone(),
+            cargo_package_id: provider.cargo.package_id.clone(),
+            cargo_package_name: provider.cargo.package_name.clone(),
+            cargo_package_version: provider.cargo.version.clone(),
+            cargo_source: provider.cargo.source.clone(),
+            cargo_enabled_features: provider.cargo.enabled_features.clone(),
+            cargo_target_name: provider.cargo_target_name.clone(),
+            artifact_crate_types: provider.artifact_crate_types.clone(),
+        })
+        .collect::<Vec<_>>();
+    let requirement_mappings = plan
+        .mappings()
+        .iter()
+        .map(|mapping| NativeRequirementProviderRecord {
+            requirement_id: mapping.requirement_id.clone(),
+            provider_id: mapping.provider_id.clone(),
+        })
+        .collect::<Vec<_>>();
+    let native_artifacts = plan
+        .providers()
+        .iter()
+        .map(|provider| NativeProviderArtifactRecord {
+            provider_id: provider.provider_id.clone(),
+            cargo_package_id: provider.cargo.package_id.clone(),
+            cargo_target_name: provider.cargo_target_name.clone(),
+            crate_types: provider.artifact_crate_types.clone(),
+            required_features: provider.required_cargo_features.clone(),
+        })
+        .collect::<Vec<_>>();
+    NativeProviderPlanRecord {
+        version: NATIVE_PROVIDER_DESCRIPTOR_VERSION,
+        target_triple: plan.target_triple().to_owned(),
+        runtime_abi_major: plan.runtime_abi_major(),
+        runtime_abi_minor: plan.runtime_abi_minor(),
+        root_requirements: plan.root_requirements().iter().cloned().collect(),
+        requirement_mappings,
+        providers,
+        native_artifacts,
+    }
+}
+
+fn validate_native_provider_plan(
+    module_graph: &ModuleGraphRecord,
+    runtime_abi: RuntimeAbiRecord,
+) -> Result<()> {
+    ensure!(
+        module_graph
+            .required_native_services
+            .is_subset(&module_graph.enabled_native_requirements),
+        "manifest Host Module profile allow-list omits a required logical Native service"
+    );
+    let Some(plan) = &module_graph.native_provider_plan else {
+        ensure!(
+            module_graph.required_native_services.is_empty(),
+            "manifest omits the Native Provider plan for required services"
+        );
+        return Ok(());
+    };
+    ensure!(
+        plan.version == NATIVE_PROVIDER_DESCRIPTOR_VERSION,
+        "unsupported Native Provider plan version"
+    );
+    ensure!(
+        !plan.target_triple.trim().is_empty() && plan.target_triple != "portable",
+        "Native Provider plan must record a concrete Rust target triple"
+    );
+    ensure!(
+        plan.runtime_abi_major == runtime_abi.major
+            && plan.runtime_abi_minor >= runtime_abi.minimum_minor,
+        "Native Provider plan ABI is incompatible with the manifest Runtime ABI"
+    );
+    ensure!(
+        plan.root_requirements == module_graph.required_native_services,
+        "Native Provider plan root requirements differ from the retained Host Module closure"
+    );
+    ensure!(
+        plan.requirement_mappings
+            .windows(2)
+            .all(|pair| { pair[0].requirement_id < pair[1].requirement_id }),
+        "Native Provider requirement mappings are not in canonical order"
+    );
+    ensure!(
+        plan.providers
+            .windows(2)
+            .all(|pair| pair[0].provider_id < pair[1].provider_id),
+        "Native Provider records are not in canonical provider-ID order"
+    );
+    ensure!(
+        plan.native_artifacts
+            .windows(2)
+            .all(|pair| { pair[0].provider_id < pair[1].provider_id }),
+        "Native Provider artifacts are not in canonical provider-ID order"
+    );
+
+    let providers = plan
+        .providers
+        .iter()
+        .map(|provider| (provider.provider_id.as_str(), provider))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        providers.len() == plan.providers.len(),
+        "Native Provider plan contains duplicate provider IDs"
+    );
+    let mut mapped_requirements = BTreeSet::new();
+    let mut mapping_by_requirement = BTreeMap::new();
+    for mapping in &plan.requirement_mappings {
+        ensure!(
+            is_native_service_id(&mapping.requirement_id)
+                && mapped_requirements.insert(mapping.requirement_id.as_str()),
+            "Native Provider plan contains an invalid or duplicate requirement mapping"
+        );
+        ensure!(
+            providers.contains_key(mapping.provider_id.as_str()),
+            "Native Provider mapping references missing provider {}",
+            mapping.provider_id
+        );
+        mapping_by_requirement.insert(
+            mapping.requirement_id.as_str(),
+            mapping.provider_id.as_str(),
+        );
+    }
+
+    // Recompute the logical closure from the retained Host Module roots. A manifest is
+    // untrusted input: it must not smuggle unrelated providers into the native artifact set.
+    // Iterative DFS also rejects cycles and enforces the resolver's depth/closure limits.
+    ensure!(
+        plan.root_requirements.len() <= MAX_NATIVE_PROVIDER_CLOSURE
+            && plan.requirement_mappings.len() <= MAX_NATIVE_PROVIDER_CLOSURE
+            && plan.providers.len() <= MAX_NATIVE_PROVIDER_CLOSURE,
+        "Native Provider plan exceeds the supported closure size"
+    );
+    let mut expected_requirements = BTreeSet::new();
+    let mut expected_providers = BTreeSet::new();
+    let mut active_requirements = BTreeSet::new();
+    let mut visited_requirements = BTreeSet::new();
+    let mut pending = plan
+        .root_requirements
+        .iter()
+        .rev()
+        .map(|requirement| (requirement.as_str(), false, 0_usize))
+        .collect::<Vec<_>>();
+    while let Some((requirement, exiting, depth)) = pending.pop() {
+        if exiting {
+            active_requirements.remove(requirement);
+            visited_requirements.insert(requirement);
+            continue;
+        }
+        if visited_requirements.contains(requirement) {
+            continue;
+        }
+        ensure!(
+            depth < MAX_NATIVE_PROVIDER_DEPTH,
+            "Native Provider plan exceeds the supported dependency depth"
+        );
+        ensure!(
+            active_requirements.insert(requirement),
+            "Native Provider plan contains a dependency cycle through {requirement}"
+        );
+        expected_requirements.insert(requirement);
+        let provider_id = mapping_by_requirement.get(requirement).with_context(|| {
+            format!("Native Provider plan omits requirement {requirement} from its closure")
+        })?;
+        let provider = providers.get(provider_id).with_context(|| {
+            format!("Native Provider mapping references unknown provider {provider_id}")
+        })?;
+        ensure!(
+            provider.provides.contains(requirement),
+            "Native Provider {} is mapped to requirement {} that it does not implement",
+            provider.provider_id,
+            requirement
+        );
+        expected_providers.insert(*provider_id);
+        pending.push((requirement, true, depth));
+        pending.extend(
+            provider
+                .requires
+                .iter()
+                .rev()
+                .map(|dependency| (dependency.as_str(), false, depth + 1)),
+        );
+    }
+    ensure!(
+        expected_requirements == mapped_requirements,
+        "Native Provider plan contains requirements outside the root/transitive closure"
+    );
+    ensure!(
+        expected_providers == providers.keys().copied().collect(),
+        "Native Provider plan contains providers outside the root/transitive closure"
+    );
+
+    let mut linked_library_targets = BTreeSet::new();
+    for provider in &plan.providers {
+        ensure!(
+            linked_library_targets.insert((
+                provider.cargo_package_id.as_str(),
+                provider.cargo_target_name.as_str(),
+            )),
+            "Multiple Native Providers select the same Cargo package/library target"
+        );
+        let descriptor = NativeProviderDescriptorV1::new(
+            provider.provider_id.clone(),
+            provider.version.clone(),
+            provider.abi_major,
+            provider.minimum_abi_minor,
+            provider.maximum_abi_minor,
+            provider.supported_targets.clone(),
+            provider.provides.clone(),
+            provider.requires.clone(),
+            provider.cargo_package_id.clone(),
+            provider.cargo_target_name.clone(),
+            provider.required_cargo_features.clone(),
+        );
+        descriptor.validate().with_context(|| {
+            format!(
+                "Native Provider {} descriptor is invalid",
+                provider.provider_id
+            )
+        })?;
+        ensure!(
+            provider.supported_targets.contains(&plan.target_triple)
+                && provider.abi_major == plan.runtime_abi_major
+                && provider.minimum_abi_minor <= plan.runtime_abi_minor
+                && provider.maximum_abi_minor >= plan.runtime_abi_minor
+                && !provider.cargo_package_name.trim().is_empty()
+                && !provider.cargo_package_version.trim().is_empty()
+                && (provider.artifact_crate_types.contains("lib")
+                    || provider.artifact_crate_types.contains("staticlib"))
+                && provider
+                    .required_cargo_features
+                    .is_subset(&provider.cargo_enabled_features),
+            "Native Provider {} has incompatible ABI, target or Cargo provenance",
+            provider.provider_id
+        );
+        let mapped_by_provider = plan
+            .requirement_mappings
+            .iter()
+            .filter(|mapping| mapping.provider_id == provider.provider_id)
+            .map(|mapping| mapping.requirement_id.as_str())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            mapped_by_provider
+                .iter()
+                .all(|requirement| provider.provides.contains(*requirement))
+                && provider
+                    .requires
+                    .iter()
+                    .all(|requirement| mapped_requirements.contains(requirement.as_str())),
+            "Native Provider {} mappings omit a provided or transitive requirement",
+            provider.provider_id
+        );
+    }
+    ensure!(
+        plan.native_artifacts.len() == plan.providers.len(),
+        "Native Provider artifact inventory does not match selected providers"
+    );
+    for (artifact, provider) in plan.native_artifacts.iter().zip(&plan.providers) {
+        ensure!(
+            artifact.provider_id == provider.provider_id
+                && artifact.cargo_package_id == provider.cargo_package_id
+                && artifact.cargo_target_name == provider.cargo_target_name
+                && artifact.crate_types == provider.artifact_crate_types
+                && artifact.required_features == provider.required_cargo_features,
+            "Native Provider artifact provenance differs from provider {}",
+            provider.provider_id
+        );
+    }
+    Ok(())
+}
+
+fn validate_runtime_component_profile(
+    profile: Option<&RuntimeComponentProfileRecord>,
+    manifest_features: &BTreeSet<String>,
+    has_native_provider_plan: bool,
+    module_graph: &ModuleGraphRecord,
+) -> Result<()> {
+    let Some(profile) = profile else {
+        ensure!(
+            !has_native_provider_plan,
+            "Native Provider plan requires a validated OGM-28 runtime-component profile snapshot"
+        );
+        return Ok(());
+    };
+    ensure!(
+        !profile.profile_id.trim().is_empty()
+            && matches!(
+                profile.build_mode.as_str(),
+                "debug" | "development" | "release"
+            )
+            && matches!(
+                profile.execution_backend.as_str(),
+                "portable-interpreter" | "hybrid-native"
+            )
+            && matches!(profile.host_compatibility.as_str(), "none" | "node"),
+        "runtime-component profile identity or mode is invalid"
+    );
+    ensure!(
+        profile.report_sha256.len() == 64
+            && profile
+                .report_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "runtime-component profile report digest is invalid"
+    );
+    ensure!(
+        profile
+            .included_components
+            .iter()
+            .all(|component| !component.trim().is_empty())
+            && profile
+                .stripped_components
+                .iter()
+                .all(|component| !component.trim().is_empty())
+            && profile
+                .feature_flags
+                .iter()
+                .all(|feature| !feature.trim().is_empty()),
+        "runtime-component profile contains empty component or feature IDs"
+    );
+    ensure!(
+        profile
+            .included_components
+            .is_disjoint(&profile.stripped_components),
+        "runtime-component profile both includes and strips a component"
+    );
+    ensure!(
+        profile.feature_flags.is_subset(manifest_features),
+        "manifest feature flags omit flags from the validated runtime-component profile"
+    );
+    if has_native_provider_plan {
+        ensure!(
+            profile.included_components.contains("host-abi")
+                && profile.included_components.contains("host-module-registry")
+                && profile.feature_flags.contains("runtime.host-abi")
+                && profile.feature_flags.contains("runtime.host-modules"),
+            "Native Provider plan requires host-abi and host-module-registry in the runtime-component profile"
+        );
+        ensure!(
+            !profile.stripped_components.contains("host-abi")
+                && !profile.stripped_components.contains("host-module-registry"),
+            "runtime-component profile strips required Host Integration components"
+        );
+    }
+    if module_graph
+        .included_modules
+        .iter()
+        .any(|module| module.node_profile.is_some())
+    {
+        ensure!(
+            profile.host_compatibility == "node"
+                && profile.included_components.contains("node-module-resolver")
+                && profile.included_components.contains("node-compat-api"),
+            "Node Host Module closure is incompatible with the selected runtime-component profile"
+        );
+    }
+    Ok(())
 }
 
 fn visit_module(
@@ -2592,12 +3439,313 @@ mod tests {
                 feature_bits: 0,
             },
             feature_flags: BTreeSet::new(),
+            runtime_component_profile: None,
             module_graph: ModuleGraphInput::default(),
             native_objects: Vec::new(),
             native_module_entries: Vec::new(),
             portable_artifacts: artifacts,
             functions,
         }
+    }
+
+    fn native_provider_plan(requirements: BTreeSet<String>) -> NativeProviderBuildPlan {
+        use ogma_embedding::{
+            CargoProviderTarget, CargoResolvedGraph, CargoResolvedPackage,
+            NativeProviderDescriptorV1, NativeProviderRegistry, OgmaAbiVersion,
+        };
+
+        let target = target_lexicon::HOST.to_string();
+        let package_id = "path+file:///workspace#ogma-test-provider@1.0.0";
+        let mut registry = NativeProviderRegistry::default();
+        registry
+            .register(NativeProviderDescriptorV1::new(
+                "ogma.test.native",
+                "1.0.0",
+                1,
+                3,
+                5,
+                BTreeSet::from([target.clone()]),
+                requirements.clone(),
+                BTreeSet::new(),
+                package_id,
+                "ogma_test_provider",
+                BTreeSet::new(),
+            ))
+            .unwrap();
+        let host_package_id = "path+file:///workspace#ogma-test-host@1.0.0";
+        let cargo = CargoResolvedGraph::new(
+            target,
+            BTreeSet::from([host_package_id.to_owned()]),
+            vec![
+                CargoResolvedPackage {
+                    id: host_package_id.to_owned(),
+                    name: "ogma-test-host".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    source: None,
+                    enabled_features: BTreeSet::new(),
+                    targets: vec![CargoProviderTarget {
+                        name: "ogma_test_host".to_owned(),
+                        crate_types: BTreeSet::from(["lib".to_owned()]),
+                    }],
+                    dependencies: BTreeSet::from([package_id.to_owned()]),
+                },
+                CargoResolvedPackage {
+                    id: package_id.to_owned(),
+                    name: "ogma-test-provider".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    source: None,
+                    enabled_features: BTreeSet::new(),
+                    targets: vec![CargoProviderTarget {
+                        name: "ogma_test_provider".to_owned(),
+                        crate_types: BTreeSet::from(["lib".to_owned()]),
+                    }],
+                    dependencies: BTreeSet::new(),
+                },
+            ],
+        )
+        .unwrap();
+        registry
+            .resolve(
+                &requirements,
+                &BTreeMap::new(),
+                OgmaAbiVersion::current(),
+                &cargo,
+            )
+            .unwrap()
+    }
+
+    fn runtime_component_profile() -> RuntimeComponentProfileRecord {
+        RuntimeComponentProfileRecord {
+            profile_id: "portable-interpreter-release".to_owned(),
+            build_mode: "release".to_owned(),
+            execution_backend: "portable-interpreter".to_owned(),
+            host_compatibility: "none".to_owned(),
+            included_components: BTreeSet::from([
+                "ecmascript-semantics".to_owned(),
+                "host-abi".to_owned(),
+                "host-module-registry".to_owned(),
+                "runtime-core".to_owned(),
+                "portable-bytecode".to_owned(),
+                "bytecode-verifier".to_owned(),
+                "portable-interpreter".to_owned(),
+            ]),
+            stripped_components: BTreeSet::from([
+                "native-root-maps".to_owned(),
+                "native-aot-execution".to_owned(),
+                "node-module-resolver".to_owned(),
+                "node-compat-api".to_owned(),
+            ]),
+            feature_flags: BTreeSet::from([
+                "runtime.core".to_owned(),
+                "runtime.host-abi".to_owned(),
+                "runtime.host-modules".to_owned(),
+                "execution.portable-bytecode".to_owned(),
+                "execution.bytecode-verifier".to_owned(),
+                "execution.interpreter".to_owned(),
+            ]),
+            report_sha256: sha256_hex(b"ogm28-test-report"),
+            repository_revision: Some("c".repeat(40)),
+        }
+    }
+
+    #[test]
+    fn cargo_metadata_adapter_keeps_only_normal_edges_for_provider_linkage() {
+        use ogma_embedding::{NativeProviderDescriptorV1, NativeProviderRegistry, OgmaAbiVersion};
+
+        let host = "path+file:///workspace#host-app@1.0.0";
+        let provider = "path+file:///workspace#crypto-provider@1.0.0";
+        let dev_provider = "path+file:///workspace#dev-only-provider@1.0.0";
+        let metadata = format!(
+            r#"{{
+                "packages": [
+                    {{
+                        "id": "{host}",
+                        "name": "host-app",
+                        "version": "1.0.0",
+                        "source": null,
+                        "targets": [{{"name": "host_app", "crate_types": ["lib"]}}]
+                    }},
+                    {{
+                        "id": "{provider}",
+                        "name": "crypto-provider",
+                        "version": "1.0.0",
+                        "source": null,
+                        "targets": [{{"name": "crypto_provider", "crate_types": ["lib"]}}]
+                    }},
+                    {{
+                        "id": "{dev_provider}",
+                        "name": "dev-only-provider",
+                        "version": "1.0.0",
+                        "source": null,
+                        "targets": [{{"name": "dev_only_provider", "crate_types": ["lib"]}}]
+                    }}
+                ],
+                "resolve": {{
+                    "nodes": [
+                        {{
+                            "id": "{host}",
+                            "features": [],
+                            "deps": [
+                                {{"pkg": "{provider}", "dep_kinds": [{{"kind": null, "target": null}}]}},
+                                {{"pkg": "{dev_provider}", "dep_kinds": [{{"kind": "dev", "target": null}}]}}
+                            ]
+                        }},
+                        {{"id": "{provider}", "features": ["digest"], "deps": []}},
+                        {{"id": "{dev_provider}", "features": [], "deps": []}}
+                    ]
+                }}
+            }}"#
+        );
+        let graph = cargo_resolved_graph_from_metadata_json(
+            &metadata,
+            target_lexicon::HOST.to_string().as_str(),
+            BTreeSet::from([host.to_owned()]),
+        )
+        .unwrap();
+        assert!(
+            graph
+                .package(provider)
+                .unwrap()
+                .enabled_features
+                .contains("digest")
+        );
+
+        let mut registry = NativeProviderRegistry::default();
+        registry
+            .register(NativeProviderDescriptorV1::new(
+                "ogma.crypto.rust",
+                "1.0.0",
+                1,
+                3,
+                5,
+                BTreeSet::from([target_lexicon::HOST.to_string()]),
+                BTreeSet::from(["native.crypto.digest".to_owned()]),
+                BTreeSet::new(),
+                provider,
+                "crypto_provider",
+                BTreeSet::from(["digest".to_owned()]),
+            ))
+            .unwrap();
+        let plan = registry
+            .resolve(
+                &BTreeSet::from(["native.crypto.digest".to_owned()]),
+                &BTreeMap::new(),
+                OgmaAbiVersion::current(),
+                &graph,
+            )
+            .unwrap();
+        assert_eq!(plan.providers().len(), 1);
+        assert!(
+            plan.providers()[0]
+                .required_cargo_features
+                .contains("digest")
+        );
+
+        let mut dev_only_registry = NativeProviderRegistry::default();
+        dev_only_registry
+            .register(NativeProviderDescriptorV1::new(
+                "ogma.crypto.dev-only",
+                "1.0.0",
+                1,
+                3,
+                5,
+                BTreeSet::from([target_lexicon::HOST.to_string()]),
+                BTreeSet::from(["native.crypto.dev-only".to_owned()]),
+                BTreeSet::new(),
+                dev_provider,
+                "dev_only_provider",
+                BTreeSet::new(),
+            ))
+            .unwrap();
+        assert_eq!(
+            dev_only_registry
+                .resolve(
+                    &BTreeSet::from(["native.crypto.dev-only".to_owned()]),
+                    &BTreeMap::new(),
+                    OgmaAbiVersion::current(),
+                    &graph,
+                )
+                .unwrap_err()
+                .code(),
+            "cargo_package_not_linked"
+        );
+    }
+
+    #[test]
+    fn runtime_component_profile_snapshot_consumes_only_passing_ogm28_reports() {
+        let report = r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "portable-interpreter-release": {
+                    "buildMode": "release",
+                    "executionBackend": "portable-interpreter",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "runtime-core"],
+                    "strippedComponents": ["native-aot-execution"],
+                    "featureFlags": ["runtime.host-abi", "runtime.host-modules", "runtime.core"]
+                }
+            }
+        }"#;
+        let profile =
+            runtime_component_profile_from_report_json(report, "portable-interpreter-release")
+                .unwrap();
+        assert_eq!(profile.included_components.len(), 3);
+        assert_eq!(
+            profile.repository_revision.as_deref(),
+            Some("cccccccccccccccccccccccccccccccccccccccc")
+        );
+        assert_eq!(profile.report_sha256, sha256_hex(report.as_bytes()));
+        let failed = report.replace(r#""result": "PASS""#, r#""result": "FAIL""#);
+        assert!(
+            runtime_component_profile_from_report_json(&failed, "portable-interpreter-release")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_provider_descriptor_contract_is_versioned_and_rejects_unknown_fields() {
+        let descriptor = native_provider_descriptor_from_json(include_str!(
+            "../../../contracts/native-providers/v1/fixtures/crypto-provider.json"
+        ))
+        .unwrap();
+        assert_eq!(descriptor.provider_id, "ogma.crypto.rust");
+        assert_eq!(descriptor.provides.len(), 2);
+        assert_eq!(
+            descriptor.requires,
+            BTreeSet::from(["native.entropy.source".to_owned()])
+        );
+        assert_eq!(
+            descriptor.required_cargo_features,
+            BTreeSet::from(["digest".to_owned(), "random".to_owned()])
+        );
+
+        let unknown = native_provider_descriptor_from_json(include_str!(
+            "../../../contracts/native-providers/v1/fixtures/unknown-field.json"
+        ));
+        assert!(unknown.is_err());
+
+        let fixture =
+            include_str!("../../../contracts/native-providers/v1/fixtures/crypto-provider.json");
+        let duplicate_key = fixture.replace(
+            r#""providerId": "ogma.crypto.rust""#,
+            r#""providerId": "ogma.crypto.rust",
+  "providerId": "ogma.crypto.rust""#,
+        );
+        assert!(
+            native_provider_descriptor_from_json(&duplicate_key).is_err(),
+            "descriptor parser must reject duplicate JSON object keys"
+        );
+
+        let duplicate = fixture.replace(
+            r#""provides": ["native.crypto.digest", "native.crypto.random"]"#,
+            r#""provides": ["native.crypto.digest", "native.crypto.digest"]"#,
+        );
+        assert!(
+            native_provider_descriptor_from_json(&duplicate).is_err(),
+            "descriptor parser must reject duplicate array values"
+        );
     }
 
     fn executable_object() -> (Vec<u8>, String) {
@@ -3071,7 +4219,7 @@ mod tests {
             BTreeSet::new(),
             BTreeSet::new(),
             BTreeSet::new(),
-            BTreeSet::new(),
+            ["native.storage.read".to_owned()].into_iter().collect(),
         );
         let unused = HostModuleDefinition::host(
             "ogma:unused",
@@ -3080,7 +4228,7 @@ mod tests {
             BTreeSet::new(),
             BTreeSet::new(),
             BTreeSet::new(),
-            BTreeSet::new(),
+            BTreeSet::from(["native.unused.storage".to_owned()]),
         );
         input.module_graph.modules = vec![root, leaf, unused];
         input.module_graph.runtime_imports.push(ModuleReference {
@@ -3097,11 +4245,24 @@ mod tests {
             .module_graph
             .granted_capabilities
             .insert("storage.read".to_owned());
+        input.module_graph.enabled_native_requirements = BTreeSet::from([
+            "native.storage.read".to_owned(),
+            "native.unused.storage".to_owned(),
+        ]);
+        input.module_graph.native_provider_plan = Some(native_provider_plan(BTreeSet::from([
+            "native.storage.read".to_owned(),
+        ])));
+        let runtime_profile = runtime_component_profile();
         input
-            .module_graph
-            .available_native_services
-            .insert("native.storage.read".to_owned());
-        let manifest = build_manifest(input).unwrap();
+            .feature_flags
+            .extend(runtime_profile.feature_flags.iter().cloned());
+        input.runtime_component_profile = Some(runtime_profile);
+        let manifest = build_manifest(input.clone()).unwrap();
+        let repeated = build_manifest(input).unwrap();
+        assert_eq!(
+            manifest, repeated,
+            "provider closure and serialized manifest must be deterministic"
+        );
         assert_eq!(
             manifest
                 .module_graph
@@ -3112,6 +4273,220 @@ mod tests {
             vec!["ogma:leaf", "ogma:root"]
         );
         assert_eq!(manifest.module_graph.stripped_modules, vec!["ogma:unused"]);
+        let provider_plan = manifest
+            .module_graph
+            .native_provider_plan
+            .as_ref()
+            .expect("native provider closure");
+        assert_eq!(provider_plan.providers.len(), 1);
+        assert_eq!(provider_plan.requirement_mappings.len(), 1);
+        assert_eq!(provider_plan.providers[0].provider_id, "ogma.test.native");
+        assert_eq!(provider_plan.native_artifacts.len(), 1);
+        assert_eq!(
+            provider_plan.providers[0].required_cargo_features,
+            BTreeSet::new()
+        );
+        assert!(
+            manifest
+                .module_graph
+                .enabled_native_requirements
+                .contains("native.unused.storage")
+        );
+        assert!(
+            provider_plan
+                .requirement_mappings
+                .iter()
+                .all(|mapping| mapping.requirement_id != "native.unused.storage"),
+            "allow-listed requirements of stripped modules must not select providers"
+        );
+        let runtime_profile = manifest
+            .runtime_component_profile
+            .as_ref()
+            .expect("validated runtime component profile");
+        assert!(
+            runtime_profile
+                .included_components
+                .contains("host-module-registry")
+        );
+        assert_eq!(runtime_profile.report_sha256.len(), 64);
+        assert_eq!(
+            provider_plan.root_requirements,
+            BTreeSet::from(["native.storage.read".to_owned()])
+        );
+        assert!(
+            manifest.native_objects.is_empty(),
+            "regression fixture must exercise provider plans before native objects are emitted"
+        );
+        assert_eq!(manifest.target.triple, target_lexicon::HOST.to_string());
+        assert_eq!(manifest.target.support_status, "provider-only");
+        assert_eq!(manifest.target.architecture, "not_emitted");
+        let mut mismatched_provider_target = manifest.clone();
+        let mismatched_plan = mismatched_provider_target
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap();
+        mismatched_plan.target_triple = "aarch64-unknown-linux-gnu".to_owned();
+        mismatched_plan.providers[0]
+            .supported_targets
+            .insert("aarch64-unknown-linux-gnu".to_owned());
+        assert!(
+            mismatched_provider_target.validate_contract().is_err(),
+            "provider Cargo target must match the application target even before native objects exist"
+        );
+
+        let mut invalid_provider_plan = manifest.clone();
+        invalid_provider_plan
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap()
+            .requirement_mappings[0]
+            .provider_id = "ogma.missing.provider".to_owned();
+        assert!(
+            invalid_provider_plan.validate_contract().is_err(),
+            "provider mappings cannot reference absent provider implementations"
+        );
+
+        let mut unrelated_requirement = manifest.clone();
+        let unrelated_plan = unrelated_requirement
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap();
+        unrelated_plan.providers[0]
+            .provides
+            .insert("native.unrequested.service".to_owned());
+        unrelated_plan.requirement_mappings.insert(
+            0,
+            NativeRequirementProviderRecord {
+                requirement_id: "native.unrequested.service".to_owned(),
+                provider_id: "ogma.test.native".to_owned(),
+            },
+        );
+        assert!(
+            unrelated_requirement.validate_contract().is_err(),
+            "manifest cannot add an unrelated but otherwise valid provider mapping"
+        );
+
+        let mut transitive_provider_plan = manifest.clone();
+        let transitive_plan = transitive_provider_plan
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap();
+        let mut root_provider = transitive_plan.providers[0].clone();
+        root_provider
+            .requires
+            .insert("native.storage.key".to_owned());
+        transitive_plan.providers[0] = root_provider.clone();
+        let mut transitive_provider = root_provider.clone();
+        transitive_provider.provider_id = "ogma.test.key".to_owned();
+        transitive_provider.provides = BTreeSet::from(["native.storage.key".to_owned()]);
+        transitive_provider.requires.clear();
+        transitive_provider.cargo_package_id =
+            "path+file:///workspace#ogma-test-key-provider@1.0.0".to_owned();
+        transitive_provider.cargo_package_name = "ogma-test-key-provider".to_owned();
+        transitive_provider.cargo_package_version = "1.0.0".to_owned();
+        transitive_provider.cargo_target_name = "ogma_test_key_provider".to_owned();
+        transitive_plan.providers.push(transitive_provider);
+        transitive_plan
+            .providers
+            .sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+        transitive_plan.requirement_mappings.insert(
+            0,
+            NativeRequirementProviderRecord {
+                requirement_id: "native.storage.key".to_owned(),
+                provider_id: "ogma.test.key".to_owned(),
+            },
+        );
+        let mut transitive_artifact = transitive_plan.native_artifacts[0].clone();
+        transitive_artifact.provider_id = "ogma.test.key".to_owned();
+        transitive_artifact.cargo_package_id =
+            "path+file:///workspace#ogma-test-key-provider@1.0.0".to_owned();
+        transitive_artifact.cargo_target_name = "ogma_test_key_provider".to_owned();
+        transitive_plan.native_artifacts.push(transitive_artifact);
+        transitive_plan
+            .native_artifacts
+            .sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+        assert!(
+            transitive_provider_plan.validate_contract().is_ok(),
+            "manifest must preserve the complete deterministic transitive provider closure"
+        );
+
+        let mut duplicate_artifact_plan = transitive_provider_plan.clone();
+        let duplicate_plan = duplicate_artifact_plan
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap();
+        let source_provider = duplicate_plan
+            .providers
+            .iter()
+            .find(|provider| provider.provider_id == "ogma.test.key")
+            .unwrap()
+            .clone();
+        let duplicate_provider = duplicate_plan
+            .providers
+            .iter_mut()
+            .find(|provider| provider.provider_id == "ogma.test.native")
+            .unwrap();
+        duplicate_provider.cargo_package_id = source_provider.cargo_package_id.clone();
+        duplicate_provider.cargo_package_name = source_provider.cargo_package_name.clone();
+        duplicate_provider.cargo_package_version = source_provider.cargo_package_version.clone();
+        duplicate_provider.cargo_source = source_provider.cargo_source.clone();
+        duplicate_provider.cargo_enabled_features = source_provider.cargo_enabled_features.clone();
+        duplicate_provider.cargo_target_name = source_provider.cargo_target_name.clone();
+        let duplicate_artifact = duplicate_plan
+            .native_artifacts
+            .iter_mut()
+            .find(|artifact| artifact.provider_id == "ogma.test.native")
+            .unwrap();
+        duplicate_artifact.cargo_package_id = source_provider.cargo_package_id.clone();
+        duplicate_artifact.cargo_target_name = source_provider.cargo_target_name.clone();
+        assert!(
+            duplicate_artifact_plan.validate_contract().is_err(),
+            "manifest cannot assign the same Cargo library target to distinct providers"
+        );
+
+        let mut cyclic_provider_plan = manifest.clone();
+        let cyclic_plan = cyclic_provider_plan
+            .module_graph
+            .native_provider_plan
+            .as_mut()
+            .unwrap();
+        let mut root_provider = cyclic_plan.providers[0].clone();
+        root_provider
+            .requires
+            .insert("native.storage.child".to_owned());
+        let mut child_provider = root_provider.clone();
+        child_provider.provider_id = "ogma.test.child".to_owned();
+        child_provider.provides = BTreeSet::from(["native.storage.child".to_owned()]);
+        child_provider.requires = BTreeSet::from(["native.storage.read".to_owned()]);
+        child_provider.cargo_package_id =
+            "path+file:///workspace#ogma-child-provider@1.0.0".to_owned();
+        child_provider.cargo_package_name = "ogma-child-provider".to_owned();
+        child_provider.cargo_package_version = "1.0.0".to_owned();
+        child_provider.cargo_target_name = "ogma_child_provider".to_owned();
+        cyclic_plan.providers[0] = child_provider;
+        cyclic_plan.providers.push(root_provider);
+        let mut child_artifact = cyclic_plan.native_artifacts[0].clone();
+        child_artifact.provider_id = "ogma.test.child".to_owned();
+        child_artifact.cargo_package_id =
+            "path+file:///workspace#ogma-child-provider@1.0.0".to_owned();
+        child_artifact.cargo_target_name = "ogma_child_provider".to_owned();
+        cyclic_plan.native_artifacts.insert(0, child_artifact);
+        cyclic_plan.requirement_mappings.insert(
+            0,
+            NativeRequirementProviderRecord {
+                requirement_id: "native.storage.child".to_owned(),
+                provider_id: "ogma.test.child".to_owned(),
+            },
+        );
+        assert!(
+            cyclic_provider_plan.validate_contract().is_err(),
+            "manifest cannot contain a cyclic Native Provider dependency closure"
+        );
         assert_eq!(
             manifest.module_graph.roots,
             BTreeSet::from(["ogma:root".to_owned()])
@@ -3337,12 +4712,62 @@ mod tests {
             build_manifest(input.clone())
                 .unwrap_err()
                 .to_string()
-                .contains("native services")
+                .contains("logical Native requirements are not enabled")
         );
+        input.feature_flags.insert("secure.v1".to_owned());
+        input.module_graph.enabled_native_requirements =
+            BTreeSet::from(["native.secure.read".to_owned()]);
+        let runtime_profile = runtime_component_profile();
         input
-            .module_graph
-            .available_native_services
-            .insert("native.secure.read".to_owned());
+            .feature_flags
+            .extend(runtime_profile.feature_flags.iter().cloned());
+        input.runtime_component_profile = Some(runtime_profile);
+        assert!(
+            build_manifest(input.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("required native services need a resolved Native Provider plan")
+        );
+        input.module_graph.native_provider_plan = Some(native_provider_plan(BTreeSet::from([
+            "native.secure.read".to_owned(),
+        ])));
+        let mut missing_runtime_profile = input.clone();
+        missing_runtime_profile.runtime_component_profile = None;
+        assert!(
+            build_manifest(missing_runtime_profile)
+                .unwrap_err()
+                .to_string()
+                .contains("requires a validated OGM-28 runtime-component profile snapshot")
+        );
+        let mut stripped_host_module = input.clone();
+        stripped_host_module
+            .runtime_component_profile
+            .as_mut()
+            .unwrap()
+            .included_components
+            .remove("host-module-registry");
+        assert!(
+            build_manifest(stripped_host_module)
+                .unwrap_err()
+                .to_string()
+                .contains("requires host-abi and host-module-registry")
+        );
+        let mut wrong_target = input.clone();
+        wrong_target.target_triple = "aarch64-unknown-linux-gnu".to_owned();
+        assert!(
+            build_manifest(wrong_target)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match application target")
+        );
+        let mut wrong_abi = input.clone();
+        wrong_abi.runtime_abi.minimum_minor = 5;
+        assert!(
+            build_manifest(wrong_abi)
+                .unwrap_err()
+                .to_string()
+                .contains("does not satisfy application Runtime ABI")
+        );
         input.module_graph.roots.insert("ogma:missing".to_owned());
         assert!(build_manifest(input).is_err());
     }
@@ -3699,10 +5124,16 @@ mod tests {
             .module_graph
             .granted_capabilities
             .insert("storage.read".to_owned());
+        valid.module_graph.enabled_native_requirements =
+            BTreeSet::from(["native.storage.read".to_owned()]);
+        valid.module_graph.native_provider_plan = Some(native_provider_plan(BTreeSet::from([
+            "native.storage.read".to_owned(),
+        ])));
+        let runtime_profile = runtime_component_profile();
         valid
-            .module_graph
-            .available_native_services
-            .insert("native.storage.read".to_owned());
+            .feature_flags
+            .extend(runtime_profile.feature_flags.iter().cloned());
+        valid.runtime_component_profile = Some(runtime_profile);
         assert!(build_manifest(valid).is_ok());
 
         let mut invalid_capability = base_input(ProfileMode::InterpreterOnly, None);
@@ -3774,10 +5205,6 @@ mod tests {
             .roots
             .insert(native_module.specifier.clone());
         invalid_native.module_graph.modules.push(native_module);
-        invalid_native
-            .module_graph
-            .available_native_services
-            .insert("storage.read".to_owned());
         assert!(
             build_manifest(invalid_native).is_err(),
             "native service IDs must use the native.* namespace"
@@ -3801,10 +5228,6 @@ mod tests {
             .module_graph
             .modules
             .push(native_module);
-        invalid_native_whitespace
-            .module_graph
-            .available_native_services
-            .insert("native.storage read".to_owned());
         assert!(
             build_manifest(invalid_native_whitespace).is_err(),
             "native service identifiers must follow the canonical no-whitespace grammar"

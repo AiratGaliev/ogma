@@ -1,6 +1,6 @@
 # Hybrid artifact manifest contract
 
-**Status:** OGM-68 implementation contract, schema version `1.0.0`. Native backend selection remains experimental; this manifest is not a production-backend decision or a packaged-application format.
+**Status:** OGM-68 implementation contract, schema version `1.2.0` (Native Provider plan extension). Native backend selection remains experimental; this manifest is not a production-backend decision or a packaged-application format.
 
 ## Ownership and boundaries
 
@@ -15,7 +15,7 @@ The portable interpreter path remains independent of this crate. The crate depen
 The serialized JSON envelope uses:
 
 - `format = "ogma.hybrid-artifacts"`;
-- `version = "1.0.0"`;
+- `version = "1.2.0"`;
 - `core_ir_contract = "1.0.0"`;
 - `ogmb_format_version = "1.0"`;
 - a full Git revision for the compiler and a separate full Git revision for the required Runtime;
@@ -50,11 +50,13 @@ Node compatibility entries are constructed from the canonical `ogma-node-compat`
 
 A native module entry additionally binds a retained module export and a declared native import edge to an exact object ID, externally visible text/function symbol, calling convention and signature. This describes the host/native entry contract; it does not itself perform linking or register a module in Runtime.
 
+Manifest v1.2.0 may include a Native Provider build-plan snapshot composed by `ogma-hybrid-artifacts`. The plan is resolved upstream by the existing Host Integration/Provider registry, and this crate validates the exact root/transitive requirement closure, provider mappings, ABI, target and Cargo provenance. Each selected provider is paired with one native library target and its required Cargo features. The manifest validator rejects mappings/providers outside the retained root closure; it does not re-resolve providers or Cargo packages. OGM-94 remains responsible for consuming the validated plan during application linking and packaging.
+
 ## Target and ABI policy
 
-Portable-only manifests use the explicit `portable` target marker and contain no native objects or native module entries.
+Portable-only manifests without a Native Provider plan use the explicit `portable` target marker and contain no native objects or native module entries. When a static Native Provider plan is present but no AOT object has been emitted, the manifest records the concrete Cargo target triple with `support_status = provider-only`; architecture and object format are `not_emitted` because this inventory does not claim an AOT object. The provider plan target must match this persisted target during manifest validation.
 
-The only native target admitted by this initial evidence contract is `x86_64-unknown-linux-gnu` with 64-bit little-endian ELF objects. Its status is `host-proof-only`, not product support. Under the OGM-62 NO-GO decision, `production_backend_selected` must remain false.
+The only native AOT object target admitted by this initial evidence contract is `x86_64-unknown-linux-gnu` with 64-bit little-endian ELF objects. Its status is `host-proof-only`, not product support. A `provider-only` target records static Cargo provider selection, not a general native AOT support claim. Under the OGM-62 NO-GO decision, `production_backend_selected` must remain false.
 
 A native manifest must require both canonical Runtime ABI features:
 
