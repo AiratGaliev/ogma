@@ -1284,15 +1284,6 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     }
     let native_library = bundle.join("app.ogmb.d/native/libogma-app.so");
     assert!(native_library.is_file());
-    assert!(
-        hybrid["runtime_sidecars"]
-            .as_array()
-            .expect("hybrid runtime sidecars")
-            .iter()
-            .any(|sidecar| sidecar["path"] == "app.ogmb.d/native/libogma-app.so"),
-        "the exact linked application library must be bound by the hybrid manifest"
-    );
-
     let application: ApplicationManifest = serde_json::from_slice(
         &fs::read(bundle.join("application.ogma.json")).expect("application manifest"),
     )
@@ -1301,6 +1292,13 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         .validate_bundle(&bundle)
         .expect("validate hybrid application bundle");
     assert_eq!(application.execution_profile, "hybrid_candidate");
+    assert!(
+        application
+            .runtime_sidecars
+            .iter()
+            .any(|sidecar| sidecar.path == "app.ogmb.d/native/libogma-app.so"),
+        "the exact linked application library must be bound by the top-level application manifest"
+    );
 
     let bundled_host = bundle.join(&application.runtime_host.path);
     let host_run = Command::new(&bundled_host)
