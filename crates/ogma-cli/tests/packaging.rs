@@ -1,6 +1,9 @@
 //! Integration tests for package dependency planning through the public CLI.
 
+use ogma_compiler::compile_to_bytecode;
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_packaging::ApplicationManifest;
+use oxc_allocator::Allocator;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
@@ -1110,6 +1113,34 @@ fn bundled_host_library_rejects_runtime_abi_incompatibility() {
     );
 }
 
+#[cfg(feature = "native-aot")]
+#[test]
+fn hybrid_candidate_source_fixture_compiles_with_the_production_frontend() {
+    let source_text = format!(
+        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
+    );
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm94-hybrid-candidate",
+        "memory:///ogm94-hybrid-candidate.js",
+        None,
+        source_text.as_str(),
+    )
+    .expect("valid hybrid candidate source");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+        .expect("hybrid candidate source parses");
+    let compiled =
+        compile_to_bytecode(&parsed).expect("hybrid candidate source compiles to verified OGMB");
+    assert!(
+        compiled
+            .functions
+            .iter()
+            .any(|function| !function.artifact.bytes.is_empty()),
+        "hybrid source must produce verified portable fallback artifacts"
+    );
+}
+
 #[cfg(all(feature = "native-aot", target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
@@ -1132,7 +1163,7 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     )
     .expect("write pnpm lockfile");
     let source_text = format!(
-        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw new Error('hybrid execution mismatch');\n",
+        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
         include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
     );
     fs::write(&source, source_text).expect("write hybrid entry source");
