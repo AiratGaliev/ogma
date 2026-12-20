@@ -1,13 +1,14 @@
 # OGM-62 — production native backend decision record
 
-**Status:** NO-GO — reassessed 2026-12-14 after OGM-63/64/65; no production codegen crate or backend dependency is added.
-**Decision/evidence refresh date:** 2026-12-14
+**Status:** NO-GO — confirmed 2026-12-20 after OGM-63–71 and OGM-107; no production codegen crate or backend dependency is added.
+**Decision/evidence refresh date:** 2026-12-20
 **Repository:** AiratGaliev/ogma
-**Reassessment baseline (`dev`):** `8c256479cfde5aa6e03f9c5748098e771657dbe6`
+**Current reassessment baseline (dev):** `40f161f797f1b371058029b6b03f36b5d4f63f0c`
+**Historical 2026-12-14 baseline:** `8c256479cfde5aa6e03f9c5748098e771657dbe6`
 **Historical M0 evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
 **Latest comparative benchmark revision:** `866bfb74fb2f112830a0b10b45ef00cc40402253`
 **Latest comparative benchmark run:** [48757105392](https://github.com/AiratGaliev/ogma/actions/runs/48757105392). New native evidence: OGM-63 [48962775055](https://github.com/AiratGaliev/ogma/actions/runs/48962775055), OGM-64 [49117848283](https://github.com/AiratGaliev/ogma/actions/runs/49117848283), OGM-65 [49366079988](https://github.com/AiratGaliev/ogma/actions/runs/49366079988).
-**Working branch:** `docs/ogm-62-reassess-production-backend`
+**Current reassessment branch:** docs/ogm-62-reassessment-2026-12-20
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
 ## Reassessment — 2026-12-14
@@ -438,3 +439,16 @@ The decision remains **NO-GO**. Independent-lane loop-shaped canonical Core IR, 
 ### Final PR-head verification
 
 The PR's later commits only synchronized this decision record and corrected a future CI validator branch; the measured Rust/codegen implementation is unchanged from the evidence snapshot above. The successful CI run for that validator/documentation follow-up is recorded in the Linear delivery report.
+
+
+## Current reassessment — 2026-12-20
+
+The 2026-12-14 assessment is superseded by the current evidence review. OGM-66, OGM-67, OGM-68, OGM-69, OGM-70 and OGM-71 have since been merged to dev; their exact-head Fast CI runs passed. The new work closes or materially advances the prior bounded transition, execution-polling, hybrid-manifest, debug-metadata and evidence-provenance tasks. OGM-107 also adds logical Native requirement resolution through Providers.
+
+The decision remains **NO-GO**. The newer PRs explicitly keep the native candidate limited to the experimental x86_64-unknown-linux-gnu proof host, do not declare a product support matrix, and do not establish general native dispatch. OGM-66's transition proof and OGM-67's work-budget proof remain fixture-scoped; generic Core IR calls continue to fail closed to OGMB. OGM-71 combines five canonical Core IR fixtures and a bounded source proof rather than a broad consumer-native corpus. The pinned Brick Breaker reclassification is 0/16 AOT-eligible functions; no native EngineApi/Runtime game lifecycle or whole-consumer cost has been measured. The Core IR SIMD proof is not an independent-lane JS/TypedArray memory loop with runtime guards. These are substantive selection gates, not documentation gaps.
+
+Cranelift is a provisional front-runner for the next comparison because the bounded 101-sample PIC Release corpus shows about 8.8x lower compile p50 and a 336-byte smaller native object; link latency is statistically indistinguishable, runtime evidence is not a fair paired whole-consumer comparison, and LLVM's C-kernel auto-vectorization result is not production JS/Core IR evidence. This is a candidate ranking, not backend selection.
+
+The architecture's target direction remains Windows, Linux, macOS and ARM64. The only real object/link/execute target is the Linux x86-64 CI host; other triples have lookup-only or no evidence. The approved production target matrix remains empty. We do not convert the CI proof host into a product commitment without an explicit scope decision and target-specific OS/ABI/minimum-CPU/linker verification.
+
+The full updated gate assessment, merged PR/CI references, candidate comparison, target table and future GO criteria are in [reassessment-2026-12-20.md](reassessment-2026-12-20.md). The machine-readable status is in [gate-matrix.json](gate-matrix.json).

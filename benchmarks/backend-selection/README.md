@@ -4,9 +4,15 @@ This directory records the production backend decision for M3. It is separate fr
 
 ## Outcome
 
-**NO-GO for production backend selection (reassessed 2026-12-14).** OGM-63, OGM-64 and OGM-65 now provide bounded, real evidence for both Cranelift and LLVM: common Core IR lowering, object emission/link/execute, and Runtime-managed native GC roots/safepoints. Neither backend is selected; no production dependency or codegen crate is added. The remaining hard gates are target-matrix coverage, general cross-tier calls/exceptions, consumer execution/eligibility, Core-IR SIMD, whole-consumer cost and debug metadata.
+**NO-GO confirmed on 2026-12-20.** OGM-66–71 have since been merged and close bounded transition, budget-polling, hybrid-manifest, debug/DAP and evidence-provenance work. They do not establish a production target matrix or representative native consumer execution. No production backend, dependency or codegen crate is selected.
 
-This is a deliberate NO-GO, not a claim that the candidates are unusable or equivalent. Cranelift is much faster to compile in the bounded OGM-30 profiles, but those measurements are not a representative end-to-end native consumer. A single x86-64 Linux host proof does not satisfy the architecture's Windows/Linux/macOS/ARM64 target direction.
+Cranelift is the provisional front-runner for the next comparison: the bounded 101-sample PIC Release corpus shows about 8.8× lower compile p50 and a 336-byte smaller object than LLVM. Link timings are statistically indistinguishable, the Runtime samples are not a paired whole-consumer comparison, and LLVM's auto-vectorization result comes from a separate C kernel. That evidence is not sufficient for GO. The pinned Brick Breaker audit yields 0/16 AOT-eligible functions, and x86_64-unknown-linux-gnu remains an experimental proof host only.
+
+The approved production native target matrix remains empty. This does not abandon the architecture's Windows/Linux/macOS/ARM64 direction; it records that no target has yet met the full product support bar.
+
+## Current reassessment (2026-12-20)
+
+See the full [current decision and target matrix](reassessment-2026-12-20.md). OGM-66–71 are now merged and their exact-head Fast CI runs passed, but their proofs are bounded. The product target matrix is still empty; native support is not declared for the Linux x86-64 proof host. The Brick Breaker lowerer classifies 0/16 functions as AOT-eligible; general source-call lowering, JS/TypedArray SIMD, consumer-native lifecycle and whole-consumer cost remain unproven. Cranelift is a provisional front-runner, not a selected production backend.
 
 ## Latest PIC-corrected evidence
 
@@ -68,7 +74,7 @@ The throughput job runs an isolated C scale/add microkernel, dst[i] = a[i] * sca
 
 All four variants pass exact f64-bit checks for 11 lengths. Widths differ, the Cranelift automatic vectorizer is not evaluated, disjoint buffers are a caller precondition without runtime alias guards, and only x86-64 ran. The production Core IR/JavaScript/TypedArray SIMD gate remains partial.
 
-## Remaining production gates after OGM-63/64/65
+## Historical gate snapshot (2026-12-14; superseded by the current reassessment)
 
 - General native/interpreter execution transitions, reentrant callbacks and exception/completion propagation remain open (OGM-66). OGM-65 callback cleanup and native roots cover bounded synchronous proof profiles only.
 - The initial native target matrix is not ratified. OGM-64/65 have real object/link/execute evidence only for `x86_64-unknown-linux-gnu`; AArch64, Windows and macOS target triples remain unverified.
