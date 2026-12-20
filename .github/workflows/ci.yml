@@ -240,6 +240,23 @@ jobs:
               echo "$package ($profile): runtime/build dependency profile is isolated from compiler and native AOT backends"
             done
           done
+          portable_cli_tree="$(cargo tree --locked --package ogma-cli --no-default-features --edges normal,build --prefix none)"
+          if grep -Eq '^(ogma-codegen-cranelift|cranelift-[^[:space:]]*|libloading) v' <<<"$portable_cli_tree"; then
+            echo "::error::The default portable ogma-cli dependency graph must not include Cranelift or the native host loader."
+            grep -E '^(ogma-codegen-cranelift|cranelift-[^[:space:]]*|libloading) v' <<<"$portable_cli_tree"
+            exit 1
+          fi
+          echo "ogma-cli (default portable profile): no native codegen or linker-loader dependencies"
+      - name: Build the self-contained Linux application host for OGM-94
+        if: hashFiles('Cargo.toml') != ''
+        run: cargo build --locked --package ogma-host --bin ogma-host
+
+      - name: Run OGM-94 native bundle packaging and executable smoke
+        if: hashFiles('Cargo.toml') != ''
+        env:
+          OGMA_PNPM_FIXTURE_NODE_MODULES: ${{ github.workspace }}/tests/node-compat/pnpm-fixture/node_modules
+        run: cargo test --locked --package ogma-cli --all-features --test packaging hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime -- --exact --nocapture
+
       - name: Check Rust formatting, lint and tests
         if: hashFiles('Cargo.toml') != ''
         env:

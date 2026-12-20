@@ -25,3 +25,7 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+ogma-hybrid-artifacts.workspace = true
+libloading.workspace = true

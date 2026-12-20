@@ -39,6 +39,19 @@ fn run_cli(args: &[&str]) -> Output {
         .expect("run Ogma CLI")
 }
 
+#[cfg(not(feature = "native-aot"))]
+#[test]
+fn hybrid_candidate_requires_explicit_native_aot_cli_feature() {
+    let output = run_cli(&["build", "--profile", "hybrid-candidate"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("hybrid-candidate requires an ogma-cli build with --features native-aot"),
+        "unexpected portable-only CLI response: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn collect_bundle_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
         let mut entries = fs::read_dir(directory)
@@ -805,7 +818,7 @@ fn build_rejects_aot_profiles_and_requires_pinned_revisions() {
     assert_eq!(unsupported.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&unsupported.stderr)
-            .contains("production Native AOT is not enabled")
+            .contains("expected interpreter-only or hybrid-candidate")
     );
 
     let missing_revision = run_cli(&[
@@ -993,8 +1006,8 @@ fn build_fails_closed_for_native_profiles_missing_modules_and_target_mismatch() 
     assert_eq!(native_profile.status.code(), Some(5));
     assert!(
         String::from_utf8_lossy(&native_profile.stderr)
-            .contains("currently ships only portable-interpreter"),
-        "unexpected native-profile diagnostic: {}",
+            .contains("requires execution backend \"portable-interpreter\""),
+        "unexpected runtime-profile diagnostic: {}",
         String::from_utf8_lossy(&native_profile.stderr)
     );
 
@@ -1094,5 +1107,193 @@ fn bundled_host_library_rejects_runtime_abi_incompatibility() {
         ogma_host::validate_runtime_abi(&unknown_features, current)
             .unwrap_err()
             .contains("feature bits")
+    );
+}
+
+#[cfg(all(feature = "native-aot", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.js");
+    let runtime_profile_report = directory.path().join("runtime-profile-report.json");
+    let module_graph = directory.path().join("module-graph.json");
+    let bundle = directory.path().join("hybrid-dist");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    let source_text = format!(
+        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw new Error('hybrid execution mismatch');\n",
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
+    );
+    fs::write(&source, source_text).expect("write hybrid entry source");
+    fs::write(
+        &runtime_profile_report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "hybrid-native-release": {
+                    "buildMode": "release",
+                    "executionBackend": "hybrid-native",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "native-aot-execution", "runtime-core"],
+                    "strippedComponents": [],
+                    "featureFlags": ["runtime.host-abi", "runtime.host-modules", "execution.native-aot", "runtime.core"]
+                }
+            }
+        }"#,
+    )
+    .expect("write experimental hybrid runtime profile");
+    fs::write(
+        &module_graph,
+        r#"{
+            "format": "ogma.application-module-graph",
+            "version": 1,
+            "modules": [],
+            "roots": [],
+            "runtime_imports": [],
+            "native_module_references": [],
+            "granted_capabilities": [],
+            "enabled_native_requirements": []
+        }"#,
+    )
+    .expect("write empty module graph");
+
+    let compiler_revision = "a".repeat(40);
+    let runtime_revision = "b".repeat(40);
+    let build = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package.json path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "--profile",
+            "hybrid-candidate",
+            "--runtime-profile-report",
+            runtime_profile_report
+                .to_str()
+                .expect("runtime profile report"),
+            "--runtime-profile",
+            "hybrid-native-release",
+            "--module-graph",
+            module_graph.to_str().expect("module graph"),
+            "-o",
+            bundle.to_str().expect("bundle output"),
+        ])
+        .output()
+        .expect("run hybrid-candidate application build");
+    assert!(
+        build.status.success(),
+        "hybrid-candidate build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&build.stdout).expect("build summary");
+    assert_eq!(summary["profile"], "hybrid-candidate");
+    assert_eq!(summary["target"], "x86_64-unknown-linux-gnu");
+    assert!(
+        summary["native_functions"].as_u64().unwrap_or_default() >= 1,
+        "at least one production Core IR function must be emitted as native: {summary}"
+    );
+
+    let hybrid_path = bundle.join("manifest.ogma.json");
+    let hybrid: Value =
+        serde_json::from_slice(&fs::read(&hybrid_path).expect("read OGM-68 manifest"))
+            .expect("parse OGM-68 manifest");
+    assert_eq!(hybrid["profile_mode"], "hybrid_candidate");
+    assert_eq!(hybrid["backend_candidate"], "cranelift");
+    assert_eq!(hybrid["build"]["production_backend_selected"], false);
+    assert_eq!(hybrid["target"]["triple"], "x86_64-unknown-linux-gnu");
+    assert_eq!(hybrid["target"]["support_status"], "host-proof-only");
+    let functions = hybrid["functions"]
+        .as_array()
+        .expect("hybrid function records");
+    assert!(
+        functions
+            .iter()
+            .any(|function| function["primary_path"]["kind"] == "native_aot"),
+        "the hybrid manifest must select at least one actual native function"
+    );
+    assert!(
+        functions
+            .iter()
+            .any(|function| function["primary_path"]["kind"] == "portable_interpreter"),
+        "unsupported functions must retain OGMB fallback entries"
+    );
+    let native_objects = hybrid["native_objects"]
+        .as_array()
+        .expect("native object inventory");
+    assert!(!native_objects.is_empty());
+    for object in native_objects {
+        let relative = object["relative_path"]
+            .as_str()
+            .expect("object relative path");
+        assert!(
+            bundle.join(relative).is_file(),
+            "missing linked input object {relative}"
+        );
+    }
+    let native_library = bundle.join("app.ogmb.d/native/libogma-app.so");
+    assert!(native_library.is_file());
+    assert!(
+        hybrid["runtime_sidecars"]
+            .as_array()
+            .expect("hybrid runtime sidecars")
+            .iter()
+            .any(|sidecar| sidecar["path"] == "app.ogmb.d/native/libogma-app.so"),
+        "the exact linked application library must be bound by the hybrid manifest"
+    );
+
+    let application: ApplicationManifest = serde_json::from_slice(
+        &fs::read(bundle.join("application.ogma.json")).expect("application manifest"),
+    )
+    .expect("parse application manifest");
+    application
+        .validate_bundle(&bundle)
+        .expect("validate hybrid application bundle");
+    assert_eq!(application.execution_profile, "hybrid_candidate");
+
+    let bundled_host = bundle.join(&application.runtime_host.path);
+    let host_run = Command::new(&bundled_host)
+        .args([
+            "run",
+            bundle
+                .join("application.ogma.json")
+                .to_str()
+                .expect("manifest path"),
+        ])
+        .env("PATH", "")
+        .env("OGMA_REPORT_NATIVE_DISPATCH", "1")
+        .output()
+        .expect("run bundled hybrid host");
+    assert!(
+        host_run.status.success(),
+        "bundled hybrid host failed: {}",
+        String::from_utf8_lossy(&host_run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&host_run.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim() == "OGMA_NATIVE_DISPATCHES=1"),
+        "the VM must actually invoke the linked native entry, not merely load the .so; stdout: {stdout}"
     );
 }

@@ -17,10 +17,12 @@ path = "src/bin/test262_adapter.rs"
 [features]
 default = []
 dap-transport = ["dep:ogma-dap", "ogma-dap/dap", "ogma-embedding/debugger"]
+native-aot = ["dep:ogma-codegen-cranelift"]
 
 [dependencies]
 ogma-bytecode.workspace = true
 ogma-compiler.workspace = true
+ogma-codegen-cranelift = { workspace = true, optional = true }
 ogma-core-ir.workspace = true
 ogma-dap = { workspace = true, optional = true }
 ogma-embedding.workspace = true

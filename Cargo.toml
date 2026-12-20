@@ -5,6 +5,7 @@ members = [
     "crates/ogma-bytecode",
     "crates/ogma-cli",
     "crates/ogma-compiler",
+    "crates/ogma-codegen-cranelift",
     "crates/ogma-core-ir",
     "crates/ogma-dap",
     "crates/ogma-embedding",
@@ -39,6 +40,12 @@ quote = "=1.0.47"
 syn = { version = "=2.0.119", features = ["full"] }
 ogma-bytecode = { path = "crates/ogma-bytecode" }
 ogma-compiler = { path = "crates/ogma-compiler" }
+ogma-codegen-cranelift = { path = "crates/ogma-codegen-cranelift" }
+cranelift-codegen = { version = "=0.137.2", features = ["all-native-arch"] }
+cranelift-frontend = "=0.137.2"
+cranelift-module = "=0.137.2"
+cranelift-native = "=0.137.2"
+cranelift-object = "=0.137.2"
 ogma-core-ir = { path = "crates/ogma-core-ir" }
 ogma-dap = { path = "crates/ogma-dap" }
 ogma-embedding = { path = "crates/ogma-embedding" }
@@ -48,6 +55,7 @@ ogma-host = { path = "crates/ogma-host" }
 ogma-interpreter = { path = "crates/ogma-interpreter" }
 ogma-node-compat = { path = "crates/ogma-node-compat" }
 ogma-packaging = { path = "crates/ogma-packaging" }
+libloading = "=0.8.9"
 ogma-runtime = { path = "crates/ogma-runtime" }
 oxc_allocator = "=0.158.0"
 

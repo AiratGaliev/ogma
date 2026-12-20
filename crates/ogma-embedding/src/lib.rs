@@ -111,6 +111,11 @@ pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
 /// Feature bit for safe-point debugger polls in debug/development builds.
 pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
 
+/// Maximum arity accepted by the first production native F64 profile.
+pub const MAX_NATIVE_F64_ARGUMENTS: usize = 16;
+/// Maximum deterministic Core IR work units allowed between native budget polls.
+pub const MAX_NATIVE_F64_WORK_UNITS: u64 = 64;
+
 /// All production ABI-v1 features implemented by the embedding boundary.
 pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_ROOT_SCOPES
@@ -2050,6 +2055,19 @@ impl Context<'_> {
             + 'static,
     {
         self.host_functions.register(descriptor, callback)
+    }
+
+    /// Registers a statically linked pure F64 native entry for transparent VM dispatch.
+    pub fn register_native_f64_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&[f64]) -> f64 + 'static,
+    {
+        self.host_functions
+            .register_native_f64_function(descriptor, callback)
     }
 
     /// Registers an asynchronous Rust host function that returns a Promise.
@@ -4561,6 +4579,7 @@ struct RegistryState {
     slots: Vec<HostSlotCell>,
     by_id: HashMap<u64, usize>,
     by_name: HashMap<String, usize>,
+    native_f64_by_function: HashMap<String, RegisteredNativeF64Function>,
     table_version: u64,
 }
 
@@ -4581,6 +4600,45 @@ pub(crate) struct QueuedPromiseReaction {
     child: HostHandle,
     rejected: bool,
     accounting: ogma_runtime::ExternalMemoryCharge,
+}
+
+/// Static descriptor for one application-linked, pure Number/F64 native function.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeF64FunctionDescriptor {
+    /// Stable Core IR function identity used by the VM call dispatcher.
+    pub function_id: String,
+    /// Source-level function name for diagnostics and the mixed execution stack.
+    pub function_name: String,
+    /// Exact number of Number arguments required by the native entry.
+    pub argument_count: usize,
+    /// Deterministic Core IR work units charged to the shared Runtime on completion.
+    pub work_units: u64,
+}
+
+impl NativeF64FunctionDescriptor {
+    /// Creates a descriptor; registration performs all fail-closed validation.
+    #[must_use]
+    pub fn new(
+        function_id: impl Into<String>,
+        function_name: impl Into<String>,
+        argument_count: usize,
+        work_units: u64,
+    ) -> Self {
+        Self {
+            function_id: function_id.into(),
+            function_name: function_name.into(),
+            argument_count,
+            work_units,
+        }
+    }
+}
+
+type NativeF64Callback = dyn Fn(&[f64]) -> f64 + 'static;
+
+#[derive(Clone)]
+struct RegisteredNativeF64Function {
+    descriptor: NativeF64FunctionDescriptor,
+    callback: Rc<NativeF64Callback>,
 }
 
 /// Registry lookups are snapshotted and all table borrows are released before
@@ -4846,6 +4904,49 @@ impl HostFunctionRegistry {
     {
         self.validate_rust_descriptor(&descriptor, true)?;
         self.insert(descriptor, HostHandler::RustAsync(Rc::new(callback)))
+    }
+
+    /// Registers one immutable application-linked native F64 entry in this Context's registry.
+    ///
+    /// Entries are keyed by canonical Core IR function ID. The VM only calls them
+    /// for ordinary calls with an undefined receiver and all-Number arguments.
+    pub fn register_native_f64_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&[f64]) -> f64 + 'static,
+    {
+        self.ensure_owner_thread()?;
+        if descriptor.function_id.is_empty()
+            || descriptor.function_id.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_name.is_empty()
+            || descriptor.function_name.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_id.as_bytes().contains(&0)
+            || descriptor.function_name.as_bytes().contains(&0)
+            || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
+            || descriptor.work_units == 0
+            || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+        {
+            return Err(HostRegistrationError::InvalidDescriptor);
+        }
+        let mut state = self.inner.state.borrow_mut();
+        if state
+            .native_f64_by_function
+            .contains_key(&descriptor.function_id)
+        {
+            return Err(HostRegistrationError::DuplicateFunctionId);
+        }
+        state.native_f64_by_function.insert(
+            descriptor.function_id.clone(),
+            RegisteredNativeF64Function {
+                descriptor,
+                callback: Rc::new(callback),
+            },
+        );
+        state.table_version = state.table_version.saturating_add(1);
+        Ok(())
     }
 
     fn validate_rust_descriptor(
@@ -5231,6 +5332,88 @@ impl Drop for DispatchGuard {
 }
 
 impl Host for HostFunctionRegistry {
+    fn call_native_f64_with_context(
+        &mut self,
+        context: &mut HostCallContext<'_>,
+        function_id: &str,
+        arguments: &[Value],
+    ) -> Result<Option<HostCallCompletion>, HostError> {
+        if context.heap_identity() != self.heap_identity {
+            return Err(HostError::WrongRuntime);
+        }
+        if !context.this_value().is_undefined() || arguments.len() > MAX_NATIVE_F64_ARGUMENTS {
+            return Ok(None);
+        }
+        let Some(entry) = self
+            .inner
+            .state
+            .borrow()
+            .native_f64_by_function
+            .get(function_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if arguments.len() != entry.descriptor.argument_count
+            || entry.descriptor.work_units > u64::from(context.options().interrupt_poll_interval)
+        {
+            // Reject before entering native code when the Runtime configures a
+            // stricter poll window than the object's proven static work bound.
+            return Ok(None);
+        }
+        let Some(numeric_arguments) = arguments
+            .iter()
+            .copied()
+            .map(Value::as_number)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+
+        let _active = self.enter_dispatch().map_err(|_| HostError::Denied)?;
+        let function_identity = stable_native_function_identity(function_id);
+        let descriptor = NativeFrameDescriptor {
+            function_id: function_identity,
+            root_slot_count: 0,
+            safepoints: vec![NativeSafepointMap {
+                id: 0,
+                live_slots: Vec::new(),
+            }],
+        };
+        let native_frame = context
+            .enter_native_frame(descriptor, 0, &[])
+            .map_err(HostError::Runtime)?;
+        let execution_frame =
+            match context.push_native_execution_frame(function_identity, native_frame) {
+                Ok(frame) => frame,
+                Err(_) => {
+                    context
+                        .leave_native_frame(native_frame)
+                        .map_err(HostError::Runtime)?;
+                    return Err(HostError::CallbackFailed);
+                }
+            };
+
+        let invocation = catch_unwind(AssertUnwindSafe(|| (entry.callback)(&numeric_arguments)));
+        let poll = match invocation {
+            Ok(value) => context
+                .poll_native_execution(entry.descriptor.work_units, false)
+                .map(|interruption| {
+                    interruption.map_or(
+                        HostCallCompletion::Normal(Value::number(value)),
+                        HostCallCompletion::Interrupted,
+                    )
+                })
+                .map_err(|_| HostError::CallbackFailed),
+            Err(_) => Err(HostError::Panicked),
+        };
+        let pop_result = context.pop_native_execution_frame(execution_frame);
+        let leave_result = context.leave_native_frame(native_frame);
+        pop_result.map_err(|_| HostError::CallbackFailed)?;
+        leave_result.map_err(HostError::Runtime)?;
+        poll.map(Some)
+    }
+
     fn clone_for_reentrant_execution(&self) -> Option<Box<dyn Host>> {
         Some(Box::new(self.clone()))
     }
@@ -5326,6 +5509,15 @@ impl Host for HostFunctionRegistry {
         };
         self.dispatch_entry(context, arguments, entry)
     }
+}
+
+fn stable_native_function_identity(function_id: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in function_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash == 0 { 1 } else { hash }
 }
 
 fn throw_host_error(
@@ -10364,5 +10556,150 @@ mod tests {
         let handle = first_context.persist(value).expect("persistent root");
         assert!(second_context.resolve(handle).is_err());
         first_context.release(handle).expect("release");
+    }
+
+    #[test]
+    fn native_f64_entries_dispatch_through_the_shared_runtime_and_leave_no_frames() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "'use strict'; function run(value) { function nativeAdd(input) { return input + 1; } return nativeAdd(value); }",
+            ))
+            .expect("source compiles to OGMB");
+
+        let functions = context.functions().expect("function metadata");
+        let native_id = functions
+            .iter()
+            .find(|function| function.name == "nativeAdd")
+            .expect("nativeAdd function")
+            .id
+            .clone();
+        let run_id = functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function")
+            .id
+            .clone();
+
+        context
+            .register_native_f64_function(
+                NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 1, 3),
+                |arguments| arguments[0] + 1.0,
+            )
+            .expect("register linked F64 entry");
+
+        let report = context
+            .execute(&run_id, &[Value::number(41.0)], ExecutionRequest::default())
+            .expect("native function call executes");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ));
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn native_f64_argument_guard_falls_back_to_the_original_ogmb_body() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "'use strict'; function run(value) { function nativeAdd(input) { return input + 1; } return nativeAdd(value); }",
+            ))
+            .expect("source compiles to OGMB");
+
+        let functions = context.functions().expect("function metadata");
+        let native_id = functions
+            .iter()
+            .find(|function| function.name == "nativeAdd")
+            .expect("nativeAdd function")
+            .id
+            .clone();
+        let run_id = functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function")
+            .id
+            .clone();
+        let native_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed_calls = std::sync::Arc::clone(&native_calls);
+
+        context
+            .register_native_f64_function(
+                NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 1, 3),
+                move |arguments| {
+                    observed_calls.fetch_add(1, Ordering::Relaxed);
+                    arguments[0] + 1.0
+                },
+            )
+            .expect("register guarded F64 entry");
+
+        let report = context
+            .execute(
+                &run_id,
+                &[Value::boolean(true)],
+                ExecutionRequest::default(),
+            )
+            .expect("non-number input falls back to OGMB");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(2.0)
+        ));
+        assert_eq!(native_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(context.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn native_f64_work_is_charged_to_the_shared_execution_budget() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "'use strict'; function run(value) { function nativeAdd(input) { return input + 1; } return nativeAdd(value); }",
+            ))
+            .expect("source compiles to OGMB");
+
+        let functions = context.functions().expect("function metadata");
+        let native_id = functions
+            .iter()
+            .find(|function| function.name == "nativeAdd")
+            .expect("nativeAdd function")
+            .id
+            .clone();
+        let run_id = functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function")
+            .id
+            .clone();
+        context
+            .register_native_f64_function(
+                NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 1, 3),
+                |arguments| arguments[0] + 1.0,
+            )
+            .expect("register linked F64 entry");
+
+        let report = context
+            .execute(
+                &run_id,
+                &[Value::number(41.0)],
+                ExecutionRequest {
+                    instruction_budget: Some(2),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("native work produces a cooperative interruption");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+        ));
+        assert_eq!(context.root_snapshot().native_frames, 0);
     }
 }

@@ -56,15 +56,16 @@ struct NativeProviderResolutionDocument {
 pub(crate) fn load_runtime_profile(
     report_path: &Path,
     profile_id: &str,
+    expected_execution_backend: &str,
 ) -> Result<RuntimeComponentProfileRecord, String> {
     let report = read_regular_file(report_path, "runtime profile report")?;
     let profile =
         runtime_component_profile_from_report_json(&report, profile_id).map_err(|error| {
             format!("cannot read validated OGM-28 profile {profile_id:?}: {error:#}")
         })?;
-    if profile.execution_backend != "portable-interpreter" {
+    if profile.execution_backend != expected_execution_backend {
         return Err(format!(
-            "ogma build currently ships only portable-interpreter bundles; profile {profile_id:?} selects {:?}",
+            "application build profile requires execution backend {expected_execution_backend:?}; runtime profile {profile_id:?} selects {:?}",
             profile.execution_backend
         ));
     }

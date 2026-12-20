@@ -2249,25 +2249,69 @@ impl ApplicationManifest {
                 format!("hybrid manifest is not valid JSON: {error}"),
             )
         })?;
-        if hybrid.get("profile_mode").and_then(Value::as_str) != Some("interpreter_only") {
-            return Err(PackagingError::new(
-                "ERR_OGMA_APPLICATION_PROFILE",
-                "initial application packaging requires the canonical interpreter_only hybrid profile",
-            ));
-        }
-        // The OGM-68 target record describes the code artifact format. An
-        // interpreter-only application deliberately records a portable target;
-        // the selected packaging triple belongs to the application/package graph.
-        if hybrid.pointer("/target/triple").and_then(Value::as_str) != Some("portable")
-            || hybrid
-                .pointer("/target/support_status")
-                .and_then(Value::as_str)
-                != Some("portable")
-        {
-            return Err(PackagingError::new(
-                "ERR_OGMA_APPLICATION_TARGET",
-                "interpreter-only application requires a portable hybrid target record",
-            ));
+        let execution_profile = hybrid
+            .get("profile_mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                PackagingError::new(
+                    "ERR_OGMA_APPLICATION_PROFILE",
+                    "hybrid manifest is missing its profile mode",
+                )
+            })?;
+        let has_native_objects = hybrid
+            .get("native_objects")
+            .and_then(Value::as_array)
+            .is_some_and(|objects| !objects.is_empty());
+        let backend = hybrid
+            .pointer("/build/backend_candidate")
+            .and_then(Value::as_str);
+        let production_backend_selected = hybrid
+            .pointer("/build/production_backend_selected")
+            .and_then(Value::as_bool);
+        match execution_profile {
+            "interpreter_only" => {
+                if has_native_objects
+                    || hybrid.pointer("/target/triple").and_then(Value::as_str) != Some("portable")
+                    || hybrid
+                        .pointer("/target/support_status")
+                        .and_then(Value::as_str)
+                        != Some("portable")
+                    || backend.is_some()
+                    || production_backend_selected != Some(false)
+                {
+                    return Err(PackagingError::new(
+                        "ERR_OGMA_APPLICATION_TARGET",
+                        "interpreter-only application requires a portable target and no native backend/objects",
+                    ));
+                }
+            }
+            "hybrid_candidate" => {
+                if !has_native_objects
+                    || plan.target_triple != "x86_64-unknown-linux-gnu"
+                    || hybrid.pointer("/target/triple").and_then(Value::as_str)
+                        != Some("x86_64-unknown-linux-gnu")
+                    || hybrid
+                        .pointer("/target/support_status")
+                        .and_then(Value::as_str)
+                        != Some("host-proof-only")
+                    || backend != Some("cranelift")
+                    || production_backend_selected != Some(false)
+                    || !runtime_sidecars
+                        .iter()
+                        .any(|item| item.path == "app.ogmb.d/native/libogma-app.so")
+                {
+                    return Err(PackagingError::new(
+                        "ERR_OGMA_APPLICATION_TARGET",
+                        "hybrid-candidate requires Cranelift objects and a linked host-proof-only x86_64 Linux library; it is not a production target",
+                    ));
+                }
+            }
+            other => {
+                return Err(PackagingError::new(
+                    "ERR_OGMA_APPLICATION_PROFILE",
+                    format!("unsupported application profile {other:?}"),
+                ));
+            }
         }
         let hybrid_compiler_revision = hybrid
             .pointer("/build/compiler_revision")
@@ -2354,7 +2398,7 @@ impl ApplicationManifest {
             version: "1.1.0".to_owned(),
             application: plan.application.clone(),
             target_triple: plan.target_triple.clone(),
-            execution_profile: "interpreter_only".to_owned(),
+            execution_profile: execution_profile.to_owned(),
             compiler_revision: compiler_revision.to_owned(),
             required_runtime_revision: required_runtime_revision.to_owned(),
             runtime_abi,
@@ -2450,11 +2494,33 @@ impl ApplicationManifest {
                 format!("cannot normalize referenced Runtime ABI record: {error}"),
             )
         })?;
-        if hybrid.profile_mode != ogma_hybrid_artifacts::ProfileMode::InterpreterOnly
-            || !hybrid.native_objects.is_empty()
-            || !hybrid.native_module_entries.is_empty()
-            || hybrid.target.triple != "portable"
-            || hybrid.target.support_status != "portable"
+        let profile_matches = match self.execution_profile.as_str() {
+            "interpreter_only" => {
+                hybrid.profile_mode == ogma_hybrid_artifacts::ProfileMode::InterpreterOnly
+                    && hybrid.native_objects.is_empty()
+                    && hybrid.native_module_entries.is_empty()
+                    && hybrid.target.triple == "portable"
+                    && hybrid.target.support_status == "portable"
+                    && hybrid.backend_candidate.is_none()
+            }
+            "hybrid_candidate" => {
+                hybrid.profile_mode == ogma_hybrid_artifacts::ProfileMode::HybridCandidate
+                    && !hybrid.native_objects.is_empty()
+                    && hybrid.native_module_entries.is_empty()
+                    && hybrid.target.triple == "x86_64-unknown-linux-gnu"
+                    && hybrid.target.support_status == "host-proof-only"
+                    && hybrid.backend_candidate
+                        == Some(ogma_hybrid_artifacts::BackendCandidate::Cranelift)
+                    && !hybrid.build.production_backend_selected
+                    && self.target_triple == "x86_64-unknown-linux-gnu"
+                    && self
+                        .runtime_sidecars
+                        .iter()
+                        .any(|item| item.path == "app.ogmb.d/native/libogma-app.so")
+            }
+            _ => false,
+        };
+        if !profile_matches
             || hybrid.build.compiler_revision != self.compiler_revision
             || hybrid.build.required_runtime_revision != self.required_runtime_revision
             || runtime_abi != self.runtime_abi
@@ -2528,8 +2594,10 @@ impl ApplicationManifest {
                 "unsupported application manifest format/version",
             ));
         }
-        if self.execution_profile != "interpreter_only"
-            || self.lifecycle.execution != "never"
+        if !matches!(
+            self.execution_profile.as_str(),
+            "interpreter_only" | "hybrid_candidate"
+        ) || self.lifecycle.execution != "never"
             || self.lifecycle.declared_scripts != self.application.lifecycle_scripts
         {
             return Err(PackagingError::new(
@@ -2603,6 +2671,11 @@ impl ApplicationManifest {
                 .runtime_sidecars
                 .iter()
                 .any(|item| item.path == "app.ogmb.d/unit.json")
+            || (self.execution_profile == "hybrid_candidate"
+                && !self
+                    .runtime_sidecars
+                    .iter()
+                    .any(|item| item.path == "app.ogmb.d/native/libogma-app.so"))
             || self
                 .runtime_sidecars
                 .iter()

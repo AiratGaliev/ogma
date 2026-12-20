@@ -7,10 +7,12 @@ use crate::cli::{
 };
 use crate::compiler::compile_file;
 use ogma_hybrid_artifacts::{
-    FunctionSelectionInput, HybridBuildInput, ModuleGraphInput, ModuleGraphRecord,
-    PortableArtifactInput, ProfileMode, RuntimeAbiRecord, RuntimeComponentProfileRecord,
-    SelectionOverride, build_manifest, resolve_module_graph,
+    BackendCandidate, FunctionSelectionInput, HybridBuildInput, ModuleGraphInput,
+    ModuleGraphRecord, PortableArtifactInput, PrimaryExecutionPath, ProfileMode, RuntimeAbiRecord,
+    RuntimeComponentProfileRecord, SelectionOverride, build_manifest, resolve_module_graph,
 };
+#[cfg(feature = "native-aot")]
+use ogma_hybrid_artifacts::{NativeEntryCandidate, NativeObjectInput};
 use ogma_node_compat::{
     AuthorizedPackage, NodePackageResolver, PackageGraph, ResolverConfig, StdPackageFileSystem,
 };
@@ -210,7 +212,11 @@ fn deps_plan_command(args: &[String]) -> u8 {
     let serialized = if composed_graph {
         let runtime_component_profile = match (&runtime_profile_report, &runtime_profile) {
             (Some(report), Some(profile_id)) => {
-                match packaging_config::load_runtime_profile(report, profile_id) {
+                match packaging_config::load_runtime_profile(
+                    report,
+                    profile_id,
+                    "portable-interpreter",
+                ) {
                     Ok(profile) => Some(profile),
                     Err(error) => {
                         eprintln!("{error}");
@@ -315,7 +321,7 @@ pub(crate) fn build_command(args: &[String]) -> u8 {
         println!(
             "ogma build <entry.js|entry.mjs|entry.ts|entry.tsx> -o <bundle-dir> \\
              --target <triple> --compiler-revision <full-git-sha> --runtime-revision <full-git-sha> \\
-             [--package-json package.json] [--lockfile pnpm-lock.yaml] [--importer .] [--include-dev] [--assets <directory>] [--profile interpreter-only]"
+             [--package-json package.json] [--lockfile pnpm-lock.yaml] [--importer .] [--include-dev] [--assets <directory>] [--profile interpreter-only|hybrid-candidate]"
         );
         return EXIT_SUCCESS;
     }
@@ -336,7 +342,11 @@ pub(crate) fn build_command(args: &[String]) -> u8 {
                 json!({
                     "command": "build",
                     "output": summary.output,
-                    "profile": "interpreter-only",
+                    "profile": match summary.profile {
+                        ApplicationBuildProfile::InterpreterOnly => "interpreter-only",
+                        ApplicationBuildProfile::HybridCandidate => "hybrid-candidate",
+                    },
+                    "native_functions": summary.native_function_count,
                     "target": summary.target_triple,
                     "portable_artifacts": summary.portable_artifact_count,
                     "packages": summary.package_count,
@@ -355,7 +365,14 @@ pub(crate) fn build_command(args: &[String]) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplicationBuildProfile {
+    InterpreterOnly,
+    HybridCandidate,
+}
+
 struct BuildOptions {
+    profile: ApplicationBuildProfile,
     source: PathBuf,
     output: PathBuf,
     package_json: PathBuf,
@@ -372,7 +389,9 @@ struct BuildOptions {
 }
 
 struct BuildSummary {
+    profile: ApplicationBuildProfile,
     output: PathBuf,
+    native_function_count: usize,
     target_triple: String,
     portable_artifact_count: usize,
     package_count: usize,
@@ -490,13 +509,32 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
         index += 1;
     }
 
-    if profile != "interpreter-only" {
+    let profile = match profile.as_str() {
+        "interpreter-only" => ApplicationBuildProfile::InterpreterOnly,
+        "hybrid-candidate" => ApplicationBuildProfile::HybridCandidate,
+        value => {
+            return Err(format!(
+                "unsupported build profile {value:?}; expected interpreter-only or hybrid-candidate"
+            ));
+        }
+    };
+    #[cfg(not(feature = "native-aot"))]
+    if profile == ApplicationBuildProfile::HybridCandidate {
         return Err(
-            "only --profile interpreter-only is currently supported; production Native AOT is not enabled"
+            "hybrid-candidate requires an ogma-cli build with --features native-aot; the default CLI ships only the portable interpreter build path"
                 .to_owned(),
         );
     }
+
     let target_triple = target.ok_or_else(|| "--target is required".to_owned())?;
+    if profile == ApplicationBuildProfile::HybridCandidate
+        && target_triple != "x86_64-unknown-linux-gnu"
+    {
+        return Err(
+            "hybrid-candidate native objects are experimental and currently limited to x86_64-unknown-linux-gnu"
+                .to_owned(),
+        );
+    }
     let compiler_revision =
         compiler_revision.ok_or_else(|| "--compiler-revision is required".to_owned())?;
     let runtime_revision =
@@ -510,6 +548,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
     }
 
     Ok(BuildOptions {
+        profile,
         source: source.ok_or_else(|| "an entry source is required".to_owned())?,
         output: output.ok_or_else(|| "-o/--output bundle directory is required".to_owned())?,
         package_json,
@@ -673,6 +712,17 @@ fn build_application_staged(
             format!("cannot create application package staging directory: {error}"),
         )
     })?;
+    if options.profile == ApplicationBuildProfile::HybridCandidate
+        && env!("OGMA_CLI_TARGET_TRIPLE") != "x86_64-unknown-linux-gnu"
+    {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "hybrid-candidate requires ogma and ogma-host built for x86_64-unknown-linux-gnu; this CLI was built for {}",
+                env!("OGMA_CLI_TARGET_TRIPLE")
+            ),
+        ));
+    }
     let runtime_abi = current_runtime_abi_record();
     let (runtime_host_name, runtime_host_reference) =
         stage_runtime_host(package_directory, &options.target_triple, runtime_abi)?;
@@ -698,7 +748,21 @@ fn build_application_staged(
     let mut compile_options =
         parse_compile_args(&compile_args).map_err(|error| (EXIT_USAGE, error))?;
     compile_options.node_package_resolver = node_package_resolver;
-    compile_file(compile_options).map_err(|error| (EXIT_COMPILE, error))?;
+    #[cfg(feature = "native-aot")]
+    {
+        let native_compile_directory = compile_directory.join("native");
+        compile_options.native_output_directory = (options.profile
+            == ApplicationBuildProfile::HybridCandidate)
+            .then_some(native_compile_directory);
+    }
+    #[cfg(not(feature = "native-aot"))]
+    {
+        compile_options.native_output_directory = None;
+    }
+    #[cfg(feature = "native-aot")]
+    let compile_summary = compile_file(compile_options).map_err(|error| (EXIT_COMPILE, error))?;
+    #[cfg(not(feature = "native-aot"))]
+    let _compile_summary = compile_file(compile_options).map_err(|error| (EXIT_COMPILE, error))?;
     let root_bytes = read_artifact(&compiled_artifact).map_err(|error| (EXIT_ARTIFACT, error))?;
     let unit = read_unit(&compiled_artifact, &root_bytes)
         .map_err(|error| (EXIT_ARTIFACT, error))?
@@ -711,6 +775,10 @@ fn build_application_staged(
 
     let mut portable_artifacts = Vec::new();
     let mut functions = Vec::new();
+    #[cfg(feature = "native-aot")]
+    let mut native_objects = Vec::<NativeObjectInput>::new();
+    #[cfg(not(feature = "native-aot"))]
+    let native_objects = Vec::new();
     let root_module_id = unit.manifest.source.id.clone();
     append_portable_module(
         PortableModuleBuildInput {
@@ -725,6 +793,65 @@ fn build_application_staged(
         &mut portable_artifacts,
         &mut functions,
     )?;
+
+    #[cfg(feature = "native-aot")]
+    {
+        let root_native_by_function = compile_summary
+            .native_objects
+            .iter()
+            .map(|native| (native.function_id.as_str(), native))
+            .collect::<BTreeMap<_, _>>();
+        let root_fallback_by_function = compile_summary
+            .native_fallback_reasons
+            .iter()
+            .map(|(function_id, reasons)| (function_id.as_str(), reasons.as_slice()))
+            .collect::<BTreeMap<_, _>>();
+        for function in functions
+            .iter_mut()
+            .filter(|item| item.module_id == root_module_id)
+        {
+            if let Some(native) = root_native_by_function.get(function.function_id.as_str()) {
+                let relative_path = format!("app.ogmb.d/{}", native.relative_path);
+                let object_path = package_directory.join(&relative_path);
+                fs::create_dir_all(object_path.parent().expect("native object path parent"))
+                    .map_err(|error| {
+                        (
+                            EXIT_IO,
+                            format!("cannot create native object directory: {error}"),
+                        )
+                    })?;
+                fs::write(&object_path, &native.bytes).map_err(|error| {
+                    (
+                        EXIT_IO,
+                        format!(
+                            "cannot stage native object {}: {error}",
+                            object_path.display()
+                        ),
+                    )
+                })?;
+                native_objects.push(NativeObjectInput {
+                    id: native.object_id.clone(),
+                    relative_path,
+                    bytes: native.bytes.clone(),
+                });
+                function.native_candidate = Some(NativeEntryCandidate {
+                    object_id: native.object_id.clone(),
+                    symbol: native.symbol.clone(),
+                    calling_convention: "C".to_owned(),
+                    signature: native.signature.clone(),
+                });
+                function.selection_override = SelectionOverride::ForceNativeCandidate;
+            } else {
+                function.native_ineligibility_reasons = root_fallback_by_function
+                    .get(function.function_id.as_str())
+                    .map(|reasons| reasons.to_vec())
+                    .unwrap_or_else(|| {
+                        vec!["native.not_compiled_for_dependency_module".to_owned()]
+                    });
+            }
+        }
+    }
+
     if unit.manifest.dependencies.len() != unit.dependencies.len() {
         return Err((
             EXIT_ARTIFACT,
@@ -758,14 +885,52 @@ fn build_application_staged(
         )?;
     }
 
+    let mut module_local_id_counts = BTreeMap::<String, usize>::new();
+    for function in &functions {
+        *module_local_id_counts
+            .entry(function.function_id.clone())
+            .or_default() += 1;
+    }
+    for function in &mut functions {
+        if function.native_candidate.is_some()
+            && module_local_id_counts
+                .get(&function.function_id)
+                .copied()
+                .unwrap_or(0)
+                != 1
+        {
+            function.native_candidate = None;
+            function.selection_override = SelectionOverride::Auto;
+            function.native_ineligibility_reasons =
+                vec!["native.ambiguous_module_local_function_id".to_owned()];
+        }
+    }
+    if options.profile == ApplicationBuildProfile::HybridCandidate
+        && !functions
+            .iter()
+            .any(|function| function.native_candidate.is_some())
+    {
+        return Err((
+            EXIT_COMPILE,
+            "hybrid-candidate produced no native-eligible functions; use interpreter-only or broaden the verified Core IR profile"
+                .to_owned(),
+        ));
+    }
+
     write_runtime_compilation_unit(package_directory, &root_bytes, &unit)?;
-    let runtime_sidecars = collect_runtime_sidecar_references(package_directory)?;
 
     let runtime_component_profile =
         match (&options.runtime_profile_report, &options.runtime_profile) {
             (Some(report), Some(profile_id)) => Some(
-                packaging_config::load_runtime_profile(report, profile_id)
-                    .map_err(|error| (EXIT_ARTIFACT, error))?,
+                packaging_config::load_runtime_profile(
+                    report,
+                    profile_id,
+                    match options.profile {
+                        ApplicationBuildProfile::InterpreterOnly => "portable-interpreter",
+                        ApplicationBuildProfile::HybridCandidate => "hybrid-native",
+                    },
+                )
+                .map_err(|error| (EXIT_ARTIFACT, error))?,
             ),
             (None, None) => None,
             _ => {
@@ -797,9 +962,13 @@ fn build_application_staged(
         .map_err(|error| (EXIT_ARTIFACT, error))?;
 
     let hybrid_manifest = build_manifest(HybridBuildInput {
-        profile_mode: ProfileMode::InterpreterOnly,
+        profile_mode: match options.profile {
+            ApplicationBuildProfile::InterpreterOnly => ProfileMode::InterpreterOnly,
+            ApplicationBuildProfile::HybridCandidate => ProfileMode::HybridCandidate,
+        },
         module_profile_modes: BTreeMap::new(),
-        backend_candidate: None,
+        backend_candidate: (options.profile == ApplicationBuildProfile::HybridCandidate)
+            .then_some(BackendCandidate::Cranelift),
         compiler_revision: options.compiler_revision.clone(),
         required_runtime_revision: options.runtime_revision.clone(),
         target_triple: options.target_triple.clone(),
@@ -807,7 +976,7 @@ fn build_application_staged(
         feature_flags: enabled_features,
         runtime_component_profile,
         module_graph,
-        native_objects: Vec::new(),
+        native_objects,
         native_module_entries: Vec::new(),
         portable_artifacts,
         functions,
@@ -825,6 +994,11 @@ fn build_application_staged(
             format!("cannot serialize validated application manifest: {error:#}"),
         )
     })?;
+    #[cfg(feature = "native-aot")]
+    if options.profile == ApplicationBuildProfile::HybridCandidate {
+        link_native_application_library(package_directory, &hybrid_manifest)?;
+    }
+
     hybrid_manifest
         .validate_artifacts(package_directory)
         .map_err(|error| {
@@ -941,7 +1115,7 @@ fn build_application_staged(
         package_manifest_bytes: package_json_contents.as_bytes(),
         runtime_host: runtime_host_reference,
         entrypoint: entrypoint_reference,
-        runtime_sidecars,
+        runtime_sidecars: collect_runtime_sidecar_references(package_directory)?,
         portable_artifacts: portable_references,
         launchers,
         assets: asset_references,
@@ -984,7 +1158,18 @@ fn build_application_staged(
         )
     })?;
     Ok(BuildSummary {
+        profile: options.profile,
         output: final_output.to_path_buf(),
+        native_function_count: hybrid_manifest
+            .functions
+            .iter()
+            .filter(|function| {
+                matches!(
+                    &function.primary_path,
+                    PrimaryExecutionPath::NativeAot { .. }
+                )
+            })
+            .count(),
         target_triple: dependency_plan.target_triple.clone(),
         portable_artifact_count: hybrid_manifest.portable_artifacts.len(),
         package_count: dependency_plan.packages.len(),
@@ -993,6 +1178,87 @@ fn build_application_staged(
         hybrid_manifest_path: final_output.join("manifest.ogma.json"),
         entry_artifact: final_output.join(runner_path),
     })
+}
+
+#[cfg(feature = "native-aot")]
+fn link_native_application_library(
+    package_directory: &Path,
+    manifest: &ogma_hybrid_artifacts::HybridManifest,
+) -> Result<(), (u8, String)> {
+    if manifest.native_objects.is_empty() {
+        return Err((
+            EXIT_COMPILE,
+            "hybrid-candidate has no native objects to link".to_owned(),
+        ));
+    }
+    if manifest.target.triple != "x86_64-unknown-linux-gnu"
+        || manifest.target.support_status != "host-proof-only"
+    {
+        return Err((
+            EXIT_USAGE,
+            "Cranelift application linking is experimental and limited to the x86_64 Linux host-proof target"
+                .to_owned(),
+        ));
+    }
+    let library_directory = package_directory.join("app.ogmb.d/native");
+    fs::create_dir_all(&library_directory).map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot create native library directory: {error}"),
+        )
+    })?;
+    let library_path = library_directory.join("libogma-app.so");
+    let mut command = Command::new("cc");
+    command
+        .arg("-shared")
+        .arg("-Wl,--no-undefined")
+        .arg("-Wl,-z,defs")
+        .arg("-Wl,--build-id=none")
+        .arg("-o")
+        .arg(&library_path);
+    for object in &manifest.native_objects {
+        let path = package_directory.join(&object.relative_path);
+        if !path.is_file() {
+            return Err((
+                EXIT_ARTIFACT,
+                format!(
+                    "native object {:?} is missing before linking",
+                    object.relative_path
+                ),
+            ));
+        }
+        command.arg(path);
+    }
+    let output = command.output().map_err(|error| {
+        (
+            EXIT_COMPILE,
+            format!("cannot start target C linker for Cranelift objects: {error}"),
+        )
+    })?;
+    if !output.status.success() {
+        return Err((
+            EXIT_COMPILE,
+            format!(
+                "cannot link application native library (exit {:?}): {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let metadata = fs::symlink_metadata(&library_path).map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot inspect linked native library: {error}"),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() == 0 {
+        return Err((
+            EXIT_ARTIFACT,
+            "native application linker did not produce a non-empty regular shared library"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn current_runtime_abi_record() -> RuntimeAbiRecord {

@@ -1,0 +1,178 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm65_gc_join",
+    "name": "native_gc_reference_join",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "object",
+        "representation": "object_ref",
+        "name": "arg",
+        "binding": "bind_arg"
+      },
+      {
+        "id": "condition",
+        "kind": "value",
+        "semantic_type": "boolean",
+        "representation": "i1",
+        "name": "condition",
+        "binding": "bind_condition"
+      }
+    ],
+    "return": {
+      "semantic_type": "object",
+      "representation": "object_ref"
+    },
+    "source_files": [
+      {
+        "id": "ogm65join",
+        "path": "benchmarks/backend-codegen/fixtures/ogm65-native-gc-join.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm65join",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "object",
+          "representation": "object_ref"
+        },
+        {
+          "id": "bind_condition",
+          "name": "condition",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "boolean",
+          "representation": "i1"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": null,
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "branch",
+          "condition": "condition",
+          "then": {
+            "target": "left",
+            "arguments": [
+              "arg"
+            ]
+          },
+          "else": {
+            "target": "right",
+            "arguments": [
+              "arg"
+            ]
+          },
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 precise GC liveness CFG-join fixture",
+            "scope": null,
+            "bindings": [
+              "bind_arg",
+              "bind_condition"
+            ],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "left",
+        "parameters": [
+          {
+            "id": "left_ref",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "jump",
+          "target": "join",
+          "arguments": [
+            "left_ref"
+          ],
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 precise GC liveness CFG-join fixture",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "right",
+        "parameters": [
+          {
+            "id": "right_ref",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "jump",
+          "target": "join",
+          "arguments": [
+            "right_ref"
+          ],
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 precise GC liveness CFG-join fixture",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "join",
+        "parameters": [
+          {
+            "id": "merged_ref",
+            "kind": "value",
+            "semantic_type": "object",
+            "representation": "object_ref"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "return",
+          "value": "merged_ref",
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 precise GC liveness CFG-join fixture",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}
