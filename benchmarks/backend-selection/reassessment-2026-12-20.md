@@ -14,7 +14,7 @@ That progress does **not** justify selecting a production backend or declaring a
 
 - The OGM-71 proof still explicitly leaves the production target matrix empty. x86_64-unknown-linux-gnu is an experimental CI proof target, not a product support commitment.
 - OGM-71 checks five canonical Core IR fixtures and a bounded production-frontend source branch; it is not broad representative application coverage.
-- The pinned Brick Breaker consumer has **0 of 16 functions AOT-eligible** under the current OGM-63 lowerer. Its full native EngineApi/Runtime lifecycle has not been executed.
+- The task-scoped Brick Breaker pass has **0 of 16 functions accepted by the current OGM-63 lowerer**; all 16 remain on portable OGMB fallback. This is the current lowerer's coverage limit, not proof that those functions are inherently unsuitable for future AOT. The full native EngineApi/Runtime lifecycle has not been executed.
 - OGM-66 and OGM-67 prove bounded generated transition/poll fixtures. General Core IR js.call / host.call lowering remains fail-closed to portable OGMB; the budget proof is a canonical Number/F64 loop, not arbitrary generated programs.
 - The SIMD evidence does not meet OGM-62's JavaScript/Core-IR acceptance criterion. The C memory kernel is not JS/TypedArray semantics; the Core IR probes are register-only/unrolled or loop-carried recurrence, not an independent-lane TypedArray loop with proven alias/type guards. Cranelift auto-vectorization is not measured.
 - Whole-consumer native runtime, heap/GC, helper/boxing, cold-start and packaged-size costs remain absent.
@@ -73,7 +73,7 @@ I am not narrowing the product architecture to Linux x86-64 merely to make the m
 
 ## Remaining hard gates for a future GO
 
-1. **Real consumer workload:** extend eligibility beyond the current 0/16 Brick Breaker functions, or select another representative application with justified native-eligible code. Run its complete host-backed EngineApi/Runtime lifecycle with mixed native and OGMB fallback.
+1. **Real consumer workload:** prove at least one non-empty native-eligible slice in a representative consumer; the current OGM-63 lowerer accepts 0/16 Brick Breaker functions and leaves all on portable fallback, without establishing their inherent AOT ineligibility. Run its complete host-backed EngineApi/Runtime lifecycle with mixed native and OGMB fallback.
 2. **Representative semantics:** broaden the exact same production-produced Core IR corpus delivered to both candidates. Cover calls/closures, dynamic objects and guards, effects, Throw paths, callbacks/re-entry and fallback with the interpreter/Runtime as the oracle.
 3. **SIMD / loops:** add a loop-shaped independent-lane workload expressed through supported JS/TypedArray semantics or an explicitly scoped Core IR profile; prove alias/type guards, tails, numeric semantics and fallback. Compare LLVM auto-vectorization with Cranelift's actual supported lowering on the same scalar input.
 4. **Whole-consumer cost:** measure compile/link and cold-start, p50/p95/p99 runtime, helper/boxing and tier-boundary costs, Runtime heap/GC, peak RSS, executable and shipped package size. Keep build-toolchain footprint separate from shipped artifacts.

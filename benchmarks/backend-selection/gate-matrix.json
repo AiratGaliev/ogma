@@ -1507,8 +1507,10 @@
     "consumer_audit": {
       "name": "cge-experiments Brick Breaker",
       "functions": 16,
-      "aot_eligible": 0,
+      "accepted_by_current_ogm63_lowerer_for_aot": 0,
       "portable_fallback": 16,
+      "classification_scope": "task-scoped lower_function pass; zero current accepts does not prove inherent AOT ineligibility",
+      "baseline_ogm30_native_eligibility": "not_assessed",
       "native_lifecycle_executed": false
     },
     "remaining_hard_gates": [
