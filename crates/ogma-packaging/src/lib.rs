@@ -2425,34 +2425,59 @@ impl ApplicationManifest {
             verify_application_reference(&root, reference)?;
         }
 
-        let hybrid: Value = serde_json::from_slice(&hybrid_bytes).map_err(|error| {
+        let hybrid: ogma_hybrid_artifacts::HybridManifest = serde_json::from_slice(&hybrid_bytes)
+            .map_err(|error| {
             PackagingError::new(
                 "ERR_OGMA_APPLICATION_BUNDLE",
-                format!("cannot parse referenced hybrid manifest: {error}"),
+                format!("cannot parse referenced hybrid manifest/schema: {error}"),
             )
         })?;
-        let hybrid_target = hybrid.pointer("/target/triple").and_then(Value::as_str);
-        let hybrid_support = hybrid
-            .pointer("/target/support_status")
-            .and_then(Value::as_str);
-        let hybrid_compiler = hybrid
-            .pointer("/build/compiler_revision")
-            .and_then(Value::as_str);
-        let hybrid_runtime = hybrid
-            .pointer("/build/required_runtime_revision")
-            .and_then(Value::as_str);
-        let runtime_abi_matches = hybrid.get("runtime_abi") == Some(&self.runtime_abi);
-        if hybrid_target != Some("portable")
-            || hybrid_support != Some("portable")
-            || hybrid_compiler != Some(self.compiler_revision.as_str())
-            || hybrid_runtime != Some(self.required_runtime_revision.as_str())
-            || !runtime_abi_matches
+        hybrid.validate_contract().map_err(|error| {
+            PackagingError::new(
+                "ERR_OGMA_APPLICATION_BUNDLE",
+                format!("referenced OGM-68 hybrid manifest violates its contract: {error:#}"),
+            )
+        })?;
+        hybrid.validate_artifacts(&root).map_err(|error| {
+            PackagingError::new(
+                "ERR_OGMA_APPLICATION_INTEGRITY",
+                format!("referenced OGM-68 artifacts failed verification: {error:#}"),
+            )
+        })?;
+        let runtime_abi = serde_json::to_value(hybrid.runtime_abi).map_err(|error| {
+            PackagingError::new(
+                "ERR_OGMA_APPLICATION_BUNDLE",
+                format!("cannot normalize referenced Runtime ABI record: {error}"),
+            )
+        })?;
+        if hybrid.profile_mode != ogma_hybrid_artifacts::ProfileMode::InterpreterOnly
+            || !hybrid.native_objects.is_empty()
+            || !hybrid.native_module_entries.is_empty()
+            || hybrid.target.triple != "portable"
+            || hybrid.target.support_status != "portable"
+            || hybrid.build.compiler_revision != self.compiler_revision
+            || hybrid.build.required_runtime_revision != self.required_runtime_revision
+            || runtime_abi != self.runtime_abi
         {
             return Err(PackagingError::new(
                 "ERR_OGMA_APPLICATION_BUNDLE",
-                format!(
-                    "application/hybrid metadata mismatch: target={hybrid_target:?}, support={hybrid_support:?}, compiler={hybrid_compiler:?}, runtime={hybrid_runtime:?}, abi_matches={runtime_abi_matches}",
-                ),
+                "application target/profile/revisions/ABI do not match the canonical OGM-68 manifest",
+            ));
+        }
+        if hybrid.portable_artifacts.len() != self.portable_artifacts.len()
+            || hybrid
+                .portable_artifacts
+                .iter()
+                .zip(&self.portable_artifacts)
+                .any(|(record, artifact)| {
+                    record.relative_path != artifact.path
+                        || record.sha256 != artifact.sha256
+                        || record.size_bytes != artifact.size_bytes
+                })
+        {
+            return Err(PackagingError::new(
+                "ERR_OGMA_APPLICATION_BUNDLE",
+                "application portable artifact inventory differs from the canonical OGM-68 manifest",
             ));
         }
         let package_manifest_text =
@@ -2480,6 +2505,7 @@ impl ApplicationManifest {
             || plan.pnpm_version != self.package_graph.pnpm_version
             || plan.lockfile_version != self.package_graph.lockfile_version
             || plan.lockfile_sha256 != self.package_graph.lockfile_sha256
+            || plan.pnpm_boot_document_sha256 != self.package_graph.pnpm_boot_document_sha256
             || plan.importer != self.package_graph.importer
             || plan.packages.len() != self.package_graph.package_count
             || plan.edges.len() != self.package_graph.dependency_count
@@ -2502,10 +2528,13 @@ impl ApplicationManifest {
                 "unsupported application manifest format/version",
             ));
         }
-        if self.execution_profile != "interpreter_only" || self.lifecycle.execution != "never" {
+        if self.execution_profile != "interpreter_only"
+            || self.lifecycle.execution != "never"
+            || self.lifecycle.declared_scripts != self.application.lifecycle_scripts
+        {
             return Err(PackagingError::new(
                 "ERR_OGMA_APPLICATION_PROFILE",
-                "application profile/lifecycle execution policy is unsupported",
+                "application profile or lifecycle policy/declared scripts are inconsistent",
             ));
         }
         if self.target_triple.is_empty()

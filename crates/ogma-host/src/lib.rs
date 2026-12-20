@@ -24,6 +24,21 @@ use ogma_packaging::ApplicationManifest;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// Returns the Cargo target triple embedded into this host executable at build time.
+pub fn current_target_triple() -> &'static str {
+    env!("OGMA_HOST_TARGET_TRIPLE")
+}
+
+/// Validates that an application bundle was built for this exact host target.
+pub fn validate_application_target(required: &str, current: &str) -> Result<(), String> {
+    if required != current {
+        return Err(format!(
+            "application requires target {required:?}, but bundled host implements {current:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates that an app bundle's Runtime ABI requirements are provided by this host.
 pub fn validate_runtime_abi(required: &Value, current: OgmaAbiVersion) -> Result<(), String> {
     let required = required
@@ -89,6 +104,7 @@ pub fn resolve_application_entrypoint(manifest_path: &Path) -> Result<PathBuf, S
     })?;
     let manifest: ApplicationManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("application manifest is invalid JSON/schema: {error}"))?;
+    validate_application_target(&manifest.target_triple, current_target_triple())?;
     manifest.validate_bundle(bundle_root).map_err(|error| {
         format!("application bundle integrity/contract validation failed: {error}")
     })?;
@@ -125,7 +141,7 @@ pub fn run() -> i32 {
             return 0;
         }
         Some(value) if value == std::ffi::OsStr::new("--target-triple") => {
-            println!("{}", env!("OGMA_HOST_TARGET_TRIPLE"));
+            println!("{}", current_target_triple());
             return 0;
         }
         Some(value) if value == std::ffi::OsStr::new("run") => arguments.next(),

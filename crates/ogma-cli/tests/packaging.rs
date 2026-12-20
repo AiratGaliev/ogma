@@ -571,6 +571,34 @@ fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() 
         .validate_bundle(&bundle)
         .expect("restored runtime sidecar integrity");
 
+    let mut mismatched_boot_provenance = application_manifest.clone();
+    mismatched_boot_provenance
+        .package_graph
+        .pnpm_boot_document_sha256 = Some("f".repeat(64));
+    assert!(
+        mismatched_boot_provenance.validate_bundle(&bundle).is_err(),
+        "bundle validator must bind optional pnpm boot-document provenance to the build plan",
+    );
+
+    let mut mismatched_portable_inventory = application_manifest.clone();
+    mismatched_portable_inventory.portable_artifacts.reverse();
+    assert!(
+        mismatched_portable_inventory
+            .validate_bundle(&bundle)
+            .is_err(),
+        "bundle validator must bind portable artifacts to the canonical OGM-68 inventory",
+    );
+
+    let mut mismatched_lifecycle_scripts = application_manifest.clone();
+    mismatched_lifecycle_scripts
+        .lifecycle
+        .declared_scripts
+        .clear();
+    assert!(
+        mismatched_lifecycle_scripts.validate_contract().is_err(),
+        "bundle manifest must preserve exactly the lifecycle scripts from package.json",
+    );
+
     let asset_path = bundle.join("assets/nested/data.bin");
     let asset_bytes = fs::read(&asset_path).expect("read copied asset");
     fs::write(&asset_path, b"tampered asset").expect("tamper copied asset");
@@ -991,6 +1019,17 @@ fn build_fails_closed_for_native_profiles_missing_modules_and_target_mismatch() 
             .contains("differs from this ogma-host build target"),
         "unexpected target diagnostic: {}",
         String::from_utf8_lossy(&mismatched_target.stderr)
+    );
+}
+
+#[test]
+fn bundled_host_rejects_application_target_mismatch() {
+    let current = ogma_host::current_target_triple();
+    assert!(ogma_host::validate_application_target(current, current).is_ok());
+    assert!(
+        ogma_host::validate_application_target("aarch64-unknown-linux-gnu", current)
+            .unwrap_err()
+            .contains("application requires target")
     );
 }
 
