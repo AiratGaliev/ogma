@@ -393,7 +393,7 @@ fn load_native_application(
                 "native hybrid target does not match the experimental host-proof target".to_owned(),
             );
         }
-        return NativeApplicationLibrary::load(bundle_root, &hybrid).map(Some);
+        NativeApplicationLibrary::load(bundle_root, &hybrid).map(Some)
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
