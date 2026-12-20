@@ -12,6 +12,7 @@ use std::fmt;
 
 const LOCKFILE_VERSION: &str = "9.0";
 const PNPM_VERSION: &str = "12.18.0";
+#[cfg(feature = "pnpm-lockfile")]
 const MAX_LOCKFILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACKAGES: usize = 100_000;
 const MAX_EDGES: usize = 500_000;
@@ -901,6 +902,7 @@ fn excluded_optional(
     }
 }
 
+#[cfg(feature = "pnpm-lockfile")]
 fn validate_document_version(
     document: &Map<String, Value>,
     name: &str,
@@ -1095,6 +1097,7 @@ fn validate_importer_dependencies(
     Ok(())
 }
 
+#[cfg(feature = "pnpm-lockfile")]
 fn lockfile_pnpm_version(root: &ImporterRecord) -> Result<String, PackagingError> {
     let Some(value) = root.metadata.get("packageManagerDependencies") else {
         return Ok(String::new());
@@ -1139,6 +1142,7 @@ fn validate_importer_pnpm_version(
     Ok(())
 }
 
+#[cfg(feature = "pnpm-lockfile")]
 fn parse_dependency_table(
     value: Option<&Value>,
     field: &str,
@@ -1164,6 +1168,7 @@ fn parse_dependency_table(
     Ok(result)
 }
 
+#[cfg(feature = "pnpm-lockfile")]
 fn parse_version_table(
     value: Option<&Value>,
     field: &str,
@@ -1464,6 +1469,7 @@ fn optional_string(value: Option<&Value>, field: &str) -> Result<Option<String>,
     }
 }
 
+#[cfg(feature = "pnpm-lockfile")]
 fn string_array(value: Option<&Value>, field: &str) -> Result<Vec<String>, PackagingError> {
     let Some(value) = value else {
         return Ok(Vec::new());
