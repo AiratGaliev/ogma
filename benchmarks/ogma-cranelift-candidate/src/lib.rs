@@ -1,6 +1,7 @@
-//! Production Cranelift AOT compilation from the same verified Core IR used by OGMB.
+//! Experimental Cranelift candidate compilation from verified Ogma Core IR.
 //!
-//! This first production profile intentionally accepts only bounded pure Number/F64
+//! This opt-in proof profile is not a selected production backend. It intentionally accepts
+//! only bounded pure Number/F64
 //! functions. Everything else is reported as a portable fallback decision.
 #![deny(missing_docs)]
 
@@ -49,14 +50,14 @@ pub struct NativeObject {
     pub compile_time_ns: u64,
 }
 
-/// Explicit production AOT decision. Unsupported functions keep their original OGMB artifact.
+/// Explicit experimental candidate decision. Unsupported functions keep their original OGMB artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeCompilationDecision {
     /// A bounded pure F64 function was verified and emitted.
     Native(NativeObject),
     /// The function must remain on the portable interpreter path.
     PortableFallback {
-        /// Stable fail-closed diagnostics from OGM-63 or the production profile gate.
+        /// Stable fail-closed diagnostics from OGM-63 or the candidate profile gate.
         reasons: Vec<String>,
     },
 }
@@ -171,7 +172,7 @@ pub fn compile_function(
     }
 
     core_ir_lowering::verify_native_function(&function)
-        .context("production Cranelift native plan verification failed")?;
+        .context("experimental Cranelift candidate plan verification failed")?;
     std::fs::create_dir_all(output_directory).with_context(|| {
         format!(
             "create native object output directory {}",

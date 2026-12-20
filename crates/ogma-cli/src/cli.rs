@@ -228,6 +228,7 @@ pub(crate) fn parse_compile_args(args: &[String]) -> Result<CompileOptions, Stri
         language,
         emit: emit.unwrap_or_default(),
         node_package_resolver: None,
+        host_modules: Vec::new(),
         native_output_directory: None,
     })
 }

@@ -279,6 +279,7 @@ struct TargetPlatform {
 
 impl PnpmLockfile {
     /// Parses pnpm lockfile v9 and validates package/snapshot record structure.
+    #[cfg(feature = "pnpm-lockfile")]
     pub fn parse(source: &str) -> Result<Self, PackagingError> {
         if source.len() > MAX_LOCKFILE_BYTES {
             return Err(PackagingError::new(

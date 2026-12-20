@@ -1,10 +1,16 @@
 //! Consumer-facing tests for generated Ogma export metadata and registration.
 
 use ogma_embedding::{
-    Engine, EngineConfig, ExportFunctionDescriptor, ExportModuleDescriptor, ExportReceiver,
-    ExportRegistrationError, ExportTypeDescriptor, ExportValueKind, HostCallCompletion, OgmaExport,
-    Value, ogma_export, stable_export_id,
+    Engine, EngineConfig, ExecutionRequest, ExportFunctionBinding, ExportFunctionDescriptor,
+    ExportModuleDescriptor, ExportReceiver, ExportRegistrationError, ExportTypeDescriptor,
+    ExportValueKind, HostCallCompletion, HostError, ModuleResolver, ModuleResolverError,
+    NativeProviderDescriptorV1, NativeProviderRegistry, OgmaExport, ResolvedModule, Value,
+    export_module_binding_global_name, ogma_export, stable_export_id,
 };
+use ogma_frontend::{
+    ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse as parse_js_module,
+};
+use oxc_allocator::Allocator;
 
 /// Public vector fixture used to verify struct export metadata.
 #[derive(OgmaExport)]
@@ -136,6 +142,25 @@ static GAME_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
     types: GAME_TYPES,
 };
 
+/// Adds two values for the Host Module ESM bridge regression test.
+#[ogma_export(name = "add", id = 4_000_001)]
+pub fn host_add(left: f64, right: f64) -> f64 {
+    left + right
+}
+
+static TEST_HOST_FUNCTIONS: &[&ExportFunctionDescriptor] = &[&__OGMA_EXPORT_host_add];
+static TEST_HOST_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
+    metadata_abi_major: ogma_embedding::EXPORT_METADATA_ABI_MAJOR,
+    metadata_abi_minor: ogma_embedding::EXPORT_METADATA_ABI_MINOR,
+    runtime_abi_major: ogma_embedding::ABI_VERSION,
+    runtime_abi_minor: ogma_embedding::ABI_MINOR,
+    specifier: "ogma:test-host",
+    version: "1.0.0",
+    required_capabilities: 0,
+    functions: TEST_HOST_FUNCTIONS,
+    types: &[],
+};
+
 static COLLISION_FUNCTIONS: &[&ExportFunctionDescriptor] = &[&Collision::__OGMA_EXPORT_length];
 static COLLISION_TYPES: &[&ExportTypeDescriptor] = &[&__OGMA_EXPORT_TYPE_Collision];
 static COLLISION_MODULE: ExportModuleDescriptor = ExportModuleDescriptor {
@@ -184,6 +209,233 @@ static MISSING_RECEIVER_MODULE: ExportModuleDescriptor = ExportModuleDescriptor 
     functions: MISSING_RECEIVER_FUNCTIONS,
     types: MISSING_RECEIVER_TYPES,
 };
+
+fn compile_test_module(id: &str, source_text: &str) -> ResolvedModule {
+    let source = SourceFile::new(
+        id.to_owned(),
+        format!("memory:///test/{id}"),
+        None,
+        source_text.to_owned(),
+    )
+    .expect("create in-memory ESM source");
+    let allocator = Allocator::default();
+    let parsed = parse_js_module(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Module,
+            mode: ParseMode::Sloppy,
+        },
+    )
+    .expect("parse in-memory ESM source");
+    let compiled =
+        ogma_compiler::compile_to_bytecode(&parsed).expect("compile in-memory ESM module to OGMB");
+    ResolvedModule {
+        descriptor: compiled.module.expect("Module-goal descriptor"),
+        artifacts: compiled
+            .functions
+            .into_iter()
+            .map(|function| function.artifact.bytes)
+            .collect(),
+    }
+}
+
+struct TestHostModuleResolver {
+    entry: ResolvedModule,
+    host: ResolvedModule,
+}
+
+impl ModuleResolver for TestHostModuleResolver {
+    fn resolve(
+        &mut self,
+        referrer_module_id: &str,
+        specifier: &str,
+    ) -> Result<String, ModuleResolverError> {
+        if referrer_module_id == self.entry.descriptor.id && specifier == "ogma:test-host" {
+            Ok(self.host.descriptor.id.clone())
+        } else {
+            Err(ModuleResolverError::new(format!(
+                "unexpected test module request {specifier:?} from {referrer_module_id:?}"
+            )))
+        }
+    }
+
+    fn load(&mut self, module_id: &str) -> Result<ResolvedModule, ModuleResolverError> {
+        if module_id == self.entry.descriptor.id {
+            return Ok(self.entry.clone());
+        }
+        if module_id == self.host.descriptor.id {
+            return Ok(self.host.clone());
+        }
+        Err(ModuleResolverError::new(format!(
+            "unexpected test module identity {module_id:?}"
+        )))
+    }
+}
+
+#[test]
+fn static_host_module_callback_captures_the_registered_native_provider_service() {
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
+    struct AddProvider {
+        bias: f64,
+    }
+
+    impl AddProvider {
+        fn add(&self, left: f64, right: f64) -> f64 {
+            left + right + self.bias
+        }
+    }
+
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    let service = Rc::new(AddProvider { bias: 0.0 });
+
+    let mut providers = NativeProviderRegistry::default();
+    providers
+        .register(NativeProviderDescriptorV1::new(
+            "ogma.math.rust",
+            "1.0.0",
+            ogma_embedding::ABI_VERSION,
+            ogma_embedding::ABI_MINOR,
+            ogma_embedding::ABI_MINOR,
+            BTreeSet::from([
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "x86_64-pc-windows-msvc".to_owned(),
+            ]),
+            BTreeSet::from(["native.math.add".to_owned()]),
+            BTreeSet::new(),
+            "ogma-embedding@0.1.0",
+            "ogma_embedding",
+            BTreeSet::new(),
+        ))
+        .expect("register Native Provider descriptor");
+    providers
+        .register_provider_implementation("ogma.math.rust", Rc::clone(&service))
+        .expect("register the shared Rust service object");
+
+    let callback_service = Rc::clone(&service);
+    let slots = context
+        .register_export_module(
+            &TEST_HOST_MODULE,
+            vec![ExportFunctionBinding::with_host_callback(
+                &__OGMA_EXPORT_host_add,
+                move |_call, arguments| {
+                    if arguments.len() != 2 {
+                        return Err(HostError::CallbackFailed);
+                    }
+                    let left = arguments[0].as_number().ok_or(HostError::CallbackFailed)?;
+                    let right = arguments[1].as_number().ok_or(HostError::CallbackFailed)?;
+                    Ok(HostCallCompletion::Normal(Value::number(
+                        callback_service.add(left, right),
+                    )))
+                },
+            )],
+        )
+        .expect("register Host Module with a callback capturing Provider state");
+
+    let host_registry = context.host_function_registry();
+    providers
+        .bind_service(&host_registry, "ogma.math.rust", "native.math.add", slots)
+        .expect("bind the existing Host Function slot to the Provider service");
+    let registered_service = providers
+        .provider_implementation::<AddProvider>("ogma.math.rust")
+        .expect("retrieve the registered Provider implementation");
+    assert!(Rc::ptr_eq(&service, &registered_service));
+    assert_eq!(
+        providers
+            .service_slots(&host_registry, "ogma.math.rust", "native.math.add")
+            .expect("validate the bound service slots")
+            .len(),
+        1
+    );
+
+    context
+        .install_export_module_bindings("ogma:test-host")
+        .expect("install the Host Module ESM shim binding");
+
+    let entry_id = "source_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let host_id = "source_dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let entry = compile_test_module(
+        entry_id,
+        r#"
+            import { add } from "ogma:test-host";
+            export const answer = add(40, 2);
+        "#,
+    );
+    let binding_name = export_module_binding_global_name("ogma:test-host", "add");
+    let host_source = format!(
+        "const __ogma_host_export_0 = globalThis.{binding_name}; export {{ __ogma_host_export_0 as add }};"
+    );
+    let host = compile_test_module(host_id, &host_source);
+    let mut resolver = TestHostModuleResolver { entry, host };
+    let report = context
+        .evaluate_module_graph(entry_id, &mut resolver, ExecutionRequest::default())
+        .expect("evaluate ESM through the registered Provider-backed callback");
+    assert_eq!(report.entry_module_id, entry_id);
+    assert_eq!(report.modules_instantiated.len(), 2);
+
+    let answer = context
+        .read_module_export(entry_id, "answer")
+        .expect("read ESM result");
+    let value = context.resolve(answer).expect("resolve ESM result");
+    assert_eq!(value.as_number(), Some(42.0));
+    context.release(answer).expect("release ESM result handle");
+}
+
+#[test]
+fn static_host_module_registration_is_callable_through_a_real_esm_import() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+
+    context
+        .register_export_module(&TEST_HOST_MODULE, vec![__OGMA_BINDING_host_add()])
+        .expect("register the statically linked Host Module");
+    context
+        .install_export_module_bindings("ogma:test-host")
+        .expect("install generated Host Module global bindings");
+
+    let binding_name = export_module_binding_global_name("ogma:test-host", "add");
+    let global = context.global_this().expect("globalThis");
+    assert_eq!(
+        context
+            .get_property(global, &binding_name)
+            .expect("read installed Host Module binding")
+            .value_type(),
+        ogma_embedding::ValueType::Function
+    );
+
+    let entry_id = "source_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let host_id = "source_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let entry = compile_test_module(
+        entry_id,
+        r#"
+            import { add } from "ogma:test-host";
+            export const answer = add(40, 2);
+        "#,
+    );
+    let host_source = format!(
+        "const __ogma_host_export_0 = globalThis.{binding_name}; export {{ __ogma_host_export_0 as add }};"
+    );
+    let host = compile_test_module(host_id, &host_source);
+    let mut resolver = TestHostModuleResolver { entry, host };
+
+    let report = context
+        .evaluate_module_graph(entry_id, &mut resolver, ExecutionRequest::default())
+        .expect("evaluate ESM importing the statically registered Host Module");
+    assert_eq!(report.entry_module_id, entry_id);
+    assert_eq!(report.modules_instantiated.len(), 2);
+
+    let answer = context
+        .read_module_export(entry_id, "answer")
+        .expect("read ESM consumer result");
+    let value = context.resolve(answer).expect("resolve result handle");
+    assert_eq!(value.as_number(), Some(42.0));
+    context.release(answer).expect("release result handle");
+}
 
 #[test]
 fn derive_emits_deterministic_versioned_struct_and_enum_descriptors() {

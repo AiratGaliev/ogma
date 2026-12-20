@@ -89,6 +89,34 @@ impl ExportFunctionBinding {
             callback: ExportBindingCallback::Async(Box::new(callback)),
         }
     }
+
+    /// Creates a callback adapter that may capture application-owned shared service state.
+    ///
+    /// This lower-level adapter does not infer Rust argument/result types. The callback must
+    /// enforce the argument and completion contract described by the descriptor; the Runtime
+    /// still validates descriptor metadata, capabilities, effects and callback lifecycle.
+    pub fn with_host_callback<F>(descriptor: &'static ExportFunctionDescriptor, callback: F) -> Self
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        Self::from_callback(descriptor, descriptor.signature.to_owned(), callback)
+    }
+
+    /// Creates an asynchronous callback adapter that may capture shared Provider state.
+    ///
+    /// The callback must honor the descriptor metadata and return a Promise-backed
+    /// AsyncHostCall; scheduling and completion remain owned by the existing Runtime pump.
+    pub fn with_async_host_callback<F>(
+        descriptor: &'static ExportFunctionDescriptor,
+        callback: F,
+    ) -> Self
+    where
+        F: for<'a> Fn(&mut HostCallContext<'a>, &[Value]) -> Result<AsyncHostCall, HostError>
+            + 'static,
+    {
+        Self::from_async_callback(descriptor, descriptor.signature.to_owned(), callback)
+    }
 }
 
 macro_rules! export_function_binding_factory {
@@ -322,6 +350,25 @@ fn validate_module_descriptor(
     Ok(())
 }
 
+/// Returns the deterministic reserved global name used by bundled Host Module shims.
+///
+/// The two independent FNV-1a hashes keep JavaScript identifiers bounded and valid
+/// without exposing the source module specifier or export name as global properties.
+#[must_use]
+pub fn export_module_binding_global_name(module_specifier: &str, export_name: &str) -> String {
+    fn hash(bytes: &[u8], offset: u64) -> u64 {
+        bytes.iter().fold(offset, |value, byte| {
+            (value ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    format!(
+        "__ogma_host_{:016x}_{:016x}",
+        hash(module_specifier.as_bytes(), 0xcbf2_9ce4_8422_2325),
+        hash(export_name.as_bytes(), 0x8422_2325_cbf2_9ce4),
+    )
+}
+
 impl crate::Context<'_> {
     /// Registers the complete static module table as one transaction.
     ///
@@ -516,6 +563,80 @@ impl crate::Context<'_> {
     #[must_use]
     pub fn exported_modules(&self) -> &[&'static ExportModuleDescriptor] {
         &self.exported_modules
+    }
+
+    /// Installs this module's registered Host Functions as private globals used by
+    /// generated application-bundle ESM shims.
+    ///
+    /// The Host Function slots remain owned by the existing Context registry. The
+    /// global object only stores ordinary Runtime function values backed by those
+    /// generation-checked slots; it does not create another callback or dispatch table.
+    pub fn install_export_module_bindings(&mut self, module_specifier: &str) -> Result<(), String> {
+        let module = self
+            .exported_modules
+            .iter()
+            .copied()
+            .find(|module| module.specifier == module_specifier)
+            .ok_or_else(|| format!("Host Module {module_specifier:?} is not registered"))?;
+        let bindings = {
+            let registered = self.registered_export_functions.borrow();
+            module
+                .functions
+                .iter()
+                .map(|descriptor| {
+                    registered
+                        .iter()
+                        .find(|entry| std::ptr::eq(entry.descriptor, *descriptor))
+                        .map(|entry| (descriptor.name.to_owned(), entry.slot))
+                        .ok_or_else(|| {
+                            format!(
+                                "Host Module {module_specifier:?} has no active callback for export {:?}",
+                                descriptor.name
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let global = self
+            .global_this()
+            .map_err(|error| format!("cannot access application global object: {error:?}"))?;
+
+        for (export_name, slot) in bindings {
+            let global_name = export_module_binding_global_name(module_specifier, &export_name);
+            let existing = self.get_property(global, &global_name).map_err(|error| {
+                format!("cannot inspect reserved Host Module binding: {error:?}")
+            })?;
+            if existing.value_type() != crate::ValueType::Undefined {
+                return Err(format!(
+                    "reserved Host Module binding {global_name:?} is already occupied"
+                ));
+            }
+
+            let handle = self
+                .create_host_function(slot)
+                .map_err(|error| format!("cannot create Host Module function root: {error:?}"))?;
+            let value = match self.resolve(handle) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = self.release(handle);
+                    return Err(format!(
+                        "cannot resolve Host Module function root: {error:?}"
+                    ));
+                }
+            };
+            let define = self.define_own_data_property(global, &global_name, value);
+            let release = self.release(handle);
+            if let Err(error) = define {
+                let _ = release;
+                return Err(format!(
+                    "cannot install Host Module binding {global_name:?}: {error:?}"
+                ));
+            }
+            release.map_err(|error| {
+                format!("cannot release temporary Host Module function root: {error:?}")
+            })?;
+        }
+        Ok(())
     }
 
     /// Looks up an active generated function using its module specifier and public name.

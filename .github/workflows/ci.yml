@@ -241,9 +241,9 @@ jobs:
             done
           done
           portable_cli_tree="$(cargo tree --locked --package ogma-cli --no-default-features --edges normal,build --prefix none)"
-          if grep -Eq '^(ogma-codegen-cranelift|cranelift-[^[:space:]]*|libloading) v' <<<"$portable_cli_tree"; then
+          if grep -Eq '^(ogma-cranelift-candidate|cranelift-[^[:space:]]*|libloading) v' <<<"$portable_cli_tree"; then
             echo "::error::The default portable ogma-cli dependency graph must not include Cranelift or the native host loader."
-            grep -E '^(ogma-codegen-cranelift|cranelift-[^[:space:]]*|libloading) v' <<<"$portable_cli_tree"
+            grep -E '^(ogma-cranelift-candidate|cranelift-[^[:space:]]*|libloading) v' <<<"$portable_cli_tree"
             exit 1
           fi
           echo "ogma-cli (default portable profile): no native codegen or linker-loader dependencies"
@@ -269,6 +269,29 @@ jobs:
           cargo check -p ogma-embedding --no-default-features --features node-compat --locked
           cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
           cargo test --workspace --all-features --locked
+
+      - name: Verify isolated Cranelift candidate package
+        if: hashFiles('benchmarks/ogma-cranelift-candidate/Cargo.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=benchmarks/ogma-cranelift-candidate/Cargo.toml
+          cargo fmt --manifest-path "$manifest" -- --check
+          cargo clippy --manifest-path "$manifest" --all-targets --all-features --locked -- -D warnings
+          cargo test --manifest-path "$manifest" --all-features --locked
+
+      - name: Verify bundled Runtime host excludes pnpm lockfile parser
+        if: hashFiles('Cargo.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          host_tree="$(cargo tree --locked --package ogma-host --no-default-features --edges normal --prefix none)"
+          if grep -q '^yaml_serde v' <<<"$host_tree"; then
+            echo "::error::bundled Runtime host must not include the pnpm YAML lockfile parser"
+            grep '^yaml_serde v' <<<"$host_tree"
+            exit 1
+          fi
+          echo "ogma-host: application manifest validation excludes pnpm lockfile parsing"
 
       - name: Compile OGM-70 public C ABI 1.4 header as C11 and C++
         if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-70-')

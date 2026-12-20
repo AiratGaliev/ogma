@@ -37,7 +37,9 @@ pub use async_tasks::{
     AsyncTaskExecutorError, AsyncTaskId, HostTaskFuture,
 };
 use bindings::RegisteredExportFunction;
-pub use bindings::{ExportFunctionBinding, ExportModuleDescriptor};
+pub use bindings::{
+    ExportFunctionBinding, ExportModuleDescriptor, export_module_binding_global_name,
+};
 pub use exports::{
     EXPORT_METADATA_ABI_MAJOR, EXPORT_METADATA_ABI_MINOR, ExportFieldDescriptor,
     ExportFunctionDescriptor, ExportParameterDescriptor, ExportReceiver, ExportRegistrationError,

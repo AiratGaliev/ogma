@@ -647,9 +647,9 @@ name = "ogma-cli"
 version = "0.1.0"
 dependencies = [
  "ogma-bytecode",
- "ogma-codegen-cranelift",
  "ogma-compiler",
  "ogma-core-ir",
+ "ogma-cranelift-candidate",
  "ogma-dap",
  "ogma-embedding",
  "ogma-frontend",
@@ -659,22 +659,6 @@ dependencies = [
  "ogma-packaging",
  "ogma-runtime",
  "oxc_allocator",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ogma-codegen-cranelift"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-frontend",
- "cranelift-module",
- "cranelift-native",
- "cranelift-object",
- "ogma-core-ir",
- "ogma-runtime",
  "serde",
  "serde_json",
 ]
@@ -694,6 +678,22 @@ dependencies = [
 name = "ogma-core-ir"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ogma-cranelift-candidate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-native",
+ "cranelift-object",
+ "ogma-core-ir",
+ "ogma-runtime",
  "serde",
  "serde_json",
 ]

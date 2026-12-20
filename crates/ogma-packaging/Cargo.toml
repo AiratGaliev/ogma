@@ -7,13 +7,17 @@ license.workspace = true
 repository.workspace = true
 description = "Deterministic build-time application dependency planning for Ogma"
 
+[features]
+default = ["pnpm-lockfile"]
+pnpm-lockfile = ["dep:yaml_serde"]
+
 [dependencies]
 ogma-bytecode.workspace = true
 ogma-embedding.workspace = true
 ogma-hybrid-artifacts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-yaml_serde.workspace = true
+yaml_serde = { workspace = true, optional = true }
 
 [lints]
 workspace = true

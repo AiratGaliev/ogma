@@ -11,7 +11,7 @@ use ogma_hybrid_artifacts::{
     ModuleGraphRecord, PortableArtifactInput, PrimaryExecutionPath, ProfileMode, RuntimeAbiRecord,
     RuntimeComponentProfileRecord, SelectionOverride, build_manifest, resolve_module_graph,
 };
-#[cfg(feature = "native-aot")]
+#[cfg(feature = "cranelift-candidate")]
 use ogma_hybrid_artifacts::{NativeEntryCandidate, NativeObjectInput};
 use ogma_node_compat::{
     AuthorizedPackage, NodePackageResolver, PackageGraph, ResolverConfig, StdPackageFileSystem,
@@ -234,7 +234,7 @@ fn deps_plan_command(args: &[String]) -> u8 {
         let graph_input = match &module_graph_path {
             Some(path) => {
                 match packaging_config::load_module_graph(path, &target_triple, enabled_features) {
-                    Ok(graph) => graph,
+                    Ok(graph) => graph.graph,
                     Err(error) => {
                         eprintln!("{error}");
                         return EXIT_ARTIFACT;
@@ -518,10 +518,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildOptions, String> {
             ));
         }
     };
-    #[cfg(not(feature = "native-aot"))]
+    #[cfg(not(feature = "cranelift-candidate"))]
     if profile == ApplicationBuildProfile::HybridCandidate {
         return Err(
-            "hybrid-candidate requires an ogma-cli build with --features native-aot; the default CLI ships only the portable interpreter build path"
+            "hybrid-candidate requires an ogma-cli build with --features cranelift-candidate; the default CLI ships only the portable interpreter build path"
                 .to_owned(),
         );
     }
@@ -724,8 +724,102 @@ fn build_application_staged(
         ));
     }
     let runtime_abi = current_runtime_abi_record();
+    let runtime_component_profile =
+        match (&options.runtime_profile_report, &options.runtime_profile) {
+            (Some(report), Some(profile_id)) => Some(
+                packaging_config::load_runtime_profile(
+                    report,
+                    profile_id,
+                    match options.profile {
+                        ApplicationBuildProfile::InterpreterOnly => "portable-interpreter",
+                        ApplicationBuildProfile::HybridCandidate => "hybrid-native",
+                    },
+                )
+                .map_err(|error| (EXIT_ARTIFACT, error))?,
+            ),
+            (None, None) => None,
+            _ => {
+                return Err((
+                    EXIT_USAGE,
+                    "--runtime-profile-report and --runtime-profile must be supplied together"
+                        .to_owned(),
+                ));
+            }
+        };
+    let runtime_build_mode = runtime_component_profile
+        .as_ref()
+        .map(|profile| profile.build_mode.as_str())
+        .unwrap_or("release");
+    let enabled_features = runtime_component_profile
+        .as_ref()
+        .map(|profile| profile.feature_flags.clone())
+        .unwrap_or_default();
+    let loaded_module_graph = match &options.module_graph {
+        Some(path) => packaging_config::load_module_graph(
+            path,
+            &options.target_triple,
+            enabled_features.clone(),
+        )
+        .map_err(|error| (EXIT_ARTIFACT, error))?,
+        None => packaging_config::LoadedModuleGraph {
+            graph: ModuleGraphInput {
+                enabled_features: enabled_features.clone(),
+                ..ModuleGraphInput::default()
+            },
+            application_host: None,
+        },
+    };
+    // The custom host is built using the selected OGM-28 mode, independently of
+    // the profile used to build the ogma CLI process. Advertise exactly the
+    // optional debugger-poll ABI bit that the packaged host implements.
+    let runtime_abi = if loaded_module_graph.application_host.is_some() {
+        let feature_bits = match runtime_build_mode {
+            "release" => runtime_abi.feature_bits & !ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            "debug" | "development" => {
+                runtime_abi.feature_bits | ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS
+            }
+            other => {
+                return Err((
+                    EXIT_USAGE,
+                    format!("unsupported application host build mode {other:?}"),
+                ));
+            }
+        };
+        RuntimeAbiRecord {
+            feature_bits,
+            ..runtime_abi
+        }
+    } else {
+        runtime_abi
+    };
+    packaging_config::ensure_runtime_graph_is_linked(
+        &loaded_module_graph.graph,
+        loaded_module_graph.application_host.is_some(),
+    )
+    .map_err(|error| (EXIT_ARTIFACT, error))?;
+    let resolved_module_graph = resolve_module_graph(
+        loaded_module_graph.graph.clone(),
+        &options.target_triple,
+        runtime_abi,
+    )
+    .map_err(|error| {
+        (
+            EXIT_ARTIFACT,
+            format!("cannot resolve target-specific Host Module closure: {error:#}"),
+        )
+    })?;
     let (runtime_host_name, runtime_host_reference) =
-        stage_runtime_host(package_directory, &options.target_triple, runtime_abi)?;
+        if let Some(application_host) = loaded_module_graph.application_host.as_ref() {
+            stage_application_host(
+                package_directory,
+                &options.target_triple,
+                runtime_abi,
+                runtime_build_mode,
+                application_host,
+            )?
+        } else {
+            stage_runtime_host(package_directory, &options.target_triple, runtime_abi)?
+        };
     let asset_references = match &options.asset_directory {
         Some(directory) => stage_asset_directory(directory, package_directory)?,
         None => Vec::new(),
@@ -748,20 +842,21 @@ fn build_application_staged(
     let mut compile_options =
         parse_compile_args(&compile_args).map_err(|error| (EXIT_USAGE, error))?;
     compile_options.node_package_resolver = node_package_resolver;
-    #[cfg(feature = "native-aot")]
+    compile_options.host_modules = resolved_module_graph.included_modules.clone();
+    #[cfg(feature = "cranelift-candidate")]
     {
         let native_compile_directory = compile_directory.join("native");
         compile_options.native_output_directory = (options.profile
             == ApplicationBuildProfile::HybridCandidate)
             .then_some(native_compile_directory);
     }
-    #[cfg(not(feature = "native-aot"))]
+    #[cfg(not(feature = "cranelift-candidate"))]
     {
         compile_options.native_output_directory = None;
     }
-    #[cfg(feature = "native-aot")]
+    #[cfg(feature = "cranelift-candidate")]
     let compile_summary = compile_file(compile_options).map_err(|error| (EXIT_COMPILE, error))?;
-    #[cfg(not(feature = "native-aot"))]
+    #[cfg(not(feature = "cranelift-candidate"))]
     let _compile_summary = compile_file(compile_options).map_err(|error| (EXIT_COMPILE, error))?;
     let root_bytes = read_artifact(&compiled_artifact).map_err(|error| (EXIT_ARTIFACT, error))?;
     let unit = read_unit(&compiled_artifact, &root_bytes)
@@ -775,9 +870,9 @@ fn build_application_staged(
 
     let mut portable_artifacts = Vec::new();
     let mut functions = Vec::new();
-    #[cfg(feature = "native-aot")]
+    #[cfg(feature = "cranelift-candidate")]
     let mut native_objects = Vec::<NativeObjectInput>::new();
-    #[cfg(not(feature = "native-aot"))]
+    #[cfg(not(feature = "cranelift-candidate"))]
     let native_objects = Vec::new();
     let root_module_id = unit.manifest.source.id.clone();
     append_portable_module(
@@ -794,7 +889,7 @@ fn build_application_staged(
         &mut functions,
     )?;
 
-    #[cfg(feature = "native-aot")]
+    #[cfg(feature = "cranelift-candidate")]
     {
         let root_native_by_function = compile_summary
             .native_objects
@@ -919,47 +1014,7 @@ fn build_application_staged(
 
     write_runtime_compilation_unit(package_directory, &root_bytes, &unit)?;
 
-    let runtime_component_profile =
-        match (&options.runtime_profile_report, &options.runtime_profile) {
-            (Some(report), Some(profile_id)) => Some(
-                packaging_config::load_runtime_profile(
-                    report,
-                    profile_id,
-                    match options.profile {
-                        ApplicationBuildProfile::InterpreterOnly => "portable-interpreter",
-                        ApplicationBuildProfile::HybridCandidate => "hybrid-native",
-                    },
-                )
-                .map_err(|error| (EXIT_ARTIFACT, error))?,
-            ),
-            (None, None) => None,
-            _ => {
-                return Err((
-                    EXIT_USAGE,
-                    "--runtime-profile-report and --runtime-profile must be supplied together"
-                        .to_owned(),
-                ));
-            }
-        };
-    let enabled_features = runtime_component_profile
-        .as_ref()
-        .map(|profile| profile.feature_flags.clone())
-        .unwrap_or_default();
-    let module_graph = match &options.module_graph {
-        Some(path) => packaging_config::load_module_graph(
-            path,
-            &options.target_triple,
-            enabled_features.clone(),
-        )
-        .map_err(|error| (EXIT_ARTIFACT, error))?,
-        None => ModuleGraphInput {
-            enabled_features: enabled_features.clone(),
-            ..ModuleGraphInput::default()
-        },
-    };
-
-    packaging_config::ensure_runtime_graph_is_linked(&module_graph)
-        .map_err(|error| (EXIT_ARTIFACT, error))?;
+    let module_graph = loaded_module_graph.graph;
 
     let hybrid_manifest = build_manifest(HybridBuildInput {
         profile_mode: match options.profile {
@@ -994,7 +1049,7 @@ fn build_application_staged(
             format!("cannot serialize validated application manifest: {error:#}"),
         )
     })?;
-    #[cfg(feature = "native-aot")]
+    #[cfg(feature = "cranelift-candidate")]
     if options.profile == ApplicationBuildProfile::HybridCandidate {
         link_native_application_library(package_directory, &hybrid_manifest)?;
     }
@@ -1180,7 +1235,7 @@ fn build_application_staged(
     })
 }
 
-#[cfg(feature = "native-aot")]
+#[cfg(feature = "cranelift-candidate")]
 fn link_native_application_library(
     package_directory: &Path,
     manifest: &ogma_hybrid_artifacts::HybridManifest,
@@ -1354,6 +1409,192 @@ fn stage_runtime_host(
     let reference = ApplicationArtifactReference::from_bytes(file_name, &bytes)
         .map_err(|error| (EXIT_ARTIFACT, error.to_string()))?;
     Ok((file_name.to_owned(), reference))
+}
+
+fn stage_application_host(
+    package_directory: &Path,
+    target_triple: &str,
+    required_runtime_abi: RuntimeAbiRecord,
+    build_mode: &str,
+    host: &packaging_config::ApplicationHostBuildConfig,
+) -> Result<(String, ApplicationArtifactReference), (u8, String)> {
+    let build_target = env!("OGMA_CLI_TARGET_TRIPLE");
+    if target_triple != build_target {
+        return Err((
+            EXIT_USAGE,
+            format!(
+                "application host target {target_triple:?} differs from this ogma-cli build target {build_target:?}; build ogma and the application host for the requested target before packaging"
+            ),
+        ));
+    }
+
+    fs::create_dir_all(&host.target_directory).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot create application Cargo target directory {}: {error}",
+                host.target_directory.display()
+            ),
+        )
+    })?;
+    let mut command = Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--locked")
+        .arg("--manifest-path")
+        .arg(&host.cargo_manifest)
+        .arg("--package")
+        .arg(&host.package_name)
+        .arg("--bin")
+        .arg(&host.binary_target)
+        .arg("--target")
+        .arg(target_triple)
+        .arg("--target-dir")
+        .arg(&host.target_directory);
+
+    let cargo_profile_directory = match build_mode {
+        "release" => {
+            command.arg("--release");
+            "release"
+        }
+        "debug" => "debug",
+        "development" => {
+            command.arg("--profile").arg("development");
+            "development"
+        }
+        other => {
+            return Err((
+                EXIT_USAGE,
+                format!("unsupported application host build mode {other:?}"),
+            ));
+        }
+    };
+    if !host.features.is_empty() {
+        command
+            .arg("--features")
+            .arg(host.features.iter().cloned().collect::<Vec<_>>().join(","));
+    }
+    let output = command.output().map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot start Cargo to build application host {:?}: {error}",
+                host.package_name
+            ),
+        )
+    })?;
+    if !output.status.success() {
+        return Err((
+            EXIT_COMPILE,
+            format!(
+                "Cargo failed to build application host package {:?}, target {:?} (exit {:?}):\\nstdout:\\n{}\\nstderr:\\n{}",
+                host.package_name,
+                host.binary_target,
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+
+    let host_source = host
+        .target_directory
+        .join(target_triple)
+        .join(cargo_profile_directory)
+        .join(format!(
+            "{}{}",
+            host.binary_target,
+            if target_triple.contains("windows") {
+                ".exe"
+            } else {
+                ""
+            }
+        ));
+    if !host_source.is_file() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "Cargo reported success but application host binary is missing: {}",
+                host_source.display()
+            ),
+        ));
+    }
+
+    let file_name = if target_triple.contains("windows") {
+        "ogma-host.exe"
+    } else {
+        "ogma-host"
+    };
+    let reference = stage_runtime_host_from_source(
+        package_directory,
+        target_triple,
+        required_runtime_abi,
+        &host_source,
+    )?;
+    Ok((file_name.to_owned(), reference))
+}
+
+fn stage_runtime_host_from_source(
+    package_directory: &Path,
+    target_triple: &str,
+    required_runtime_abi: RuntimeAbiRecord,
+    host_source: &Path,
+) -> Result<ApplicationArtifactReference, (u8, String)> {
+    let host_metadata = fs::symlink_metadata(host_source).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot inspect application runtime host {}: {error}",
+                host_source.display()
+            ),
+        )
+    })?;
+    if host_metadata.file_type().is_symlink() || !host_metadata.is_file() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "application runtime host {} must be a regular non-symlink file",
+                host_source.display()
+            ),
+        ));
+    }
+    validate_runtime_host_contract(host_source, target_triple, required_runtime_abi)?;
+
+    let file_name = if target_triple.contains("windows") {
+        "ogma-host.exe"
+    } else {
+        "ogma-host"
+    };
+    let host_destination = package_directory.join(file_name);
+    fs::copy(host_source, &host_destination).map_err(|error| {
+        (
+            EXIT_IO,
+            format!(
+                "cannot bundle application runtime host {}: {error}",
+                host_source.display()
+            ),
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&host_destination, fs::Permissions::from_mode(0o755)).map_err(
+            |error| {
+                (
+                    EXIT_IO,
+                    format!("cannot mark bundled runtime host executable: {error}"),
+                )
+            },
+        )?;
+    }
+    let bytes = fs::read(&host_destination).map_err(|error| {
+        (
+            EXIT_IO,
+            format!("cannot read bundled runtime host for manifest: {error}"),
+        )
+    })?;
+    ApplicationArtifactReference::from_bytes(file_name, &bytes)
+        .map_err(|error| (EXIT_ARTIFACT, error.to_string()))
 }
 
 fn resolve_runtime_host_path(
@@ -2491,6 +2732,40 @@ mod runtime_host_abi_tests {
     #[test]
     fn rejects_a_host_with_an_older_minor_runtime_abi() {
         assert!(!runtime_abi_is_compatible(abi(1, 5, 0), abi(1, 4, 0b1111)));
+    }
+
+    #[test]
+    fn custom_host_release_profile_does_not_require_debugger_poll_abi_bit() {
+        let debug_abi = abi(1, 4, 0x1ff);
+        let release_abi = RuntimeAbiRecord {
+            feature_bits: debug_abi.feature_bits & !ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            ..debug_abi
+        };
+        assert_eq!(
+            release_abi.feature_bits & ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            0
+        );
+        assert_ne!(
+            debug_abi.feature_bits & ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            0
+        );
+    }
+
+    #[test]
+    fn custom_host_debug_and_development_profiles_require_debugger_poll_abi_bit() {
+        let release_abi = abi(1, 4, 0x1ff & !ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS);
+        let debug_abi = RuntimeAbiRecord {
+            feature_bits: release_abi.feature_bits | ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            ..release_abi
+        };
+        assert_ne!(
+            debug_abi.feature_bits & ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            0
+        );
+        assert_eq!(
+            release_abi.feature_bits & ogma_embedding::FEATURE_NATIVE_DEBUGGER_POLLS,
+            0
+        );
     }
 
     #[test]

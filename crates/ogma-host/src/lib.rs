@@ -19,11 +19,12 @@ mod cli {
     pub(crate) const EXIT_INTERRUPTED: u8 = 7;
 }
 
-use ogma_embedding::OgmaAbiVersion;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use ogma_embedding::{Context, NativeF64FunctionDescriptor};
+use ogma_embedding::NativeF64FunctionDescriptor;
+use ogma_embedding::{Context, NativeProviderRegistry, OgmaAbiVersion};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use ogma_hybrid_artifacts::{HybridManifest, PrimaryExecutionPath};
+use ogma_hybrid_artifacts::PrimaryExecutionPath;
+use ogma_hybrid_artifacts::{HostModuleKind, HybridManifest};
 use ogma_packaging::ApplicationManifest;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,29 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+
+/// Static host state returned by an application-specific initializer.
+///
+/// Host callbacks remain in the Context's single HostFunctionRegistry. This value
+/// only keeps Native Provider descriptors, concrete service objects and bindings
+/// alive for the complete Runtime/Context lifetime.
+#[derive(Default)]
+pub struct ApplicationHostBindings {
+    native_providers: NativeProviderRegistry,
+}
+
+impl ApplicationHostBindings {
+    /// Returns the Provider registry for trusted static descriptor/implementation setup.
+    pub fn native_providers_mut(&mut self) -> &mut NativeProviderRegistry {
+        &mut self.native_providers
+    }
+
+    /// Returns the Provider registry for read-only inspection after initialization.
+    #[must_use]
+    pub fn native_providers(&self) -> &NativeProviderRegistry {
+        &self.native_providers
+    }
+}
 
 /// Returns the Cargo target triple embedded into this host executable at build time.
 pub fn current_target_triple() -> &'static str {
@@ -353,17 +377,218 @@ fn register_native_f64_entry(
     Ok(())
 }
 
+fn load_hybrid_manifest(
+    application: &ApplicationManifest,
+    bundle_root: &Path,
+) -> Result<HybridManifest, String> {
+    let hybrid_bytes = std::fs::read(bundle_root.join(&application.hybrid_manifest.path))
+        .map_err(|error| format!("cannot read hybrid manifest: {error}"))?;
+    let hybrid: HybridManifest = serde_json::from_slice(&hybrid_bytes)
+        .map_err(|error| format!("cannot parse hybrid manifest: {error}"))?;
+    hybrid
+        .validate_contract()
+        .map_err(|error| format!("hybrid manifest contract failed: {error:#}"))?;
+    hybrid
+        .validate_artifacts(bundle_root)
+        .map_err(|error| format!("hybrid artifacts failed verification: {error:#}"))?;
+    let host_target = current_target_triple();
+    if application.target_triple != host_target {
+        return Err(format!(
+            "application bundle target {:?} does not match the running host target {:?}",
+            application.target_triple, host_target
+        ));
+    }
+    match application.execution_profile.as_str() {
+        "interpreter_only" if hybrid.target.triple == "portable" => {}
+        "hybrid_candidate" if hybrid.target.triple == application.target_triple => {}
+        "interpreter_only" => {
+            return Err(format!(
+                "interpreter-only application must use the portable Hybrid Manifest target, got {:?}",
+                hybrid.target.triple
+            ));
+        }
+        "hybrid_candidate" => {
+            return Err(format!(
+                "hybrid-candidate application target {:?} differs from Hybrid Manifest target {:?}",
+                application.target_triple, hybrid.target.triple
+            ));
+        }
+        profile => {
+            return Err(format!(
+                "unsupported application execution profile {profile:?}"
+            ));
+        }
+    }
+    Ok(hybrid)
+}
+
+/// Verifies that the custom Rust initializer registered exactly the modules and
+/// Native Providers selected by the immutable build manifest, before application code runs.
+fn validate_application_host_bindings(
+    context: &mut Context<'_>,
+    hybrid: &HybridManifest,
+    bindings: &ApplicationHostBindings,
+) -> Result<(), String> {
+    let expected_modules = &hybrid.module_graph.included_modules;
+    let registered_module_count = context.exported_modules().len();
+    if registered_module_count != expected_modules.len() {
+        return Err(format!(
+            "application host registered {} static Host Modules, but the verified build plan requires {}",
+            registered_module_count,
+            expected_modules.len()
+        ));
+    }
+
+    for expected in expected_modules {
+        if expected.kind != HostModuleKind::Host {
+            return Err(format!(
+                "Node compatibility module {:?} has no executable Node adapter in this host profile",
+                expected.specifier
+            ));
+        }
+        let (actual_version, actual_exports, actual_type_count, actual_requires_capabilities) = {
+            let actual = context
+                .exported_modules()
+                .iter()
+                .copied()
+                .find(|module| module.specifier == expected.specifier)
+                .ok_or_else(|| {
+                    format!(
+                        "required Host Module {:?}@{} was not statically registered",
+                        expected.specifier, expected.version
+                    )
+                })?;
+            (
+                actual.version.to_owned(),
+                actual
+                    .functions
+                    .iter()
+                    .map(|function| function.name.to_owned())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                actual.types.len(),
+                actual.required_capabilities != 0
+                    || actual
+                        .functions
+                        .iter()
+                        .any(|function| function.required_capabilities != 0),
+            )
+        };
+        if actual_version != expected.version {
+            return Err(format!(
+                "Host Module {:?} version mismatch: build plan requires {}, host registered {}",
+                expected.specifier, expected.version, actual_version
+            ));
+        }
+        if actual_exports != expected.exports || actual_type_count != 0 {
+            return Err(format!(
+                "Host Module {:?} export table is not representable by the current runtime shim: expected function exports {:?}, registered functions {:?}, registered types {}",
+                expected.specifier, expected.exports, actual_exports, actual_type_count
+            ));
+        }
+        if !expected.required_capabilities.is_empty() || actual_requires_capabilities {
+            return Err(format!(
+                "Host Module {:?} requires capabilities, but this bundle has no versioned capability-ID-to-ABI-bit mapping; refusing to broaden permissions",
+                expected.specifier
+            ));
+        }
+        context
+            .install_export_module_bindings(&expected.specifier)
+            .map_err(|error| {
+                format!(
+                    "cannot install verified Host Module {:?} bindings: {error}",
+                    expected.specifier
+                )
+            })?;
+    }
+
+    let expected_plan = hybrid.module_graph.native_provider_plan.as_ref();
+    let registry = bindings.native_providers();
+    let expected_provider_ids = expected_plan
+        .into_iter()
+        .flat_map(|plan| plan.providers.iter())
+        .map(|provider| provider.provider_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let actual_provider_ids = registry
+        .providers()
+        .map(|provider| provider.provider_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    if actual_provider_ids != expected_provider_ids {
+        return Err(format!(
+            "application Native Provider registry differs from the verified Cargo plan: expected {:?}, registered {:?}",
+            expected_provider_ids, actual_provider_ids
+        ));
+    }
+
+    if let Some(plan) = expected_plan {
+        let runtime_abi = OgmaAbiVersion::current();
+        if plan.target_triple != current_target_triple()
+            || plan.runtime_abi_major != runtime_abi.major
+            || plan.runtime_abi_minor > runtime_abi.minor
+        {
+            return Err(
+                "Native Provider build plan target or Runtime ABI does not match this host"
+                    .to_owned(),
+            );
+        }
+        let host_registry = context.host_function_registry();
+        for expected in &plan.providers {
+            let descriptor = registry
+                .providers()
+                .find(|descriptor| descriptor.provider_id == expected.provider_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Native Provider {:?} has no registered descriptor",
+                        expected.provider_id
+                    )
+                })?;
+            if descriptor.version != expected.version
+                || descriptor.abi_major != expected.abi_major
+                || descriptor.minimum_abi_minor != expected.minimum_abi_minor
+                || descriptor.maximum_abi_minor != expected.maximum_abi_minor
+                || descriptor.supported_targets != expected.supported_targets
+                || descriptor.provides != expected.provides
+                || descriptor.requires != expected.requires
+                || descriptor.cargo_package_id != expected.cargo_package_id
+                || descriptor.cargo_target_name != expected.cargo_target_name
+                || descriptor.required_cargo_features != expected.required_cargo_features
+                || !descriptor.supported_targets.contains(&plan.target_triple)
+            {
+                return Err(format!(
+                    "Native Provider {:?} descriptor differs from its target-filtered Cargo plan",
+                    expected.provider_id
+                ));
+            }
+            if !registry.has_provider_implementation(&expected.provider_id) {
+                return Err(format!(
+                    "Native Provider {:?} has a descriptor but no concrete Rust implementation",
+                    expected.provider_id
+                ));
+            }
+        }
+        for mapping in &plan.requirement_mappings {
+            registry
+                .service_slots(
+                    &host_registry,
+                    &mapping.provider_id,
+                    &mapping.requirement_id,
+                )
+                .map_err(|error| {
+                    format!(
+                        "Native Provider {:?} has not bound required service {:?} to this Context's Host Function registry: {error:?}",
+                        mapping.provider_id, mapping.requirement_id
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 fn load_native_application(
-    application_manifest_path: &Path,
+    application: &ApplicationManifest,
+    hybrid: &HybridManifest,
     bundle_root: &Path,
 ) -> Result<Option<NativeApplicationLibrary>, String> {
-    let application_bytes = std::fs::read(application_manifest_path)
-        .map_err(|error| format!("cannot read application manifest: {error}"))?;
-    let application: ApplicationManifest = serde_json::from_slice(&application_bytes)
-        .map_err(|error| format!("cannot parse application manifest: {error}"))?;
-    application.validate_bundle(bundle_root).map_err(|error| {
-        format!("application bundle validation failed before native loading: {error}")
-    })?;
+    let _ = hybrid;
     if application.execution_profile == "interpreter_only" {
         return Ok(None);
     }
@@ -376,16 +601,6 @@ fn load_native_application(
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        let hybrid_bytes = std::fs::read(bundle_root.join(&application.hybrid_manifest.path))
-            .map_err(|error| format!("cannot read hybrid manifest: {error}"))?;
-        let hybrid: HybridManifest = serde_json::from_slice(&hybrid_bytes)
-            .map_err(|error| format!("cannot parse hybrid manifest: {error}"))?;
-        hybrid
-            .validate_contract()
-            .map_err(|error| format!("hybrid manifest contract failed: {error:#}"))?;
-        hybrid
-            .validate_artifacts(bundle_root)
-            .map_err(|error| format!("hybrid artifacts failed verification: {error:#}"))?;
         if hybrid.target.triple != current_target_triple()
             || hybrid.target.support_status != "host-proof-only"
         {
@@ -405,8 +620,35 @@ fn load_native_application(
 
 /// Starts the application passed to this process as a manifest path or run plus a path.
 ///
-/// Returns the stable process exit code; binary entrypoints should pass it to std::process::exit.
+/// This is the generic empty-bootstrap entrypoint used by the bundled default host.
 pub fn run() -> i32 {
+    run_with_initializer(|_context| Ok(ApplicationHostBindings::default()))
+}
+
+/// Starts an application after running a statically linked host initializer.
+///
+/// Application-specific host binaries should call this function from their
+/// main entrypoint, register their static Host Modules into the supplied Context,
+/// bind selected Native Provider services to that Context's Host Function registry,
+/// and return the Provider registry in ApplicationHostBindings.
+/// The initializer runs after the bundle and any linked native library have
+/// been validated and native entries registered, but before the application
+/// OGMB is loaded or evaluated.
+///
+/// ApplicationHostBindings is retained until the Runtime Context has been dropped.
+/// It owns Provider service objects and slot bindings that callbacks may borrow
+/// throughout application execution.
+///
+/// The initializer executes on the Runtime owner thread. It must use the
+/// supplied Context and its existing HostFunctionRegistry; it must not create
+/// a second Runtime for application callbacks.
+///
+/// Returns the stable process exit code; binary entrypoints should pass it to
+/// std::process::exit.
+pub fn run_with_initializer<F>(initialize: F) -> i32
+where
+    F: for<'runtime> FnOnce(&mut Context<'runtime>) -> Result<ApplicationHostBindings, String>,
+{
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
     let manifest_path = match first.as_deref() {
@@ -460,7 +702,32 @@ pub fn run() -> i32 {
             return cli::EXIT_ARTIFACT.into();
         }
     };
-    let native_library = match load_native_application(&manifest_path, &bundle_root) {
+    let application_bytes = match std::fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("cannot read application manifest: {error}");
+            return cli::EXIT_ARTIFACT.into();
+        }
+    };
+    let application: ApplicationManifest = match serde_json::from_slice(&application_bytes) {
+        Ok(application) => application,
+        Err(error) => {
+            eprintln!("cannot parse application manifest: {error}");
+            return cli::EXIT_ARTIFACT.into();
+        }
+    };
+    if let Err(error) = application.validate_bundle(&bundle_root) {
+        eprintln!("application bundle validation failed before host initialization: {error}");
+        return cli::EXIT_ARTIFACT.into();
+    }
+    let hybrid = match load_hybrid_manifest(&application, &bundle_root) {
+        Ok(hybrid) => hybrid,
+        Err(error) => {
+            eprintln!("{error}");
+            return cli::EXIT_ARTIFACT.into();
+        }
+    };
+    let native_library = match load_native_application(&application, &hybrid, &bundle_root) {
         Ok(library) => library,
         Err(error) => {
             eprintln!("{error}");
@@ -476,19 +743,20 @@ pub fn run() -> i32 {
         &runner::RunOptions::default(),
         move |context| {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
+            let native_guard = {
                 if let Some(library) = native_library {
                     library.register(context)?;
-                    Ok(Some(library))
+                    Some(library)
                 } else {
-                    Ok(None)
+                    None
                 }
-            }
+            };
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            {
-                let _ = context;
-                Ok(native_library)
-            }
+            let native_guard = native_library;
+
+            let application_bindings = initialize(context)?;
+            validate_application_host_bindings(context, &hybrid, &application_bindings)?;
+            Ok((native_guard, application_bindings))
         },
     );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -2,29 +2,53 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ogma.dev/contracts/application-module-graph/v1/schema.json",
   "title": "Ogma application module graph input",
-  "description": "Build-time application graph input. The current generic ogma-host accepts only an empty runtime closure until application-specific Host Modules and Native Providers are linked and registered.",
+  "description": "Build-time application graph input. A non-empty Host Module or Native Provider closure requires an application-specific Rust binary target that statically registers the exact Host Module descriptors and Provider implementations selected by the target-filtered build plan. Runtime validation rejects missing, extra or incompatible registrations before application code runs.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["format", "version"],
+  "required": [
+    "format",
+    "version"
+  ],
   "properties": {
-    "format": { "const": "ogma.application-module-graph" },
-    "version": { "const": 1 },
+    "format": {
+      "const": "ogma.application-module-graph"
+    },
+    "version": {
+      "const": 1
+    },
     "modules": {
       "type": "array",
-      "items": { "$ref": "#/$defs/hostModule" }
+      "items": {
+        "$ref": "#/$defs/hostModule"
+      }
     },
-    "roots": { "$ref": "#/$defs/stringSet" },
+    "roots": {
+      "$ref": "#/$defs/stringSet"
+    },
     "runtime_imports": {
       "type": "array",
-      "items": { "$ref": "#/$defs/moduleReference" }
+      "items": {
+        "$ref": "#/$defs/moduleReference"
+      }
     },
     "native_module_references": {
       "type": "array",
-      "items": { "$ref": "#/$defs/moduleReference" }
+      "items": {
+        "$ref": "#/$defs/moduleReference"
+      }
     },
-    "granted_capabilities": { "$ref": "#/$defs/stringSet" },
-    "enabled_native_requirements": { "$ref": "#/$defs/stringSet" },
-    "native_provider": { "$ref": "#/$defs/nativeProviderResolution" }
+    "granted_capabilities": {
+      "$ref": "#/$defs/stringSet"
+    },
+    "enabled_native_requirements": {
+      "$ref": "#/$defs/stringSet"
+    },
+    "native_provider": {
+      "$ref": "#/$defs/nativeProviderResolution"
+    },
+    "application_host": {
+      "$ref": "#/$defs/applicationHost"
+    }
   },
   "$defs": {
     "nonEmptyString": {
@@ -35,16 +59,28 @@
     "stringSet": {
       "type": "array",
       "uniqueItems": true,
-      "items": { "$ref": "#/$defs/nonEmptyString" }
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
     },
     "moduleReference": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["from", "specifier", "imported_names"],
+      "required": [
+        "from",
+        "specifier",
+        "imported_names"
+      ],
       "properties": {
-        "from": { "$ref": "#/$defs/nonEmptyString" },
-        "specifier": { "$ref": "#/$defs/nonEmptyString" },
-        "imported_names": { "$ref": "#/$defs/stringSet" }
+        "from": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "specifier": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "imported_names": {
+          "$ref": "#/$defs/stringSet"
+        }
       }
     },
     "nodeExport": {
@@ -59,25 +95,66 @@
         "native_requirement"
       ],
       "properties": {
-        "name": { "$ref": "#/$defs/nonEmptyString" },
-        "owner": { "enum": ["resolver", "node_base", "node_host"] },
-        "implementation_status": { "enum": ["supported", "partial", "deferred", "unsupported"] },
-        "availability": { "enum": ["available", "deferred", "not_registered"] },
-        "required_capability": { "type": ["string", "null"] },
-        "native_requirement": { "type": ["string", "null"] }
+        "name": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "owner": {
+          "enum": [
+            "resolver",
+            "node_base",
+            "node_host"
+          ]
+        },
+        "implementation_status": {
+          "enum": [
+            "supported",
+            "partial",
+            "deferred",
+            "unsupported"
+          ]
+        },
+        "availability": {
+          "enum": [
+            "available",
+            "deferred",
+            "not_registered"
+          ]
+        },
+        "required_capability": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_requirement": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "nodeProfile": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["profile_version", "node_reference_version", "selected_exports"],
+      "required": [
+        "profile_version",
+        "node_reference_version",
+        "selected_exports"
+      ],
       "properties": {
-        "profile_version": { "$ref": "#/$defs/nonEmptyString" },
-        "node_reference_version": { "$ref": "#/$defs/nonEmptyString" },
+        "profile_version": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "node_reference_version": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
         "selected_exports": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/nodeExport" }
+          "items": {
+            "$ref": "#/$defs/nodeExport"
+          }
         }
       }
     },
@@ -95,39 +172,104 @@
         "native_requirements"
       ],
       "properties": {
-        "specifier": { "$ref": "#/$defs/nonEmptyString" },
-        "version": { "$ref": "#/$defs/nonEmptyString" },
-        "kind": { "enum": ["host", "node_compatibility"] },
-        "dependencies": { "$ref": "#/$defs/stringSet" },
-        "exports": { "$ref": "#/$defs/stringSet" },
-        "required_features": { "$ref": "#/$defs/stringSet" },
-        "required_capabilities": { "$ref": "#/$defs/stringSet" },
-        "native_requirements": { "$ref": "#/$defs/stringSet" },
-        "node_profile": { "oneOf": [{ "$ref": "#/$defs/nodeProfile" }, { "type": "null" }] }
+        "specifier": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "version": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "kind": {
+          "enum": [
+            "host",
+            "node_compatibility"
+          ]
+        },
+        "dependencies": {
+          "$ref": "#/$defs/stringSet"
+        },
+        "exports": {
+          "$ref": "#/$defs/stringSet"
+        },
+        "required_features": {
+          "$ref": "#/$defs/stringSet"
+        },
+        "required_capabilities": {
+          "$ref": "#/$defs/stringSet"
+        },
+        "native_requirements": {
+          "$ref": "#/$defs/stringSet"
+        },
+        "node_profile": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/nodeProfile"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
       }
     },
     "nativeProviderResolution": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["cargo_manifest", "descriptors", "root_requirements"],
+      "required": [
+        "cargo_manifest",
+        "descriptors",
+        "root_requirements"
+      ],
       "properties": {
-        "cargo_manifest": { "$ref": "#/$defs/nonEmptyString" },
-        "host_package_manifest": { "$ref": "#/$defs/nonEmptyString" },
+        "cargo_manifest": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "host_package_manifest": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
         "descriptors": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "$ref": "#/$defs/nonEmptyString" }
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
         },
         "root_requirements": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "$ref": "#/$defs/nonEmptyString" }
+          "items": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
         },
         "explicit_selections": {
           "type": "object",
-          "additionalProperties": { "$ref": "#/$defs/nonEmptyString" }
+          "additionalProperties": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "applicationHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cargo_manifest",
+        "host_package_manifest",
+        "binary_target"
+      ],
+      "properties": {
+        "cargo_manifest": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "host_package_manifest": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "binary_target": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "features": {
+          "$ref": "#/$defs/stringSet"
         }
       }
     }

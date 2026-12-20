@@ -1,0 +1,33 @@
+[package]
+name = "ogma-cranelift-candidate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/AiratGaliev/ogma"
+description = "Experimental Cranelift candidate for the opt-in Ogma hybrid proof profile; not a production backend"
+
+[dependencies]
+anyhow = "=1.0.104"
+cranelift-codegen = { version = "=0.137.2", features = ["all-native-arch"] }
+cranelift-frontend = "=0.137.2"
+cranelift-module = "=0.137.2"
+cranelift-native = "=0.137.2"
+cranelift-object = "=0.137.2"
+ogma-core-ir = { path = "../../crates/ogma-core-ir" }
+ogma-runtime = { path = "../../crates/ogma-runtime" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[lints]
+workspace = true
+
+[workspace]
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

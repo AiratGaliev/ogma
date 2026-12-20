@@ -596,6 +596,7 @@ mod tests {
             language: SourceLanguage::TypeScript,
             emit: Default::default(),
             node_package_resolver: None,
+            host_modules: Vec::new(),
             native_output_directory: None,
         })
         .expect("compile TypeScript termination fixture");
@@ -677,6 +678,7 @@ mod tests {
             language: SourceLanguage::TypeScript,
             emit: Default::default(),
             node_package_resolver: None,
+            host_modules: Vec::new(),
             native_output_directory: None,
         })
         .expect("compile real TypeScript fixture");

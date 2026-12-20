@@ -3599,7 +3599,11 @@ impl<'de> Visitor<'de> for StrictJsonVisitor {
     }
 }
 
-fn parse_json_strict(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+/// Parses bounded JSON while rejecting duplicate object keys and excessive nesting.
+///
+/// This is suitable for versioned build/runtime contracts whose interpretation must not
+/// depend on a parser choosing first-key or last-key-wins semantics.
+pub fn parse_json_strict(bytes: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice::<StrictJsonValue>(bytes).map(|value| value.0)
 }
 

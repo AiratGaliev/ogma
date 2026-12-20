@@ -8,16 +8,16 @@ use crate::module_source::compile_dependency_graph;
 use crate::rust_codegen::{
     ArtifactModule, render as render_rust_module, rust_source_path, validate_output,
 };
-#[cfg(feature = "native-aot")]
-use ogma_codegen_cranelift::{NativeCompilationDecision, NativeObject};
 use ogma_compiler::{CompileFailure, compile};
+#[cfg(feature = "cranelift-candidate")]
+use ogma_cranelift_candidate::{NativeCompilationDecision, NativeObject};
 use ogma_frontend::{
     DiagnosticSeverity, ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse,
     parse_typescript,
 };
 use ogma_node_compat::NodePackageResolver;
 use oxc_allocator::Allocator;
-#[cfg(feature = "native-aot")]
+#[cfg(feature = "cranelift-candidate")]
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,8 @@ pub(crate) struct CompileOptions {
     pub(crate) language: SourceLanguage,
     pub(crate) emit: EmitFormat,
     pub(crate) node_package_resolver: Option<NodePackageResolver>,
+    /// Feature-filtered static Host Module catalogue selected by OGM-68.
+    pub(crate) host_modules: Vec<ogma_hybrid_artifacts::HostModuleDefinition>,
     /// Optional native object output directory. None means portable-only compilation.
     pub(crate) native_output_directory: Option<PathBuf>,
 }
@@ -61,11 +63,11 @@ pub(crate) struct CompileSummary {
     pub(crate) rust_sources: Vec<PathBuf>,
     pub(crate) function_count: usize,
     pub(crate) module: bool,
-    /// Native candidates accepted by the strict production Cranelift F64 profile.
-    #[cfg(feature = "native-aot")]
+    /// Native candidates accepted by the strict experimental Cranelift candidate F64 profile.
+    #[cfg(feature = "cranelift-candidate")]
     pub(crate) native_objects: Vec<NativeObject>,
     /// Stable native lowering fallback reasons keyed by canonical Core IR function id.
-    #[cfg(feature = "native-aot")]
+    #[cfg(feature = "cranelift-candidate")]
     pub(crate) native_fallback_reasons: BTreeMap<String, Vec<String>>,
 }
 
@@ -166,7 +168,7 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
     let compiled = core_ir
         .emit_bytecode()
         .map_err(|failure| render_compile_failure(&source_path.display().to_string(), failure))?;
-    #[cfg(feature = "native-aot")]
+    #[cfg(feature = "cranelift-candidate")]
     let (native_objects, native_fallback_reasons) = {
         let mut native_objects = Vec::new();
         let mut native_fallback_reasons = BTreeMap::new();
@@ -178,10 +180,10 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
                 )
             })?;
             for document in &core_ir.functions {
-                match ogma_codegen_cranelift::compile_function(document, native_output_directory)
+                match ogma_cranelift_candidate::compile_function(document, native_output_directory)
                     .map_err(|error| {
                         format!(
-                            "cannot run production Cranelift lowering for function {:?}: {error:#}",
+                            "cannot run experimental Cranelift candidate lowering for function {:?}: {error:#}",
                             document.function.id
                         )
                     })? {
@@ -194,10 +196,10 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
         }
         (native_objects, native_fallback_reasons)
     };
-    #[cfg(not(feature = "native-aot"))]
+    #[cfg(not(feature = "cranelift-candidate"))]
     if options.native_output_directory.is_some() {
         return Err(
-            "native object output requires rebuilding ogma-cli with --features native-aot"
+            "native object output requires rebuilding ogma-cli with --features cranelift-candidate"
                 .to_owned(),
         );
     }
@@ -209,6 +211,12 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
                 .to_owned(),
         );
     }
+    if module_descriptor.is_none() && !options.host_modules.is_empty() {
+        return Err(
+            "static Host Modules can only be linked into a Module-goal application entry"
+                .to_owned(),
+        );
+    }
     let (dependency_modules, resolved_requests) = if let Some(descriptor) = module_descriptor {
         let graph = compile_dependency_graph(
             &source_root,
@@ -216,6 +224,7 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
             &descriptor.id,
             &descriptor.requests,
             options.node_package_resolver.as_ref(),
+            &options.host_modules,
         )?;
         (graph.modules, graph.resolved_requests)
     } else {
@@ -343,9 +352,9 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
         rust_sources,
         function_count: compiled.functions.len() + dependency_function_count,
         module: manifest.module.is_some(),
-        #[cfg(feature = "native-aot")]
+        #[cfg(feature = "cranelift-candidate")]
         native_objects,
-        #[cfg(feature = "native-aot")]
+        #[cfg(feature = "cranelift-candidate")]
         native_fallback_reasons,
     })
 }
@@ -480,7 +489,7 @@ pub(crate) fn render_compile_failure(source_label: &str, failure: CompileFailure
     }
 }
 
-#[cfg(all(test, feature = "native-aot"))]
+#[cfg(all(test, feature = "cranelift-candidate"))]
 mod native_codegen_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -521,6 +530,7 @@ mod native_codegen_tests {
             language: SourceLanguage::JavaScript,
             emit: EmitFormat::Ogmb,
             node_package_resolver: None,
+            host_modules: Vec::new(),
             native_output_directory: Some(native_directory.clone()),
         })
         .expect("compile production frontend and shared Core IR");
@@ -530,7 +540,7 @@ mod native_codegen_tests {
                 .native_objects
                 .iter()
                 .any(|native| native.function_name == "ogm63_source_branch"),
-            "the verified pure Number/F64 source branch should be accepted by production Cranelift"
+            "the verified pure Number/F64 source branch should be accepted by experimental Cranelift candidate"
         );
         assert!(
             summary.native_fallback_reasons.contains_key(
@@ -578,6 +588,7 @@ mod native_codegen_tests {
             language: SourceLanguage::JavaScript,
             emit: EmitFormat::Ogmb,
             node_package_resolver: None,
+            host_modules: Vec::new(),
             native_output_directory: None,
         })
         .expect("portable compilation");
