@@ -1,13 +1,8 @@
 # OGM-62 — current production backend reassessment
 
-
-
 **Decision date:** 2026-12-20
-
 **Decision:** **NO-GO — no production native backend selected.**
-
 **Preferred candidate for the next comparative round:** Cranelift (provisional front-runner only; not an approved production backend).
-
 **Approved production native target matrix:** empty.
 **Repository baseline reviewed:** 40f161f797f1b371058029b6b03f36b5d4f63f0c (dev).
 
