@@ -673,8 +673,9 @@ fn build_application_staged(
             format!("cannot create application package staging directory: {error}"),
         )
     })?;
+    let runtime_abi = current_runtime_abi_record();
     let (runtime_host_name, runtime_host_reference) =
-        stage_runtime_host(package_directory, &options.target_triple)?;
+        stage_runtime_host(package_directory, &options.target_triple, runtime_abi)?;
     let asset_references = match &options.asset_directory {
         Some(directory) => stage_asset_directory(directory, package_directory)?,
         None => Vec::new(),
@@ -795,7 +796,6 @@ fn build_application_staged(
     packaging_config::ensure_runtime_graph_is_linked(&module_graph)
         .map_err(|error| (EXIT_ARTIFACT, error))?;
 
-    let abi = ogma_embedding::OgmaAbiVersion::current();
     let hybrid_manifest = build_manifest(HybridBuildInput {
         profile_mode: ProfileMode::InterpreterOnly,
         module_profile_modes: BTreeMap::new(),
@@ -803,12 +803,7 @@ fn build_application_staged(
         compiler_revision: options.compiler_revision.clone(),
         required_runtime_revision: options.runtime_revision.clone(),
         target_triple: options.target_triple.clone(),
-        runtime_abi: RuntimeAbiRecord {
-            major: abi.major,
-            minimum_minor: abi.minor,
-            patch: abi.patch,
-            feature_bits: abi.features,
-        },
+        runtime_abi,
         feature_flags: enabled_features,
         runtime_component_profile,
         module_graph,
@@ -1000,9 +995,20 @@ fn build_application_staged(
     })
 }
 
+fn current_runtime_abi_record() -> RuntimeAbiRecord {
+    let abi = ogma_embedding::OgmaAbiVersion::current();
+    RuntimeAbiRecord {
+        major: abi.major,
+        minimum_minor: abi.minor,
+        patch: abi.patch,
+        feature_bits: abi.features,
+    }
+}
+
 fn stage_runtime_host(
     package_directory: &Path,
     target_triple: &str,
+    required_runtime_abi: RuntimeAbiRecord,
 ) -> Result<(String, ApplicationArtifactReference), (u8, String)> {
     let build_target = env!("OGMA_CLI_TARGET_TRIPLE");
     if target_triple != build_target {
@@ -1026,7 +1032,12 @@ fn stage_runtime_host(
         )
     })?;
     let host_source = resolve_runtime_host_path(&current_executable, file_name)?;
-    ensure_runtime_host_binary(&current_executable, &host_source, target_triple)?;
+    ensure_runtime_host_binary(
+        &current_executable,
+        &host_source,
+        target_triple,
+        required_runtime_abi,
+    )?;
     let host_metadata = fs::symlink_metadata(&host_source).map_err(|error| {
         (
             EXIT_IO,
@@ -1045,7 +1056,7 @@ fn stage_runtime_host(
             ),
         ));
     }
-    validate_runtime_host_target(&host_source, target_triple)?;
+    validate_runtime_host_contract(&host_source, target_triple, required_runtime_abi)?;
 
     let host_destination = package_directory.join(file_name);
     fs::copy(&host_source, &host_destination).map_err(|error| {
@@ -1113,6 +1124,69 @@ fn resolve_runtime_host_path(
     Ok(sibling)
 }
 
+fn runtime_abi_is_compatible(required: RuntimeAbiRecord, available: RuntimeAbiRecord) -> bool {
+    required.major == available.major
+        && required.minimum_minor <= available.minimum_minor
+        && required.feature_bits & !available.feature_bits == 0
+}
+
+fn validate_runtime_host_contract(
+    host_source: &Path,
+    target_triple: &str,
+    required_runtime_abi: RuntimeAbiRecord,
+) -> Result<(), (u8, String)> {
+    validate_runtime_host_target(host_source, target_triple)?;
+    let output = Command::new(host_source)
+        .arg("--runtime-abi-json")
+        .output()
+        .map_err(|error| {
+            (
+                EXIT_IO,
+                format!(
+                    "cannot execute runtime host {} to verify its Runtime ABI: {error}",
+                    host_source.display()
+                ),
+            )
+        })?;
+    if !output.status.success() {
+        return Err((
+            EXIT_IO,
+            format!(
+                "runtime host {} failed ABI self-identification (exit {:?}): {}",
+                host_source.display(),
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let actual_runtime_abi: RuntimeAbiRecord =
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            (
+                EXIT_IO,
+                format!(
+                    "runtime host {} returned an invalid ABI record: {error}",
+                    host_source.display()
+                ),
+            )
+        })?;
+    if !runtime_abi_is_compatible(required_runtime_abi, actual_runtime_abi) {
+        return Err((
+            EXIT_IO,
+            format!(
+                "runtime host {} has incompatible Runtime ABI: required major {} minor >= {} features {:#x}; host reports major {} minor {} features {:#x}",
+                host_source.display(),
+                required_runtime_abi.major,
+                required_runtime_abi.minimum_minor,
+                required_runtime_abi.feature_bits,
+                actual_runtime_abi.major,
+                actual_runtime_abi.minimum_minor,
+                actual_runtime_abi.feature_bits
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_runtime_host_target(
     host_source: &Path,
     target_triple: &str,
@@ -1166,6 +1240,7 @@ fn ensure_runtime_host_binary(
     current_executable: &Path,
     host_source: &Path,
     target_triple: &str,
+    required_runtime_abi: RuntimeAbiRecord,
 ) -> Result<(), (u8, String)> {
     match fs::symlink_metadata(host_source) {
         Ok(metadata) => {
@@ -1178,10 +1253,11 @@ fn ensure_runtime_host_binary(
                     ),
                 ));
             }
-            // A stale host binary may exist from an earlier version without the
-            // target identity marker. Rebuild it from this workspace instead of
-            // trusting mere file presence.
-            if validate_runtime_host_target(host_source, target_triple).is_ok() {
+            // A stale host binary may expose a different target or Runtime ABI.
+            // Rebuild it from this workspace instead of trusting file presence or target identity alone.
+            if validate_runtime_host_contract(host_source, target_triple, required_runtime_abi)
+                .is_ok()
+            {
                 return Ok(());
             }
         }
@@ -1210,7 +1286,7 @@ fn ensure_runtime_host_binary(
         return Err((
             EXIT_IO,
             format!(
-                "the matching {file_name} is missing or has an incompatible/stale target marker and no Ogma workspace was found; reinstall both binaries into the same directory (cargo install --locked --path crates/ogma-cli --bin ogma, then cargo install --locked --path crates/ogma-host --bin ogma-host)",
+                "the matching {file_name} is missing or has an incompatible target/Runtime ABI and no Ogma workspace was found; reinstall both binaries into the same directory (cargo install --locked --path crates/ogma-cli --bin ogma, then cargo install --locked --path crates/ogma-host --bin ogma-host)",
                 file_name = host_source
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -1400,7 +1476,7 @@ stderr: {}",
             ),
         ));
     }
-    validate_runtime_host_target(host_source, target_triple)
+    validate_runtime_host_contract(host_source, target_triple, required_runtime_abi)
 }
 
 fn ensure_cargo_target_cache_tag(target_directory: &Path) -> Result<(), (u8, String)> {
@@ -2123,6 +2199,49 @@ fn create_node_package_resolver(
         )
     })?;
     Ok(Some(resolver))
+}
+
+#[cfg(test)]
+mod runtime_host_abi_tests {
+    use super::*;
+
+    fn abi(major: u16, minor: u16, features: u64) -> RuntimeAbiRecord {
+        RuntimeAbiRecord {
+            major,
+            minimum_minor: minor,
+            patch: 0,
+            feature_bits: features,
+        }
+    }
+
+    #[test]
+    fn accepts_a_host_that_implements_the_required_runtime_abi() {
+        assert!(runtime_abi_is_compatible(
+            abi(1, 4, 0b0011),
+            abi(1, 5, 0b1111)
+        ));
+    }
+
+    #[test]
+    fn rejects_a_host_with_an_older_minor_runtime_abi() {
+        assert!(!runtime_abi_is_compatible(abi(1, 5, 0), abi(1, 4, 0b1111)));
+    }
+
+    #[test]
+    fn rejects_a_host_with_a_different_major_runtime_abi() {
+        assert!(!runtime_abi_is_compatible(
+            abi(2, 0, 0),
+            abi(1, 9, u64::MAX)
+        ));
+    }
+
+    #[test]
+    fn rejects_a_host_missing_required_runtime_feature_bits() {
+        assert!(!runtime_abi_is_compatible(
+            abi(1, 2, 0b1010),
+            abi(1, 4, 0b0010)
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -509,11 +509,24 @@ fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() 
         fs::read(bundle.join("assets/nested/data.bin")).expect("bundled asset"),
         [0, 1, 2, 255]
     );
+    let bundled_host = bundle.join(&application_manifest.runtime_host.path);
     assert!(
-        bundle
-            .join(&application_manifest.runtime_host.path)
-            .is_file()
+        bundled_host.is_file(),
+        "bundled Runtime host must be present: {}",
+        bundled_host.display()
     );
+    let host_abi_output = Command::new(&bundled_host)
+        .arg("--runtime-abi-json")
+        .output()
+        .expect("query bundled host Runtime ABI");
+    assert!(
+        host_abi_output.status.success(),
+        "bundled host ABI query failed: {}",
+        String::from_utf8_lossy(&host_abi_output.stderr)
+    );
+    let host_abi: Value =
+        serde_json::from_slice(&host_abi_output.stdout).expect("bundled host Runtime ABI JSON");
+    assert_eq!(host_abi, application_manifest.runtime_abi);
     assert!(
         application_manifest
             .runtime_sidecars

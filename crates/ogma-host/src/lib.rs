@@ -144,6 +144,19 @@ pub fn run() -> i32 {
             println!("{}", current_target_triple());
             return 0;
         }
+        Some(value) if value == std::ffi::OsStr::new("--runtime-abi-json") => {
+            let abi = OgmaAbiVersion::current();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "major": abi.major,
+                    "minimum_minor": abi.minor,
+                    "patch": abi.patch,
+                    "feature_bits": abi.features,
+                })
+            );
+            return 0;
+        }
         Some(value) if value == std::ffi::OsStr::new("run") => arguments.next(),
         Some(value) => Some(value.to_os_string()),
         None => None,
