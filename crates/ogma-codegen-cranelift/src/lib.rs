@@ -18,7 +18,9 @@ pub const MAX_NATIVE_WORK_UNITS: u32 = 64;
 pub const NATIVE_CALLING_CONVENTION: &str = "C";
 
 /// Versioned native entry signature for this initial profile.
-pub const NATIVE_F64_SIGNATURE_PREFIX: &str = "ogma.native-f64/v1";
+pub const NATIVE_F64_SIGNATURE_PREFIX: &str = "ogma.native-f64";
+/// Version of the native F64 entry ABI.
+pub const NATIVE_F64_SIGNATURE_VERSION: u32 = 1;
 
 /// Native object emitted for one verified function, with its matching portable OGMB fallback retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,10 +192,7 @@ pub fn compile_function(
     );
     let object_size_bytes = u64::try_from(bytes.len()).context("native object size exceeds u64")?;
     let relative_path = format!("native/{file_name}");
-    let signature = format!(
-        "{NATIVE_F64_SIGNATURE_PREFIX}:args={}:return=f64:work={work_units}",
-        function.parameters.len()
-    );
+    let signature = native_f64_signature(function.parameters.len(), work_units);
 
     Ok(NativeCompilationDecision::Native(NativeObject {
         function_id: document.function.id.clone(),
@@ -210,6 +209,12 @@ pub fn compile_function(
     }))
 }
 
+fn native_f64_signature(argument_count: usize, work_units: u32) -> String {
+    format!(
+        "{NATIVE_F64_SIGNATURE_PREFIX}:args={argument_count}:return=f64:work={work_units}.v{NATIVE_F64_SIGNATURE_VERSION}"
+    )
+}
+
 fn stable_id(value: &str) -> String {
     // Fixed FNV-1a-64 identifier; unlike DefaultHasher this is reproducible across processes.
     let mut hash = 0xcbf29ce484222325_u64;
@@ -218,4 +223,16 @@ fn stable_id(value: &str) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn native_f64_entry_signature_uses_the_versioned_ogm68_suffix() {
+        let signature = native_f64_signature(3, 17);
+        assert_eq!(signature, "ogma.native-f64:args=3:return=f64:work=17.v1");
+        assert!(signature.ends_with(".v1"));
+    }
 }

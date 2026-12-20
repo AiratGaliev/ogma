@@ -255,11 +255,17 @@ impl NativeApplicationLibrary {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 fn parse_native_f64_signature(signature: &str) -> Result<(usize, u64), String> {
-    let body = signature
-        .strip_prefix("ogma.native-f64/v1:")
-        .ok_or_else(|| format!("unsupported native entry signature {signature:?}"))?;
+    let versioned_body = signature
+        .strip_suffix(".v1")
+        .ok_or_else(|| format!("unsupported native entry signature version {signature:?}"))?;
+    let body = versioned_body
+        .strip_prefix("ogma.native-f64:")
+        .ok_or_else(|| format!("unsupported native entry signature namespace {signature:?}"))?;
     let mut fields = body.split(':');
     let argument_count = fields
         .next()

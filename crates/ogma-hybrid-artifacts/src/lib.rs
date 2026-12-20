@@ -3337,6 +3337,19 @@ mod tests {
     use ogma_node_compat::{NODE_PROFILE_VERSION, NODE_REFERENCE_VERSION};
     use oxc_allocator::Allocator;
 
+    #[test]
+    fn versioned_native_entry_signature_requires_the_ogm68_v_suffix() {
+        assert!(is_versioned_signature(
+            "ogma.native-f64:args=2:return=f64:work=16.v1"
+        ));
+        assert!(!is_versioned_signature(
+            "ogma.native-f64/v1:args=2:return=f64:work=16"
+        ));
+        assert!(!is_versioned_signature(
+            "ogma.native-f64:args=2:return=f64:work=16.v0"
+        ));
+    }
+
     fn portable_artifacts() -> Vec<PortableArtifactInput> {
         let allocator = Allocator::default();
         let source = SourceFile::new(
