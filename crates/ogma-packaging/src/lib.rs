@@ -5,6 +5,8 @@
 //! inspect node_modules, execute lifecycle scripts, or replace Cargo/OGM-107.
 
 use ogma_bytecode::sha256_hex;
+#[cfg(feature = "pnpm-lockfile")]
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,6 +18,118 @@ const PNPM_VERSION: &str = "12.18.0";
 const MAX_LOCKFILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACKAGES: usize = 100_000;
 const MAX_EDGES: usize = 500_000;
+#[cfg(feature = "pnpm-lockfile")]
+const MAX_YAML_NESTING: usize = 64;
+
+/// YAML value adapter that rejects duplicate mapping keys and excessive nesting.
+///
+/// pnpm lockfiles are build inputs, so accepting parser-dependent first/last-key-wins
+/// semantics would make the dependency graph ambiguous. The lockfile contract uses
+/// string mapping keys throughout; non-string keys are rejected at this boundary.
+#[cfg(feature = "pnpm-lockfile")]
+struct StrictYamlValueSeed {
+    depth: usize,
+}
+
+#[cfg(feature = "pnpm-lockfile")]
+impl<'de> DeserializeSeed<'de> for StrictYamlValueSeed {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > MAX_YAML_NESTING {
+            return Err(de::Error::custom(format!(
+                "pnpm YAML nesting exceeds the maximum depth of {MAX_YAML_NESTING}"
+            )));
+        }
+        deserializer.deserialize_any(StrictYamlVisitor { depth: self.depth })
+    }
+}
+
+#[cfg(feature = "pnpm-lockfile")]
+struct StrictYamlVisitor {
+    depth: usize,
+}
+
+#[cfg(feature = "pnpm-lockfile")]
+impl<'de> Visitor<'de> for StrictYamlVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a pnpm YAML scalar, sequence, or mapping with unique string keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite YAML numbers are not valid pnpm lockfile values"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        while let Some(value) = sequence.next_element_seed(StrictYamlValueSeed {
+            depth: self.depth + 1,
+        })? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut mapping: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut values = Map::new();
+        while let Some(key) = mapping.next_key::<String>()? {
+            if values.contains_key(&key) {
+                return Err(de::Error::custom(format!(
+                    "duplicate YAML mapping key {key:?}"
+                )));
+            }
+            let value = mapping.next_value_seed(StrictYamlValueSeed {
+                depth: self.depth + 1,
+            })?;
+            values.insert(key, value);
+        }
+        Ok(Value::Object(values))
+    }
+}
 
 /// Pinned pnpm executable version supported by the initial packaging contract.
 pub const SUPPORTED_PNPM_VERSION: &str = PNPM_VERSION;
@@ -290,7 +404,7 @@ impl PnpmLockfile {
         }
 
         let documents = yaml_serde::Deserializer::from_str(source)
-            .map(Value::deserialize)
+            .map(|document| StrictYamlValueSeed { depth: 0 }.deserialize(document))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| {
                 PackagingError::new(
@@ -923,10 +1037,10 @@ fn validate_document_version(
 }
 
 fn parse_application_manifest(source: &str) -> Result<PnpmApplicationManifest, PackagingError> {
-    let manifest: Value = serde_json::from_str(source).map_err(|error| {
+    let manifest = ogma_bytecode::parse_json_strict(source.as_bytes()).map_err(|error| {
         PackagingError::new(
             "ERR_OGMA_PACKAGE_JSON",
-            format!("cannot parse package.json: {error}"),
+            format!("cannot parse strict package.json: {error}"),
         )
     })?;
     let object = as_object(&manifest, "package.json")?;
@@ -1624,6 +1738,67 @@ snapshots:
         assert_eq!(
             serde_json::to_vec(&plan).expect("serialize"),
             serde_json::to_vec(&repeated).expect("serialize")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_yaml_mapping_keys_in_pnpm_lockfiles() {
+        let duplicate = LOCKFILE.replace(
+            "lockfileVersion: '9.0'",
+            "lockfileVersion: '9.0'\nlockfileVersion: '9.0'",
+        );
+        let error =
+            PnpmLockfile::parse(&duplicate).expect_err("duplicate YAML keys must fail closed");
+        assert_eq!(error.code, "ERR_OGMA_LOCKFILE_YAML");
+        assert!(error.message.contains("duplicate YAML mapping key"));
+    }
+
+    #[test]
+    fn rejects_duplicate_nested_yaml_mapping_keys_in_pnpm_lockfiles() {
+        let duplicate = LOCKFILE.replace(
+            "      debug:\n        specifier: 4.4.3\n        version: 4.4.3",
+            "      debug:\n        specifier: 4.4.3\n        version: 4.4.3\n      debug:\n        specifier: 4.4.3\n        version: 4.4.3",
+        );
+        let error = PnpmLockfile::parse(&duplicate)
+            .expect_err("nested duplicate YAML keys must fail closed");
+        assert_eq!(error.code, "ERR_OGMA_LOCKFILE_YAML");
+        assert!(error.message.contains("duplicate YAML mapping key"));
+    }
+
+    #[test]
+    fn rejects_excessively_nested_pnpm_yaml() {
+        let mut nested = String::from("lockfileVersion: '9.0'\n");
+        for depth in 0..=MAX_YAML_NESTING {
+            nested.push_str(&format!("{}level-{depth}:\n", " ".repeat(depth * 2)));
+        }
+        nested.push_str(&format!(
+            "{}value: leaf\n",
+            " ".repeat((MAX_YAML_NESTING + 1) * 2)
+        ));
+        let error =
+            PnpmLockfile::parse(&nested).expect_err("excessive YAML nesting must fail closed");
+        assert_eq!(error.code, "ERR_OGMA_LOCKFILE_YAML");
+        assert!(error.message.contains("nesting exceeds"));
+    }
+
+    #[test]
+    fn rejects_duplicate_package_json_keys_before_build_planning() {
+        let duplicate = PACKAGE_JSON.replace(
+            "\"type\": \"module\"",
+            "\"type\": \"module\",\n  \"type\": \"commonjs\"",
+        );
+        let error = PnpmLockfile::parse(LOCKFILE)
+            .expect("parse lockfile")
+            .build_plan(
+                &duplicate,
+                &PnpmPlanOptions::release("x86_64-unknown-linux-gnu"),
+            )
+            .expect_err("duplicate package.json keys must fail closed");
+        assert_eq!(error.code, "ERR_OGMA_PACKAGE_JSON");
+        assert!(
+            error.message.to_ascii_lowercase().contains("duplicate"),
+            "unexpected diagnostic: {}",
+            error.message
         );
     }
 
