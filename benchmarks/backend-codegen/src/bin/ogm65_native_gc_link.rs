@@ -343,6 +343,7 @@ fn build_hybrid_manifest(
                 | ogma_embedding::FEATURE_NATIVE_EXECUTION_POLLS,
         },
         feature_flags: BTreeSet::new(),
+        runtime_component_profile: None,
         module_graph,
         native_objects: vec![
             NativeObjectInput {

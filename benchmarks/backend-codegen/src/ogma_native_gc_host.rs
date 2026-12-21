@@ -1235,7 +1235,7 @@ fn validate_native_transition_metadata(
 }
 
 fn lower_ogm66_call_plan() -> Result<NativeReentrantCallPlan> {
-    let document = parse_and_verify(include_str!("../../fixtures/ogm66-native-js-call.json"))
+    let document = parse_and_verify(include_str!("../fixtures/ogm66-native-js-call.json"))
         .map_err(|diagnostics| anyhow::anyhow!("verify OGM-66 Core IR js.call fixture: {diagnostics:?}"))?;
     let function = match lower_function(&document)? {
         LoweringDecision::Native { function } => *function,

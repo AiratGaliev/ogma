@@ -92,7 +92,7 @@ pub struct NativeReentrantCallPlan {
     /// Root slot receiving the Runtime completion value before return.
     pub result_slot: u32,
     /// Complete SSA-to-slot mapping used to materialize ABI input root records.
-    pub root_slots: Vec<native_gc_liveness::NativeGcRootValue>,
+    pub root_slots: Vec<super::core_ir_lowering::native_gc_liveness::NativeGcRootValue>,
     /// Ordered entry live roots.
     pub entry: NativeGcMetadataMap,
     /// Exact live roots immediately before the call helper.
@@ -130,6 +130,25 @@ fn map_by_kind(
         id: map.id,
         live_slots: map.live_slots.clone(),
     })
+}
+
+fn live_values_for_map<'a>(
+    function: &'a NativeFunction,
+    map: &NativeGcMetadataMap,
+) -> Result<&'a [String]> {
+    let matches = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|safepoint| safepoint.id == map.id)
+        .collect::<Vec<_>>();
+    ensure!(
+        matches.len() == 1,
+        "expected exactly one Core IR liveness map for safepoint {}, found {}",
+        map.id,
+        matches.len()
+    );
+    Ok(&matches[0].live_values)
 }
 
 /// Build the exact one-call ABI and shadow-root plan from a verified Core IR lowering result.
@@ -190,24 +209,18 @@ pub fn build_reentrant_call_codegen_plan(
     let after_call = map_by_kind(function, "InstructionAfter", Some(&instruction.id))?;
     let function_return = map_by_kind(function, "FunctionReturn", None)?;
     let cleanup = map_by_kind(function, "FrameCleanup", None)?;
-    let expected_inputs =
-        BTreeSet::from([callee.clone(), this_value.clone(), arguments[0].clone()]);
-    ensure!(entry.live_values.iter().cloned().collect::<BTreeSet<_>>() == expected_inputs);
-    ensure!(
-        before_call
-            .live_values
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            == expected_inputs
-    );
+    let mut expected_inputs = vec![callee.clone(), this_value.clone(), arguments[0].clone()];
+    expected_inputs.sort();
+    ensure!(live_values_for_map(function, &entry)? == expected_inputs);
+    ensure!(live_values_for_map(function, &before_call)? == expected_inputs);
     ensure!(entry.live_slots == before_call.live_slots && entry.live_slots.len() == 3);
     ensure!(
-        after_call.live_values == [instruction.result.clone()] && after_call.live_slots.len() == 1
+        live_values_for_map(function, &after_call)? == [instruction.result.clone()]
+            && after_call.live_slots.len() == 1
     );
-    ensure!(function_return.live_values == [instruction.result.clone()]);
+    ensure!(live_values_for_map(function, &function_return)? == [instruction.result.clone()]);
     ensure!(function_return.live_slots == after_call.live_slots);
-    ensure!(cleanup.live_values.is_empty() && cleanup.live_slots.is_empty());
+    ensure!(live_values_for_map(function, &cleanup)?.is_empty() && cleanup.live_slots.is_empty());
     ensure!(function.gc_frame.root_slot_count == 4 && function.gc_frame.safepoints.len() == 5);
     let result_slot = function
         .gc_frame
