@@ -2,6 +2,9 @@
 
 #[path = "core_ir_lowering.rs"]
 mod core_ir_lowering;
+// This host consumes the OGM-66 call-plan helpers; OGM-65 emitters in the shared
+// module are exercised by the separate codegen/link driver, not by this binary.
+#[allow(dead_code)]
 #[path = "native_gc_codegen.rs"]
 mod native_gc_codegen;
 

@@ -214,11 +214,12 @@ pub fn build_reentrant_call_codegen_plan(
     ensure!(live_values_for_map(function, &entry)? == expected_inputs);
     ensure!(live_values_for_map(function, &before_call)? == expected_inputs);
     ensure!(entry.live_slots == before_call.live_slots && entry.live_slots.len() == 3);
+    let expected_result = std::slice::from_ref(&instruction.result);
     ensure!(
-        live_values_for_map(function, &after_call)? == [instruction.result.clone()]
+        live_values_for_map(function, &after_call)? == expected_result
             && after_call.live_slots.len() == 1
     );
-    ensure!(live_values_for_map(function, &function_return)? == [instruction.result.clone()]);
+    ensure!(live_values_for_map(function, &function_return)? == expected_result);
     ensure!(function_return.live_slots == after_call.live_slots);
     ensure!(live_values_for_map(function, &cleanup)?.is_empty() && cleanup.live_slots.is_empty());
     ensure!(function.gc_frame.root_slot_count == 4 && function.gc_frame.safepoints.len() == 5);
