@@ -135,8 +135,8 @@ pub fn resolve_application_entrypoint(manifest_path: &Path) -> Result<PathBuf, S
             manifest_path.display()
         )
     })?;
-    let manifest: ApplicationManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|error| format!("application manifest is invalid JSON/schema: {error}"))?;
+    let manifest = ApplicationManifest::from_json_strict(&manifest_bytes)
+        .map_err(|error| format!("application manifest is invalid strict JSON/schema: {error}"))?;
     validate_application_target(&manifest.target_triple, current_target_triple())?;
     manifest.validate_bundle(bundle_root).map_err(|error| {
         format!("application bundle integrity/contract validation failed: {error}")
@@ -383,8 +383,10 @@ fn load_hybrid_manifest(
 ) -> Result<HybridManifest, String> {
     let hybrid_bytes = std::fs::read(bundle_root.join(&application.hybrid_manifest.path))
         .map_err(|error| format!("cannot read hybrid manifest: {error}"))?;
-    let hybrid: HybridManifest = serde_json::from_slice(&hybrid_bytes)
-        .map_err(|error| format!("cannot parse hybrid manifest: {error}"))?;
+    let hybrid_value = ogma_bytecode::parse_json_strict(&hybrid_bytes)
+        .map_err(|error| format!("hybrid manifest is not strict JSON: {error}"))?;
+    let hybrid: HybridManifest = serde_json::from_value(hybrid_value)
+        .map_err(|error| format!("cannot parse hybrid manifest schema: {error}"))?;
     hybrid
         .validate_contract()
         .map_err(|error| format!("hybrid manifest contract failed: {error:#}"))?;
@@ -709,10 +711,10 @@ where
             return cli::EXIT_ARTIFACT.into();
         }
     };
-    let application: ApplicationManifest = match serde_json::from_slice(&application_bytes) {
+    let application = match ApplicationManifest::from_json_strict(&application_bytes) {
         Ok(application) => application,
         Err(error) => {
-            eprintln!("cannot parse application manifest: {error}");
+            eprintln!("cannot parse strict application manifest: {error}");
             return cli::EXIT_ARTIFACT.into();
         }
     };

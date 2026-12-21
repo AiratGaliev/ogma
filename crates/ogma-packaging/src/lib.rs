@@ -5,6 +5,7 @@
 //! inspect node_modules, execute lifecycle scripts, or replace Cargo/OGM-107.
 
 use ogma_bytecode::sha256_hex;
+use serde::de::DeserializeOwned;
 #[cfg(feature = "pnpm-lockfile")]
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -2380,7 +2381,32 @@ pub struct ApplicationManifestInput<'a> {
     pub assets: Vec<ApplicationArtifactReference>,
 }
 
+fn parse_application_contract_json<T>(
+    bytes: &[u8],
+    code: &'static str,
+    label: &str,
+) -> Result<T, PackagingError>
+where
+    T: DeserializeOwned,
+{
+    let value = ogma_bytecode::parse_json_strict(bytes).map_err(|error| {
+        PackagingError::new(code, format!("{label} is not strict JSON: {error}"))
+    })?;
+    serde_json::from_value(value).map_err(|error| {
+        PackagingError::new(code, format!("{label} does not match its schema: {error}"))
+    })
+}
+
 impl ApplicationManifest {
+    /// Parses an application bundle manifest, rejecting duplicate JSON object keys and excessive nesting.
+    pub fn from_json_strict(source: &[u8]) -> Result<Self, PackagingError> {
+        parse_application_contract_json(
+            source,
+            "ERR_OGMA_APPLICATION_MANIFEST",
+            "application manifest",
+        )
+    }
+
     /// Creates a top-level deterministic manifest from already validated plan and artifact bytes.
     pub fn create(input: ApplicationManifestInput<'_>) -> Result<Self, PackagingError> {
         let ApplicationManifestInput {
@@ -2397,13 +2423,11 @@ impl ApplicationManifest {
             launchers,
             assets,
         } = input;
-        let dependency_plan: PnpmBuildPlan = serde_json::from_slice(dependency_plan_bytes)
-            .map_err(|error| {
-                PackagingError::new(
-                    "ERR_OGMA_APPLICATION_MANIFEST",
-                    format!("dependency plan is not valid JSON: {error}"),
-                )
-            })?;
+        let dependency_plan: PnpmBuildPlan = parse_application_contract_json(
+            dependency_plan_bytes,
+            "ERR_OGMA_APPLICATION_MANIFEST",
+            "dependency plan",
+        )?;
         if &dependency_plan != plan {
             return Err(PackagingError::new(
                 "ERR_OGMA_APPLICATION_MANIFEST",
@@ -2425,12 +2449,11 @@ impl ApplicationManifest {
             ));
         }
 
-        let hybrid: Value = serde_json::from_slice(hybrid_manifest_bytes).map_err(|error| {
-            PackagingError::new(
-                "ERR_OGMA_APPLICATION_MANIFEST",
-                format!("hybrid manifest is not valid JSON: {error}"),
-            )
-        })?;
+        let hybrid: Value = parse_application_contract_json(
+            hybrid_manifest_bytes,
+            "ERR_OGMA_APPLICATION_MANIFEST",
+            "hybrid manifest",
+        )?;
         let execution_profile = hybrid
             .get("profile_mode")
             .and_then(Value::as_str)
@@ -2651,13 +2674,11 @@ impl ApplicationManifest {
             verify_application_reference(&root, reference)?;
         }
 
-        let hybrid: ogma_hybrid_artifacts::HybridManifest = serde_json::from_slice(&hybrid_bytes)
-            .map_err(|error| {
-            PackagingError::new(
-                "ERR_OGMA_APPLICATION_BUNDLE",
-                format!("cannot parse referenced hybrid manifest/schema: {error}"),
-            )
-        })?;
+        let hybrid: ogma_hybrid_artifacts::HybridManifest = parse_application_contract_json(
+            &hybrid_bytes,
+            "ERR_OGMA_APPLICATION_BUNDLE",
+            "referenced hybrid manifest",
+        )?;
         hybrid.validate_contract().map_err(|error| {
             PackagingError::new(
                 "ERR_OGMA_APPLICATION_BUNDLE",
@@ -2742,12 +2763,11 @@ impl ApplicationManifest {
                 "bundled package.json differs from the application manifest metadata",
             ));
         }
-        let plan: PnpmBuildPlan = serde_json::from_slice(&plan_bytes).map_err(|error| {
-            PackagingError::new(
-                "ERR_OGMA_APPLICATION_BUNDLE",
-                format!("cannot parse referenced pnpm dependency plan: {error}"),
-            )
-        })?;
+        let plan: PnpmBuildPlan = parse_application_contract_json(
+            &plan_bytes,
+            "ERR_OGMA_APPLICATION_BUNDLE",
+            "referenced pnpm dependency plan",
+        )?;
         if plan.application != self.application
             || plan.target_triple != self.target_triple
             || plan.pnpm_version != self.package_graph.pnpm_version
@@ -2891,6 +2911,29 @@ impl ApplicationManifest {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod application_manifest_json_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duplicate_nested_keys_in_application_bundle_manifest() {
+        let duplicate = br#"{"runtime_abi":{"major":1,"major":2}}"#;
+        let error = ApplicationManifest::from_json_strict(duplicate)
+            .expect_err("duplicate nested keys must be rejected before schema parsing");
+        assert_eq!(error.code, "ERR_OGMA_APPLICATION_MANIFEST");
+        assert!(error.message.contains("duplicate JSON object key"));
+    }
+
+    #[test]
+    fn rejects_excessively_nested_application_bundle_manifest() {
+        let nested = format!(r#"{{"runtime_abi":{}}}"#, "[".repeat(40) + &"]".repeat(40));
+        let error = ApplicationManifest::from_json_strict(nested.as_bytes())
+            .expect_err("excessive JSON nesting must fail closed");
+        assert_eq!(error.code, "ERR_OGMA_APPLICATION_MANIFEST");
+        assert!(error.message.contains("nesting"));
     }
 }
 
