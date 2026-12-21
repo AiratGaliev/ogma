@@ -122,8 +122,12 @@ const runtimeFiles = [];
 function walk(directory) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) walk(path);
-    else if (entry.isFile() && path.endsWith(".rs")) runtimeFiles.push(path);
+    if (entry.isDirectory()) {
+      if ([".git", "node_modules", "target"].includes(entry.name)) continue;
+      walk(path);
+    } else if (entry.isFile() && path.endsWith(".rs")) {
+      runtimeFiles.push(path);
+    }
   }
 }
 walk(join(repositoryRoot, "crates"));
