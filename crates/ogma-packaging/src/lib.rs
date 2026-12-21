@@ -2051,8 +2051,8 @@ mod repository_fixture_tests {
         assert_eq!(plan.lockfile_version, "9.0");
         assert_eq!(plan.pnpm_version, SUPPORTED_PNPM_VERSION);
         assert!(plan.pnpm_boot_document_sha256.is_some());
-        assert_eq!(plan.roots.len(), 2);
-        assert_eq!(plan.packages.len(), 4);
+        assert_eq!(plan.roots.len(), 3);
+        assert_eq!(plan.packages.len(), 5);
         assert!(!plan.lockfile_sha256.is_empty());
     }
 }

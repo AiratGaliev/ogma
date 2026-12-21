@@ -167,16 +167,21 @@ overrides:
   ms: 2.1.3
 
 importers:
+
   .:
     dependencies:
       debug:
         specifier: 4.4.3
         version: 4.4.3
+      jolt-physics:
+        specifier: 1.1.2
+        version: 1.1.2
       strip-ansi:
         specifier: 7.1.0
         version: 7.1.0
 
 packages:
+
   ansi-regex@6.2.2:
     resolution: {integrity: sha512-Bq3SmSpyFHaWjPk8If9yc6svM8c56dB5BAtW4Qbw5jHTwwXXcTLoRMkpDJp6VL0XzlWaCHTXrkFURMYmD0sLqg==}
     engines: {node: '>=12'}
@@ -190,6 +195,9 @@ packages:
       supports-color:
         optional: true
 
+  jolt-physics@1.1.2:
+    resolution: {integrity: sha512-rkwIYyagu1O7Kl4LbeUcfoYDKAHXcBl6KuJEXjGLcPWTrWO81sCB5IOMnMkiIjpgr+HnVqcAySAKnYlVW5mKXg==}
+
   ms@2.1.3:
     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
 
@@ -198,11 +206,14 @@ packages:
     engines: {node: '>=12'}
 
 snapshots:
+
   ansi-regex@6.2.2: {}
 
   debug@4.4.3:
     dependencies:
       ms: 2.1.3
+
+  jolt-physics@1.1.2: {}
 
   ms@2.1.3: {}
 

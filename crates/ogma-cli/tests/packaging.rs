@@ -162,9 +162,9 @@ fn deps_plan_reads_real_pnpm_v12_fixture_and_writes_a_deterministic_manifest() {
     assert_eq!(plan["lockfile_version"], "9.0");
     assert_eq!(plan["pnpm_version"], "12.18.0");
     assert!(plan["pnpm_boot_document_sha256"].as_str().is_some());
-    assert_eq!(plan["roots"].as_array().map(Vec::len), Some(2));
-    assert_eq!(plan["packages"].as_array().map(Vec::len), Some(4));
-    assert_eq!(plan["edges"].as_array().map(Vec::len), Some(4));
+    assert_eq!(plan["roots"].as_array().map(Vec::len), Some(3));
+    assert_eq!(plan["packages"].as_array().map(Vec::len), Some(5));
+    assert_eq!(plan["edges"].as_array().map(Vec::len), Some(5));
 
     let repeated = run_cli(&args);
     assert!(repeated.status.success());
@@ -183,7 +183,7 @@ fn deps_plan_reads_real_pnpm_v12_fixture_and_writes_a_deterministic_manifest() {
     );
     let summary: Value = serde_json::from_slice(&written.stdout).expect("write summary JSON");
     assert_eq!(summary["command"], "deps plan");
-    assert_eq!(summary["packages"], 4);
+    assert_eq!(summary["packages"], 5);
     let persisted: Value =
         serde_json::from_slice(&fs::read(&plan_path).expect("read written plan"))
             .expect("persisted plan JSON");
@@ -320,7 +320,7 @@ fn deps_plan_composes_pnpm_runtime_profile_and_host_module_closure() {
     assert_eq!(plan["package_graph"]["format"], "ogma.pnpm-build-plan");
     assert_eq!(
         plan["package_graph"]["packages"].as_array().map(Vec::len),
-        Some(4)
+        Some(5)
     );
     assert_eq!(
         plan["runtime_component_profile"]["profile_id"],
@@ -464,8 +464,8 @@ fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() 
     assert_eq!(summary["profile"], "interpreter-only");
     assert_eq!(summary["target"], env!("OGMA_CLI_TARGET_TRIPLE"));
     assert_eq!(summary["portable_artifacts"], 2);
-    assert_eq!(summary["packages"], 4);
-    assert_eq!(summary["dependencies"], 4);
+    assert_eq!(summary["packages"], 5);
+    assert_eq!(summary["dependencies"], 5);
 
     let manifest_path = bundle.join("manifest.ogma.json");
     let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
@@ -528,7 +528,7 @@ fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() 
         application_manifest.package_graph.lockfile_sha256,
         build_plan["lockfile_sha256"]
     );
-    assert_eq!(application_manifest.package_graph.package_count, 4);
+    assert_eq!(application_manifest.package_graph.package_count, 5);
     assert_eq!(application_manifest.lifecycle.execution, "never");
     assert!(application_manifest.runtime_sidecars.len() >= 2);
     assert_eq!(

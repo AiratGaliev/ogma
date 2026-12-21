@@ -5,6 +5,7 @@
   "packageManager": "pnpm@12.18.0",
   "dependencies": {
     "debug": "4.4.3",
+    "jolt-physics": "1.1.2",
     "strip-ansi": "7.1.0"
   }
 }
