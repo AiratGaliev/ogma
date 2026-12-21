@@ -131,6 +131,25 @@ jobs:
         working-directory: tests/node-compat/pnpm-fixture
         run: pnpm install --frozen-lockfile --ignore-scripts --no-optional
 
+      - name: Verify pinned Jolt single-thread WASM metadata and capability inventory
+        env:
+          OGMA_PNPM_FIXTURE_NODE_MODULES: ${{ github.workspace }}/tests/node-compat/pnpm-fixture/node_modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts/evidence
+          node tests/node-compat/jolt-wasm-package-probe.mjs > .artifacts/evidence/ogm-104-jolt-wasm-capability.json
+          diff -u evidence/ogm-104/jolt-wasm-capability-report.json .artifacts/evidence/ogm-104-jolt-wasm-capability.json
+
+      - name: Upload OGM-104 Jolt package and capability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm-104-jolt-wasm-capability-evidence
+          path: .artifacts/evidence/ogm-104-jolt-wasm-capability.json
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Run Node scheduling reference fixtures
         run: node tests/node-scheduling/run.mjs
 

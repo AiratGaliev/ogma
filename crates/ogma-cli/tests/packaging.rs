@@ -4,10 +4,12 @@
 use ogma_compiler::compile_to_bytecode;
 #[cfg(feature = "cranelift-candidate")]
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
-use ogma_packaging::ApplicationManifest;
+use ogma_packaging::{
+    ApplicationArtifactReference, ApplicationManifest, PnpmLockfile, PnpmPlanOptions,
+};
 #[cfg(feature = "cranelift-candidate")]
 use oxc_allocator::Allocator;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -162,9 +164,9 @@ fn deps_plan_reads_real_pnpm_v12_fixture_and_writes_a_deterministic_manifest() {
     assert_eq!(plan["lockfile_version"], "9.0");
     assert_eq!(plan["pnpm_version"], "12.18.0");
     assert!(plan["pnpm_boot_document_sha256"].as_str().is_some());
-    assert_eq!(plan["roots"].as_array().map(Vec::len), Some(2));
-    assert_eq!(plan["packages"].as_array().map(Vec::len), Some(4));
-    assert_eq!(plan["edges"].as_array().map(Vec::len), Some(4));
+    assert_eq!(plan["roots"].as_array().map(Vec::len), Some(3));
+    assert_eq!(plan["packages"].as_array().map(Vec::len), Some(5));
+    assert_eq!(plan["edges"].as_array().map(Vec::len), Some(5));
 
     let repeated = run_cli(&args);
     assert!(repeated.status.success());
@@ -183,7 +185,7 @@ fn deps_plan_reads_real_pnpm_v12_fixture_and_writes_a_deterministic_manifest() {
     );
     let summary: Value = serde_json::from_slice(&written.stdout).expect("write summary JSON");
     assert_eq!(summary["command"], "deps plan");
-    assert_eq!(summary["packages"], 4);
+    assert_eq!(summary["packages"], 5);
     let persisted: Value =
         serde_json::from_slice(&fs::read(&plan_path).expect("read written plan"))
             .expect("persisted plan JSON");
@@ -320,7 +322,7 @@ fn deps_plan_composes_pnpm_runtime_profile_and_host_module_closure() {
     assert_eq!(plan["package_graph"]["format"], "ogma.pnpm-build-plan");
     assert_eq!(
         plan["package_graph"]["packages"].as_array().map(Vec::len),
-        Some(4)
+        Some(5)
     );
     assert_eq!(
         plan["runtime_component_profile"]["profile_id"],
@@ -464,8 +466,8 @@ fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() 
     assert_eq!(summary["profile"], "interpreter-only");
     assert_eq!(summary["target"], env!("OGMA_CLI_TARGET_TRIPLE"));
     assert_eq!(summary["portable_artifacts"], 2);
-    assert_eq!(summary["packages"], 4);
-    assert_eq!(summary["dependencies"], 4);
+    assert_eq!(summary["packages"], 5);
+    assert_eq!(summary["dependencies"], 5);
 
     let manifest_path = bundle.join("manifest.ogma.json");
     let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
@@ -528,7 +530,7 @@ fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() 
         application_manifest.package_graph.lockfile_sha256,
         build_plan["lockfile_sha256"]
     );
-    assert_eq!(application_manifest.package_graph.package_count, 4);
+    assert_eq!(application_manifest.package_graph.package_count, 5);
     assert_eq!(application_manifest.lifecycle.execution, "never");
     assert!(application_manifest.runtime_sidecars.len() >= 2);
     assert_eq!(
@@ -1697,4 +1699,395 @@ export default function stripAnsi(value) { return double(value); }
         Some(3),
         "entry, strip-ansi and its transitive ansi-regex ESM dependency must be compiled"
     );
+}
+
+#[test]
+fn build_bundles_selected_jolt_wasm_asset_closure_and_license_provenance() {
+    let fixture_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/node-compat/pnpm-fixture");
+    let fixture_node_modules = fixture_root
+        .join("node_modules")
+        .canonicalize()
+        .expect("resolve materialized pnpm fixture");
+    let package_root = fixture_node_modules
+        .join("jolt-physics")
+        .canonicalize()
+        .expect("resolve pinned jolt-physics package");
+    let package_manifest: Value = serde_json::from_slice(
+        &fs::read(package_root.join("package.json")).expect("read Jolt package manifest"),
+    )
+    .expect("parse Jolt package manifest");
+    let package_json_contents =
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json");
+    let lockfile_contents = include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml");
+    let pnpm_plan = PnpmLockfile::parse(lockfile_contents)
+        .expect("parse pinned pnpm lockfile")
+        .build_plan(
+            package_json_contents,
+            &PnpmPlanOptions::release(env!("OGMA_CLI_TARGET_TRIPLE")),
+        )
+        .expect("build pinned pnpm dependency closure");
+    let jolt_package = pnpm_plan
+        .packages
+        .iter()
+        .find(|package| package.name == "jolt-physics")
+        .expect("Jolt must be part of the pnpm package closure");
+    assert_eq!(jolt_package.version, "1.1.2");
+    let tarball_integrity = jolt_package
+        .integrity
+        .as_deref()
+        .expect("Jolt tarball integrity in pnpm lockfile");
+    assert_eq!(
+        tarball_integrity,
+        "sha512-rkwIYyagu1O7Kl4LbeUcfoYDKAHXcBl6KuJEXjGLcPWTrWO81sCB5IOMnMkiIjpgr+HnVqcAySAKnYlVW5mKXg=="
+    );
+    assert_eq!(package_manifest["name"], "jolt-physics");
+    assert_eq!(package_manifest["version"], "1.1.2");
+    assert_eq!(package_manifest["license"], "MIT");
+    assert_eq!(
+        package_manifest["repository"],
+        "https://github.com/jrouwe/JoltPhysics.js.git"
+    );
+    assert_eq!(package_manifest["type"], "module");
+
+    let license_bytes = fs::read(package_root.join("LICENSE")).expect("read Jolt MIT license");
+    assert!(
+        license_bytes.starts_with(b"MIT License"),
+        "the published package must carry its MIT license text"
+    );
+    let license_relative = "third-party/licenses/jolt-physics-1.1.2/LICENSE";
+    let license_reference = ApplicationArtifactReference::from_bytes(
+        format!("assets/{license_relative}"),
+        &license_bytes,
+    )
+    .expect("create integrity reference for the Jolt license");
+
+    type SelectedJoltVariant = (
+        &'static str,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+    let variants: [SelectedJoltVariant; 2] = [
+        (
+            "wasm-compat",
+            "jolt-physics/wasm-compat",
+            &[(
+                "dist/jolt-physics.wasm-compat.js",
+                "jolt-physics/wasm-compat/jolt-physics.wasm-compat.js",
+            )],
+        ),
+        (
+            "wasm",
+            "jolt-physics/wasm",
+            &[
+                (
+                    "dist/jolt-physics.wasm.js",
+                    "jolt-physics/wasm/jolt-physics.wasm.js",
+                ),
+                (
+                    "dist/jolt-physics.wasm.wasm",
+                    "jolt-physics/wasm/jolt-physics.wasm.wasm",
+                ),
+            ],
+        ),
+    ];
+
+    for (variant, specifier, selected_files) in variants {
+        let directory = TestDirectory::new();
+        let project = directory.path().join("project");
+        fs::create_dir_all(&project).expect("create temporary package project");
+        let package_json = project.join("package.json");
+        let lockfile = project.join("pnpm-lock.yaml");
+        let source = project.join("main.mjs");
+        let assets = project.join("asset-input");
+        let bundle = project.join("bundle");
+        fs::write(&package_json, package_json_contents).expect("write package.json");
+        fs::write(&lockfile, lockfile_contents).expect("write pnpm lockfile");
+        fs::write(&source, "export const result = 42;\n").expect("write application entry");
+
+        let mut provenance_files = Vec::new();
+        let mut expected_asset_paths = std::collections::BTreeSet::new();
+        let mut selected_source_references = Vec::new();
+        for (package_relative, bundle_relative) in selected_files {
+            let source_path = package_root.join(package_relative);
+            let source_bytes = fs::read(&source_path).unwrap_or_else(|error| {
+                panic!("read {package_relative} from pinned package: {error}")
+            });
+            selected_source_references.push(
+                ApplicationArtifactReference::from_bytes(
+                    format!("assets/{bundle_relative}"),
+                    &source_bytes,
+                )
+                .expect("create reference for selected package file"),
+            );
+            let destination = assets.join(bundle_relative);
+            fs::create_dir_all(destination.parent().expect("asset parent"))
+                .expect("create selected variant asset directory");
+            fs::copy(&source_path, &destination).unwrap_or_else(|error| {
+                panic!("copy {package_relative} into selected closure: {error}")
+            });
+            provenance_files.push(bundle_relative);
+            expected_asset_paths.insert(format!("assets/{bundle_relative}"));
+        }
+
+        let bundled_license = assets.join(license_relative);
+        fs::create_dir_all(bundled_license.parent().expect("license parent"))
+            .expect("create third-party license directory");
+        fs::copy(package_root.join("LICENSE"), &bundled_license)
+            .expect("stage the upstream MIT license");
+        expected_asset_paths.insert(format!("assets/{license_relative}"));
+
+        let provenance_relative = "third-party/provenance/jolt-physics-1.1.2.json";
+        let provenance_path = assets.join(provenance_relative);
+        fs::create_dir_all(provenance_path.parent().expect("provenance parent"))
+            .expect("create third-party provenance directory");
+        let provenance = json!({
+            "schema": "ogma.third-party-provenance/1",
+            "package": {
+                "name": package_manifest["name"],
+                "version": package_manifest["version"],
+                "repository": package_manifest["repository"],
+                "license": package_manifest["license"],
+                "tarball_integrity": tarball_integrity
+            },
+            "selected_variant": {
+                "specifier": specifier,
+                "files": provenance_files
+            },
+            "license_file": {
+                "path": license_relative,
+                "sha256": license_reference.sha256
+            }
+        });
+        fs::write(
+            &provenance_path,
+            serde_json::to_vec_pretty(&provenance).expect("serialize Jolt provenance"),
+        )
+        .expect("write selected-variant provenance");
+        expected_asset_paths.insert(format!("assets/{provenance_relative}"));
+
+        let compiler_revision = "a".repeat(40);
+        let runtime_revision = "b".repeat(40);
+        let build = Command::new(env!("CARGO_BIN_EXE_ogma"))
+            .args([
+                "build",
+                source.to_str().expect("source path"),
+                "--package-json",
+                package_json.to_str().expect("package.json path"),
+                "--lockfile",
+                lockfile.to_str().expect("lockfile path"),
+                "--target",
+                env!("OGMA_CLI_TARGET_TRIPLE"),
+                "--compiler-revision",
+                &compiler_revision,
+                "--runtime-revision",
+                &runtime_revision,
+                "--assets",
+                assets.to_str().expect("selected Jolt asset directory"),
+                "-o",
+                bundle.to_str().expect("bundle output path"),
+            ])
+            .output()
+            .expect("build application with selected Jolt assets");
+        assert!(
+            build.status.success(),
+            "Jolt {variant} asset bundle failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+            build.status.code(),
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+
+        let application_manifest: ApplicationManifest = serde_json::from_slice(
+            &fs::read(bundle.join("application.ogma.json"))
+                .expect("read application bundle manifest"),
+        )
+        .expect("parse application bundle manifest");
+        application_manifest
+            .validate_bundle(&bundle)
+            .expect("verify selected Jolt asset bundle");
+        let actual_asset_paths = application_manifest
+            .assets
+            .iter()
+            .map(|asset| asset.path.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual_asset_paths, expected_asset_paths,
+            "only the selected {variant} glue/assets plus its license and provenance belong in the bundle"
+        );
+        for expected_reference in selected_source_references
+            .iter()
+            .chain([&license_reference])
+        {
+            let bundled_reference = application_manifest
+                .assets
+                .iter()
+                .find(|asset| asset.path == expected_reference.path)
+                .expect("selected package/license file is bound by the application manifest");
+            assert_eq!(
+                bundled_reference, expected_reference,
+                "the bundle manifest must bind the exact source bytes for {}",
+                expected_reference.path
+            );
+        }
+
+        let build_plan: Value = serde_json::from_slice(
+            &fs::read(bundle.join("pnpm-build-plan.json")).expect("read bundled pnpm plan"),
+        )
+        .expect("parse bundled pnpm plan");
+        let bundled_jolt = build_plan["packages"]
+            .as_array()
+            .expect("pnpm package closure")
+            .iter()
+            .find(|package| package["name"] == "jolt-physics")
+            .expect("bundled pnpm graph contains Jolt");
+        assert_eq!(bundled_jolt["version"], "1.1.2");
+        assert_eq!(bundled_jolt["integrity"], tarball_integrity);
+        assert_eq!(
+            application_manifest.package_graph.package_count,
+            pnpm_plan.packages.len()
+        );
+
+        let bundled_provenance: Value = serde_json::from_slice(
+            &fs::read(bundle.join("assets").join(provenance_relative))
+                .expect("read bundled Jolt provenance"),
+        )
+        .expect("parse bundled Jolt provenance");
+        assert_eq!(bundled_provenance["package"]["name"], "jolt-physics");
+        assert_eq!(bundled_provenance["package"]["version"], "1.1.2");
+        assert_eq!(bundled_provenance["package"]["license"], "MIT");
+        assert_eq!(
+            bundled_provenance["package"]["repository"],
+            "https://github.com/jrouwe/JoltPhysics.js.git"
+        );
+        assert_eq!(
+            bundled_provenance["package"]["tarball_integrity"],
+            tarball_integrity
+        );
+        assert_eq!(
+            bundled_provenance["selected_variant"]["specifier"],
+            specifier
+        );
+        assert_eq!(
+            bundled_provenance["license_file"]["sha256"],
+            license_reference.sha256
+        );
+
+        for reference in &application_manifest.assets {
+            let bytes = fs::read(bundle.join(&reference.path))
+                .unwrap_or_else(|error| panic!("read bundled asset {}: {error}", reference.path));
+            let recomputed = ApplicationArtifactReference::from_bytes(&reference.path, &bytes)
+                .expect("recompute application asset integrity");
+            assert_eq!(
+                &recomputed, reference,
+                "application manifest must bind exact size/SHA-256 for {}",
+                reference.path
+            );
+        }
+
+        match variant {
+            "wasm-compat" => {
+                assert!(
+                    actual_asset_paths
+                        .iter()
+                        .any(|path| path.ends_with("jolt-physics.wasm-compat.js"))
+                );
+                assert!(
+                    !actual_asset_paths
+                        .iter()
+                        .any(|path| path.ends_with(".wasm")),
+                    "wasm-compat must not ship the separate-file WASM sidecar"
+                );
+                assert!(
+                    !actual_asset_paths
+                        .iter()
+                        .any(|path| path.ends_with("jolt-physics.wasm.js")),
+                    "wasm-compat must not ship the separate-file glue"
+                );
+            }
+            "wasm" => {
+                assert!(
+                    actual_asset_paths
+                        .iter()
+                        .any(|path| path.ends_with("jolt-physics.wasm.js"))
+                );
+                assert!(
+                    actual_asset_paths
+                        .iter()
+                        .any(|path| path.ends_with("jolt-physics.wasm.wasm"))
+                );
+                assert!(
+                    !actual_asset_paths
+                        .iter()
+                        .any(|path| path.ends_with("wasm-compat.js")),
+                    "wasm must not ship the embedded-payload glue"
+                );
+            }
+            _ => unreachable!("the test owns exactly the two single-thread variants"),
+        }
+
+        for selected_asset in application_manifest
+            .assets
+            .iter()
+            .filter(|asset| asset.path.ends_with(".js") || asset.path.ends_with(".wasm"))
+        {
+            let selected_asset_path = bundle.join(&selected_asset.path);
+            let selected_asset_bytes =
+                fs::read(&selected_asset_path).expect("read selected Jolt asset");
+            fs::remove_file(&selected_asset_path).expect("remove selected Jolt asset");
+            assert!(
+                application_manifest.validate_bundle(&bundle).is_err(),
+                "bundle validation must reject missing selected Jolt asset {}",
+                selected_asset.path
+            );
+            fs::write(&selected_asset_path, &selected_asset_bytes)
+                .expect("restore selected Jolt asset after missing-file check");
+            application_manifest
+                .validate_bundle(&bundle)
+                .expect("restored selected Jolt asset integrity");
+            fs::write(&selected_asset_path, b"tampered Jolt asset")
+                .expect("corrupt selected Jolt asset");
+            assert!(
+                application_manifest.validate_bundle(&bundle).is_err(),
+                "bundle validation must reject corrupted selected Jolt asset {}",
+                selected_asset.path
+            );
+            fs::write(&selected_asset_path, &selected_asset_bytes)
+                .expect("restore selected Jolt asset after digest check");
+            application_manifest
+                .validate_bundle(&bundle)
+                .expect("restored selected Jolt asset digest");
+        }
+
+        let relocated = directory.path().join("relocated-application");
+        fs::rename(&bundle, &relocated).expect("relocate completed application bundle");
+        fs::remove_dir_all(&project).expect("remove source project and staged package inputs");
+        application_manifest
+            .validate_bundle(&relocated)
+            .expect("relocated bundle validates without source package inputs");
+
+        let bundled_host = relocated.join(&application_manifest.runtime_host.path);
+        let run = Command::new(&bundled_host)
+            .args([
+                "run",
+                relocated
+                    .join("application.ogma.json")
+                    .to_str()
+                    .expect("relocated application manifest path"),
+            ])
+            .current_dir(&relocated)
+            .env("PATH", "")
+            .output()
+            .expect("run relocated bundle without source assets or Node tooling");
+        assert!(
+            run.status.success(),
+            "relocated {variant} package bundle failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let execution: Value =
+            serde_json::from_slice(&run.stdout).expect("parse relocated bundle execution report");
+        assert_eq!(execution["completion"], "evaluated");
+        assert_eq!(execution["exports"]["result"], 42.0);
+    }
 }

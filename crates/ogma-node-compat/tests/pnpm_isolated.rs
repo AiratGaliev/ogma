@@ -16,6 +16,7 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
     let authorized = [
         AuthorizedPackage::root("debug", "4.4.3").expect("debug authorization"),
         AuthorizedPackage::transitive("ms", "2.1.3").expect("ms authorization"),
+        AuthorizedPackage::root("jolt-physics", "1.1.2").expect("jolt-physics authorization"),
         AuthorizedPackage::root("strip-ansi", "7.1.0").expect("strip-ansi authorization"),
         AuthorizedPackage::transitive("ansi-regex", "6.2.2").expect("ansi-regex authorization"),
     ];
@@ -70,4 +71,25 @@ fn resolves_the_materialized_pnpm_isolated_debug_and_esm_dependency_graph() {
         ansi_regex.package().map(|package| package.version.as_str()),
         Some("6.2.2")
     );
+
+    for (specifier, expected_filename) in [
+        ("jolt-physics/wasm-compat", "jolt-physics.wasm-compat.js"),
+        ("jolt-physics/wasm", "jolt-physics.wasm.js"),
+    ] {
+        let resolved = resolver
+            .resolve(&entry, specifier, ResolutionMode::Import)
+            .unwrap_or_else(|error| panic!("{specifier} ESM package export: {error}"));
+        assert_eq!(resolved.format(), ModuleFormat::EcmaScript);
+        assert_eq!(
+            resolved.package().map(|package| package.version.as_str()),
+            Some("1.1.2")
+        );
+        assert_eq!(
+            resolved
+                .filename()
+                .and_then(|filename| filename.file_name())
+                .and_then(|filename| filename.to_str()),
+            Some(expected_filename)
+        );
+    }
 }

@@ -1,0 +1,208 @@
+{
+  "schema": "ogma.jolt-wasm-capability-evidence/1",
+  "package": {
+    "name": "jolt-physics",
+    "version": "1.1.2",
+    "packageManager": "pnpm@12.18.0",
+    "lockfileVersion": "9.0",
+    "npmTarballIntegrity": "sha512-rkwIYyagu1O7Kl4LbeUcfoYDKAHXcBl6KuJEXjGLcPWTrWO81sCB5IOMnMkiIjpgr+HnVqcAySAKnYlVW5mKXg==",
+    "repository": "https://github.com/jrouwe/JoltPhysics.js.git",
+    "license": "MIT",
+    "licenseFileSha256": "9907e3cd4976e88e7b4d8aee1a035ffa7d3ebe84993d00b6b273f716c74b794c",
+    "runtimeDependencies": [],
+    "lockfileSnapshotHasNoDependencies": true,
+    "installedUnderPnpmIsolatedStore": true
+  },
+  "artifacts": {
+    "wasmCompatGlue": {
+      "path": "dist/jolt-physics.wasm-compat.js",
+      "sizeBytes": 3235858,
+      "sha256": "c2555fa7fdc09ab079f8cdbe6faf8f2a2fea0c7fa8d078fc486101aea6e06b7e"
+    },
+    "wasmGlue": {
+      "path": "dist/jolt-physics.wasm.js",
+      "sizeBytes": 970094,
+      "sha256": "dbf26c49be76946b9f881961862512d2dafed687a36a8314e140c7c09c18ef6d"
+    },
+    "wasmSidecar": {
+      "path": "dist/jolt-physics.wasm.wasm",
+      "sizeBytes": 2027832,
+      "sha256": "13de99d6b111f8a9ed934d39bfa9093ea767e05a2cc1b30ff1025d5f175b5080",
+      "magic": "0061736d"
+    }
+  },
+  "variants": {
+    "wasm-compat": {
+      "status": "OUT_OF_PROFILE",
+      "entrypoint": "jolt-physics/wasm-compat",
+      "entryFile": "./dist/jolt-physics.wasm-compat.js",
+      "embeddedPayload": {
+        "present": true,
+        "initializer": "caa(): JS string code units copied into Uint8Array",
+        "dataUriBase64": false,
+        "atobDecoder": false,
+        "externalWasmSidecar": false
+      },
+      "webAssemblyApis": [
+        "RuntimeError",
+        "instantiate"
+      ],
+      "globalThisProperties": [
+        "TextDecoder",
+        "WorkerGlobalScope",
+        "navigator",
+        "process",
+        "window"
+      ],
+      "ambientGlobalIdentifiers": [
+        "globalThis",
+        "window",
+        "WorkerGlobalScope",
+        "navigator",
+        "process",
+        "TextDecoder",
+        "URL",
+        "performance",
+        "console",
+        "setTimeout"
+      ],
+      "binaryHelpers": [
+        "charCodeAt",
+        "Uint8Array",
+        "TextDecoder"
+      ],
+      "typedArrays": [
+        "Int8Array",
+        "Uint8Array",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array"
+      ],
+      "moduleHooks": [
+        "instantiateWasm",
+        "onRuntimeInitialized",
+        "preRun",
+        "postRun",
+        "setStatus",
+        "onAbort"
+      ],
+      "nodeBuiltins": [
+        "node:fs",
+        "node:module",
+        "node:path",
+        "node:url"
+      ],
+      "hostFacilityReferences": {
+        "fetch": 0,
+        "xmlHttpRequest": 0,
+        "processProbe": 2,
+        "performance": 1,
+        "textDecoder": 2
+      },
+      "reason": "Ogma has no declared/implemented WebAssembly execution API in its Runtime profile; embedded bytes do not provide an execution engine.",
+      "runtimeExecution": "NOT_RUN_OUT_OF_PROFILE",
+      "simulationAndOwnershipTests": "NOT_RUN_OUT_OF_PROFILE"
+    },
+    "wasm": {
+      "status": "OUT_OF_PROFILE",
+      "entrypoint": "jolt-physics/wasm",
+      "entryFile": "./dist/jolt-physics.wasm.js",
+      "sidecarExport": "./dist/jolt-physics.wasm.wasm",
+      "embeddedPayload": false,
+      "webAssemblyApis": [
+        "RuntimeError",
+        "instantiate",
+        "instantiateStreaming"
+      ],
+      "globalThisProperties": [
+        "TextDecoder",
+        "WorkerGlobalScope",
+        "navigator",
+        "process",
+        "window"
+      ],
+      "ambientGlobalIdentifiers": [
+        "globalThis",
+        "window",
+        "WorkerGlobalScope",
+        "navigator",
+        "fetch",
+        "XMLHttpRequest",
+        "process",
+        "TextDecoder",
+        "URL",
+        "performance",
+        "console",
+        "setTimeout"
+      ],
+      "binaryHelpers": [
+        "charCodeAt",
+        "Uint8Array",
+        "TextDecoder",
+        "fetch",
+        "XMLHttpRequest",
+        "readFileSync"
+      ],
+      "typedArrays": [
+        "Int8Array",
+        "Uint8Array",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array"
+      ],
+      "moduleHooks": [
+        "locateFile",
+        "instantiateWasm",
+        "onRuntimeInitialized",
+        "preRun",
+        "postRun",
+        "setStatus",
+        "onAbort"
+      ],
+      "nodeBuiltins": [
+        "node:fs",
+        "node:module",
+        "node:path",
+        "node:url"
+      ],
+      "hostFacilityReferences": {
+        "fetch": 2,
+        "xmlHttpRequest": 1,
+        "processProbe": 2,
+        "performance": 1,
+        "textDecoder": 2
+      },
+      "loaderPath": {
+        "locateFileOnlyResolvesUrl": true,
+        "fetchPathPresent": true,
+        "xmlHttpRequestFallbackPresent": true,
+        "explicitOgmaAssetCapability": false
+      },
+      "reason": "Ogma has no declared/implemented WebAssembly execution API or explicit host-backed package-asset loading capability. The generated glue falls back to fetch/XMLHttpRequest or Node fs.",
+      "runtimeExecution": "NOT_RUN_OUT_OF_PROFILE",
+      "relocatedBundleAndAssetFailureTests": "NOT_RUN_OUT_OF_PROFILE"
+    }
+  },
+  "ogmaHostInventory": {
+    "rustFilesScanned": 61,
+    "webAssemblyApiReferences": [],
+    "explicitWebAssemblyExecutionApiFound": false,
+    "explicitJoltAssetLoaderFound": false,
+    "targetProfile": "WebAssembly execution is outside compatibility profile 1.1.0; no single-thread WebAssembly host adapter is registered."
+  },
+  "excludedScope": [
+    "Jolt asm.js entrypoint (OGM-102 / M4)",
+    "multithreaded Jolt variants, Workers, SharedArrayBuffer and Atomics (OGM-105 / M4)",
+    "browser DOM/WebGL and ambient fetch/network",
+    "Node filesystem fallback and arbitrary host filesystem access",
+    "a general-purpose WebAssembly engine"
+  ]
+}
