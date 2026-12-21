@@ -123,8 +123,7 @@
               "scope": null,
               "bindings": [],
               "suspension": null,
-              "inline_chain": [],
-              "reason": "OGM-52 narrow explicit-receiver Core IR call-boundary proof"
+              "inline_chain": []
             },
             "effect_in": "e0",
             "effect_out": "e1",
