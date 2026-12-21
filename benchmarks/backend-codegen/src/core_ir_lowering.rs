@@ -1433,7 +1433,6 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ))
             }
             "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
-            "js.call" if is_supported_reentrant_call_profile(document, instruction) => None,
             "js.object_create" if result_fact(instruction, &facts).is_some() => None,
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
@@ -2177,9 +2176,9 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
             arguments,
         } => {
             let mut operands = Vec::with_capacity(arguments.len() + 2);
-            operands.push(callee);
-            operands.push(this_value);
-            operands.extend(arguments.iter());
+            operands.push(callee.as_str());
+            operands.push(this_value.as_str());
+            operands.extend(arguments.iter().map(String::as_str));
             operands
         }
     }
