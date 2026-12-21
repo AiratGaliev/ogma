@@ -27,7 +27,7 @@ use inkwell::{
     types::BasicMetadataTypeEnum,
     values::BasicMetadataValueEnum,
 };
-use ogma_embedding::{NATIVE_ROOT_PROTOCOL_VERSION, OgmaNativeRootSlotV1};
+use ogma_embedding::OgmaNativeRootSlotV1;
 use std::{fs, path::Path};
 
 pub const ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
@@ -3250,6 +3250,7 @@ mod tests {
     use super::*;
     use crate::core_ir_lowering::{LoweringDecision, lower_function};
     use ogma_core_ir::parse_and_verify;
+    use ogma_embedding::NATIVE_ROOT_PROTOCOL_VERSION;
 
     fn lower_fixture(source: &str) -> NativeFunction {
         let document = parse_and_verify(source).expect("native GC fixture must verify");
