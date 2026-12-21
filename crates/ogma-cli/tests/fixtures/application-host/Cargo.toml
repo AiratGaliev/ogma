@@ -1,0 +1,22 @@
+[package]
+name = "ogma-test-application-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ogma-test-application-host"
+path = "src/main.rs"
+
+[dependencies]
+ogma-embedding = { path = "../../../../ogma-embedding" }
+ogma-host = { path = "../../../../ogma-host" }
+[workspace]
+
+[profile.development]
+inherits = "dev"
+opt-level = 1
+debug = true
+debug-assertions = true
+overflow-checks = true
+codegen-units = 16

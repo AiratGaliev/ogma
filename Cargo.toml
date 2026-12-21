@@ -10,8 +10,10 @@ members = [
     "crates/ogma-embedding",
     "crates/ogma-frontend",
     "crates/ogma-hybrid-artifacts",
+    "crates/ogma-host",
     "crates/ogma-interpreter",
     "crates/ogma-node-compat",
+    "crates/ogma-packaging",
     "crates/ogma-runtime",
 ]
 # Keep all M0 evidence projects independent, with their own manifests and lockfiles.
@@ -30,6 +32,7 @@ object = { version = "=0.40.0", default-features = false, features = ["read"] }
 target-lexicon = "=0.13.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+yaml_serde = "=0.10.7"
 ogma-bindgen = { path = "crates/ogma-bindgen" }
 proc-macro2 = "=1.0.107"
 quote = "=1.0.47"
@@ -40,8 +43,12 @@ ogma-core-ir = { path = "crates/ogma-core-ir" }
 ogma-dap = { path = "crates/ogma-dap" }
 ogma-embedding = { path = "crates/ogma-embedding" }
 ogma-frontend = { path = "crates/ogma-frontend" }
+ogma-hybrid-artifacts = { path = "crates/ogma-hybrid-artifacts" }
+ogma-host = { path = "crates/ogma-host" }
 ogma-interpreter = { path = "crates/ogma-interpreter" }
 ogma-node-compat = { path = "crates/ogma-node-compat" }
+ogma-packaging = { path = "crates/ogma-packaging", default-features = false }
+libloading = "=0.8.9"
 ogma-runtime = { path = "crates/ogma-runtime" }
 oxc_allocator = "=0.158.0"
 

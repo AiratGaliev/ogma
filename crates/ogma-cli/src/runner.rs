@@ -75,7 +75,24 @@ fn module_graph_failure_exit_code(error: &ogma_embedding::ModuleGraphError) -> u
     }
 }
 
+#[allow(dead_code)] // The CLI invokes this wrapper; the app host uses the initializer variant.
 pub(crate) fn run_artifact(path: &Path, options: &RunOptions) -> Result<(), RunFailure> {
+    run_artifact_with_initializer(path, options, |_| Ok(()))
+}
+
+/// Executes a bundle after allowing the app host to register statically linked native entries.
+/// The initializer runs once after the one Runtime Context exists and before module evaluation.
+pub(crate) fn run_artifact_with_initializer<F, G>(
+    path: &Path,
+    options: &RunOptions,
+    initialize: F,
+) -> Result<(), RunFailure>
+where
+    F: FnOnce(&mut ogma_embedding::Context) -> Result<G, String>,
+{
+    // Declared before Runtime/Context so the shared native library is dropped only
+    // after the Context (which owns callbacks pointing into that library) is destroyed.
+    let mut _host_guard: Option<G> = None;
     let artifact_bytes = read_artifact(path).map_err(|error| {
         let exit_code = if error.starts_with("invalid artifact size") {
             crate::cli::EXIT_ARTIFACT
@@ -143,6 +160,13 @@ pub(crate) fn run_artifact(path: &Path, options: &RunOptions) -> Result<(), RunF
             format!("cannot create execution Context: {error:?}"),
         )
     })?;
+
+    _host_guard = Some(initialize(&mut context).map_err(|error| {
+        RunFailure::new(
+            crate::cli::EXIT_ARTIFACT,
+            format!("application host initialization failed: {error}"),
+        )
+    })?);
 
     let cancellation = CancellationToken::new();
     let _cancellation_guard =

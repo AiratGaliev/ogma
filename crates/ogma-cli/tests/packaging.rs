@@ -1,0 +1,1700 @@
+//! Integration tests for package dependency planning through the public CLI.
+
+#[cfg(feature = "cranelift-candidate")]
+use ogma_compiler::compile_to_bytecode;
+#[cfg(feature = "cranelift-candidate")]
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_packaging::ApplicationManifest;
+#[cfg(feature = "cranelift-candidate")]
+use oxc_allocator::Allocator;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ogma-packaging-cli-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).expect("create temp directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_node_modules_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            let link_target = fs::read_link(&source_path)?;
+            let target_metadata = fs::metadata(&source_path)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&link_target, &destination_path)?;
+            #[cfg(windows)]
+            if target_metadata.is_dir() {
+                std::os::windows::fs::symlink_dir(&link_target, &destination_path)?;
+            } else {
+                std::os::windows::fs::symlink_file(&link_target, &destination_path)?;
+            }
+            let _ = target_metadata;
+        } else if file_type.is_dir() {
+            copy_node_modules_tree(&source_path, &destination_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &destination_path)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported node_modules entry {}", source_path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args(args)
+        .output()
+        .expect("run Ogma CLI")
+}
+
+#[cfg(not(feature = "cranelift-candidate"))]
+#[test]
+fn hybrid_candidate_requires_explicit_native_aot_cli_feature() {
+    let output = run_cli(&["build", "--profile", "hybrid-candidate"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "hybrid-candidate requires an ogma-cli build with --features cranelift-candidate"
+        ),
+        "unexpected portable-only CLI response: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn collect_bundle_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let mut entries = fs::read_dir(directory)
+            .expect("read bundle directory")
+            .map(|entry| entry.expect("read bundle entry").path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            let metadata = fs::symlink_metadata(&path).expect("inspect bundle entry");
+            assert!(
+                !metadata.file_type().is_symlink(),
+                "bundle unexpectedly contains symlink {path:?}"
+            );
+            if metadata.is_dir() {
+                visit(root, &path, files);
+            } else {
+                files.insert(
+                    path.strip_prefix(root)
+                        .expect("bundle file stays under root")
+                        .to_path_buf(),
+                    fs::read(path).expect("read bundle file"),
+                );
+            }
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+#[test]
+fn deps_plan_reads_real_pnpm_v12_fixture_and_writes_a_deterministic_manifest() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let plan_path = directory.path().join("build-plan.json");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+
+    let args = [
+        "deps",
+        "plan",
+        "--package-json",
+        package_json.to_str().expect("package path"),
+        "--lockfile",
+        lockfile.to_str().expect("lockfile path"),
+        "--target",
+        env!("OGMA_CLI_TARGET_TRIPLE"),
+    ];
+    let output = run_cli(&args);
+    assert!(
+        output.status.success(),
+        "deps plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout).expect("dependency plan JSON");
+    assert_eq!(plan["format"], "ogma.pnpm-build-plan");
+    assert_eq!(plan["lockfile_version"], "9.0");
+    assert_eq!(plan["pnpm_version"], "12.18.0");
+    assert!(plan["pnpm_boot_document_sha256"].as_str().is_some());
+    assert_eq!(plan["roots"].as_array().map(Vec::len), Some(2));
+    assert_eq!(plan["packages"].as_array().map(Vec::len), Some(4));
+    assert_eq!(plan["edges"].as_array().map(Vec::len), Some(4));
+
+    let repeated = run_cli(&args);
+    assert!(repeated.status.success());
+    assert_eq!(
+        output.stdout, repeated.stdout,
+        "plan output must be deterministic"
+    );
+
+    let mut write_args = args.to_vec();
+    write_args.extend(["--output", plan_path.to_str().expect("plan path")]);
+    let written = run_cli(&write_args);
+    assert!(
+        written.status.success(),
+        "writing plan failed: {}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&written.stdout).expect("write summary JSON");
+    assert_eq!(summary["command"], "deps plan");
+    assert_eq!(summary["packages"], 4);
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(&plan_path).expect("read written plan"))
+            .expect("persisted plan JSON");
+    assert_eq!(plan, persisted);
+}
+
+#[test]
+fn deps_plan_requires_an_explicit_target_and_rejects_unknown_options() {
+    let missing_target = run_cli(&["deps", "plan"]);
+    assert_eq!(missing_target.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_target.stderr).contains("--target"));
+
+    let unknown = run_cli(&["deps", "plan", "--unknown", "value"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown deps plan option"));
+}
+
+#[test]
+fn deps_plan_composes_pnpm_runtime_profile_and_host_module_closure() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let profile_report = directory.path().join("runtime-profile.json");
+    let module_graph = directory.path().join("module-graph.json");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(
+        &profile_report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "portable-interpreter-release": {
+                    "buildMode": "release",
+                    "executionBackend": "portable-interpreter",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "runtime-core"],
+                    "strippedComponents": ["native-aot-execution"],
+                    "featureFlags": ["runtime.core"]
+                }
+            }
+        }"#,
+    )
+    .expect("write runtime profile report");
+    fs::write(
+        &module_graph,
+        r#"{
+            "format": "ogma.application-module-graph",
+            "version": 1,
+            "modules": [
+                {
+                    "specifier": "ogma:root",
+                    "version": "1.0.0",
+                    "kind": "host",
+                    "dependencies": ["ogma:leaf"],
+                    "exports": ["run"],
+                    "required_features": ["runtime.core"],
+                    "required_capabilities": [],
+                    "native_requirements": []
+                },
+                {
+                    "specifier": "ogma:leaf",
+                    "version": "1.0.0",
+                    "kind": "host",
+                    "dependencies": [],
+                    "exports": ["value"],
+                    "required_features": [],
+                    "required_capabilities": [],
+                    "native_requirements": []
+                },
+                {
+                    "specifier": "ogma:unused",
+                    "version": "1.0.0",
+                    "kind": "host",
+                    "dependencies": [],
+                    "exports": ["unused"],
+                    "required_features": [],
+                    "required_capabilities": [],
+                    "native_requirements": []
+                }
+            ],
+            "roots": ["ogma:root"],
+            "runtime_imports": [
+                {
+                    "from": "application",
+                    "specifier": "ogma:root",
+                    "imported_names": ["run"]
+                }
+            ],
+            "native_module_references": [],
+            "granted_capabilities": [],
+            "enabled_native_requirements": []
+        }"#,
+    )
+    .expect("write module graph");
+
+    let args = [
+        "deps",
+        "plan",
+        "--package-json",
+        package_json.to_str().expect("package path"),
+        "--lockfile",
+        lockfile.to_str().expect("lockfile path"),
+        "--target",
+        env!("OGMA_CLI_TARGET_TRIPLE"),
+        "--module-graph",
+        module_graph.to_str().expect("module graph path"),
+        "--runtime-profile-report",
+        profile_report.to_str().expect("profile report path"),
+        "--runtime-profile",
+        "portable-interpreter-release",
+    ];
+    let output = run_cli(&args);
+    assert!(
+        output.status.success(),
+        "composed dependency plan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let plan: Value = serde_json::from_slice(&output.stdout).expect("composed build plan JSON");
+    assert_eq!(plan["format"], "ogma.application-build-plan");
+    assert_eq!(plan["version"], 1);
+    assert_eq!(plan["target_triple"], env!("OGMA_CLI_TARGET_TRIPLE"));
+    assert_eq!(plan["package_graph"]["format"], "ogma.pnpm-build-plan");
+    assert_eq!(
+        plan["package_graph"]["packages"].as_array().map(Vec::len),
+        Some(4)
+    );
+    assert_eq!(
+        plan["runtime_component_profile"]["profile_id"],
+        "portable-interpreter-release"
+    );
+    assert_eq!(
+        plan["module_graph"]["roots"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        plan["module_graph"]["included_modules"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        plan["module_graph"]["stripped_modules"],
+        serde_json::json!(["ogma:unused"])
+    );
+    assert_eq!(
+        plan["module_graph"]["required_features"],
+        serde_json::json!(["runtime.core"])
+    );
+
+    let repeated = run_cli(&args);
+    assert!(
+        repeated.status.success(),
+        "repeated composed plan failed: {}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert_eq!(
+        output.stdout, repeated.stdout,
+        "composed plan must be deterministic"
+    );
+}
+
+#[test]
+fn build_creates_a_verified_interpreter_bundle_that_runs_without_node_tooling() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.js");
+    let bundle = directory.path().join("dist");
+    let assets = directory.path().join("assets");
+    let runtime_profile_report = directory.path().join("runtime-profile-report.json");
+    let module_graph = directory.path().join("module-graph.json");
+    fs::write(
+        &runtime_profile_report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "portable-interpreter-release": {
+                    "buildMode": "release",
+                    "executionBackend": "portable-interpreter",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "runtime-core"],
+                    "strippedComponents": ["native-aot-execution"],
+                    "featureFlags": ["runtime.host-abi", "runtime.host-modules", "runtime.core"]
+                }
+            }
+        }"#,
+    )
+    .expect("write validated runtime profile report");
+    fs::write(
+        &module_graph,
+        r#"{
+            "format": "ogma.application-module-graph",
+            "version": 1,
+            "modules": [],
+            "roots": [],
+            "runtime_imports": [],
+            "native_module_references": [],
+            "granted_capabilities": [],
+            "enabled_native_requirements": []
+        }"#,
+    )
+    .expect("write application module graph");
+    fs::create_dir_all(assets.join("nested")).expect("create nested assets");
+    fs::write(assets.join("logo.svg"), b"<svg/>").expect("write binary asset");
+    fs::write(assets.join("nested/data.bin"), [0, 1, 2, 255]).expect("write nested asset");
+    fs::write(assets.join("empty.txt"), []).expect("write empty asset");
+
+    let package_json_contents = include_str!("../../../tests/node-compat/pnpm-fixture/package.json")
+        .replace(
+            "\"private\": true,",
+            "\"private\": true,\n  \"scripts\": {\n    \"postinstall\": \"node -e \\\"require('fs').writeFileSync('lifecycle-was-executed.txt', 'yes')\\\"\"\n  },",
+        );
+    fs::write(&package_json, &package_json_contents).expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(
+        &source,
+        "function add(value) { return value + 2; }\nlet result = add(40);\n",
+    )
+    .expect("write JavaScript entry");
+
+    let compiler_revision = "a".repeat(40);
+    let runtime_revision = "b".repeat(40);
+    let output = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            env!("OGMA_CLI_TARGET_TRIPLE"),
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "--assets",
+            assets.to_str().expect("assets path"),
+            "--runtime-profile-report",
+            runtime_profile_report
+                .to_str()
+                .expect("runtime profile report path"),
+            "--runtime-profile",
+            "portable-interpreter-release",
+            "--module-graph",
+            module_graph.to_str().expect("module graph path"),
+            "-o",
+            bundle.to_str().expect("bundle path"),
+        ])
+        .output()
+        .expect("run ogma build");
+    assert!(
+        output.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("build summary JSON");
+    assert_eq!(summary["command"], "build");
+    assert_eq!(summary["profile"], "interpreter-only");
+    assert_eq!(summary["target"], env!("OGMA_CLI_TARGET_TRIPLE"));
+    assert_eq!(summary["portable_artifacts"], 2);
+    assert_eq!(summary["packages"], 4);
+    assert_eq!(summary["dependencies"], 4);
+
+    let manifest_path = bundle.join("manifest.ogma.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+        .expect("hybrid manifest JSON");
+    assert_eq!(manifest["profile_mode"], "interpreter_only");
+    assert_eq!(manifest["build"]["compiler_revision"], compiler_revision);
+    assert_eq!(
+        manifest["build"]["required_runtime_revision"],
+        runtime_revision
+    );
+    assert_eq!(manifest["build"]["production_backend_selected"], false);
+    assert_eq!(manifest["target"]["support_status"], "portable");
+    assert_eq!(manifest["native_objects"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        manifest["runtime_component_profile"]["profile_id"],
+        "portable-interpreter-release"
+    );
+    assert_eq!(
+        manifest["runtime_component_profile"]["execution_backend"],
+        "portable-interpreter"
+    );
+    assert_eq!(manifest["feature_flags"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        manifest["module_graph"]["required_features"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        manifest["module_graph"]["native_provider_plan"],
+        Value::Null
+    );
+    assert_eq!(
+        manifest["portable_artifacts"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(manifest["functions"].as_array().map(Vec::len), Some(2));
+
+    let build_plan: Value = serde_json::from_slice(
+        &fs::read(bundle.join("pnpm-build-plan.json")).expect("read pnpm plan"),
+    )
+    .expect("pnpm plan JSON");
+    assert_eq!(build_plan["format"], "ogma.pnpm-build-plan");
+    assert_eq!(build_plan["pnpm_version"], "12.18.0");
+
+    let application_manifest_bytes =
+        fs::read(bundle.join("application.ogma.json")).expect("read application manifest");
+    let application_manifest: ApplicationManifest =
+        serde_json::from_slice(&application_manifest_bytes).expect("application manifest JSON");
+    application_manifest
+        .validate_bundle(&bundle)
+        .expect("verify top-level application bundle manifest");
+    assert_eq!(application_manifest.format, "ogma.application-bundle");
+    assert_eq!(
+        application_manifest.target_triple,
+        env!("OGMA_CLI_TARGET_TRIPLE")
+    );
+    assert_eq!(application_manifest.execution_profile, "interpreter_only");
+    assert_eq!(
+        application_manifest.package_graph.lockfile_sha256,
+        build_plan["lockfile_sha256"]
+    );
+    assert_eq!(application_manifest.package_graph.package_count, 4);
+    assert_eq!(application_manifest.lifecycle.execution, "never");
+    assert!(application_manifest.runtime_sidecars.len() >= 2);
+    assert_eq!(
+        application_manifest.runtime_host.path,
+        if env!("OGMA_CLI_TARGET_TRIPLE").contains("windows") {
+            "ogma-host.exe"
+        } else {
+            "ogma-host"
+        }
+    );
+    assert_eq!(application_manifest.assets.len(), 3);
+    assert!(
+        application_manifest
+            .assets
+            .iter()
+            .any(|item| item.path == "assets/logo.svg")
+    );
+    assert!(
+        application_manifest
+            .assets
+            .iter()
+            .any(|item| item.path == "assets/nested/data.bin")
+    );
+    assert!(
+        application_manifest
+            .assets
+            .iter()
+            .any(|item| item.path == "assets/empty.txt" && item.size_bytes == 0)
+    );
+    assert_eq!(
+        fs::read(bundle.join("assets/nested/data.bin")).expect("bundled asset"),
+        [0, 1, 2, 255]
+    );
+    let bundled_host = bundle.join(&application_manifest.runtime_host.path);
+    assert!(
+        bundled_host.is_file(),
+        "bundled Runtime host must be present: {}",
+        bundled_host.display()
+    );
+    let host_abi_output = Command::new(&bundled_host)
+        .arg("--runtime-abi-json")
+        .output()
+        .expect("query bundled host Runtime ABI");
+    assert!(
+        host_abi_output.status.success(),
+        "bundled host ABI query failed: {}",
+        String::from_utf8_lossy(&host_abi_output.stderr)
+    );
+    let host_abi: Value =
+        serde_json::from_slice(&host_abi_output.stdout).expect("bundled host Runtime ABI JSON");
+    assert_eq!(host_abi, application_manifest.runtime_abi);
+    assert!(
+        application_manifest
+            .runtime_sidecars
+            .iter()
+            .any(|item| item.path == "app.ogmb.d/unit.json")
+    );
+    assert!(
+        application_manifest
+            .runtime_sidecars
+            .iter()
+            .any(|item| item.path.ends_with(".ogmb"))
+    );
+    assert_eq!(
+        application_manifest
+            .lifecycle
+            .declared_scripts
+            .get("postinstall")
+            .map(String::as_str),
+        Some("node -e \"require('fs').writeFileSync('lifecycle-was-executed.txt', 'yes')\"")
+    );
+    assert!(!bundle.join("lifecycle-was-executed.txt").exists());
+    assert_eq!(
+        Path::new(summary["manifest"].as_str().expect("manifest path"))
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("application.ogma.json")
+    );
+
+    let package_json_bytes = fs::read(bundle.join("package.json")).expect("original package.json");
+    fs::write(bundle.join("package.json"), br#"{"name":"tampered"}"#)
+        .expect("tamper with package.json");
+    assert!(
+        application_manifest.validate_bundle(&bundle).is_err(),
+        "bundle validator must detect a modified package manifest",
+    );
+    fs::write(bundle.join("package.json"), package_json_bytes).expect("restore package.json");
+    application_manifest
+        .validate_bundle(&bundle)
+        .expect("restored package.json integrity");
+
+    let sidecar = application_manifest
+        .runtime_sidecars
+        .iter()
+        .find(|item| item.path.ends_with(".ogmb"))
+        .expect("runtime sidecar helper artifact");
+    let sidecar_path = bundle.join(&sidecar.path);
+    let sidecar_bytes = fs::read(&sidecar_path).expect("read runtime sidecar helper");
+    fs::write(&sidecar_path, b"tampered sidecar").expect("tamper runtime sidecar helper");
+    assert!(
+        application_manifest.validate_bundle(&bundle).is_err(),
+        "bundle validator must detect a modified runtime-loaded sidecar",
+    );
+    fs::write(&sidecar_path, sidecar_bytes).expect("restore runtime sidecar helper");
+    application_manifest
+        .validate_bundle(&bundle)
+        .expect("restored runtime sidecar integrity");
+
+    let mut mismatched_boot_provenance = application_manifest.clone();
+    mismatched_boot_provenance
+        .package_graph
+        .pnpm_boot_document_sha256 = Some("f".repeat(64));
+    assert!(
+        mismatched_boot_provenance.validate_bundle(&bundle).is_err(),
+        "bundle validator must bind optional pnpm boot-document provenance to the build plan",
+    );
+
+    let mut mismatched_portable_inventory = application_manifest.clone();
+    mismatched_portable_inventory.portable_artifacts.reverse();
+    assert!(
+        mismatched_portable_inventory
+            .validate_bundle(&bundle)
+            .is_err(),
+        "bundle validator must bind portable artifacts to the canonical OGM-68 inventory",
+    );
+
+    let mut mismatched_lifecycle_scripts = application_manifest.clone();
+    mismatched_lifecycle_scripts
+        .lifecycle
+        .declared_scripts
+        .clear();
+    assert!(
+        mismatched_lifecycle_scripts.validate_contract().is_err(),
+        "bundle manifest must preserve exactly the lifecycle scripts from package.json",
+    );
+
+    let asset_path = bundle.join("assets/nested/data.bin");
+    let asset_bytes = fs::read(&asset_path).expect("read copied asset");
+    fs::write(&asset_path, b"tampered asset").expect("tamper copied asset");
+    assert!(
+        application_manifest.validate_bundle(&bundle).is_err(),
+        "application manifest must detect modified assets",
+    );
+    fs::write(&asset_path, asset_bytes).expect("restore copied asset");
+    application_manifest
+        .validate_bundle(&bundle)
+        .expect("restored asset integrity");
+
+    assert!(bundle.join("package.json").is_file());
+    assert!(!bundle.join("node_modules").exists());
+    let windows_target = env!("OGMA_CLI_TARGET_TRIPLE").contains("windows");
+    let launcher_path = bundle.join(if windows_target { "run.cmd" } else { "run.sh" });
+    assert!(
+        launcher_path.is_file(),
+        "launcher for target must be present"
+    );
+    assert!(
+        !bundle
+            .join(if windows_target { "run.sh" } else { "run.cmd" })
+            .exists()
+    );
+    let launcher = fs::read_to_string(&launcher_path).expect("read target launcher");
+    assert!(launcher.contains("ogma-host"));
+    assert!(launcher.contains(" run "));
+    assert!(launcher.contains("application.ogma.json"));
+    assert!(!launcher.contains("app.ogmb"));
+    assert!(!launcher.contains("ogma run"));
+    assert!(!launcher.contains("node "));
+    assert!(!launcher.contains("npm "));
+    assert!(!launcher.contains("pnpm "));
+    let portable = manifest["portable_artifacts"]
+        .as_array()
+        .expect("portable artifact list");
+    for artifact in portable {
+        let relative = artifact["relative_path"]
+            .as_str()
+            .expect("artifact relative path");
+        assert!(
+            bundle.join(relative).is_file(),
+            "missing portable artifact {relative}"
+        );
+    }
+
+    // Execute the exact host copied into the package. This proves the launcher
+    // no longer depends on PATH, another Ogma CLI install or Node/pnpm tooling.
+    let bundled_host = bundle.join(&application_manifest.runtime_host.path);
+    let direct_host_run = Command::new(&bundled_host)
+        .args([
+            "run",
+            bundle
+                .join("application.ogma.json")
+                .to_str()
+                .expect("application manifest path"),
+        ])
+        .env("PATH", "")
+        .output()
+        .expect("execute bundled Rust host without PATH");
+    assert!(
+        direct_host_run.status.success(),
+        "bundled Rust host failed: {}",
+        String::from_utf8_lossy(&direct_host_run.stderr)
+    );
+
+    #[cfg(windows)]
+    let launcher_run = Command::new(
+        PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
+            .join("System32")
+            .join("cmd.exe"),
+    )
+    .args(["/C", launcher_path.to_str().expect("launcher path")])
+    .current_dir(&bundle)
+    .env("PATH", "")
+    .output()
+    .expect("execute bundled Windows launcher");
+    #[cfg(not(windows))]
+    let launcher_run = Command::new(&launcher_path)
+        .current_dir(&bundle)
+        .env("PATH", "")
+        .output()
+        .expect("execute bundled Unix launcher");
+    assert!(
+        launcher_run.status.success(),
+        "bundled launcher failed without PATH: {}",
+        String::from_utf8_lossy(&launcher_run.stderr)
+    );
+
+    let repeated_bundle = directory.path().join("dist-repeat");
+    let repeated = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            env!("OGMA_CLI_TARGET_TRIPLE"),
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "--assets",
+            assets.to_str().expect("assets path"),
+            "--runtime-profile-report",
+            runtime_profile_report
+                .to_str()
+                .expect("runtime profile report path"),
+            "--runtime-profile",
+            "portable-interpreter-release",
+            "--module-graph",
+            module_graph.to_str().expect("module graph path"),
+            "-o",
+            repeated_bundle.to_str().expect("repeat bundle path"),
+        ])
+        .output()
+        .expect("repeat identical build");
+    assert!(
+        repeated.status.success(),
+        "repeat build failed: {}",
+        String::from_utf8_lossy(&repeated.stderr)
+    );
+    assert_eq!(
+        collect_bundle_files(&bundle),
+        collect_bundle_files(&repeated_bundle),
+        "identical pinned build inputs must produce a byte-identical bundle",
+    );
+
+    let overwritten = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            env!("OGMA_CLI_TARGET_TRIPLE"),
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "-o",
+            bundle.to_str().expect("bundle path"),
+        ])
+        .output()
+        .expect("attempt overwrite");
+    assert!(!overwritten.status.success());
+    assert!(String::from_utf8_lossy(&overwritten.stderr).contains("refusing to overwrite"));
+}
+
+#[test]
+fn build_rejects_aot_profiles_and_requires_pinned_revisions() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.js");
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(&source, "let value = 42;\n").expect("write source");
+
+    let unsupported = run_cli(&[
+        "build",
+        source.to_str().expect("source path"),
+        "-o",
+        directory
+            .path()
+            .join("native")
+            .to_str()
+            .expect("output path"),
+        "--target",
+        env!("OGMA_CLI_TARGET_TRIPLE"),
+        "--compiler-revision",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--runtime-revision",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "--profile",
+        "native-aot",
+    ]);
+    assert_eq!(unsupported.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&unsupported.stderr)
+            .contains("expected interpreter-only or hybrid-candidate")
+    );
+
+    let missing_revision = run_cli(&[
+        "build",
+        source.to_str().expect("source path"),
+        "-o",
+        directory
+            .path()
+            .join("portable")
+            .to_str()
+            .expect("output path"),
+        "--target",
+        env!("OGMA_CLI_TARGET_TRIPLE"),
+    ]);
+    assert_eq!(missing_revision.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_revision.stderr).contains("--compiler-revision"));
+}
+
+#[test]
+fn build_treats_js_entry_as_esm_when_package_type_is_module_and_bundles_dependencies() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.js");
+    let dependency = directory.path().join("math.js");
+    let bundle = directory.path().join("esm-dist");
+
+    let package_manifest = include_str!("../../../tests/node-compat/pnpm-fixture/package.json")
+        .replace(
+            "\"private\": true,",
+            "\"private\": true,\n  \"type\": \"module\",",
+        );
+    fs::write(&package_json, package_manifest).expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(
+        &source,
+        "import { double } from \"./math.js\";\nexport const result = double(21);\n",
+    )
+    .expect("write ESM entry");
+    fs::write(
+        &dependency,
+        "export function double(value) { return value * 2; }\n",
+    )
+    .expect("write ESM dependency");
+
+    let compiler_revision = "c".repeat(40);
+    let runtime_revision = "d".repeat(40);
+    let output = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            env!("OGMA_CLI_TARGET_TRIPLE"),
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "-o",
+            bundle.to_str().expect("bundle path"),
+        ])
+        .output()
+        .expect("build ESM application");
+    assert!(
+        output.status.success(),
+        "ESM build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let summary: Value = serde_json::from_slice(&output.stdout).expect("ESM build summary");
+    let entry = summary["entry_artifact"].as_str().expect("entry artifact");
+    let executed = run_cli(&["run", entry]);
+    assert!(
+        executed.status.success(),
+        "ESM application failed: {}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+    let result: Value = serde_json::from_slice(&executed.stdout).expect("ESM runtime report");
+    assert_eq!(result["completion"], "evaluated");
+    assert_eq!(result["exports"]["result"].as_f64(), Some(42.0));
+    assert_eq!(result["modules"].as_array().map(Vec::len), Some(2));
+
+    let manifest: ApplicationManifest = serde_json::from_slice(
+        &fs::read(bundle.join("application.ogma.json")).expect("application manifest"),
+    )
+    .expect("application manifest JSON");
+    manifest
+        .validate_bundle(&bundle)
+        .expect("validate ESM bundle");
+}
+
+#[test]
+fn build_fails_closed_for_native_profiles_missing_modules_and_target_mismatch() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.js");
+    let report = directory.path().join("runtime-profile-report.json");
+    let missing_graph = directory.path().join("missing-module-graph.json");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(&source, "let answer = 42;\n").expect("write source");
+
+    fs::write(
+        &report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "profilePlans": {
+                "hybrid-native-release": {
+                    "buildMode": "release",
+                    "executionBackend": "hybrid-native",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "native-aot-execution"],
+                    "strippedComponents": [],
+                    "featureFlags": ["runtime.host-abi", "runtime.host-modules", "execution.native-aot"]
+                }
+            }
+        }"#,
+    )
+    .expect("write hybrid profile report");
+    fs::write(
+        &missing_graph,
+        r#"{
+            "format": "ogma.application-module-graph",
+            "version": 1,
+            "modules": [],
+            "roots": ["ogma:missing"],
+            "runtime_imports": [],
+            "native_module_references": [],
+            "granted_capabilities": [],
+            "enabled_native_requirements": []
+        }"#,
+    )
+    .expect("write graph with a missing required module");
+
+    let compiler_revision = "a".repeat(40);
+    let runtime_revision = "b".repeat(40);
+    let build_args = |output: &Path| {
+        vec![
+            "build".to_owned(),
+            source.to_string_lossy().into_owned(),
+            "--package-json".to_owned(),
+            package_json.to_string_lossy().into_owned(),
+            "--lockfile".to_owned(),
+            lockfile.to_string_lossy().into_owned(),
+            "--target".to_owned(),
+            env!("OGMA_CLI_TARGET_TRIPLE").to_owned(),
+            "--compiler-revision".to_owned(),
+            compiler_revision.clone(),
+            "--runtime-revision".to_owned(),
+            runtime_revision.clone(),
+            "-o".to_owned(),
+            output.to_string_lossy().into_owned(),
+        ]
+    };
+
+    let mut native_profile_args = build_args(&directory.path().join("native-profile"));
+    native_profile_args.extend([
+        "--runtime-profile-report".to_owned(),
+        report.to_string_lossy().into_owned(),
+        "--runtime-profile".to_owned(),
+        "hybrid-native-release".to_owned(),
+    ]);
+    let native_profile = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args(&native_profile_args)
+        .output()
+        .expect("run build with hybrid-native profile");
+    assert_eq!(native_profile.status.code(), Some(5));
+    assert!(
+        String::from_utf8_lossy(&native_profile.stderr)
+            .contains("requires execution backend \"portable-interpreter\""),
+        "unexpected runtime-profile diagnostic: {}",
+        String::from_utf8_lossy(&native_profile.stderr)
+    );
+
+    let mut missing_module_args = build_args(&directory.path().join("missing-module"));
+    missing_module_args.extend([
+        "--module-graph".to_owned(),
+        missing_graph.to_string_lossy().into_owned(),
+    ]);
+    let missing_module = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args(&missing_module_args)
+        .output()
+        .expect("run build with unresolved module graph");
+    assert_eq!(missing_module.status.code(), Some(5));
+    assert!(
+        String::from_utf8_lossy(&missing_module.stderr)
+            .contains("requires application_host with a statically linked Cargo bin target"),
+        "unexpected unresolved-module diagnostic: {}",
+        String::from_utf8_lossy(&missing_module.stderr)
+    );
+
+    let mut mismatched_target_args = build_args(&directory.path().join("wrong-target"));
+    let target_position = mismatched_target_args
+        .iter()
+        .position(|value| value == "--target")
+        .expect("target option");
+    mismatched_target_args[target_position + 1] = "aarch64-unknown-linux-gnu".to_owned();
+    let mismatched_target = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args(&mismatched_target_args)
+        .output()
+        .expect("run build with a different host target");
+    assert_eq!(mismatched_target.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&mismatched_target.stderr)
+            .contains("differs from this ogma-host build target"),
+        "unexpected target diagnostic: {}",
+        String::from_utf8_lossy(&mismatched_target.stderr)
+    );
+}
+
+#[test]
+fn bundled_host_rejects_application_target_mismatch() {
+    let current = ogma_host::current_target_triple();
+    assert!(ogma_host::validate_application_target(current, current).is_ok());
+    assert!(
+        ogma_host::validate_application_target("aarch64-unknown-linux-gnu", current)
+            .unwrap_err()
+            .contains("application requires target")
+    );
+}
+
+#[test]
+fn bundled_host_library_rejects_runtime_abi_incompatibility() {
+    let current = ogma_embedding::OgmaAbiVersion::current();
+    let supported = serde_json::json!({
+        "major": current.major,
+        "minimum_minor": current.minor.saturating_sub(1),
+        "patch": 0,
+        "feature_bits": current.features & 0b111
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&supported, current).is_ok(),
+        "compatible ABI subset must be accepted"
+    );
+
+    let wrong_major = serde_json::json!({
+        "major": current.major.saturating_add(1),
+        "minimum_minor": 0,
+        "patch": 0,
+        "feature_bits": 0
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&wrong_major, current)
+            .unwrap_err()
+            .contains("ABI major")
+    );
+
+    let newer_minor = serde_json::json!({
+        "major": current.major,
+        "minimum_minor": current.minor.saturating_add(1),
+        "patch": 0,
+        "feature_bits": 0
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&newer_minor, current)
+            .unwrap_err()
+            .contains("ABI minor")
+    );
+
+    let unknown_features = serde_json::json!({
+        "major": current.major,
+        "minimum_minor": current.minor,
+        "patch": 0,
+        "feature_bits": 1_u64 << 63
+    });
+    assert!(
+        ogma_host::validate_runtime_abi(&unknown_features, current)
+            .unwrap_err()
+            .contains("feature bits")
+    );
+}
+
+#[cfg(feature = "cranelift-candidate")]
+#[test]
+fn hybrid_candidate_source_fixture_compiles_with_the_production_frontend() {
+    let source_text = format!(
+        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
+    );
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "ogm94-hybrid-candidate",
+        "memory:///ogm94-hybrid-candidate.js",
+        None,
+        source_text.as_str(),
+    )
+    .expect("valid hybrid candidate source");
+    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
+        .expect("hybrid candidate source parses");
+    let compiled =
+        compile_to_bytecode(&parsed).expect("hybrid candidate source compiles to verified OGMB");
+    assert!(
+        compiled
+            .functions
+            .iter()
+            .any(|function| !function.artifact.bytes.is_empty()),
+        "hybrid source must produce verified portable fallback artifacts"
+    );
+}
+
+#[cfg(all(
+    feature = "cranelift-candidate",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[test]
+fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.js");
+    let runtime_profile_report = directory.path().join("runtime-profile-report.json");
+    let module_graph = directory.path().join("module-graph.json");
+    let bundle = directory.path().join("hybrid-dist");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    let source_text = format!(
+        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
+    );
+    fs::write(&source, source_text).expect("write hybrid entry source");
+    fs::write(
+        &runtime_profile_report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "hybrid-native-release": {
+                    "buildMode": "release",
+                    "executionBackend": "hybrid-native",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "native-aot-execution", "runtime-core"],
+                    "strippedComponents": [],
+                    "featureFlags": ["runtime.host-abi", "runtime.host-modules", "execution.native-aot", "runtime.core"]
+                }
+            }
+        }"#,
+    )
+    .expect("write experimental hybrid runtime profile");
+    fs::write(
+        &module_graph,
+        r#"{
+            "format": "ogma.application-module-graph",
+            "version": 1,
+            "modules": [],
+            "roots": [],
+            "runtime_imports": [],
+            "native_module_references": [],
+            "granted_capabilities": [],
+            "enabled_native_requirements": []
+        }"#,
+    )
+    .expect("write empty module graph");
+
+    let compiler_revision = "a".repeat(40);
+    let runtime_revision = "b".repeat(40);
+    let build = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package.json path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "--profile",
+            "hybrid-candidate",
+            "--runtime-profile-report",
+            runtime_profile_report
+                .to_str()
+                .expect("runtime profile report"),
+            "--runtime-profile",
+            "hybrid-native-release",
+            "--module-graph",
+            module_graph.to_str().expect("module graph"),
+            "-o",
+            bundle.to_str().expect("bundle output"),
+        ])
+        .output()
+        .expect("run hybrid-candidate application build");
+    assert!(
+        build.status.success(),
+        "hybrid-candidate build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&build.stdout).expect("build summary");
+    assert_eq!(summary["profile"], "hybrid-candidate");
+    assert_eq!(summary["target"], "x86_64-unknown-linux-gnu");
+    assert!(
+        summary["native_functions"].as_u64().unwrap_or_default() >= 1,
+        "at least one production Core IR function must be emitted as native: {summary}"
+    );
+
+    let hybrid_path = bundle.join("manifest.ogma.json");
+    let hybrid: Value =
+        serde_json::from_slice(&fs::read(&hybrid_path).expect("read OGM-68 manifest"))
+            .expect("parse OGM-68 manifest");
+    assert_eq!(hybrid["profile_mode"], "hybrid_candidate");
+    assert_eq!(hybrid["backend_candidate"], "cranelift");
+    assert_eq!(hybrid["build"]["production_backend_selected"], false);
+    assert_eq!(hybrid["target"]["triple"], "x86_64-unknown-linux-gnu");
+    assert_eq!(hybrid["target"]["support_status"], "host-proof-only");
+    let functions = hybrid["functions"]
+        .as_array()
+        .expect("hybrid function records");
+    assert!(
+        functions
+            .iter()
+            .any(|function| function["primary_path"]["kind"] == "native_aot"),
+        "the hybrid manifest must select at least one actual native function"
+    );
+    assert!(
+        functions
+            .iter()
+            .any(|function| function["primary_path"]["kind"] == "portable_interpreter"),
+        "unsupported functions must retain OGMB fallback entries"
+    );
+    let native_objects = hybrid["native_objects"]
+        .as_array()
+        .expect("native object inventory");
+    assert!(!native_objects.is_empty());
+    for object in native_objects {
+        let relative = object["relative_path"]
+            .as_str()
+            .expect("object relative path");
+        assert!(
+            bundle.join(relative).is_file(),
+            "missing linked input object {relative}"
+        );
+    }
+    let native_library = bundle.join("app.ogmb.d/native/libogma-app.so");
+    assert!(native_library.is_file());
+    let application: ApplicationManifest = serde_json::from_slice(
+        &fs::read(bundle.join("application.ogma.json")).expect("application manifest"),
+    )
+    .expect("parse application manifest");
+    application
+        .validate_bundle(&bundle)
+        .expect("validate hybrid application bundle");
+    assert_eq!(application.execution_profile, "hybrid_candidate");
+    assert!(
+        application
+            .runtime_sidecars
+            .iter()
+            .any(|sidecar| sidecar.path == "app.ogmb.d/native/libogma-app.so"),
+        "the exact linked application library must be bound by the top-level application manifest"
+    );
+
+    let bundled_host = bundle.join(&application.runtime_host.path);
+    let host_run = Command::new(&bundled_host)
+        .args([
+            "run",
+            bundle
+                .join("application.ogma.json")
+                .to_str()
+                .expect("manifest path"),
+        ])
+        .env("PATH", "")
+        .env("OGMA_REPORT_NATIVE_DISPATCH", "1")
+        .output()
+        .expect("run bundled hybrid host");
+    assert!(
+        host_run.status.success(),
+        "bundled hybrid host failed: {}",
+        String::from_utf8_lossy(&host_run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&host_run.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim() == "OGMA_NATIVE_DISPATCHES=1"),
+        "the VM must actually invoke the linked native entry, not merely load the .so; stdout: {stdout}"
+    );
+}
+
+#[test]
+fn build_bundles_a_static_host_module_and_executes_its_esm_import_without_node() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.mjs");
+    let bundle = directory.path().join("dist");
+    let runtime_profile_report = directory.path().join("runtime-profile-report.json");
+    let module_graph = directory.path().join("module-graph.json");
+    let host_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/application-host/Cargo.toml")
+        .canonicalize()
+        .expect("resolve test application host Cargo.toml");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pnpm lockfile");
+    fs::write(
+        &source,
+        r#"
+            import { add } from "ogma:test-host";
+            export const result = add(40, 2);
+        "#,
+    )
+    .expect("write application ESM entry");
+    fs::write(
+        &runtime_profile_report,
+        r#"{
+            "contractVersion": 1,
+            "result": "PASS",
+            "repositoryRevision": "cccccccccccccccccccccccccccccccccccccccc",
+            "profilePlans": {
+                "portable-interpreter-development": {
+                    "buildMode": "development",
+                    "executionBackend": "portable-interpreter",
+                    "hostCompatibility": "none",
+                    "includedComponents": ["host-abi", "host-module-registry", "runtime-core"],
+                    "strippedComponents": ["native-aot-execution"],
+                    "featureFlags": ["runtime.core", "runtime.host-abi", "runtime.host-modules"]
+                }
+            }
+        }"#,
+    )
+    .expect("write validated Runtime profile report");
+
+    let module_graph_contents = serde_json::json!({
+        "format": "ogma.application-module-graph",
+        "version": 1,
+        "modules": [{
+            "specifier": "ogma:test-host",
+            "version": "1.0.0",
+            "kind": "host",
+            "dependencies": [],
+            "exports": ["add"],
+            "required_features": [],
+            "required_capabilities": [],
+            "native_requirements": [],
+            "node_profile": null
+        }],
+        "roots": ["ogma:test-host"],
+        "runtime_imports": [{
+            "from": "application",
+            "specifier": "ogma:test-host",
+            "imported_names": ["add"]
+        }],
+        "native_module_references": [],
+        "granted_capabilities": [],
+        "enabled_native_requirements": [],
+        "application_host": {
+            "cargo_manifest": host_manifest,
+            "host_package_manifest": host_manifest,
+            "binary_target": "ogma-test-application-host",
+            "features": []
+        }
+    });
+    fs::write(
+        &module_graph,
+        serde_json::to_vec_pretty(&module_graph_contents)
+            .expect("serialize application module graph"),
+    )
+    .expect("write application module graph");
+
+    let compiler_revision = "a".repeat(40);
+    let runtime_revision = "b".repeat(40);
+    let build = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            env!("OGMA_CLI_TARGET_TRIPLE"),
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "--runtime-profile-report",
+            runtime_profile_report.to_str().expect("profile path"),
+            "--runtime-profile",
+            "portable-interpreter-development",
+            "--module-graph",
+            module_graph.to_str().expect("module graph path"),
+            "-o",
+            bundle.to_str().expect("bundle path"),
+        ])
+        .output()
+        .expect("run ogma build with a custom application host");
+    assert!(
+        build.status.success(),
+        "application build failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        build.status.code(),
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let summary: Value = serde_json::from_slice(&build.stdout).expect("build summary JSON");
+    assert_eq!(summary["command"], "build");
+    assert_eq!(summary["profile"], "interpreter-only");
+    let manifest: ApplicationManifest = serde_json::from_slice(
+        &fs::read(bundle.join("application.ogma.json")).expect("read application manifest"),
+    )
+    .expect("parse application manifest");
+    let hybrid_manifest: Value = serde_json::from_slice(
+        &fs::read(bundle.join("manifest.ogma.json")).expect("read OGM-68 Hybrid Manifest"),
+    )
+    .expect("parse OGM-68 Hybrid Manifest");
+    assert_eq!(
+        hybrid_manifest["module_graph"]["included_modules"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "the packaged Hybrid Manifest must record the selected static Host Module closure"
+    );
+    manifest
+        .validate_bundle(&bundle)
+        .expect("validate self-contained application bundle");
+    assert_eq!(
+        manifest.runtime_host.path,
+        if env!("OGMA_CLI_TARGET_TRIPLE").contains("windows") {
+            "ogma-host.exe"
+        } else {
+            "ogma-host"
+        }
+    );
+    assert_eq!(manifest.execution_profile, "interpreter_only");
+    assert!(
+        manifest
+            .runtime_sidecars
+            .iter()
+            .any(|reference| reference.path == "app.ogmb.d/unit.json")
+    );
+    assert!(
+        !bundle.join("node_modules").exists(),
+        "a clean application bundle must not embed Node package installations"
+    );
+    assert!(
+        !bundle.join("main.mjs").exists(),
+        "the application host must execute the verified OGMB graph, not reopen source"
+    );
+
+    // Remove all source-side build inputs before running the target executable.
+    fs::remove_file(&source).expect("remove application source");
+    fs::remove_file(&package_json).expect("remove package manifest");
+    fs::remove_file(&lockfile).expect("remove package lockfile");
+    fs::remove_file(&module_graph).expect("remove application graph config");
+    fs::remove_file(&runtime_profile_report).expect("remove profile report");
+
+    let bundled_host = bundle.join(&manifest.runtime_host.path);
+    let run = Command::new(&bundled_host)
+        .arg(bundle.join("application.ogma.json"))
+        .current_dir(directory.path())
+        .output()
+        .expect("launch bundled custom Rust host without Node tooling");
+    assert!(
+        run.status.success(),
+        "bundled application failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let result: Value = serde_json::from_slice(&run.stdout).expect("application execution JSON");
+    assert_eq!(result["completion"], "evaluated");
+    assert_eq!(result["exports"]["result"], 42.0);
+}
+
+#[test]
+fn build_compiles_bare_pnpm_esm_imports_into_a_self_contained_module_graph() {
+    let directory = TestDirectory::new();
+    let package_json = directory.path().join("package.json");
+    let lockfile = directory.path().join("pnpm-lock.yaml");
+    let source = directory.path().join("main.mjs");
+    let bundle = directory.path().join("bare-package-dist");
+    let node_modules = directory.path().join("node_modules");
+    let fixture_node_modules = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/node-compat/pnpm-fixture/node_modules")
+        .canonicalize()
+        .expect("resolve pinned pnpm isolated node_modules fixture");
+
+    fs::write(
+        &package_json,
+        include_str!("../../../tests/node-compat/pnpm-fixture/package.json"),
+    )
+    .expect("write pinned package.json");
+    fs::write(
+        &lockfile,
+        include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
+    )
+    .expect("write pinned pnpm lockfile");
+
+    copy_node_modules_tree(&fixture_node_modules, &node_modules)
+        .expect("copy authorized pnpm isolated node_modules fixture into a real project directory");
+
+    // Keep the pinned package manifests, lockfile identities and pnpm transitive
+    // symlink topology, but replace upstream JS bodies with a tiny supported ESM
+    // consumer pair. This test targets resolver/graph packaging, not broad package
+    // compatibility for every construct in the upstream strip-ansi implementation.
+    fs::write(
+        node_modules.join(".pnpm/strip-ansi@7.1.0/node_modules/strip-ansi/index.js"),
+        r#"import { double } from "ansi-regex";
+export default function stripAnsi(value) { return double(value); }
+"#,
+    )
+    .expect("write supported root package ESM fixture");
+    fs::write(
+        node_modules.join(".pnpm/ansi-regex@6.2.2/node_modules/ansi-regex/index.js"),
+        r#"export function double(value) { return value * 2; }
+"#,
+    )
+    .expect("write supported transitive package ESM fixture");
+
+    fs::write(
+        &source,
+        r#"
+            import stripAnsi from "strip-ansi";
+            export const result = stripAnsi(21);
+        "#,
+    )
+    .expect("write application importing a locked ESM package");
+
+    let compiler_revision = "e".repeat(40);
+    let runtime_revision = "f".repeat(40);
+    let build = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args([
+            "build",
+            source.to_str().expect("source path"),
+            "--package-json",
+            package_json.to_str().expect("package path"),
+            "--lockfile",
+            lockfile.to_str().expect("lockfile path"),
+            "--target",
+            env!("OGMA_CLI_TARGET_TRIPLE"),
+            "--compiler-revision",
+            &compiler_revision,
+            "--runtime-revision",
+            &runtime_revision,
+            "-o",
+            bundle.to_str().expect("bundle path"),
+        ])
+        .output()
+        .expect("build package-import application");
+    assert!(
+        build.status.success(),
+        "bare package ESM build failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        build.status.code(),
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let summary: Value = serde_json::from_slice(&build.stdout).expect("build summary JSON");
+    let entry = summary["entry_artifact"].as_str().expect("entry artifact");
+
+    let manifest: ApplicationManifest = serde_json::from_slice(
+        &fs::read(bundle.join("application.ogma.json")).expect("read application manifest"),
+    )
+    .expect("parse application manifest");
+    manifest
+        .validate_bundle(&bundle)
+        .expect("validate bare package application bundle");
+    let unit: Value = serde_json::from_slice(
+        &fs::read(bundle.join("app.ogmb.d/unit.json")).expect("read compiled unit sidecar"),
+    )
+    .expect("parse compiled unit sidecar");
+    let resolved_specifiers = unit["resolved_requests"]
+        .as_array()
+        .expect("resolved module requests")
+        .iter()
+        .filter_map(|request| request["specifier"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(resolved_specifiers.contains("strip-ansi"));
+    assert!(resolved_specifiers.contains("ansi-regex"));
+    assert!(
+        !bundle.join("node_modules").exists(),
+        "the packaged module graph must not require installed node_modules"
+    );
+
+    // Remove every package-resolution input before executing the compiled graph.
+    fs::remove_file(&source).expect("remove application source");
+    fs::remove_file(&package_json).expect("remove package manifest");
+    fs::remove_file(&lockfile).expect("remove package lockfile");
+    fs::remove_dir_all(&node_modules).expect("remove node_modules fixture tree");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_ogma"))
+        .args(["run", entry])
+        .current_dir(directory.path())
+        .output()
+        .expect("run the compiled bare-package ESM graph");
+    assert!(
+        run.status.success(),
+        "bare package ESM execution failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let result: Value = serde_json::from_slice(&run.stdout).expect("Runtime execution report");
+    assert_eq!(result["completion"], "evaluated");
+    assert_eq!(result["exports"]["result"], 42.0);
+    assert_eq!(
+        result["modules"].as_array().map(Vec::len),
+        Some(3),
+        "entry, strip-ansi and its transitive ansi-regex ESM dependency must be compiled"
+    );
+}

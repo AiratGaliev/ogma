@@ -1,0 +1,190 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm65_native_gc_loop",
+    "name": "native_gc_identity_transfer_loop",
+    "parameters": [
+      {
+        "id": "should_exit",
+        "kind": "value",
+        "semantic_type": "boolean",
+        "representation": "i1",
+        "name": "should_exit",
+        "binding": "bind_should_exit"
+      }
+    ],
+    "return": {
+      "semantic_type": "dynamic",
+      "representation": "boxed"
+    },
+    "source_files": [
+      {
+        "id": "ogm65alloc",
+        "path": "benchmarks/backend-codegen/fixtures/ogm65-native-gc-allocation.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm65alloc",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_should_exit",
+          "name": "should_exit",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "boolean",
+          "representation": "i1"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "allocate_object",
+            "op": "js.object_create",
+            "operands": [],
+            "result": {
+              "id": "created",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": true,
+              "may_gc": true,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": true,
+              "may_reenter": true,
+              "may_mutate_shape": true
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "OGM-65 GC root identity transfer across a self-loop: allocate object before entering the loop",
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "e0",
+            "effect_out": "e1",
+            "exception": {
+              "kind": "propagate"
+            }
+          }
+        ],
+        "terminator": {
+          "kind": "jump",
+          "target": "loop",
+          "arguments": [
+            "created",
+            "should_exit",
+            "e1"
+          ],
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 GC root identity transfer across a self-loop: enter loop with allocation result and branch condition",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "loop",
+        "parameters": [
+          {
+            "id": "loop_ref",
+            "kind": "value",
+            "semantic_type": "dynamic",
+            "representation": "boxed"
+          },
+          {
+            "id": "loop_should_exit",
+            "kind": "value",
+            "semantic_type": "boolean",
+            "representation": "i1"
+          },
+          {
+            "id": "e_loop",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "branch",
+          "condition": "loop_should_exit",
+          "then": {
+            "target": "exit",
+            "arguments": [
+              "loop_ref",
+              "e_loop"
+            ]
+          },
+          "else": {
+            "target": "loop",
+            "arguments": [
+              "loop_ref",
+              "loop_should_exit",
+              "e_loop"
+            ]
+          },
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 GC root identity transfer across a self-loop: branch to exit or preserve the same managed block parameter on a back-edge",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      },
+      {
+        "id": "exit",
+        "parameters": [
+          {
+            "id": "final_ref",
+            "kind": "value",
+            "semantic_type": "dynamic",
+            "representation": "boxed"
+          },
+          {
+            "id": "e_exit",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [],
+        "terminator": {
+          "kind": "return",
+          "value": "final_ref",
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 GC root identity transfer across a self-loop: return the loop-carried managed reference",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

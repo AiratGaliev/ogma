@@ -6,6 +6,7 @@ mod compiler;
 #[cfg(feature = "dap-transport")]
 mod dap;
 mod module_source;
+mod packaging;
 mod runner;
 mod rust_codegen;
 

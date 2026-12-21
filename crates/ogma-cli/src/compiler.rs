@@ -8,12 +8,17 @@ use crate::module_source::compile_dependency_graph;
 use crate::rust_codegen::{
     ArtifactModule, render as render_rust_module, rust_source_path, validate_output,
 };
-use ogma_compiler::{CompileFailure, compile_to_bytecode};
+use ogma_compiler::{CompileFailure, compile};
+#[cfg(feature = "cranelift-candidate")]
+use ogma_cranelift_candidate::{NativeCompilationDecision, NativeObject};
 use ogma_frontend::{
     DiagnosticSeverity, ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse,
     parse_typescript,
 };
+use ogma_node_compat::NodePackageResolver;
 use oxc_allocator::Allocator;
+#[cfg(feature = "cranelift-candidate")]
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +51,11 @@ pub(crate) struct CompileOptions {
     pub(crate) goal: SourceGoal,
     pub(crate) language: SourceLanguage,
     pub(crate) emit: EmitFormat,
+    pub(crate) node_package_resolver: Option<NodePackageResolver>,
+    /// Feature-filtered static Host Module catalogue selected by OGM-68.
+    pub(crate) host_modules: Vec<ogma_hybrid_artifacts::HostModuleDefinition>,
+    /// Optional native object output directory. None means portable-only compilation.
+    pub(crate) native_output_directory: Option<PathBuf>,
 }
 
 pub(crate) struct CompileSummary {
@@ -53,6 +63,12 @@ pub(crate) struct CompileSummary {
     pub(crate) rust_sources: Vec<PathBuf>,
     pub(crate) function_count: usize,
     pub(crate) module: bool,
+    /// Native candidates accepted by the strict experimental Cranelift candidate F64 profile.
+    #[cfg(feature = "cranelift-candidate")]
+    pub(crate) native_objects: Vec<NativeObject>,
+    /// Stable native lowering fallback reasons keyed by canonical Core IR function id.
+    #[cfg(feature = "cranelift-candidate")]
+    pub(crate) native_fallback_reasons: BTreeMap<String, Vec<String>>,
 }
 
 pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, String> {
@@ -88,12 +104,23 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
     let source_parent = source_path
         .parent()
         .ok_or_else(|| format!("source {} has no parent directory", source_path.display()))?;
-    let source_root = fs::canonicalize(source_parent).map_err(|error| {
-        format!(
-            "cannot resolve source root {}: {error}",
-            source_parent.display()
-        )
-    })?;
+    let source_root = if let Some(resolver) = &options.node_package_resolver {
+        resolver.package_graph().project_root().to_path_buf()
+    } else {
+        fs::canonicalize(source_parent).map_err(|error| {
+            format!(
+                "cannot resolve source root {}: {error}",
+                source_parent.display()
+            )
+        })?
+    };
+    if !source_path.starts_with(&source_root) {
+        return Err(format!(
+            "source {} is outside the selected package graph root {}",
+            source_path.display(),
+            source_root.display()
+        ));
+    }
     let source_id = source_id(&source_root, &source_path)?;
     let uri = source_uri(&source_id, &source_path);
     let source = SourceFile::new(source_id.clone(), uri, None, source_text)
@@ -134,8 +161,48 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
         }
     }
 
-    let compiled = compile_to_bytecode(&parsed)
+    // Run the production frontend/compiler once. The very same canonical Core IR documents
+    // feed both OGMB and Cranelift; native rejection always retains the corresponding OGMB.
+    let core_ir = compile(&parsed)
         .map_err(|failure| render_compile_failure(&source_path.display().to_string(), failure))?;
+    let compiled = core_ir
+        .emit_bytecode()
+        .map_err(|failure| render_compile_failure(&source_path.display().to_string(), failure))?;
+    #[cfg(feature = "cranelift-candidate")]
+    let (native_objects, native_fallback_reasons) = {
+        let mut native_objects = Vec::new();
+        let mut native_fallback_reasons = BTreeMap::new();
+        if let Some(native_output_directory) = &options.native_output_directory {
+            fs::create_dir_all(native_output_directory).map_err(|error| {
+                format!(
+                    "cannot create native object output directory {}: {error}",
+                    native_output_directory.display()
+                )
+            })?;
+            for document in &core_ir.functions {
+                match ogma_cranelift_candidate::compile_function(document, native_output_directory)
+                    .map_err(|error| {
+                        format!(
+                            "cannot run experimental Cranelift candidate lowering for function {:?}: {error:#}",
+                            document.function.id
+                        )
+                    })? {
+                    NativeCompilationDecision::Native(native) => native_objects.push(native),
+                    NativeCompilationDecision::PortableFallback { reasons } => {
+                        native_fallback_reasons.insert(document.function.id.clone(), reasons);
+                    }
+                }
+            }
+        }
+        (native_objects, native_fallback_reasons)
+    };
+    #[cfg(not(feature = "cranelift-candidate"))]
+    if options.native_output_directory.is_some() {
+        return Err(
+            "native object output requires rebuilding ogma-cli with --features cranelift-candidate"
+                .to_owned(),
+        );
+    }
     let module_descriptor = compiled.module.as_ref();
     let module = module_descriptor.map(ModuleDescriptorData::from);
     if (options.goal == SourceGoal::Module) != module.is_some() {
@@ -144,8 +211,21 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
                 .to_owned(),
         );
     }
+    if module_descriptor.is_none() && !options.host_modules.is_empty() {
+        return Err(
+            "static Host Modules can only be linked into a Module-goal application entry"
+                .to_owned(),
+        );
+    }
     let (dependency_modules, resolved_requests) = if let Some(descriptor) = module_descriptor {
-        let graph = compile_dependency_graph(&source_path, &descriptor.id, &descriptor.requests)?;
+        let graph = compile_dependency_graph(
+            &source_root,
+            &source_path,
+            &descriptor.id,
+            &descriptor.requests,
+            options.node_package_resolver.as_ref(),
+            &options.host_modules,
+        )?;
         (graph.modules, graph.resolved_requests)
     } else {
         (Vec::new(), Vec::new())
@@ -272,6 +352,10 @@ pub(crate) fn compile_file(options: CompileOptions) -> Result<CompileSummary, St
         rust_sources,
         function_count: compiled.functions.len() + dependency_function_count,
         module: manifest.module.is_some(),
+        #[cfg(feature = "cranelift-candidate")]
+        native_objects,
+        #[cfg(feature = "cranelift-candidate")]
+        native_fallback_reasons,
     })
 }
 
@@ -402,5 +486,113 @@ pub(crate) fn render_compile_failure(source_label: &str, failure: CompileFailure
             })
             .collect::<Vec<_>>()
             .join("\n"),
+    }
+}
+
+#[cfg(all(test, feature = "cranelift-candidate"))]
+mod native_codegen_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_NATIVE_TEST: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ogma-native-codegen-{}-{}",
+                std::process::id(),
+                NEXT_NATIVE_TEST.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create native codegen test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn production_frontend_core_ir_emits_native_and_portable_fallback_candidates() {
+        let directory = TestDirectory::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/backend-codegen/sources/ogm63-source-branch.js");
+        let output = directory.0.join("entry.ogmb");
+        let native_directory = directory.0.join("native");
+        let summary = compile_file(CompileOptions {
+            source,
+            output,
+            goal: SourceGoal::Script,
+            language: SourceLanguage::JavaScript,
+            emit: EmitFormat::Ogmb,
+            node_package_resolver: None,
+            host_modules: Vec::new(),
+            native_output_directory: Some(native_directory.clone()),
+        })
+        .expect("compile production frontend and shared Core IR");
+
+        assert!(
+            summary
+                .native_objects
+                .iter()
+                .any(|native| native.function_name == "ogm63_source_branch"),
+            "the verified pure Number/F64 source branch should be accepted by experimental Cranelift candidate"
+        );
+        assert!(
+            summary.native_fallback_reasons.contains_key(
+                &summary
+                    .native_fallback_reasons
+                    .keys()
+                    .find(|id| {
+                        summary.native_fallback_reasons[*id]
+                            .iter()
+                            .any(|reason| reason.starts_with("native."))
+                    })
+                    .expect("at least one explicit fallback function")
+                    .clone()
+            ),
+            "unsupported source functions must retain explicit fallback diagnostics"
+        );
+        assert!(
+            summary.native_objects.iter().all(|native| {
+                native_directory
+                    .join(
+                        Path::new(&native.relative_path)
+                            .file_name()
+                            .expect("native object file name"),
+                    )
+                    .is_file()
+            }),
+            "every emitted native object must exist in the compile output"
+        );
+        assert!(
+            summary.output.is_file(),
+            "the exact same Core IR must also produce the portable OGMB artifact"
+        );
+    }
+
+    #[test]
+    fn portable_compile_does_not_emit_or_link_native_backend_artifacts() {
+        let directory = TestDirectory::new();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../benchmarks/backend-codegen/sources/ogm63-source-branch.js");
+        let output = directory.0.join("entry.ogmb");
+        let summary = compile_file(CompileOptions {
+            source,
+            output,
+            goal: SourceGoal::Script,
+            language: SourceLanguage::JavaScript,
+            emit: EmitFormat::Ogmb,
+            node_package_resolver: None,
+            host_modules: Vec::new(),
+            native_output_directory: None,
+        })
+        .expect("portable compilation");
+        assert!(summary.native_objects.is_empty());
+        assert!(summary.native_fallback_reasons.is_empty());
     }
 }

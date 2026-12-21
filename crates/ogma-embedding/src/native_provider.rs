@@ -463,6 +463,12 @@ impl NativeProviderRegistry {
         Ok(())
     }
 
+    /// Returns whether a concrete Rust implementation is registered for this provider.
+    #[must_use]
+    pub fn has_provider_implementation(&self, provider_id: &str) -> bool {
+        self.implementations.contains_key(provider_id)
+    }
+
     /// Returns a typed clone of the Provider's shared Rust service object.
     pub fn provider_implementation<T: Any>(
         &self,

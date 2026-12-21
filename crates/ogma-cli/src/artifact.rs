@@ -535,6 +535,53 @@ fn validate_module_descriptor(module: &ModuleDescriptorData) -> Result<(), Strin
     Ok(())
 }
 
+fn valid_module_request_specifier(specifier: &str) -> bool {
+    if specifier.is_empty()
+        || specifier.contains(char::from(0))
+        || specifier.contains(char::from(92))
+        || specifier.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+
+    let safe_segments = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('/')
+            && !value.ends_with('/')
+            && value
+                .split('/')
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    };
+    let relative = specifier.starts_with("./") || specifier.starts_with("../");
+    let application_host = specifier.strip_prefix("ogma:").is_some_and(|value| {
+        !value.is_empty()
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/' | b'@')
+            })
+            && safe_segments(value)
+    });
+    let package_import = specifier
+        .strip_prefix('#')
+        .is_some_and(|value| safe_segments(value) && !value.starts_with('#'));
+    let bare_package = !specifier.starts_with("./")
+        && !specifier.starts_with("../")
+        && !specifier.starts_with('/')
+        && !specifier.starts_with('#')
+        && !specifier.contains(':')
+        && safe_segments(specifier)
+        && (!specifier.starts_with('@')
+            || specifier
+                .split('/')
+                .next()
+                .is_some_and(|scope| scope.len() > 1)
+                && specifier
+                    .split('/')
+                    .nth(1)
+                    .is_some_and(|name| !name.is_empty()));
+
+    relative || application_host || package_import || bare_package
+}
+
 fn validate_resolved_requests(manifest: &UnitManifest) -> Result<(), String> {
     let Some(root) = &manifest.module else {
         if manifest.resolved_requests.is_empty() {
@@ -569,11 +616,11 @@ fn validate_resolved_requests(manifest: &UnitManifest) -> Result<(), String> {
     if actual != expected {
         return Err("compilation-unit resolver mappings do not cover the complete static module request graph".to_owned());
     }
-    if manifest.resolved_requests.iter().any(|mapping| {
-        !(mapping.specifier.starts_with("./") || mapping.specifier.starts_with("../"))
-            || mapping.specifier.contains('\\')
-            || mapping.specifier.contains('\0')
-    }) {
+    if manifest
+        .resolved_requests
+        .iter()
+        .any(|mapping| !valid_module_request_specifier(&mapping.specifier))
+    {
         return Err(
             "compilation-unit contains an unsupported non-relative module request".to_owned(),
         );
@@ -1005,6 +1052,53 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_module_specifiers_accept_only_static_relative_package_and_host_requests() {
+        for specifier in [
+            "./math.js",
+            "../shared/math.mjs",
+            "strip-ansi",
+            "strip-ansi/index.js",
+            "@ogma/fixture",
+            "@ogma/fixture/feature",
+            "#internal",
+            "#internal/feature",
+            "ogma:test-host",
+            "ogma:crypto/hash",
+        ] {
+            assert!(
+                valid_module_request_specifier(specifier),
+                "valid module request {specifier:?} was rejected"
+            );
+        }
+
+        for specifier in [
+            "",
+            "/absolute/module.js",
+            "\\absolute\\module.js",
+            "package//empty-segment",
+            "package/./local",
+            "package/../escape",
+            "@scope",
+            "@scope//package",
+            "#",
+            "#/absolute",
+            "#internal/../escape",
+            "ogma:",
+            "ogma:/absolute",
+            "ogma:../../escape",
+            "node:path",
+            "package with whitespace",
+            "package\\subpath",
+            "package\\0subpath",
+        ] {
+            assert!(
+                !valid_module_request_specifier(specifier),
+                "invalid module request {specifier:?} was accepted"
+            );
+        }
+    }
 
     #[test]
     fn compilation_unit_writer_enforces_the_same_aggregate_limit_as_the_reader() {

@@ -1,0 +1,104 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm65_native_gc_copy",
+    "name": "native_gc_reference_copy",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "object",
+        "representation": "object_ref",
+        "name": "arg",
+        "binding": "bind_arg"
+      }
+    ],
+    "return": {
+      "semantic_type": "object",
+      "representation": "object_ref"
+    },
+    "source_files": [
+      {
+        "id": "ogm65",
+        "path": "benchmarks/backend-codegen/fixtures/ogm65-native-gc-copy.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm65",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "object",
+          "representation": "object_ref"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "copy_gc_reference",
+            "op": "js.copy",
+            "operands": ["arg"],
+            "result": {
+              "id": "copied",
+              "kind": "value",
+              "semantic_type": "object",
+              "representation": "object_ref"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": false,
+              "may_gc": true,
+              "may_throw": false,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "OGM-65 native GC reference-copy safepoint proof",
+              "scope": null,
+              "bindings": ["bind_arg"],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "e0",
+            "effect_out": "e1",
+            "exception": null
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "copied",
+          "source": {
+            "origin": "generated",
+            "reason": "OGM-65 native GC reference-copy safepoint proof",
+            "scope": null,
+            "bindings": ["bind_arg"],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

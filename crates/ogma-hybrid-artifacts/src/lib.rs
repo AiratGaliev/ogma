@@ -6,7 +6,7 @@
 use anyhow::{Context as _, Result, ensure};
 use object::{Object, ObjectSymbol};
 pub use ogma_bytecode::sha256_hex;
-use ogma_bytecode::verify_register_artifact_from_manifest;
+use ogma_bytecode::{parse_json_strict, verify_register_artifact_from_manifest};
 use ogma_embedding::{
     CargoProviderTarget, CargoResolvedGraph, CargoResolvedPackage, MAX_NATIVE_PROVIDER_CLOSURE,
     MAX_NATIVE_PROVIDER_DEPTH, NATIVE_PROVIDER_DESCRIPTOR_VERSION, NativeProviderBuildPlan,
@@ -629,15 +629,17 @@ fn unique_native_provider_values(field: &str, values: Vec<String>) -> Result<BTr
 
 /// Parses and validates a versioned Native Provider descriptor JSON document.
 ///
-/// The typed serde contract rejects unknown fields and duplicate object keys. Array values
-/// are checked for uniqueness before constructing the typed Host Integration descriptor.
-/// Runtime registration performs semantic validation again, so JSON parsing is not a trust
-/// boundary.
+/// Strict JSON parsing rejects duplicate object keys and excessive nesting before
+/// deserialization; the typed serde contract rejects unknown fields. Array values are checked
+/// for uniqueness before constructing the typed Host Integration descriptor. Runtime
+/// registration performs semantic validation again, so JSON parsing is not a trust boundary.
 pub fn native_provider_descriptor_from_json(
     descriptor_json: &str,
 ) -> Result<NativeProviderDescriptorV1> {
-    let parsed: NativeProviderDescriptorJson = serde_json::from_str(descriptor_json)
-        .context("Native Provider descriptor is not valid JSON or violates its v1 JSON shape")?;
+    let descriptor_value = parse_json_strict(descriptor_json.as_bytes())
+        .context("Native Provider descriptor is not strict JSON")?;
+    let parsed: NativeProviderDescriptorJson = serde_json::from_value(descriptor_value)
+        .context("Native Provider descriptor violates its v1 JSON shape")?;
     ensure!(
         parsed.descriptor_version == NATIVE_PROVIDER_DESCRIPTOR_VERSION,
         "unsupported Native Provider descriptor version"
@@ -1003,8 +1005,8 @@ pub fn runtime_component_profile_from_report_json(
     report_json: &str,
     profile_id: &str,
 ) -> Result<RuntimeComponentProfileRecord> {
-    let report: serde_json::Value =
-        serde_json::from_str(report_json).context("runtime profile report is not valid JSON")?;
+    let report: serde_json::Value = parse_json_strict(report_json.as_bytes())
+        .context("runtime profile report is not strict JSON")?;
     ensure!(
         report.get("result").and_then(serde_json::Value::as_str) == Some("PASS")
             && report
@@ -2220,7 +2222,13 @@ fn normalize_module_references(references: Vec<ModuleReference>) -> Vec<ModuleRe
         .collect()
 }
 
-fn resolve_module_graph(
+/// Resolves the authoritative Host Module, capability, feature and Native Provider
+/// closure for a target-specific application dependency plan.
+///
+/// This is the same resolver used by OGM-68 manifest construction. Build planners may
+/// call it before native linking is available to inspect a deterministic dependency plan;
+/// an executable application must still link/register the corresponding host modules.
+pub fn resolve_module_graph(
     input: ModuleGraphInput,
     target_triple: &str,
     runtime_abi: RuntimeAbiRecord,
@@ -3313,8 +3321,9 @@ fn is_sha256(value: &str) -> bool {
 pub fn validate_manifest_path(path: &Path) -> Result<HybridManifest> {
     let bytes =
         fs::read(path).with_context(|| format!("read hybrid manifest {}", path.display()))?;
+    let manifest_value = parse_json_strict(&bytes).context("hybrid manifest is not strict JSON")?;
     let manifest: HybridManifest =
-        serde_json::from_slice(&bytes).context("parse hybrid manifest")?;
+        serde_json::from_value(manifest_value).context("parse hybrid manifest")?;
     ensure!(
         manifest.to_deterministic_json()? == bytes,
         "hybrid manifest is not canonical deterministic JSON"
@@ -3330,6 +3339,19 @@ mod tests {
     use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
     use ogma_node_compat::{NODE_PROFILE_VERSION, NODE_REFERENCE_VERSION};
     use oxc_allocator::Allocator;
+
+    #[test]
+    fn versioned_native_entry_signature_requires_the_ogm68_v_suffix() {
+        assert!(is_versioned_signature(
+            "ogma.native-f64:args=2:return=f64:work=16.v1"
+        ));
+        assert!(!is_versioned_signature(
+            "ogma.native-f64/v1:args=2:return=f64:work=16"
+        ));
+        assert!(!is_versioned_signature(
+            "ogma.native-f64:args=2:return=f64:work=16.v0"
+        ));
+    }
 
     fn portable_artifacts() -> Vec<PortableArtifactInput> {
         let allocator = Allocator::default();
@@ -3702,6 +3724,15 @@ mod tests {
             runtime_component_profile_from_report_json(&failed, "portable-interpreter-release")
                 .is_err()
         );
+        let duplicate = report.replace(
+            r#""result": "PASS","#,
+            r#""result": "PASS", "result": "FAIL","#,
+        );
+        assert!(
+            runtime_component_profile_from_report_json(&duplicate, "portable-interpreter-release")
+                .is_err(),
+            "runtime profile reports must reject duplicate JSON keys",
+        );
     }
 
     #[test]
@@ -3719,6 +3750,16 @@ mod tests {
         assert_eq!(
             descriptor.required_cargo_features,
             BTreeSet::from(["digest".to_owned(), "random".to_owned()])
+        );
+        let duplicate =
+            include_str!("../../../contracts/native-providers/v1/fixtures/crypto-provider.json")
+                .replace(
+                    r#""descriptorVersion": 1,"#,
+                    r#""descriptorVersion": 1, "descriptorVersion": 1,"#,
+                );
+        assert!(
+            native_provider_descriptor_from_json(&duplicate).is_err(),
+            "Native Provider descriptors must reject duplicate JSON keys",
         );
 
         let unknown = native_provider_descriptor_from_json(include_str!(

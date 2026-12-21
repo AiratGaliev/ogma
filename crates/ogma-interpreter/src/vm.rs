@@ -289,6 +289,20 @@ pub trait Host {
         Err(HostError::Denied)
     }
 
+    /// Attempts a guarded native F64 entry for an ordinary JavaScript function call.
+    ///
+    /// Returning None means that no native entry is available or that a primitive
+    /// guard did not match. The VM then executes the original verified OGMB body.
+    /// Native entries use the active Runtime GC frame and execution-budget APIs.
+    fn call_native_f64_with_context(
+        &mut self,
+        _context: &mut HostCallContext<'_>,
+        _function_id: &str,
+        _arguments: &[Value],
+    ) -> Result<Option<HostCallCompletion>, HostError> {
+        Ok(None)
+    }
+
     /// Creates a host dispatcher that shares the same callback registry for reentrant calls.
     ///
     /// The default denies reentry. Implementations must return an independent
@@ -2968,6 +2982,7 @@ impl ExecutableModule {
                 } else {
                     self.prepare_child_call(
                         heap,
+                        host,
                         options,
                         state,
                         frame,
@@ -2978,6 +2993,7 @@ impl ExecutableModule {
                         &arguments,
                         PendingKind::Call,
                         offset,
+                        debugger,
                     )
                 }
             }
@@ -3068,6 +3084,7 @@ impl ExecutableModule {
                     let _ = heap.function_id(new_target)?;
                     self.prepare_child_call(
                         heap,
+                        host,
                         options,
                         state,
                         frame,
@@ -3078,6 +3095,7 @@ impl ExecutableModule {
                         &arguments,
                         PendingKind::Construct(instance),
                         offset,
+                        debugger,
                     )
                 }
             }
@@ -3373,19 +3391,21 @@ impl ExecutableModule {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_child_call(
+    fn prepare_child_call<H: Host + ?Sized>(
         &self,
         heap: &mut Heap,
+        host: &mut H,
         options: &ExecutionOptions,
         state: &mut ExecutionState,
-        caller: &VmFrame,
-        _scope: ScopeToken,
+        caller: &mut VmFrame,
+        scope: ScopeToken,
         destination: u16,
         callee: Value,
         this_argument: Value,
         arguments: &[Value],
         pending_kind: PendingKind,
         offset: u32,
+        debugger: Option<&mut DebuggerSession>,
     ) -> Result<Step, InterpreterError> {
         if let Some(reason) = state.poll(true) {
             return Ok(Step::Complete(ExecutionCompletion::Interrupted(reason)));
@@ -3416,6 +3436,66 @@ impl ExecutableModule {
                 requested_bytes: requested_stack_bytes,
             });
         }
+
+        // Only ordinary, receiver-free calls may use the first native profile.
+        // Constructors and debugger sessions stay on the portable interpreter.
+        if matches!(&pending_kind, PendingKind::Call)
+            && this_argument.is_undefined()
+            && debugger.is_none()
+        {
+            let native_result = {
+                let mut call_context = HostCallContext {
+                    heap,
+                    state,
+                    debugger: None,
+                    options,
+                    parent_depth: caller.depth,
+                    this_value: this_argument,
+                    module: Some(self),
+                    reentrant_host: None,
+                    reentrant_allowed: false,
+                    call_site: Some((caller.image.as_ref(), offset)),
+                    call_site_location: None,
+                    call_site_cache: OnceCell::new(),
+                };
+                host.call_native_f64_with_context(&mut call_context, function_id, arguments)
+            };
+            match native_result {
+                Ok(Some(HostCallCompletion::Normal(value))) => {
+                    heap.scope_root(scope, value)?;
+                    write_register(heap, caller, destination, RegisterValue::Value(value))?;
+                    return Ok(Step::Continue {
+                        next_pc: caller.pc + 1,
+                        back_edge: false,
+                    });
+                }
+                Ok(Some(HostCallCompletion::Throw(value))) => {
+                    heap.scope_root(scope, value)?;
+                    return Ok(Step::Complete(ExecutionCompletion::Throw(value)));
+                }
+                Ok(Some(HostCallCompletion::Interrupted(reason))) => {
+                    return Ok(Step::Complete(ExecutionCompletion::Interrupted(reason)));
+                }
+                Ok(None) => {}
+                Err(HostError::Denied) => {
+                    return Err(InterpreterError::HostCapabilityDenied(
+                        "native function entry".to_owned(),
+                    ));
+                }
+                Err(HostError::WrongRuntime) => return Err(InterpreterError::HostRuntimeMismatch),
+                Err(HostError::Runtime(error)) => return Err(InterpreterError::Runtime(error)),
+                Err(HostError::Panicked) => return Err(InterpreterError::HostCallbackPanicked),
+                Err(HostError::CallbackFailed) => return Err(InterpreterError::HostCallbackFailed),
+                Err(HostError::InvalidCompletion) => {
+                    return Err(InterpreterError::InvalidHostCompletion);
+                }
+                Err(HostError::Throw(value)) => {
+                    heap.scope_root(scope, value)?;
+                    return Ok(Step::Complete(ExecutionCompletion::Throw(value)));
+                }
+            }
+        }
+
         let activation = heap.enter_function_call(
             callee,
             &image.definition,
