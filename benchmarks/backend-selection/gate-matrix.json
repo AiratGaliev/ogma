@@ -1,8 +1,8 @@
 {
-  "schema_version": 7,
+  "schema_version": 8,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "d90c34c107b5453af5da44860d72e31a6c28186c",
+  "audited_revision": "40f161f797f1b371058029b6b03f36b5d4f63f0c",
   "final_verified_head": "d90c34c107b5453af5da44860d72e31a6c28186c",
   "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
   "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
@@ -1419,6 +1419,116 @@
       "Whole-consumer native latency, compile/link costs, peak RSS/heap/GC/helper/boxing costs and shipped package footprint remain unmeasured on ratified product targets.",
       "Production native debug metadata and debugger integration (variable locations, inline info, CFI/unwind, frame reconstruction and source stepping) remain with OGM-69/70; the current DWARF5 companion is a feasibility probe only.",
       "Full transitive licensing/MSRV audit and long-term toolchain maintenance assessment remain incomplete."
+    ]
+  },
+  "latest_reassessment": {
+    "date": "2026-12-20",
+    "baseline_revision": "40f161f797f1b371058029b6b03f36b5d4f63f0c",
+    "decision": "NO_GO",
+    "production_backend": null,
+    "production_codegen_crate_added": false,
+    "preferred_candidate_for_next_round": "cranelift",
+    "preferred_candidate_is_production_selection": false,
+    "approved_production_targets": [],
+    "experimental_proof_targets": [
+      {
+        "triple": "x86_64-unknown-linux-gnu",
+        "status": "native object/link/execute and bounded Runtime/GC/transition/debug proofs; experimental CI host only"
+      }
+    ],
+    "unverified_targets": [
+      {
+        "triple": "aarch64-unknown-linux-gnu",
+        "status": "target lookup only; no native link/execute or physical low-/mid-range device proof"
+      },
+      {
+        "triple": "x86_64-pc-windows-msvc",
+        "status": "target lookup only; no native link/execute proof"
+      },
+      {
+        "triple": "aarch64-apple-darwin",
+        "status": "target lookup only; no native link/execute or physical Apple Silicon proof"
+      },
+      {
+        "triple": "x86_64-apple-darwin",
+        "status": "no native object/link/execute evidence in the reviewed OGM-62 report"
+      }
+    ],
+    "newly_merged_evidence": [
+      {
+        "issue": "OGM-66",
+        "pr": 73,
+        "head": "ff0e82e4e0cb8acff1b17416ed1f1bcc54517f59",
+        "ci_run": 49628322655,
+        "conclusion": "success",
+        "scope": "bounded native-to-interpreter adapter proof; general Core IR js.call/host.call lowering remains fail-closed"
+      },
+      {
+        "issue": "OGM-67",
+        "pr": 74,
+        "head": "60ed8c5b06938330c7dedff021e8b7d37f52a0e0",
+        "ci_run": 49778830612,
+        "conclusion": "success",
+        "scope": "canonical Number/F64 loop polling proof"
+      },
+      {
+        "issue": "OGM-68",
+        "pr": 75,
+        "head": "b6ac89321c4377d6ceece12e5c2a7bbbfc04d1d1",
+        "ci_run": 49992241497,
+        "conclusion": "success",
+        "scope": "hybrid manifest and host-proof-only native/fallback selection"
+      },
+      {
+        "issue": "OGM-69",
+        "pr": 76,
+        "head": "87968a26d65971a040fa0215b5bf7caea13419c1",
+        "ci_run": 50103064144,
+        "conclusion": "success",
+        "scope": "bounded x86_64 Linux DWARF 5 artifacts"
+      },
+      {
+        "issue": "OGM-70",
+        "pr": 77,
+        "head": "ca9b96f98b45d332ce2ba8a99708c1d570c632e0",
+        "ci_run": 50319562591,
+        "conclusion": "success",
+        "scope": "Debugger/DAP native-frame integration with host-backed fixture; not generated production AOT"
+      },
+      {
+        "issue": "OGM-71",
+        "pr": 78,
+        "head": "8fcd3c5b2e1534a59cc54cec593528f31dfa3378",
+        "ci_run": 50372663907,
+        "conclusion": "success",
+        "scope": "five canonical Core IR fixtures and bounded source proof; product target matrix explicitly empty"
+      }
+    ],
+    "consumer_audit": {
+      "name": "cge-experiments Brick Breaker",
+      "functions": 16,
+      "accepted_by_current_ogm63_lowerer_for_aot": 0,
+      "portable_fallback": 16,
+      "classification_scope": "task-scoped lower_function pass; zero current accepts does not prove inherent AOT ineligibility",
+      "baseline_ogm30_native_eligibility": "not_assessed",
+      "native_lifecycle_executed": false
+    },
+    "remaining_hard_gates": [
+      "Representative production-produced Core IR workload corpus across both candidates and general native source-call/host-call lowering.",
+      "At least one genuinely AOT-eligible real consumer function executed through the complete EngineApi/Runtime/host lifecycle with portable fallback.",
+      "Core IR/JS independent-lane SIMD evidence with real alias/type guards, tails and semantic parity; Cranelift auto-vectorization assessed.",
+      "Whole-consumer compile/link, runtime latency, heap/GC/helper/boxing, cold-start, RSS and shipped-package cost.",
+      "Ratified OS/ABI/minimum-CPU target matrix plus real object/relocation/link/execute proof on every claimed target; physical ARM64 evidence where required.",
+      "Exception/debugger and toolchain/license/MSRV risks reconciled with real generated production artifacts."
+    ],
+    "decision_record": "benchmarks/backend-selection/reassessment-2026-12-20.md",
+    "ci_runs": [
+      "https://github.com/AiratGaliev/ogma/actions/runs/49628322655",
+      "https://github.com/AiratGaliev/ogma/actions/runs/49778830612",
+      "https://github.com/AiratGaliev/ogma/actions/runs/49992241497",
+      "https://github.com/AiratGaliev/ogma/actions/runs/50103064144",
+      "https://github.com/AiratGaliev/ogma/actions/runs/50319562591",
+      "https://github.com/AiratGaliev/ogma/actions/runs/50372663907"
     ]
   }
 }
