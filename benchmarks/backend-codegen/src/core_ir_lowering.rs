@@ -61,7 +61,7 @@ pub enum NativeType {
     F64,
     /// Boolean stored as a one-byte value in the Cranelift ABI.
     I1,
-    /// Opaque GC-managed JavaScript reference carried as a non-dereferenced handle word.
+    /// Opaque boxed/managed JavaScript value word; native code only passes it through and never dereferences a heap object.
     GcRef,
 }
 
@@ -70,7 +70,14 @@ impl NativeType {
         match (semantic, representation) {
             (SemanticType::Number, Representation::F64) => Some(Self::F64),
             (SemanticType::Boolean, Representation::I1) => Some(Self::I1),
-            (SemanticType::Object, Representation::ObjectRef) => Some(Self::GcRef),
+            (_, Representation::Boxed)
+            | (SemanticType::String, Representation::StringRef)
+            | (SemanticType::Symbol, Representation::SymbolRef)
+            | (SemanticType::Bigint, Representation::BigintRef)
+            | (SemanticType::Object, Representation::ObjectRef)
+            | (SemanticType::Array, Representation::ArrayRef)
+            | (SemanticType::Function, Representation::FunctionRef)
+            | (SemanticType::Exception, Representation::ExceptionRef) => Some(Self::GcRef),
             _ => None,
         }
     }
@@ -185,6 +192,15 @@ pub enum NativeOperation {
     Copy { value: String },
     /// Managed object allocation delegated to the shared Runtime helper ABI.
     ObjectCreate,
+    /// JavaScript call delegated to the shared Runtime call ABI with an explicit receiver.
+    JsCall {
+        /// Callee Function handle.
+        callee: String,
+        /// Explicit JavaScript thisArg handle.
+        this_value: String,
+        /// JavaScript arguments in source evaluation order.
+        arguments: Vec<String>,
+    },
 }
 
 /// One native SSA instruction preserving the Core IR instruction identity.
@@ -737,6 +753,21 @@ fn result_fact(
                 constant: None,
             })
         }
+        "js.call"
+            if instruction.operands.len() >= 2
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && instruction.operands.iter().all(|operand| {
+                    facts
+                        .get(operand)
+                        .is_some_and(|fact| fact.value_type == NativeType::GcRef)
+                }) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
         "js.copy" if instruction.operands.len() == 1 => {
             let input = operand_fact(instruction, 0, facts)?;
             if NativeType::from_declaration(result.semantic_type, result.representation)
@@ -1166,10 +1197,68 @@ fn specialize_gc_frame_for_native_facts(
         .context("validate GC frame specialized to native value representations")?;
     Ok(frame)
 }
+/// Return true only for the deliberately narrow Core IR call-boundary profile
+/// that can be lowered through the shared Runtime ABI without synthesizing JS semantics.
+fn is_supported_reentrant_call_profile(
+    document: &FunctionDocument,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    let function = &document.function;
+    if instruction.op != "js.call"
+        || !function.captures.is_empty()
+        || function.blocks.len() != 1
+        || function.parameters.len() != 3
+        || function.parameters[0].semantic_type != SemanticType::Function
+        || function.parameters[0].representation != Representation::FunctionRef
+        || function.parameters[1..].iter().any(|parameter| {
+            parameter.semantic_type != SemanticType::Dynamic
+                || parameter.representation != Representation::Boxed
+        })
+        || function.return_signature.as_ref().is_none_or(|signature| {
+            signature.semantic_type != SemanticType::Dynamic
+                || signature.representation != Representation::Boxed
+        })
+        || instruction.operands.len() != function.parameters.len()
+        || instruction
+            .operands
+            .iter()
+            .zip(&function.parameters)
+            .any(|(operand, parameter)| operand != &parameter.id)
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return false;
+    }
+
+    let block = &function.blocks[0];
+    block.exception_parameter.is_none()
+        && block.instructions.len() == 1
+        && block.instructions[0].id == instruction.id
+        && block
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter, BlockParameter::Effect(_)))
+        && matches!(
+            &block.terminator,
+            Terminator::Return { value: Some(value), .. }
+                if instruction.result.as_ref().is_some_and(|result| result.id == *value)
+        )
+}
+
 /// Lower one verified function into the common native SSA form or return an
-/// explicit portable fallback decision. Entry parameters are specialized:
-/// only callers that have proven the declared Number/F64 signature may call
-/// this native symbol; dynamic callers must retain the portable path.
+/// explicit portable fallback decision. Entry values are specialized to proven
+/// scalar values or opaque callback-scoped Runtime handles; unsupported callers
+/// retain the portable path.
 pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let diagnostics = verify_document(document);
     if !diagnostics.is_empty() {
@@ -1255,10 +1344,15 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 "native.dynamic_add_fallback",
                 "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; only proven Number/F64 operands can use the native numeric path. Dynamic or boxed values must retain the portable Runtime semantics.",
             )),
-            "js.call" | "js.construct" => Some((
+            "js.call" if !is_supported_reentrant_call_profile(document, instruction) => Some((
                 "native.call_boundary_fallback",
-                "Calls and construction require the shared Runtime call convention, receiver/newTarget semantics, reentrancy and explicit completion propagation.",
+                "Only a single synchronous, explicit-receiver call with callback-scoped opaque handles can use this Runtime ABI profile; all other calls retain portable semantics.",
             )),
+            "js.construct" => Some((
+                "native.call_boundary_fallback",
+                "Construction requires the shared Runtime newTarget convention and completion propagation; retain it on portable OGMB.",
+            )),
+            "js.call" => None,
             "host.call" => Some((
                 "native.host_call_fallback",
                 "Host calls require the versioned host ABI, capability validation, callback lifetime and reentrant completion path.",
@@ -1339,6 +1433,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ))
             }
             "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
+            "js.call" if is_supported_reentrant_call_profile(document, instruction) => None,
             "js.object_create" if result_fact(instruction, &facts).is_some() => None,
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
@@ -1681,6 +1776,20 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 {
                     operation = Some(NativeOperation::ObjectCreate);
                 }
+                "js.call"
+                    if is_supported_reentrant_call_profile(document, instruction)
+                        && operand_facts.len() >= 2
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    operation = Some(NativeOperation::JsCall {
+                        callee: instruction.operands[0].clone(),
+                        this_value: instruction.operands[1].clone(),
+                        arguments: instruction.operands[2..].to_vec(),
+                    });
+                }
                 "js.copy"
                     if operand_facts.len() == 1
                         && operand_facts[0].value_type == result_fact.value_type =>
@@ -1721,6 +1830,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             | "js.subtract"
                             | "js.multiply"
                             | "js.object_create"
+                            | "js.call"
                     ) =>
                 {
                     reasons.push(fallback(
@@ -1737,6 +1847,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 && matches!(&operation, NativeOperation::ObjectCreate)
                 && result_fact.value_type == NativeType::GcRef
                 && operand_facts.is_empty();
+            let native_runtime_js_call = instruction.op == "js.call"
+                && matches!(&operation, NativeOperation::JsCall { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() >= 2
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
             let native_gc_reference_copy = instruction.op == "js.copy"
                 && instruction.effects.may_gc
                 && !instruction.effects.may_allocate
@@ -1754,8 +1871,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         .to_owned(),
                 );
             }
-            let elided_effects = if native_runtime_object_create {
-                // RuntimeObjectCreate preserves allocation/GC effects through the helper ABI.
+            let elided_effects = if native_runtime_object_create || native_runtime_js_call {
+                // Runtime helpers preserve allocation, GC, callback and completion effects.
                 Vec::new()
             } else if (matches!(
                 instruction.op.as_str(),
@@ -2054,6 +2171,17 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         | NativeOperation::ToNumberBoolean { value }
         | NativeOperation::Copy { value } => vec![value],
         NativeOperation::ObjectCreate => Vec::new(),
+        NativeOperation::JsCall {
+            callee,
+            this_value,
+            arguments,
+        } => {
+            let mut operands = Vec::with_capacity(arguments.len() + 2);
+            operands.push(callee);
+            operands.push(this_value);
+            operands.extend(arguments.iter());
+            operands
+        }
     }
 }
 
@@ -2528,6 +2656,36 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::JsCall {
+                    callee,
+                    this_value,
+                    arguments,
+                } => {
+                    if instruction.core_ir_operation != "js.call"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands.len() != arguments.len() + 2
+                        || instruction.operands.first() != Some(callee)
+                        || instruction.operands.get(1) != Some(this_value)
+                        || instruction.operands[2..] != arguments[..]
+                        || definitions.get(callee) != Some(&NativeType::GcRef)
+                        || definitions.get(this_value) != Some(&NativeType::GcRef)
+                        || arguments
+                            .iter()
+                            .any(|argument| definitions.get(argument) != Some(&NativeType::GcRef))
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime JS call {} has an invalid explicit-receiver ABI or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
             }
             if instruction.effects.is_effectful() {
                 let expected_effect = current_effect.ok_or_else(|| {
@@ -2592,6 +2750,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     &instruction.operation,
                 ),
                 ("js.object_create", NativeOperation::ObjectCreate)
+                    | ("js.call", NativeOperation::JsCall { .. })
             );
             let expected_elided_effects = if runtime_effects_preserved {
                 Vec::new()
@@ -2627,20 +2786,38 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
 
             let has_observable_effect_metadata =
                 instruction.effects.is_effectful() || instruction.exception.is_some();
-            if runtime_effects_preserved
+            if matches!(&instruction.operation, NativeOperation::ObjectCreate)
+                && runtime_effects_preserved
                 && (!instruction.operands.is_empty()
                     || instruction.result_type != NativeType::GcRef
                     || !instruction.effects.may_allocate
                     || !instruction.effects.may_gc
                     || instruction.effect_in.is_none()
                     || instruction.effect_out.is_none()
-                    || matches!(
-                        instruction.exception.as_ref(),
-                        Some(ExceptionFlow::Edge { .. })
-                    ))
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
             {
                 bail!(
                     "native verifier: Runtime object allocation {} lost its GC-capable helper contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::JsCall { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() < 3
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime JS call {} lost its explicit-receiver completion/GC helper contract",
                     instruction.id
                 );
             }
@@ -3187,6 +3364,12 @@ fn compile_cranelift_inner(
                     NativeOperation::ObjectCreate => {
                         bail!(
                             "Runtime object allocation {} requires the native-root-aware object linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::JsCall { .. } => {
+                        bail!(
+                            "Runtime JavaScript call {} requires the native-root-aware call-boundary linker",
                             instruction.id
                         )
                     }
@@ -3801,6 +3984,12 @@ fn compile_llvm_inner(
                 NativeOperation::ObjectCreate => {
                     bail!(
                         "Runtime object allocation {} requires the native-root-aware object linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::JsCall { .. } => {
+                    bail!(
+                        "Runtime JavaScript call {} requires the native-root-aware call-boundary linker",
                         instruction.id
                     )
                 }
@@ -5267,6 +5456,80 @@ mod tests {
             Some(ExceptionFlow::Edge { target, arguments })
                 if target == "handler" && arguments == &vec!["e1".to_owned()]
         ));
+    }
+
+    #[test]
+    fn verified_reentrant_js_call_lowers_only_through_the_shared_runtime_boundary() {
+        let document =
+            load_fixture("benchmarks/backend-codegen/fixtures/ogm66-native-js-call.json");
+        let decision = lower_function(&document).expect("lower narrow Core IR js.call");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("narrow Runtime-backed js.call should have an explicit native boundary plan");
+        };
+        let function = *function;
+        assert_eq!(function.parameters.len(), 3);
+        assert!(
+            function
+                .parameters
+                .iter()
+                .all(|parameter| parameter.value_type == NativeType::GcRef)
+        );
+        assert_eq!(function.return_type, NativeType::GcRef);
+        assert_eq!(function.gc_frame.root_slot_count, 4);
+        let instruction = &function.blocks[0].instructions[0];
+        assert_eq!(instruction.core_ir_operation, "js.call");
+        assert_eq!(
+            instruction.operation,
+            NativeOperation::JsCall {
+                callee: "callee".to_owned(),
+                this_value: "receiver".to_owned(),
+                arguments: vec!["numeric".to_owned()],
+            }
+        );
+        assert!(instruction.elided_effects.is_empty());
+        assert!(!instruction.exception_flow_elided);
+        let entry = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FunctionEntry)
+            .expect("entry root map");
+        let before = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == native_gc_liveness::NativeGcSafepointKind::InstructionBefore
+                    && map.instruction_id.as_deref() == Some("invoke_dynamic")
+            })
+            .expect("pre-call root map");
+        let after = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == native_gc_liveness::NativeGcSafepointKind::InstructionAfter
+                    && map.instruction_id.as_deref() == Some("invoke_dynamic")
+            })
+            .expect("post-call result root map");
+        let returned = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FunctionReturn)
+            .expect("return root map");
+        let cleanup = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FrameCleanup)
+            .expect("cleanup root map");
+        assert_eq!(entry.live_values, vec!["callee", "numeric", "receiver"]);
+        assert_eq!(before.live_values, entry.live_values);
+        assert_eq!(after.live_values, vec!["call_result"]);
+        assert_eq!(returned.live_values, vec!["call_result"]);
+        assert!(cleanup.live_values.is_empty());
+        verify_native_function(&function).expect("native call boundary plan passes verifier");
     }
 
     #[test]

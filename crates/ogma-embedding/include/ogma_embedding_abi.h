@@ -103,6 +103,7 @@ typedef struct OgmaNativeFrameDescriptorV1 {
     const OgmaNativeSafepointMapV1 *safepoints;
 } OgmaNativeFrameDescriptorV1;
 
+/* A live boxed JS value slot. The Heap traces value only when it is a managed reference. */
 typedef struct OgmaNativeRootSlotV1 {
     uint32_t slot;
     uint32_t reserved;

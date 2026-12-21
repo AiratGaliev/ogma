@@ -27,7 +27,7 @@ use inkwell::{
     types::BasicMetadataTypeEnum,
     values::BasicMetadataValueEnum,
 };
-use ogma_embedding::OgmaNativeRootSlotV1;
+use ogma_embedding::{NATIVE_ROOT_PROTOCOL_VERSION, OgmaNativeRootSlotV1};
 use std::{fs, path::Path};
 
 pub const ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
@@ -72,6 +72,41 @@ pub struct NativeGcCodegenPlan {
     pub cleanup: NativeGcMetadataMap,
 }
 
+/// Exact Core IR-derived ABI, root-slot and completion plan for a single `js.call`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeReentrantCallPlan {
+    /// Stable Runtime native frame identity derived from the Core IR function ID.
+    pub function_id: u64,
+    /// Complete slot reservation, including the call result.
+    pub root_slot_count: u32,
+    /// Stable Core IR call instruction identity.
+    pub operation_id: String,
+    /// Function SSA identity used as the callee.
+    pub callee: String,
+    /// Function SSA identity used as explicit `thisArg`.
+    pub this_value: String,
+    /// Explicit argument SSA identities, in evaluation order.
+    pub arguments: Vec<String>,
+    /// Native result SSA identity.
+    pub result: String,
+    /// Root slot receiving the Runtime completion value before return.
+    pub result_slot: u32,
+    /// Complete SSA-to-slot mapping used to materialize ABI input root records.
+    pub root_slots: Vec<native_gc_liveness::NativeGcRootValue>,
+    /// Ordered entry live roots.
+    pub entry: NativeGcMetadataMap,
+    /// Exact live roots immediately before the call helper.
+    pub before_call: NativeGcMetadataMap,
+    /// Exact result root after call completion.
+    pub after_call: NativeGcMetadataMap,
+    /// Exact result root at function return.
+    pub function_return: NativeGcMetadataMap,
+    /// Empty map used immediately before frame teardown.
+    pub cleanup: NativeGcMetadataMap,
+    /// All five maps in the descriptor's stable order.
+    pub ordered_safepoints: Vec<NativeGcMetadataMap>,
+}
+
 fn map_by_kind(
     function: &NativeFunction,
     kind: &str,
@@ -94,6 +129,118 @@ fn map_by_kind(
     Ok(NativeGcMetadataMap {
         id: map.id,
         live_slots: map.live_slots.clone(),
+    })
+}
+
+/// Build the exact one-call ABI and shadow-root plan from a verified Core IR lowering result.
+pub fn build_reentrant_call_codegen_plan(
+    function: &NativeFunction,
+) -> Result<NativeReentrantCallPlan> {
+    verify_native_function(function).context("verify Core IR-derived reentrant call plan")?;
+    ensure!(
+        function.parameters.len() == 3,
+        "OGM-66 call proof requires callee, thisArg and one argument"
+    );
+    ensure!(
+        function.return_type == NativeType::GcRef,
+        "OGM-66 call result must use an opaque managed handle"
+    );
+    ensure!(
+        function.blocks.len() == 1,
+        "OGM-66 call proof requires one block"
+    );
+    let block = &function.blocks[0];
+    ensure!(
+        block.instructions.len() == 1,
+        "OGM-66 call proof requires exactly one Core IR operation"
+    );
+    let instruction = &block.instructions[0];
+    let NativeOperation::JsCall {
+        callee,
+        this_value,
+        arguments,
+    } = &instruction.operation
+    else {
+        anyhow::bail!("OGM-66 proof requires the verified NativeOperation::JsCall");
+    };
+    ensure!(
+        instruction.core_ir_operation == "js.call" && instruction.result_type == NativeType::GcRef
+    );
+    ensure!(
+        arguments.len() == 1,
+        "OGM-66 first call-boundary profile supports exactly one explicit argument"
+    );
+    ensure!(
+        function
+            .parameters
+            .iter()
+            .all(|parameter| parameter.value_type == NativeType::GcRef)
+            && function.parameters[0].id == *callee
+            && function.parameters[1].id == *this_value
+            && function.parameters[2].id == arguments[0],
+        "OGM-66 native parameter order must be [callee, thisArg, argument]"
+    );
+    ensure!(
+        matches!(&block.terminator, NativeTerminator::Return { value, .. } if value == &instruction.result),
+        "OGM-66 call proof must return the call completion value directly"
+    );
+
+    let entry = map_by_kind(function, "FunctionEntry", None)?;
+    let before_call = map_by_kind(function, "InstructionBefore", Some(&instruction.id))?;
+    let after_call = map_by_kind(function, "InstructionAfter", Some(&instruction.id))?;
+    let function_return = map_by_kind(function, "FunctionReturn", None)?;
+    let cleanup = map_by_kind(function, "FrameCleanup", None)?;
+    let expected_inputs =
+        BTreeSet::from([callee.clone(), this_value.clone(), arguments[0].clone()]);
+    ensure!(entry.live_values.iter().cloned().collect::<BTreeSet<_>>() == expected_inputs);
+    ensure!(
+        before_call
+            .live_values
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            == expected_inputs
+    );
+    ensure!(entry.live_slots == before_call.live_slots && entry.live_slots.len() == 3);
+    ensure!(
+        after_call.live_values == [instruction.result.clone()] && after_call.live_slots.len() == 1
+    );
+    ensure!(function_return.live_values == [instruction.result.clone()]);
+    ensure!(function_return.live_slots == after_call.live_slots);
+    ensure!(cleanup.live_values.is_empty() && cleanup.live_slots.is_empty());
+    ensure!(function.gc_frame.root_slot_count == 4 && function.gc_frame.safepoints.len() == 5);
+    let result_slot = function
+        .gc_frame
+        .roots
+        .iter()
+        .find(|root| root.value_id == instruction.result)
+        .map(|root| root.slot)
+        .context("Core IR liveness omitted the returned call-result root slot")?;
+    ensure!(after_call.live_slots == [result_slot]);
+
+    let ordered_safepoints = vec![
+        entry.clone(),
+        before_call.clone(),
+        after_call.clone(),
+        function_return.clone(),
+        cleanup.clone(),
+    ];
+    Ok(NativeReentrantCallPlan {
+        function_id: function.gc_frame.function_id,
+        root_slot_count: function.gc_frame.root_slot_count,
+        operation_id: instruction.id.clone(),
+        callee: callee.clone(),
+        this_value: this_value.clone(),
+        arguments: arguments.clone(),
+        result: instruction.result.clone(),
+        result_slot,
+        root_slots: function.gc_frame.roots.clone(),
+        entry,
+        before_call,
+        after_call,
+        function_return,
+        cleanup,
+        ordered_safepoints,
     })
 }
 
@@ -1555,37 +1702,40 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
 
 /// Stable generated entry symbol for the bounded OGM-66 native→interpreter proof.
 pub const REENTRANT_CALL_ENTRY_SYMBOL: &str = "ogma_ogm66_native_call_probe";
-/// Embedded, independently checked native shadow-map metadata for the OGM-66 entry.
+/// Embedded, independently checked Core IR-derived OGM-66 call-boundary metadata.
 pub const REENTRANT_CALL_METADATA_SYMBOL: &str = "ogma_ogm66_native_call_metadata";
-pub const REENTRANT_CALL_FUNCTION_ID: u64 = 0x6601;
+pub const REENTRANT_CALL_PUBLISH_SYMBOL: &str = "ogma_ogm66_publish_completion_root";
 
-pub fn reentrant_call_metadata_bytes() -> Result<Vec<u8>> {
-    let total_size = 60_u32;
+/// Serialize the exact ABI, function identity and ordered GC maps consumed by the host.
+pub fn reentrant_call_metadata_bytes(plan: &NativeReentrantCallPlan) -> Result<Vec<u8>> {
+    const MAP_BYTES: u32 = 24;
+    const MAP_CAPACITY: usize = 4;
+    ensure!(plan.ordered_safepoints.len() == 5);
+    let total_size = 32_u32 + MAP_BYTES * plan.ordered_safepoints.len() as u32;
     let mut bytes = Vec::with_capacity(total_size as usize);
-    bytes.extend_from_slice(b"OGM66R01");
+    bytes.extend_from_slice(b"OGM66R02");
     bytes.extend_from_slice(&total_size.to_le_bytes());
     bytes.extend_from_slice(&1_u32.to_le_bytes());
-    bytes.extend_from_slice(&REENTRANT_CALL_FUNCTION_ID.to_le_bytes());
-    bytes.extend_from_slice(&3_u32.to_le_bytes());
-    bytes.extend_from_slice(&1_u32.to_le_bytes());
-    bytes.extend_from_slice(&28_u32.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.extend_from_slice(&3_u32.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
-    bytes.extend_from_slice(&1_u32.to_le_bytes());
-    bytes.extend_from_slice(&2_u32.to_le_bytes());
+    bytes.extend_from_slice(&plan.function_id.to_le_bytes());
+    bytes.extend_from_slice(&plan.root_slot_count.to_le_bytes());
+    bytes.extend_from_slice(&(plan.ordered_safepoints.len() as u32).to_le_bytes());
+    for map in &plan.ordered_safepoints {
+        ensure!(map.live_slots.len() <= MAP_CAPACITY);
+        bytes.extend_from_slice(&map.id.to_le_bytes());
+        bytes.extend_from_slice(&(map.live_slots.len() as u32).to_le_bytes());
+        for index in 0..MAP_CAPACITY {
+            let slot = map.live_slots.get(index).copied().unwrap_or(u32::MAX);
+            bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+    }
     ensure!(bytes.len() == total_size as usize);
     Ok(bytes)
 }
 
-/// Emit a small generated object which enters a native root frame, forces a
-/// collection, calls the versioned interpreter-call adapter, and leaves the frame.
-///
-/// This is deliberately a focused transition proof; it does not lower general
-/// Core IR js.call/host.call operations or select a production codegen backend.
-pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
-    let metadata_bytes = reentrant_call_metadata_bytes()?;
+/// Emit the bounded Core IR `js.call` plan using its exact native root frame and Runtime completion ABI.
+pub fn emit_reentrant_call_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
+    let plan = build_reentrant_call_codegen_plan(function)?;
+    let metadata_bytes = reentrant_call_metadata_bytes(&plan)?;
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed")?;
     flag_builder.set("is_pic", "true")?;
@@ -1600,7 +1750,7 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
     )?);
 
     let mut signature = module.make_signature();
-    for _ in 0..10 {
+    for _ in 0..11 {
         signature.params.push(AbiParam::new(types::I64));
     }
     signature.returns.push(AbiParam::new(types::I32));
@@ -1646,6 +1796,21 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
             types::I64,
         ],
     )?;
+    let publish_completion = imported_signature(
+        &mut module,
+        REENTRANT_CALL_PUBLISH_SYMBOL,
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+        ],
+    )?;
     let leave = imported_signature(
         &mut module,
         "ogma_native_frame_leave",
@@ -1672,9 +1837,27 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
         let call_arguments = args[7];
         let arguments_len = args[8];
         let completion = args[9];
-        let entry_safepoint = builder.ins().iconst(types::I32, 0);
+        let result_root = args[10];
+        let entry_safepoint = builder.ins().iconst(types::I32, i64::from(plan.entry.id));
+        let before_safepoint = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.before_call.id));
         let collect = builder.ins().iconst(types::I32, i64::from(COLLECT_FLAG));
-        let root_count = builder.ins().iconst(types::I64, 3);
+        // The descriptor reserves every SSA slot, including the future result.
+        // Entry and pre-call publication contain only the currently live inputs.
+        let input_root_count = builder
+            .ins()
+            .iconst(types::I64, plan.entry.live_slots.len() as i64);
+        let result_slot = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.result_slot));
+        let after_safepoint = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.after_call.id));
+        let return_safepoint = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.function_return.id));
+        let cleanup_safepoint = builder.ins().iconst(types::I32, i64::from(plan.cleanup.id));
 
         let call_status = |builder: &mut FunctionBuilder<'_>,
                            module: &mut ObjectModule,
@@ -1705,7 +1888,7 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
                 descriptor,
                 entry_safepoint,
                 roots,
-                root_count,
+                input_root_count,
                 frame_out,
             ],
         );
@@ -1717,10 +1900,10 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
                 runtime,
                 context_handle,
                 frame_out,
-                entry_safepoint,
+                before_safepoint,
                 collect,
                 roots,
-                root_count,
+                input_root_count,
             ],
         );
         call_status(
@@ -1735,6 +1918,22 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
                 call_arguments,
                 arguments_len,
                 completion,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            publish_completion,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                completion,
+                result_root,
+                result_slot,
+                after_safepoint,
+                return_safepoint,
+                cleanup_safepoint,
             ],
         );
         call_status(
@@ -1766,9 +1965,10 @@ pub fn emit_reentrant_call_cranelift(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// LLVM candidate for the same bounded OGM-66 native→interpreter transition.
-pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
-    let metadata_bytes = reentrant_call_metadata_bytes()?;
+/// LLVM candidate for the same verified Core IR OGM-66 explicit-receiver call boundary.
+pub fn emit_reentrant_call_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
+    let plan = build_reentrant_call_codegen_plan(function)?;
+    let metadata_bytes = reentrant_call_metadata_bytes(&plan)?;
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
@@ -1797,6 +1997,7 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
     let i64_type = context.i64_type();
     let mut parameters = vec![pointer.into(); 8];
     parameters.push(i64_type.into());
+    parameters.push(pointer.into());
     parameters.push(pointer.into());
     let native = module.add_function(
         REENTRANT_CALL_ENTRY_SYMBOL,
@@ -1851,6 +2052,24 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
         ),
         None,
     );
+    let publish_completion = module.add_function(
+        REENTRANT_CALL_PUBLISH_SYMBOL,
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                i32_type.into(),
+                i32_type.into(),
+                i32_type.into(),
+            ],
+        ),
+        None,
+    );
     let leave = module.add_function(
         "ogma_native_frame_leave",
         llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
@@ -1860,7 +2079,7 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
     let builder = context.create_builder();
     let entry = context.append_basic_block(native, "entry");
     builder.position_at_end(entry);
-    let args = (0..10)
+    let args = (0..11)
         .map(|index| native.get_nth_param(index).expect("native call argument"))
         .collect::<Vec<_>>();
     let runtime: BasicMetadataValueEnum<'_> = args[0].into();
@@ -1873,8 +2092,16 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
     let call_arguments: BasicMetadataValueEnum<'_> = args[7].into();
     let arguments_len: BasicMetadataValueEnum<'_> = args[8].into();
     let completion: BasicMetadataValueEnum<'_> = args[9].into();
-    let root_count = i64_type.const_int(3, false);
-    let entry_safepoint = i32_type.const_zero();
+    let result_root: BasicMetadataValueEnum<'_> = args[10].into();
+    // The frame has capacity for every SSA root, but entry publication must
+    // submit only the three live input records, not the reserved result slot.
+    let input_root_count = i64_type.const_int(plan.entry.live_slots.len() as u64, false);
+    let entry_safepoint = i32_type.const_int(u64::from(plan.entry.id), false);
+    let before_safepoint = i32_type.const_int(u64::from(plan.before_call.id), false);
+    let after_safepoint = i32_type.const_int(u64::from(plan.after_call.id), false);
+    let return_safepoint = i32_type.const_int(u64::from(plan.function_return.id), false);
+    let cleanup_safepoint = i32_type.const_int(u64::from(plan.cleanup.id), false);
+    let result_slot = i32_type.const_int(u64::from(plan.result_slot), false);
     let collect = i32_type.const_int(u64::from(COLLECT_FLAG), false);
     let mut aggregate = i32_type.const_zero();
 
@@ -1888,7 +2115,7 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
             descriptor,
             entry_safepoint.into(),
             roots,
-            root_count.into(),
+            input_root_count.into(),
             frame_out,
         ],
         aggregate,
@@ -1902,13 +2129,13 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
             runtime,
             context_handle,
             frame_out,
-            entry_safepoint.into(),
+            before_safepoint.into(),
             collect.into(),
             roots,
-            root_count.into(),
+            input_root_count.into(),
         ],
         aggregate,
-        "ogm66_native_frame_safepoint",
+        "ogm66_native_frame_safepoint_before_call",
     )?;
     aggregate = call_llvm_helper(
         &builder,
@@ -1925,6 +2152,24 @@ pub fn emit_reentrant_call_llvm(path: &Path) -> Result<()> {
         ],
         aggregate,
         "ogm66_context_call",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        publish_completion,
+        &[
+            runtime,
+            context_handle,
+            frame_out,
+            completion,
+            result_root,
+            result_slot.into(),
+            after_safepoint.into(),
+            return_safepoint.into(),
+            cleanup_safepoint.into(),
+        ],
+        aggregate,
+        "ogm66_publish_completion_and_return_root",
     )?;
     aggregate = call_llvm_helper(
         &builder,
@@ -3021,25 +3266,29 @@ mod tests {
     }
 
     #[test]
-    fn reentrant_call_metadata_describes_the_callee_receiver_and_argument_roots() {
-        let bytes = reentrant_call_metadata_bytes().unwrap();
-        assert_eq!(bytes.len(), 60);
-        assert_eq!(&bytes[..8], b"OGM66R01");
-        assert_eq!(read_u32(&bytes, 8), 60);
-        assert_eq!(read_u32(&bytes, 12), 1);
+    fn reentrant_call_metadata_serializes_the_verified_core_ir_maps_and_slots() {
+        let function = lower_fixture(include_str!("../fixtures/ogm66-native-js-call.json"));
+        let plan = build_reentrant_call_codegen_plan(&function).unwrap();
+        let bytes = reentrant_call_metadata_bytes(&plan).unwrap();
+        assert_eq!(bytes.len(), 152);
+        assert_eq!(&bytes[..8], b"OGM66R02");
+        assert_eq!(read_u32(&bytes, 8), 152);
+        assert_eq!(read_u32(&bytes, 12), NATIVE_ROOT_PROTOCOL_VERSION);
         assert_eq!(
             u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            REENTRANT_CALL_FUNCTION_ID
+            plan.function_id
         );
-        assert_eq!(read_u32(&bytes, 24), 3);
-        assert_eq!(read_u32(&bytes, 28), 1);
-        assert_eq!(read_u32(&bytes, 32), 28);
-        assert_eq!(read_u32(&bytes, 36), 0);
-        assert_eq!(read_u32(&bytes, 40), 3);
-        assert_eq!(read_u32(&bytes, 44), 0);
-        assert_eq!(read_u32(&bytes, 48), 0);
-        assert_eq!(read_u32(&bytes, 52), 1);
-        assert_eq!(read_u32(&bytes, 56), 2);
+        assert_eq!(read_u32(&bytes, 24), plan.root_slot_count);
+        assert_eq!(read_u32(&bytes, 28), 5);
+        for (index, map) in plan.ordered_safepoints.iter().enumerate() {
+            let offset = 32 + index * 24;
+            assert_eq!(read_u32(&bytes, offset), map.id);
+            assert_eq!(read_u32(&bytes, offset + 4) as usize, map.live_slots.len());
+            for slot_index in 0..4 {
+                let expected = map.live_slots.get(slot_index).copied().unwrap_or(u32::MAX);
+                assert_eq!(read_u32(&bytes, offset + 8 + slot_index * 4), expected);
+            }
+        }
     }
 
     #[test]

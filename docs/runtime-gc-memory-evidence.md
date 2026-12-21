@@ -63,14 +63,14 @@ The common lifecycle contract is:
 | GcRef / ObjectRef | Internal heap slot + generation identity | Used for normal Runtime object/property/element operations; stale generations must not resolve after slot reuse |
 | HostHandle | Opaque external Rust/ABI token with its own slot + generation | Persistent host ownership roots the target; release removes that root and invalidates the token |
 | Interpreter frame roots | Live references in VM locals/registers, operand storage and closure environments | Explicitly enumerated while the activation is live |
-| Native frame roots | Live managed references in a published native frame map | Exact map must be active before any operation that may GC or re-enter script code |
+| Native frame roots | Live boxed SSA values in a published native frame map; only managed references contribute to tracing | Exact map must be active before any operation that may GC or re-enter script code |
 | Temporary root scopes | Short-lived host/runtime roots | Explicit strict-LIFO lifetime |
 
 The root-provider inventory is shared conceptually across the collector and execution tiers. It must never depend on conservative scanning of arbitrary Rust stack memory. Internal object accesses must not pay an external HostHandle registry lookup on the hot path.
 
 ### 3.3 Native frames, effects and completion propagation
 
-OGM-27 exercises precise shadow/root frames whose descriptors map each GC-capable safepoint to the exact live managed-reference slots. The model rejects duplicate or unknown safepoints, duplicate/out-of-range slots, non-managed values in root slots and mismatches with an independent expected-live-slot set.
+OGM-27 exercises precise shadow/root frames whose descriptors map each GC-capable safepoint to the exact live slots. The current Runtime accepts callback-scoped handles for boxed immediate or managed values, validates the descriptor and exact slot set, and traces only values whose runtime tag carries a managed reference. Duplicate or unknown safepoints, duplicate/out-of-range slots, stale handles and mismatches with the expected live-slot set are rejected.
 
 For production AOT, a stack-map implementation must describe the final register spills and stack slots after register allocation. A shadow-frame implementation must keep every live managed reference in a registered slot. Pre-register-allocation liveness alone is not a valid native root map.
 
@@ -83,7 +83,7 @@ Core IR effects establish the obligations:
 
 The proof carries explicit Normal, Return, Break, Continue and Throw completions across native/interpreter/host transitions. A script Throw is not an ABI transport failure, and Rust panic/unwind must not cross the external ABI. A returned managed value must be promoted to a matching persistent host handle before releasing its temporary execution root.
 
-Native GC frame maps are derived conservatively from Core IR and then refined only by native lowering facts: proven primitive F64/I1 values do not consume GC shadow-root slots; proven or unknown managed references retain exact slots and edge transfers.
+Native frame maps are derived conservatively from Core IR and then refined only by native lowering facts: proven primitive F64/I1 values do not consume shadow-root slots; boxed/dynamic values retain exact live slots because they may be managed references, even when a particular runtime value is an immediate primitive. The collector traces only the managed references among those published values. Native edge transfers remain exact.
 
 A **safepoint** is a published GC/re-entry state; a **budget poll** is a cooperative interruption check. They may coincide, but are independently required. OGM-67 implements the shared execution meter for generated Core IR work, Runtime Set/Math helper loops, native/interpreter transitions and cancellation/deadline checks. The initial abstract work-unit policies for RegExp, sort, JSON and general string operations remain design constraints, not claims that those builtins are implemented or interruptible today. Cooperative polling cannot preempt arbitrary native instructions or a blocking/untrusted native host callback. See the OGM-67 helper policy in the [Native Runtime boundary contract](native-runtime-boundary-contract.md).
 

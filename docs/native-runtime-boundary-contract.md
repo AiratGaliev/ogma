@@ -139,13 +139,13 @@ The production `ogma-runtime` Heap now implements the common native-root provide
 ### Runtime contract v1
 
 - `NativeFrameDescriptor` has a stable non-zero function ID, a fixed root-slot count and one or more unique safepoint IDs. Each map is a strictly increasing, duplicate-free set of in-range slot indexes. Descriptor size, slot count, safepoint count and aggregate map entries are bounded and charged to the Runtime heap budget.
-- `enter_native_frame` validates every mapped `Value` against the owning Heap and its generation before registering the frame. A `NativeFrameToken` is owner-thread-only and heap-scoped.
-- `publish_native_safepoint` validates the exact map and every live reference before changing the frame's published roots. The reserved root-slot and live-slot storage is reused; the Heap-side publication does not allocate.
+- `enter_native_frame` validates every mapped `Value` against the owning Heap and its generation when it carries a managed reference; immediate primitive values are valid live boxed values and reserve their exact slot without creating a tracing root. A `NativeFrameToken` is owner-thread-only and heap-scoped.
+- `publish_native_safepoint` validates the exact map and every managed reference before changing the frame's published roots. Immediate values publish an empty tracing root while remaining present in the exact live-slot map. The reserved root-slot and live-slot storage is reused; the Heap-side publication does not allocate.
 - Collection enumerates only the active map for each registered native frame and validates it against the frame's current published slot set. Missing or mismatched maps are errors, never a reason to conservatively scan the Rust stack.
 - Nested frames are strict LIFO. `leave_native_frame` rejects an outer frame while an inner frame is active and releases the frame's charged metadata and shadow-root storage exactly once.
-- `native_frame_snapshots`, `native_frame_root` and the Context root snapshot expose function/safepoint/slot identities and checked managed Values for diagnostics. They do not reveal heap addresses or GC-cell layouts.
+- `native_frame_snapshots`, `native_frame_root` and the Context root snapshot expose function/safepoint/slot identities and checked managed Values for diagnostics; immediate boxed values remain represented by their live slot but are not retained as Heap roots. They do not reveal heap addresses or GC-cell layouts.
 
-The versioned C ABI adds the optional `NATIVE_ROOT_FRAMES` feature in ABI 1.1 and protocol version 1. `OgmaNativeFrameDescriptorV1` and `OgmaNativeSafepointMapV1` are copied and validated at entry. `OgmaNativeRootSlotV1` contains a slot index and a callback-scoped opaque `OgmaHandle`; it never contains a `GcRef` or object pointer. Native code calls `ogma_native_frame_enter`, publishes a complete exact root set through `ogma_native_frame_safepoint` before collection/re-entry, and calls `ogma_native_frame_leave` on normal exit. The optional `OGMA_NATIVE_SAFEPOINT_COLLECT` flag forces the shared collector at that published state.
+The versioned C ABI adds the optional `NATIVE_ROOT_FRAMES` feature in ABI 1.1 and protocol version 1. `OgmaNativeFrameDescriptorV1` and `OgmaNativeSafepointMapV1` are copied and validated at entry. `OgmaNativeRootSlotV1` contains a slot index and a callback-scoped opaque `OgmaHandle`; it never contains a `GcRef` or object pointer. The exact map describes live boxed SSA values, so a slot may contain an immediate primitive or a managed value. The Runtime traces the value only when its tag carries a managed reference; immediate values stay valid in the map but do not contribute a GC root. Native code calls `ogma_native_frame_enter`, publishes a complete exact live-value slot set through `ogma_native_frame_safepoint` before collection/re-entry, and calls `ogma_native_frame_leave` on normal exit. The optional `OGMA_NATIVE_SAFEPOINT_COLLECT` flag forces the shared collector at that published state.
 
 Callback teardown is guarded by the embedding Runtime. On normal return, callback error or Rust unwind, the active callback guard removes any still-registered native frames in reverse order before releasing callback-local handles. Explicit leave removes a frame from the guard's pending set, so it is not released twice. Script completion/status separation remains the existing ABI contract; a transport failure is not rewritten as a JavaScript Throw.
 
@@ -157,7 +157,7 @@ The OGM-65 runner inspects object symbols/relocations, re-emits each object to c
 
 The backend-neutral liveness analysis derives roots from verified Core IR definitions, instruction uses, normal CFG edges, block-parameter transfers and exceptional-handler edges. Unit tests also cover the separate one-block reference-copy plan, loop back-edge identity transfers, and exception-predecessor/handler root transfers. The linked CFG proof validates ten metadata maps and four exact source-to-destination transfers against the generated Cranelift/LLVM objects; it is still a constrained four-block emitter, not a general native emitter for arbitrary multi-block Core IR or a physical-register stack-map encoder.
 
-The current proof does not establish native lowering for arbitrary closures/calls, local exception-handler routing, tail calls, async continuations or debugger pause/resume inside native code. Those paths require their corresponding native semantics/lowering work (including OGM-66 and subsequent debugger/JIT work) before full task acceptance can be claimed. A native stack frame must not be kept alive across suspension; a future suspension path must transfer its live references into explicit continuation roots.
+The current proof does not establish native lowering for arbitrary closures/calls, local exception-handler routing, tail calls, async continuations or debugger pause/resume inside native code. OGM-66 now has one deliberately narrow Core IR call profile proved through the shared Runtime boundary; all other call shapes remain portable. The remaining paths require their corresponding native semantics/lowering work and subsequent debugger/JIT integration before full task acceptance can be claimed. A native stack frame must not be kept alive across suspension; a future suspension path must transfer its live references into explicit continuation roots.
 
 ### OGM-65 evidence map
 
@@ -233,20 +233,7 @@ cancellation token interrupts a nested call. Negative cases prove that
 This is a runtime/ABI transition integration, not a general native backend
 implementation. OGM-62 explicitly left production backend selection at NO-GO;
 therefore these APIs do not claim that arbitrary Core IR functions are already
-lowered to production AOT machine code. A bounded generated-object proof is
-wired into the existing OGM-65 Linux evidence runner: both Cranelift and LLVM
-candidate emitters produce an OGM66R01 entry that registers a three-slot native
-frame, forces GC with callee/receiver/argument roots published, and calls the
-public ogma_context_call ABI 1.2 adapter. The generated object is linked into
-the real Engine → Runtime → Context host and executes a closure with an
-explicit receiver, captured environment and nested Rust host call; it also
-verifies a nested JavaScript Throw payload and that cancellation in a nested
-Rust callback remains an Interrupted completion rather than a host transport
-error. The host checks native frames and root snapshots are released after
-Return, Throw and Interrupted, and object re-emission is byte-identical. This proof is bounded to x86_64-unknown-linux-gnu; it is
-generated candidate evidence, not general Core IR lowering or production
-backend selection. Fast CI runs this task-scoped linked proof on OGM-65/66/67
-topic branches. OGM-67 adds the shared native/runtime-helper budget polling
+lowered to production AOT machine code. A bounded generated-object proof is wired into the existing OGM-65 Linux evidence runner. The fixture is parsed and verified as canonical Core IR, then a narrow `js.call` with a FunctionRef callee and two boxed inputs (explicit `thisArg` and one argument), one synchronous block and a direct returned result is lowered to `NativeOperation::JsCall`. Both Cranelift and LLVM candidate emitters consume the same verified native plan and emit an OGM66R02 entry. Its four-slot descriptor covers the three live inputs and the call result; five exact maps cover entry, pre-call, post-call, function return and cleanup. The generated entry publishes only the three live input records on entry, forces collection before calling the public `ogma_context_call` ABI 1.2 adapter, then publishes the Return/Throw/Interrupted completion value into the precise result slot and forces another collection before teardown. The linked host verifies that a managed object result remains usable after this post-call collection, alongside immediate-number results. The linked object executes a captured closure with explicit receiver and nested Rust callback, an immediate-number argument/result case, a nested JavaScript Throw and cancellation propagated as Interrupted rather than a host transport error. The host validates descriptor metadata against Core IR liveness and verifies frames/roots are released after each path; object re-emission remains deterministic. This proof is bounded to `x86_64-unknown-linux-gnu`: arbitrary `js.call`, `js.construct`, `host.call`, closures as native entry functions and local handler routing remain portable fallback. It is generated candidate evidence, not general native codegen or production backend selection. Fast CI runs this linked proof for the OGM-52 M3 branch as well as the OGM-65/66/67/68 topic branches. OGM-67 adds the shared native/runtime-helper budget polling
 contract below; debugger pause/resume, async continuation roots and general
 handler routing remain separate work.
 
@@ -255,7 +242,7 @@ handler routing remain separate work.
 | Contract | Production implementation / evidence |
 |---|---|
 | Interpreter → native/host call | Ordinary JavaScript Function dispatch to the existing generation-checked Rust/C HostFunctionRegistry |
-| Native callback → interpreter Function | `ogma_context_call` ABI 1.2 and `HostCallContext::call_function`; linked generated Cranelift/LLVM OGM-66 object smoke |
+| Native callback → interpreter Function | `ogma_context_call` ABI 1.2 and `HostCallContext::call_function`; narrow verified Core IR `js.call` lowering and linked generated Cranelift/LLVM OGM-66 object proof |
 | Receiver, arguments and closure ownership | Callback tests invoke a foreign-module closure with explicit `this`, arguments and captured lexical state |
 | Shared heap roots and GC | Native Function/receiver published in OGM-65 shadow roots; forced collection before nested call |
 | Return/Throw/Interrupted separation | ABI `OgmaExecutionCompletionV1`; generated native entry and C/Rust callback tests assert Return/Throw payloads and Fuel/Cancel/Deadline completion tags |

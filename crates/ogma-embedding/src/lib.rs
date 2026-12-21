@@ -3064,7 +3064,7 @@ pub struct OgmaNativeSafepointMapV1 {
     pub live_slots: *const u32,
 }
 
-/// One managed value published into a native shadow-root slot.
+/// One boxed live JavaScript value published into a native shadow-root slot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OgmaNativeRootSlotV1 {
@@ -3072,7 +3072,7 @@ pub struct OgmaNativeRootSlotV1 {
     pub slot: u32,
     /// Reserved; must be zero.
     pub reserved: u32,
-    /// Opaque callback-scoped managed value handle.
+    /// Opaque callback-scoped JavaScript value handle; only managed references are traced by the Heap.
     pub value: OgmaHandle,
 }
 
@@ -3557,12 +3557,10 @@ unsafe fn collect_native_root_values(
         let value = runtime
             .resolve_temp_handle(host_context, context, entry.value)
             .map_err(|_| OgmaStatus::STALE_HANDLE)?;
-        if !matches!(
-            value.value_type(),
-            ValueType::String | ValueType::Object | ValueType::Function
-        ) {
-            return Err(OgmaStatus::TYPE_MISMATCH);
-        }
+        // The root map describes live boxed SSA values, not a promise that
+        // every value is a GC cell. The shared Heap traces only Values whose
+        // tagged representation carries a managed reference; immediate
+        // Number/Boolean/null/undefined values remain valid live slots too.
         values.push((entry.slot, value));
     }
     Ok(values)
@@ -4155,8 +4153,9 @@ pub unsafe extern "C" fn ogma_context_get_this_value(
 /// OGMA_STATUS_OK and must not be interpreted as an ABI transport failure.
 ///
 /// Returned/throw values are callback-scoped handles. Native callers must
-/// publish retained managed values into their active native shadow-root frame
-/// before another allocation, collection or reentrant call.
+/// publish each retained live boxed value into its active native shadow-root
+/// frame before another allocation, collection or reentrant call; the Heap
+/// traces it only when the value carries a managed reference.
 ///
 /// # Safety
 /// runtime/context identify the active callback. arguments is readable for
@@ -7590,13 +7589,13 @@ mod tests {
         if this_status != OgmaStatus::OK {
             return this_status;
         }
-        // Primitive Number arguments remain in callback-scoped handles and
-        // are not GC-managed roots. Only the Function and receiver occupy slots.
-        let live_entry = [0_u32, 1_u32];
+        // The live map includes all three boxed inputs. The Number handle is a
+        // valid live slot even though the Heap does not trace it as a GC reference.
+        let live_entry = [0_u32, 1_u32, 2_u32];
         let safepoints = [OgmaNativeSafepointMapV1 {
             struct_size: std::mem::size_of::<OgmaNativeSafepointMapV1>() as u32,
             safepoint_id: 0,
-            live_slot_count: 2,
+            live_slot_count: 3,
             reserved: 0,
             live_slots: live_entry.as_ptr(),
         }];
@@ -7604,7 +7603,7 @@ mod tests {
             struct_size: std::mem::size_of::<OgmaNativeFrameDescriptorV1>() as u32,
             protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
             function_id: 0x6601,
-            root_slot_count: 2,
+            root_slot_count: 3,
             safepoint_count: 1,
             safepoints: safepoints.as_ptr(),
         };
@@ -7618,6 +7617,11 @@ mod tests {
                 slot: 1,
                 reserved: 0,
                 value: this_value,
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 2,
+                reserved: 0,
+                value: arguments[1],
             },
         ];
         let mut frame = OgmaNativeFrameHandle::default();
@@ -7637,8 +7641,8 @@ mod tests {
             return enter;
         }
 
-        // Force a real Runtime collection while both the callee and receiver
-        // are live only through callback handles and the published native map.
+        // Force a real Runtime collection while the callee, receiver and
+        // immediate Number handle are all present in the published live-value map.
         // SAFETY: frame and roots belong to this active callback.
         let collected = unsafe {
             ogma_native_frame_safepoint(
@@ -7655,7 +7659,7 @@ mod tests {
             return collected;
         }
 
-        // Exercise the ABI 1.3 budget poll against this live two-slot root map.
+        // Exercise the ABI 1.3 budget poll against this live three-slot value map.
         // An oversized chunk must fail before charging; a bounded poll must
         // publish the exact same roots and report a defined interruption code.
         let mut rejected_interruption = u32::MAX;
@@ -7756,7 +7760,8 @@ mod tests {
 
         let mut nested = OgmaExecutionCompletionV1::default();
         let call_status = if collected == OgmaStatus::OK {
-            // SAFETY: callee and receiver are rooted in the active native frame.
+            // SAFETY: callee and receiver references are rooted in the active frame;
+            // the immediate argument remains present in the exact boxed-value map.
             unsafe {
                 ogma_context_call(
                     runtime,
@@ -8306,7 +8311,7 @@ mod tests {
                     safepoints: vec![NativeDebugSafepoint {
                         safepoint_id: 0,
                         native_offset: 16,
-                        expected_live_slots: vec![0, 1],
+                        expected_live_slots: vec![0, 1, 2],
                     }],
                     bindings: vec![
                         NativeDebugBinding {

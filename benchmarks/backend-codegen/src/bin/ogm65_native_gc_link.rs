@@ -52,6 +52,21 @@ fn lower_native_gc_fixture() -> Result<NativeFunction> {
     }
 }
 
+fn lower_native_reentrant_call_fixture() -> Result<NativeFunction> {
+    let document = parse_and_verify(include_str!("../../fixtures/ogm66-native-js-call.json"))
+        .map_err(|diagnostics| {
+            anyhow::anyhow!("verify OGM-66 native JS-call Core IR fixture: {diagnostics:?}")
+        })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-66 Core IR js.call fixture did not enter the native lowering pipeline: {reasons:?}"
+            )
+        }
+    }
+}
+
 fn lower_native_gc_join_fixture() -> Result<NativeFunction> {
     let document = parse_and_verify(include_str!(
         "../../fixtures/ogm65-native-gc-join-native.json"
@@ -457,6 +472,7 @@ fn reentrant_call_object_inventory(path: &Path) -> Result<(usize, usize, usize, 
             "ogma_native_frame_leave".to_owned(),
             "ogma_native_frame_safepoint".to_owned(),
             "ogma_ogm66_context_call_adapter".to_owned(),
+            native_gc_codegen::REENTRANT_CALL_PUBLISH_SYMBOL.to_owned(),
         ]),
         native_gc_codegen::REENTRANT_CALL_ENTRY_SYMBOL,
         native_gc_codegen::REENTRANT_CALL_METADATA_SYMBOL,
@@ -600,6 +616,9 @@ fn emit_candidate(
     let transition_object_path = backend_dir.join("ogma-native-interpreter-transition.o");
     let transition_repeated_path = backend_dir.join("ogma-native-interpreter-transition-repeat.o");
     let cfg_function = lower_native_gc_join_fixture()?;
+    let transition_function = lower_native_reentrant_call_fixture()?;
+    let transition_plan =
+        native_gc_codegen::build_reentrant_call_codegen_plan(&transition_function)?;
     let execution_function = lower_native_execution_loop_fixture()?;
 
     let execution_object_path = backend_dir.join("ogma-native-execution-polls.o");
@@ -615,10 +634,16 @@ fn emit_candidate(
                 .context("emit Cranelift OGM-65 CFG-join object")?;
             native_gc_codegen::emit_cfg_join_cranelift(&cfg_function, &cfg_repeated_path)
                 .context("repeat Cranelift OGM-65 CFG-join object emission")?;
-            native_gc_codegen::emit_reentrant_call_cranelift(&transition_object_path)
-                .context("emit Cranelift OGM-66 native interpreter transition object")?;
-            native_gc_codegen::emit_reentrant_call_cranelift(&transition_repeated_path)
-                .context("repeat Cranelift OGM-66 native interpreter transition emission")?;
+            native_gc_codegen::emit_reentrant_call_cranelift(
+                &transition_function,
+                &transition_object_path,
+            )
+            .context("emit Cranelift OGM-66 object from verified Core IR js.call")?;
+            native_gc_codegen::emit_reentrant_call_cranelift(
+                &transition_function,
+                &transition_repeated_path,
+            )
+            .context("repeat Cranelift OGM-66 Core IR call-boundary emission")?;
             native_execution_codegen::emit_cranelift(&execution_function, &execution_object_path)
                 .context("emit Cranelift OGM-67 native execution polling object")?;
             native_execution_codegen::emit_cranelift(&execution_function, &execution_repeated_path)
@@ -633,10 +658,16 @@ fn emit_candidate(
                 .context("emit LLVM OGM-65 CFG-join object")?;
             native_gc_codegen::emit_cfg_join_llvm(&cfg_function, &cfg_repeated_path)
                 .context("repeat LLVM OGM-65 CFG-join object emission")?;
-            native_gc_codegen::emit_reentrant_call_llvm(&transition_object_path)
-                .context("emit LLVM OGM-66 native interpreter transition object")?;
-            native_gc_codegen::emit_reentrant_call_llvm(&transition_repeated_path)
-                .context("repeat LLVM OGM-66 native interpreter transition emission")?;
+            native_gc_codegen::emit_reentrant_call_llvm(
+                &transition_function,
+                &transition_object_path,
+            )
+            .context("emit LLVM OGM-66 object from verified Core IR js.call")?;
+            native_gc_codegen::emit_reentrant_call_llvm(
+                &transition_function,
+                &transition_repeated_path,
+            )
+            .context("repeat LLVM OGM-66 Core IR call-boundary emission")?;
             native_execution_codegen::emit_llvm(&execution_function, &execution_object_path)
                 .context("emit LLVM OGM-67 native execution polling object")?;
             native_execution_codegen::emit_llvm(&execution_function, &execution_repeated_path)
@@ -799,9 +830,20 @@ fn emit_candidate(
         "ogm66_transition_object_relocations": transition_relocations,
         "ogm66_transition_required_runtime_symbols": transition_required_symbols,
         "ogm66_transition_deterministic_reemission": true,
-        "ogm66_transition_metadata_bytes": native_gc_codegen::reentrant_call_metadata_bytes()?.len(),
-        "ogm66_transition_function_id": native_gc_codegen::REENTRANT_CALL_FUNCTION_ID,
-        "ogm66_transition_live_root_slots": [0, 1, 2],
+        "ogm66_transition_metadata_bytes": native_gc_codegen::reentrant_call_metadata_bytes(&transition_plan)?.len(),
+        "ogm66_transition_function_id": transition_plan.function_id,
+        "ogm66_transition_operation_id": transition_plan.operation_id,
+        "ogm66_transition_callee": transition_plan.callee,
+        "ogm66_transition_this_value": transition_plan.this_value,
+        "ogm66_transition_arguments": transition_plan.arguments,
+        "ogm66_transition_result": transition_plan.result,
+        "ogm66_transition_result_slot": transition_plan.result_slot,
+        "ogm66_transition_root_slot_count": transition_plan.root_slot_count,
+        "ogm66_transition_entry_root_count": transition_plan.entry.live_slots.len(),
+        "ogm66_transition_live_root_slots": transition_plan.entry.live_slots,
+        "ogm66_transition_result_root_slots": transition_plan.after_call.live_slots,
+        "ogm66_transition_safepoints": transition_plan.ordered_safepoints.iter().map(|map| json!({"id":map.id,"live_slots":map.live_slots})).collect::<Vec<_>>(),
+        "ogm66_transition_post_call_collection": true,
         "ogm66_transition_runtime_execution": "passed",
         "ogm67_execution_object_file": execution_object_path.display().to_string(),
         "ogm67_execution_object_size_bytes": execution_object_bytes.len(),
@@ -863,7 +905,7 @@ fn main() -> Result<()> {
         "proof_scope": "generated host-native OGM-65/66/67/68 objects linked into the real Engine -> Runtime -> Context embedding host; shared fuel/cancellation/deadline, mixed native/interpreter execution, dynamic portable fallback and frame unwind proved on x86_64-unknown-linux-gnu only",
         "prerequisite_proofs": ["OGM-65", "OGM-66", "OGM-67"],
         "ogm68_hybrid_proof_scope": "per-function manifest selection binds a native AOT function and its verified OGMB fallback, plus a native OGM-66 interpreter-transition module entry; the real Runtime executes both fallback paths and the linked native/interpreter transition; dynamic addition remains portable",
-        "ogm66_transition_proof_scope": "bounded generated Cranelift/LLVM entry calls the public Runtime ABI 1.2 interpreter-call adapter while a precise native shadow-root frame is active; general Core IR js.call/host.call lowering remains fail-closed and out of scope",
+        "ogm66_transition_proof_scope": "one synchronous explicit-receiver Core IR js.call with callback-scoped boxed handles is lowered through the shared Runtime ABI 1.2 adapter and precise native shadow-root maps; all other js.call forms, js.construct and host.call remain portable fallback",
         "ogm67_execution_proof_scope": "canonical verified Core IR Number/F64 loop with one canonical work unit per operation/CFG edge, entry/back-edge/safepoint polling and exact empty GC root maps; production backend selection remains disabled",
         "production_backend_selected": false,
         "target": target,

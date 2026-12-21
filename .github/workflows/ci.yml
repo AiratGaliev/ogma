@@ -3081,7 +3081,7 @@ jobs:
 
   ogm65-native-gc-root-proof:
     name: OGM-65/66/67/68 hybrid, native GC and execution-budget proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions') || startsWith(github.head_ref, 'feat/ogm-67-enforce-execution-budgets-and-cancellation-polls') || startsWith(github.head_ref, 'feat/ogm-68-hybrid-artifact-selection'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid') || startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions') || startsWith(github.head_ref, 'feat/ogm-67-enforce-execution-budgets-and-cancellation-polls') || startsWith(github.head_ref, 'feat/ogm-68-hybrid-artifact-selection'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -3203,8 +3203,8 @@ jobs:
           assert report["native_root_protocol_version"] == 1
           assert report["runtime_abi"] == {"major": 1, "minor": 3, "patch": 0}
           assert report["native_execution_poll_feature"] is True
-          assert report["ogm66_transition_proof_scope"].startswith("bounded generated Cranelift/LLVM entry")
-          assert "general Core IR js.call/host.call lowering remains fail-closed" in report["ogm66_transition_proof_scope"]
+          assert report["ogm66_transition_proof_scope"].startswith("one synchronous explicit-receiver Core IR js.call")
+          assert "all other js.call forms, js.construct and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
           assert report["proof_scope"].startswith("generated host-native OGM-65/66/67/68 objects linked into the real Engine")
           assert report["ogm68_hybrid_proof_scope"].startswith("per-function manifest selection")
           candidates = {item["backend"]: item for item in report["native_candidates"]}
@@ -3393,18 +3393,37 @@ jobs:
               assert item["ogm66_transition_object_symbols"] > 0
               assert item["ogm66_transition_object_relocations"] >= 4
               assert item["ogm66_transition_deterministic_reemission"] is True
-              assert item["ogm66_transition_metadata_bytes"] == 60
-              assert item["ogm66_transition_function_id"] == 0x6601
-              assert item["ogm66_transition_live_root_slots"] == [0, 1, 2]
+              assert item["ogm66_transition_metadata_bytes"] == 152
+              assert item["ogm66_transition_function_id"] > 0
+              assert item["ogm66_transition_operation_id"] == "invoke_dynamic"
+              assert item["ogm66_transition_callee"] == "callee"
+              assert item["ogm66_transition_this_value"] == "receiver"
+              assert item["ogm66_transition_arguments"] == ["numeric"]
+              assert item["ogm66_transition_result"] == "call_result"
+              assert item["ogm66_transition_root_slot_count"] == 4
+              assert item["ogm66_transition_entry_root_count"] == 3
+              assert item["ogm66_transition_result_slot"] not in item["ogm66_transition_live_root_slots"]
+              assert len(item["ogm66_transition_live_root_slots"]) == 3
+              assert len(item["ogm66_transition_result_root_slots"]) == 1
+              assert len(item["ogm66_transition_safepoints"]) == 5
+              transition_maps = item["ogm66_transition_safepoints"]
+              assert transition_maps[0]["live_slots"] == transition_maps[1]["live_slots"]
+              assert transition_maps[2]["live_slots"] == item["ogm66_transition_result_root_slots"]
+              assert transition_maps[3]["live_slots"] == item["ogm66_transition_result_root_slots"]
+              assert transition_maps[4]["live_slots"] == []
               assert set(item["ogm66_transition_required_runtime_symbols"]) == {
                   "ogma_native_frame_enter",
                   "ogma_native_frame_leave",
                   "ogma_native_frame_safepoint",
                   "ogma_ogm66_context_call_adapter",
+                  "ogma_ogm66_publish_completion_root",
               }
+              assert item["ogm66_transition_post_call_collection"] is True
               assert item["ogm66_transition_runtime_execution"] == "passed"
               assert "OGM66_NATIVE_INTERPRETER_OK" in item["host_stdout"]
               assert "return=56" in item["host_stdout"]
+              assert "immediate=42" in item["host_stdout"]
+              assert "managed=81" in item["host_stdout"]
               assert "throw=73" in item["host_stdout"]
               assert "cancellation=cancelled" in item["host_stdout"]
               assert item["ogm67_execution_object_size_bytes"] > 0

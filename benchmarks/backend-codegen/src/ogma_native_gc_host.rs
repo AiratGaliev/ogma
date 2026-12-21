@@ -2,10 +2,14 @@
 
 #[path = "core_ir_lowering.rs"]
 mod core_ir_lowering;
+#[path = "native_gc_codegen.rs"]
+mod native_gc_codegen;
 
 use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
+use native_gc_codegen::{NativeReentrantCallPlan, build_reentrant_call_codegen_plan};
 use ogma_compiler::compile_to_bytecode;
+use ogma_core_ir::parse_and_verify;
 use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
     EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
@@ -15,10 +19,10 @@ use ogma_embedding::{
     OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor,
     OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle, OgmaNativeRootSlotV1,
     OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC,
-    Value, ogma_abi_version, ogma_context_call, ogma_context_collect_unrooted,
+    NATIVE_SAFEPOINT_COLLECT, Value, ogma_abi_version, ogma_context_call, ogma_context_collect_unrooted,
     ogma_context_create_number, ogma_context_create_object, ogma_context_get_number,
-    ogma_context_get_this_value, ogma_context_release_value, ogma_native_frame_enter,
-    ogma_native_frame_retain_root,
+    ogma_context_release_value, ogma_native_frame_enter, ogma_native_frame_retain_root,
+    ogma_native_frame_safepoint,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_hybrid_artifacts::{
@@ -894,29 +898,39 @@ fn host_descriptor(
     }
 }
 
-/// Owns the precise roots published by the bounded OGM-66 generated object entry.
+/// Owns the exact Core IR-derived root maps consumed by the generated OGM-66 entry.
 struct NativeTransitionFrameDescriptor {
-    _live_slots: Box<[u32; 3]>,
-    _maps: Box<[OgmaNativeSafepointMapV1; 1]>,
+    _live_slots: Vec<Box<[u32]>>,
+    _maps: Box<[OgmaNativeSafepointMapV1]>,
     descriptor: OgmaNativeFrameDescriptorV1,
 }
 
 impl NativeTransitionFrameDescriptor {
-    fn new() -> Self {
-        let _live_slots = Box::new([0, 1, 2]);
-        let _maps = Box::new([OgmaNativeSafepointMapV1 {
-            struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
-            safepoint_id: 0,
-            live_slot_count: 3,
-            reserved: 0,
-            live_slots: _live_slots.as_ptr(),
-        }]);
+    fn new(plan: &NativeReentrantCallPlan) -> Self {
+        let _live_slots = plan
+            .ordered_safepoints
+            .iter()
+            .map(|map| map.live_slots.clone().into_boxed_slice())
+            .collect::<Vec<_>>();
+        let _maps = plan
+            .ordered_safepoints
+            .iter()
+            .zip(&_live_slots)
+            .map(|(map, live_slots)| OgmaNativeSafepointMapV1 {
+                struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
+                safepoint_id: map.id,
+                live_slot_count: map.live_slots.len() as u32,
+                reserved: 0,
+                live_slots: live_slots.as_ptr(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let descriptor = OgmaNativeFrameDescriptorV1 {
             struct_size: size_of::<OgmaNativeFrameDescriptorV1>() as u32,
             protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
-            function_id: 0x6601,
-            root_slot_count: 3,
-            safepoint_count: 1,
+            function_id: plan.function_id,
+            root_slot_count: plan.root_slot_count,
+            safepoint_count: _maps.len() as u32,
             safepoints: _maps.as_ptr(),
         };
         Self {
@@ -927,8 +941,20 @@ impl NativeTransitionFrameDescriptor {
     }
 }
 
+struct NativeTransitionCallbackState {
+    plan: NativeReentrantCallPlan,
+    descriptor: NativeTransitionFrameDescriptor,
+}
+
+impl NativeTransitionCallbackState {
+    fn new(plan: NativeReentrantCallPlan) -> Self {
+        let descriptor = NativeTransitionFrameDescriptor::new(&plan);
+        Self { plan, descriptor }
+    }
+}
+
 unsafe extern "C" {
-    static ogma_ogm66_native_call_metadata: [u8; 60];
+    static ogma_ogm66_native_call_metadata: [u8; 152];
 
     fn ogma_ogm66_native_call_probe(
         runtime: *const c_void,
@@ -941,6 +967,7 @@ unsafe extern "C" {
         arguments: *const OgmaHandle,
         arguments_len: u64,
         completion: *mut OgmaExecutionCompletionV1,
+        result_root: *mut OgmaNativeRootSlotV1,
     ) -> OgmaStatus;
 }
 
@@ -969,7 +996,7 @@ unsafe extern "C" fn ogma_ogm66_context_call_adapter(
     };
     // SAFETY: the generated caller forwards handles borrowed from this active
     // host callback; ogma_context_call validates the count and callback scope.
-    unsafe {
+    let status = unsafe {
         ogma_context_call(
             runtime,
             *context,
@@ -978,6 +1005,80 @@ unsafe extern "C" fn ogma_ogm66_context_call_adapter(
             arguments,
             arguments_len,
             completion,
+        )
+    };
+    if status == OgmaStatus::OK {
+        // The C callback ABI has no Interrupted tag. Preserve its distinction in
+        // the versioned completion record and provide a valid callback-scoped
+        // handle for the native return-root handoff; the outer Runtime poll then
+        // observes the sticky interruption before JavaScript resumes.
+        let completion = unsafe { &mut *completion };
+        if completion.struct_size as usize != size_of::<OgmaExecutionCompletionV1>()
+            || completion.reserved != 0
+        {
+            return OgmaStatus::INVALID_COMPLETION;
+        }
+        if completion.kind == EXECUTION_COMPLETION_INTERRUPTED {
+            completion.value = unsafe { *this_value };
+        }
+    }
+    status
+}
+
+/// Publish a callback-scoped Runtime completion handle into its exact native result slot.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ogma_ogm66_publish_completion_root(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    completion: *const OgmaExecutionCompletionV1,
+    result_root: *mut OgmaNativeRootSlotV1,
+    result_slot: u32,
+    after_safepoint: u32,
+    return_safepoint: u32,
+    cleanup_safepoint: u32,
+) -> OgmaStatus {
+    if runtime.is_null() || context.is_null() || frame.is_null() || completion.is_null() || result_root.is_null() {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: generated code supplies active callback-scoped frame/completion storage.
+    let completion = unsafe { &*completion };
+    if completion.struct_size as usize != size_of::<OgmaExecutionCompletionV1>()
+        || completion.reserved != 0
+        || !matches!(completion.kind, EXECUTION_COMPLETION_RETURN | EXECUTION_COMPLETION_THROW | EXECUTION_COMPLETION_INTERRUPTED)
+    {
+        return OgmaStatus::INVALID_COMPLETION;
+    }
+    // SAFETY: result_root points to the call-boundary's dedicated writable root record.
+    let result_root = unsafe { &mut *result_root };
+    if result_root.slot != result_slot || result_root.reserved != 0 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    result_root.value = completion.value;
+
+    // Publish the result at the exact call-after map and force a real collection
+    // while the result is live only through this native slot. Then publish the
+    // function-return map; the input roots were retired by Core IR liveness.
+    for (index, safepoint) in [after_safepoint, return_safepoint].into_iter().enumerate() {
+        let flags = if index == 0 { NATIVE_SAFEPOINT_COLLECT } else { 0 };
+        // SAFETY: result_root is one readable root record and the native frame is active.
+        let status = unsafe {
+            ogma_native_frame_safepoint(runtime, context, frame, safepoint, flags, result_root, 1)
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+    }
+    // SAFETY: the exact frame-cleanup map has no live references.
+    unsafe {
+        ogma_native_frame_safepoint(
+            runtime,
+            context,
+            frame,
+            cleanup_safepoint,
+            0,
+            ptr::null(),
+            0,
         )
     }
 }
@@ -988,79 +1089,86 @@ unsafe extern "C-unwind" fn native_transition_callback(
     arguments: *const OgmaHandle,
     arguments_len: usize,
     out_completion: *mut OgmaCompletion,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) -> OgmaStatus {
-    if runtime.is_null() || out_completion.is_null() || arguments.is_null() || arguments_len != 2 {
+    if runtime.is_null() || out_completion.is_null() || arguments.is_null() || user_data.is_null() {
         return OgmaStatus::INVALID_ARGUMENT;
     }
-    // SAFETY: the dispatcher supplies two callback-scoped readable handles.
+    // SAFETY: this callback is registered with a stable boxed state and the dispatcher
+    // provides callback-scoped handles for the exact Core IR call-boundary signature.
+    let state = unsafe { &*user_data.cast::<NativeTransitionCallbackState>() };
+    let plan = &state.plan;
+    if arguments_len != plan.arguments.len() + 2 || plan.arguments.len() != 1 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: the dispatcher supplies callback-scoped readable argument handles.
     let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
     let callee = arguments[0];
-    let argument = arguments[1];
-    let mut this_value = OgmaHandle::default();
-    // SAFETY: this callback is active on the Runtime owner thread.
-    let status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
-    if status != OgmaStatus::OK {
-        return status;
-    }
+    let this_value = arguments[1];
 
-    let descriptor = NativeTransitionFrameDescriptor::new();
-    let mut roots = [
-        OgmaNativeRootSlotV1 {
-            slot: 0,
+    let mut roots = Vec::with_capacity(plan.entry.live_slots.len());
+    for slot in &plan.entry.live_slots {
+        let Some(root) = plan.root_slots.iter().find(|root| root.slot == *slot) else {
+            return OgmaStatus::INVALID_COMPLETION;
+        };
+        let value = if root.value_id == plan.callee {
+            callee
+        } else if root.value_id == plan.this_value {
+            this_value
+        } else if let Some(index) = plan.arguments.iter().position(|id| id == &root.value_id) {
+            arguments[index + 2]
+        } else {
+            return OgmaStatus::INVALID_COMPLETION;
+        };
+        roots.push(OgmaNativeRootSlotV1 {
+            slot: *slot,
             reserved: 0,
-            value: callee,
-        },
-        OgmaNativeRootSlotV1 {
-            slot: 1,
-            reserved: 0,
-            value: this_value,
-        },
-        OgmaNativeRootSlotV1 {
-            slot: 2,
-            reserved: 0,
-            value: argument,
-        },
-    ];
+            value,
+        });
+    }
+    let mut result_root = OgmaNativeRootSlotV1 {
+        slot: plan.result_slot,
+        reserved: 0,
+        value: OgmaHandle::default(),
+    };
     let mut frame = OgmaNativeFrameHandle::default();
     let mut nested = OgmaExecutionCompletionV1::default();
-    // SAFETY: all descriptor maps, roots, handles and output records outlive the
-    // synchronous generated call. The object enters the frame before collecting.
+    // SAFETY: the plan-derived descriptor, exact entry roots, result-root record,
+    // borrowed handles and completion storage outlive this synchronous native call.
     let status = unsafe {
         ogma_ogm66_native_call_probe(
             runtime.cast::<c_void>(),
             &context,
-            &descriptor.descriptor,
+            &state.descriptor.descriptor,
             roots.as_mut_ptr(),
             &mut frame,
             &callee,
             &this_value,
-            &argument,
-            1,
+            arguments[2..].as_ptr(),
+            plan.arguments.len() as u64,
             &mut nested,
+            &mut result_root,
         )
     };
     if status != OgmaStatus::OK {
         return status;
     }
-    if nested.struct_size as usize != size_of::<OgmaExecutionCompletionV1>() || nested.reserved != 0
-    {
+    if nested.struct_size as usize != size_of::<OgmaExecutionCompletionV1>() || nested.reserved != 0 {
         return OgmaStatus::INVALID_COMPLETION;
     }
     let kind = match nested.kind {
         EXECUTION_COMPLETION_RETURN => COMPLETION_NORMAL,
         EXECUTION_COMPLETION_THROW => COMPLETION_THROW,
         EXECUTION_COMPLETION_INTERRUPTED => {
-            // The C callback completion record only represents script Return/Throw.
-            // Return an already callback-rooted input handle and let the interpreter
-            // poll the shared fuel/cancellation/deadline state after this callback.
-            // This preserves Interrupted as execution control, not transport failure.
-            // SAFETY: arguments[1] remains rooted for the active outer callback.
+            // The legacy C callback completion DTO cannot represent Interrupted.
+            // The Runtime ABI keeps the true tag; this callback returns a rooted
+            // input value, and the shared execution poll observes interruption.
+            // SAFETY: arguments[2] remains callback-rooted for this active callback.
             unsafe {
                 out_completion.write(OgmaCompletion {
                     kind: COMPLETION_NORMAL,
                     reserved: 0,
-                    value: arguments[1],
+                    value: arguments[2],
                 })
             };
             return OgmaStatus::OK;
@@ -1079,12 +1187,15 @@ unsafe extern "C-unwind" fn native_transition_callback(
     OgmaStatus::OK
 }
 
-fn validate_native_transition_metadata(descriptor: &NativeTransitionFrameDescriptor) -> Result<()> {
-    // SAFETY: both backend objects export this immutable 60-byte metadata record.
+fn validate_native_transition_metadata(
+    descriptor: &NativeTransitionFrameDescriptor,
+    plan: &NativeReentrantCallPlan,
+) -> Result<()> {
+    // SAFETY: both backend objects export this immutable versioned 152-byte metadata record.
     let bytes = unsafe {
         std::slice::from_raw_parts(
             std::ptr::addr_of!(ogma_ogm66_native_call_metadata).cast::<u8>(),
-            60,
+            152,
         )
     };
     let read_u32 = |offset: usize| {
@@ -1093,24 +1204,46 @@ fn validate_native_transition_metadata(descriptor: &NativeTransitionFrameDescrip
     let read_u64 = |offset: usize| {
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("metadata u64"))
     };
-    ensure!(&bytes[..8] == b"OGM66R01");
-    ensure!(read_u32(8) == 60 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
-    ensure!(read_u64(16) == descriptor.descriptor.function_id);
-    ensure!(read_u32(24) == 3 && read_u32(28) == 1);
-    ensure!(read_u32(32) == 28 && read_u32(36) == 0);
-    ensure!(read_u32(40) == 3 && read_u32(44) == 0);
-    ensure!((0..3).all(|index| read_u32(48 + index * 4) == index as u32));
+    ensure!(&bytes[..8] == b"OGM66R02");
+    ensure!(read_u32(8) == 152 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
+    ensure!(read_u64(16) == plan.function_id);
+    ensure!(read_u32(24) == plan.root_slot_count);
+    ensure!(read_u32(28) == 5);
     ensure!(descriptor.descriptor.struct_size as usize == size_of::<OgmaNativeFrameDescriptorV1>());
     ensure!(descriptor.descriptor.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION);
-    ensure!(descriptor.descriptor.safepoint_count == 1);
-    ensure!(descriptor.descriptor.root_slot_count == 3);
-    ensure!(descriptor._maps[0].struct_size as usize == size_of::<OgmaNativeSafepointMapV1>());
-    ensure!(descriptor._maps[0].safepoint_id == 0);
-    ensure!(descriptor._maps[0].reserved == 0);
-    ensure!(descriptor._maps[0].live_slot_count == 3);
-    ensure!(descriptor._maps[0].live_slots == descriptor._live_slots.as_ptr());
-    ensure!(&*descriptor._live_slots == &[0, 1, 2]);
+    ensure!(descriptor.descriptor.function_id == plan.function_id);
+    ensure!(descriptor.descriptor.root_slot_count == plan.root_slot_count);
+    ensure!(descriptor.descriptor.safepoint_count as usize == plan.ordered_safepoints.len());
+    ensure!(descriptor._maps.len() == plan.ordered_safepoints.len());
+    ensure!(descriptor._live_slots.len() == plan.ordered_safepoints.len());
+    for (index, expected) in plan.ordered_safepoints.iter().enumerate() {
+        let offset = 32 + index * 24;
+        let map = &descriptor._maps[index];
+        ensure!(read_u32(offset) == expected.id);
+        ensure!(read_u32(offset + 4) as usize == expected.live_slots.len());
+        ensure!(map.struct_size as usize == size_of::<OgmaNativeSafepointMapV1>());
+        ensure!(map.safepoint_id == expected.id && map.reserved == 0);
+        ensure!(map.live_slot_count as usize == expected.live_slots.len());
+        ensure!(map.live_slots == descriptor._live_slots[index].as_ptr());
+        ensure!(descriptor._live_slots[index].as_ref() == expected.live_slots.as_slice());
+        for slot_index in 0..4 {
+            let expected_slot = expected.live_slots.get(slot_index).copied().unwrap_or(u32::MAX);
+            ensure!(read_u32(offset + 8 + slot_index * 4) == expected_slot);
+        }
+    }
     Ok(())
+}
+
+fn lower_ogm66_call_plan() -> Result<NativeReentrantCallPlan> {
+    let document = parse_and_verify(include_str!("../../fixtures/ogm66-native-js-call.json"))
+        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-66 Core IR js.call fixture: {diagnostics:?}"))?;
+    let function = match lower_function(&document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-66 Core IR js.call fixture fell back instead of producing a native helper plan: {reasons:?}")
+        }
+    };
+    build_reentrant_call_codegen_plan(&function)
 }
 
 fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
@@ -1696,11 +1829,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .collect()
         .map_err(|error| anyhow::anyhow!("collect after callback unwind cleanup: {error:?}"))?;
 
-    // Validate and execute a real object emitted by the selected experimental
-    // backend candidate. The generated native frame roots the closure, receiver
-    // and argument across forced GC before calling the public ABI 1.2 adapter.
-    let transition_descriptor = NativeTransitionFrameDescriptor::new();
-    validate_native_transition_metadata(&transition_descriptor)?;
+    // Rebuild the exact native call plan from the same canonical Core IR fixture
+    // consumed by both object backends, then validate the emitted object metadata
+    // against its function identity, SSA-to-root slots and all five safepoints.
+    let transition_plan = lower_ogm66_call_plan()?;
+    let transition_state = Box::new(NativeTransitionCallbackState::new(transition_plan));
+    validate_native_transition_metadata(&transition_state.descriptor, &transition_state.plan)?;
     let transition_abi = ogma_abi_version();
     ensure!(transition_abi.major == ABI_VERSION && transition_abi.minor >= 2);
     ensure!(size_of::<OgmaExecutionCompletionV1>() == 56);
@@ -1708,7 +1842,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // OGM-66 owns a separate function-ID namespace as well.
     let transition_module_id = context
         .load_module_with_id(compile_module(
-            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(value) { return this.base + value.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), { offset: 7 }); } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), { marker: 73 }); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(value) { globalThis.cancelInner(); return this.base + value.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), { offset: 7 }); }",
+            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(value) { return this.base + value.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(value) { return this.base + value; }; return receiver.bridge(target, receiver, 7); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value) { return { marker: value.marker }; }; return receiver.bridge(target, receiver, { marker: 81 }).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(value) { globalThis.cancelInner(); return this.base + value.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }); }",
         ))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
@@ -1725,6 +1859,18 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .iter()
         .find(|function| function.name == "runOgm66NativeBridge")
         .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeBridge function"))?
+        .id
+        .clone();
+    let run_transition_primitive = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66PrimitiveBridge")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66PrimitiveBridge function"))?
+        .id
+        .clone();
+    let run_transition_managed = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66ManagedBridge")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66ManagedBridge function"))?
         .id
         .clone();
     let run_transition_throw = transition_functions
@@ -1780,11 +1926,14 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .define_own_data_property(global, "cancelInner", cancel_value)
         .map_err(|error| anyhow::anyhow!("install nested cancellation service: {error:?}"))?;
 
+    let transition_state_ptr = (&*transition_state as *const NativeTransitionCallbackState)
+        .cast_mut()
+        .cast::<c_void>();
     let mut native_bridge_descriptor =
-        host_descriptor(0x6602, b"native.aot.interpreter-bridge", ptr::null_mut());
+        host_descriptor(0x6602, b"native.aot.interpreter-bridge", transition_state_ptr);
     native_bridge_descriptor.effects |= EFFECT_MAY_REENTER;
     native_bridge_descriptor.generic_callback = Some(native_transition_callback);
-    // SAFETY: the callback has static lifetime and does not retain user_data.
+    // SAFETY: the boxed callback state remains alive and stable until after the callback is unregistered.
     let native_bridge_slot = unsafe { context.register_c_host_function(&native_bridge_descriptor) }
         .map_err(|error| anyhow::anyhow!("register generated native bridge: {error:?}"))?;
     let native_bridge = context
@@ -1824,6 +1973,46 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     ensure!(
         context.native_frame_snapshots().is_empty(),
         "generated native transition leaked native frame snapshots"
+    );
+
+    let primitive_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_primitive,
+            &[native_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-66 immediate boxed argument/result transition: {error:?}"))?;
+    ensure!(
+        matches!(primitive_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)),
+        "generated native transition did not preserve immediate boxed arguments/results: {:?}",
+        primitive_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "generated native immediate-value path leaked native frame roots"
+    );
+
+    let managed_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_managed,
+            &[native_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-66 managed completion root across forced GC: {error:?}"))?;
+    ensure!(
+        matches!(managed_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(81.0)),
+        "generated native transition did not preserve a managed completion value across post-call collection: {:?}",
+        managed_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "generated native managed-result path leaked native frame roots"
     );
 
     let throw_report = context
@@ -1909,7 +2098,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("unregister nested cancellation service: {error:?}"))?;
 
     println!(
-        "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1",
+        "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 immediate=42 managed=81 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1",
         after_transition.collections - before_transition.collections
     );
 

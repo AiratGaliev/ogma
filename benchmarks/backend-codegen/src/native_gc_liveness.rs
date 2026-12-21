@@ -35,7 +35,7 @@ pub fn is_gc_managed_representation(representation: Representation) -> bool {
     )
 }
 
-/// Stable assignment from a Core IR SSA value to one native shadow-root slot.
+/// Stable assignment from a Core IR GC-capable/boxed SSA value to one native frame slot.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NativeGcRootValue {
     /// Original Core IR value identity.

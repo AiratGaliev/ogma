@@ -1,0 +1,159 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm66_native_js_call",
+    "name": "ogm66_explicit_receiver_call",
+    "parameters": [
+      {
+        "id": "callee",
+        "kind": "value",
+        "semantic_type": "function",
+        "representation": "function_ref",
+        "name": "callee",
+        "binding": "bind_callee"
+      },
+      {
+        "id": "receiver",
+        "kind": "value",
+        "semantic_type": "dynamic",
+        "representation": "boxed",
+        "name": "receiver",
+        "binding": "bind_receiver"
+      },
+      {
+        "id": "numeric",
+        "kind": "value",
+        "semantic_type": "dynamic",
+        "representation": "boxed",
+        "name": "numeric",
+        "binding": "bind_numeric"
+      }
+    ],
+    "return": {
+      "semantic_type": "dynamic",
+      "representation": "boxed"
+    },
+    "source_files": [
+      {
+        "id": "src0",
+        "path": "benchmarks/backend-codegen/fixtures/ogm66-native-js-call.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm66_native_js_call",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_callee",
+          "name": "callee",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "function",
+          "representation": "function_ref"
+        },
+        {
+          "id": "bind_receiver",
+          "name": "receiver",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "dynamic",
+          "representation": "boxed"
+        },
+        {
+          "id": "bind_numeric",
+          "name": "numeric",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "dynamic",
+          "representation": "boxed"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "invoke_dynamic",
+            "op": "js.call",
+            "operands": [
+              "callee",
+              "receiver",
+              "numeric"
+            ],
+            "result": {
+              "id": "call_result",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {},
+            "effects": {
+              "may_allocate": true,
+              "may_gc": true,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": true,
+              "may_reenter": true,
+              "may_mutate_shape": true
+            },
+            "source": {
+              "origin": "user",
+              "file": "src0",
+              "start": {
+                "line": 1,
+                "column": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 20
+              },
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": [],
+              "reason": "OGM-52 narrow explicit-receiver Core IR call-boundary proof"
+            },
+            "effect_in": "e0",
+            "effect_out": "e1",
+            "exception": {
+              "kind": "propagate"
+            }
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "call_result",
+          "source": {
+            "origin": "user",
+            "file": "src0",
+            "start": {
+              "line": 1,
+              "column": 0
+            },
+            "end": {
+              "line": 1,
+              "column": 20
+            },
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}
