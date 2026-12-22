@@ -3218,7 +3218,7 @@ jobs:
               manifest = json.loads(manifest_bytes)
               assert json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode() == manifest_bytes
               assert manifest["format"] == "ogma.hybrid-artifacts"
-              assert manifest["version"] == "1.0.0"
+              assert manifest["version"] == "1.2.0"
               assert manifest["profile_mode"] == "hybrid_candidate"
               assert manifest["backend_candidate"] == backend
               assert manifest["target"]["triple"] == report["target"]
