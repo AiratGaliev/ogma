@@ -3393,21 +3393,22 @@ jobs:
               assert item["ogm66_transition_object_symbols"] > 0
               assert item["ogm66_transition_object_relocations"] >= 4
               assert item["ogm66_transition_deterministic_reemission"] is True
-              assert item["ogm66_transition_metadata_bytes"] == 152
+              assert item["ogm66_transition_metadata_bytes"] == 232
               assert item["ogm66_transition_function_id"] > 0
               assert item["ogm66_transition_operation_id"] == "invoke_dynamic"
               assert item["ogm66_transition_callee"] == "callee"
               assert item["ogm66_transition_this_value"] == "receiver"
-              assert item["ogm66_transition_arguments"] == ["numeric"]
+              assert item["ogm66_transition_arguments"] == ["numeric", "extra"]
               assert item["ogm66_transition_result"] == "call_result"
-              assert item["ogm66_transition_root_slot_count"] == 4
-              assert item["ogm66_transition_entry_root_count"] == 3
+              assert item["ogm66_transition_root_slot_count"] == 5
+              assert item["ogm66_transition_entry_root_count"] == 4
               assert item["ogm66_transition_result_slot"] not in item["ogm66_transition_live_root_slots"]
-              assert len(item["ogm66_transition_live_root_slots"]) == 3
-              assert len(item["ogm66_transition_result_root_slots"]) == 1
+              assert item["ogm66_transition_live_root_slots"] == [1, 2, 3, 4]
+              assert item["ogm66_transition_result_root_slots"] == [0]
               assert len(item["ogm66_transition_safepoints"]) == 5
               transition_maps = item["ogm66_transition_safepoints"]
-              assert transition_maps[0]["live_slots"] == transition_maps[1]["live_slots"]
+              assert transition_maps[0]["live_slots"] == item["ogm66_transition_live_root_slots"]
+              assert transition_maps[1]["live_slots"] == item["ogm66_transition_live_root_slots"]
               assert transition_maps[2]["live_slots"] == item["ogm66_transition_result_root_slots"]
               assert transition_maps[3]["live_slots"] == item["ogm66_transition_result_root_slots"]
               assert transition_maps[4]["live_slots"] == []
