@@ -90,7 +90,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 4;
+pub const ABI_MINOR: u16 = 5;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -112,6 +112,8 @@ pub const FEATURE_EXECUTION_CALLS: u64 = 1 << 6;
 pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
 /// Feature bit for safe-point debugger polls in debug/development builds.
 pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
+/// Feature bit for callback-scoped static named-property reads from native code.
+pub const FEATURE_PROPERTY_READS: u64 = 1 << 9;
 
 /// Maximum arity accepted by the first production native F64 profile.
 pub const MAX_NATIVE_F64_ARGUMENTS: usize = 16;
@@ -127,6 +129,7 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_NATIVE_ROOT_FRAMES
     | FEATURE_EXECUTION_CALLS
     | FEATURE_NATIVE_EXECUTION_POLLS
+    | FEATURE_PROPERTY_READS
     | if cfg!(any(debug_assertions, feature = "debugger")) {
         FEATURE_NATIVE_DEBUGGER_POLLS
     } else {
@@ -137,6 +140,8 @@ const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
 const MAX_HOST_ARGUMENTS: usize = 4096;
 const MAX_C_CALLBACK_HANDLES: usize = 4096;
+/// Maximum UTF-8 byte length of one static property key passed through the native ABI.
+pub const MAX_C_PROPERTY_KEY_BYTES: usize = 4096;
 const KNOWN_EFFECTS: u32 = EFFECT_MAY_ALLOCATE
     | EFFECT_MAY_GC
     | EFFECT_MAY_THROW
@@ -4284,6 +4289,76 @@ pub unsafe extern "C" fn ogma_context_create_object(
     }
 }
 
+fn native_property_read_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::NotObject | HeapError::InvalidObjectKind => OgmaStatus::TYPE_MISMATCH,
+        other => native_heap_status(other),
+    }
+}
+
+/// Reads a named JavaScript property through the active Runtime.
+///
+/// The key is UTF-8 text with an explicit byte length. The Runtime performs
+/// ordinary property-key interning and prototype-chain lookup; native code
+/// never reads managed object layouts directly. Accessor/Proxy/primitive
+/// boxing support remains exactly that of the active Runtime object model.
+///
+/// # Safety
+/// runtime and context identify the active owner-thread callback. object must
+/// point to a readable callback-scoped handle, key_utf8 must point to key_len
+/// readable bytes (or may be null only when key_len is zero), and out_value
+/// must point to writable, properly aligned storage for one OgmaHandle. Keys
+/// longer than MAX_C_PROPERTY_KEY_BYTES are rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_get_property(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    object: *const OgmaHandle,
+    key_utf8: *const u8,
+    key_len: usize,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null()
+        || object.is_null()
+        || out_value.is_null()
+        || key_len > MAX_C_PROPERTY_KEY_BYTES
+        || (key_len != 0 && key_utf8.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and object handle records.
+        let context = unsafe { *context };
+        let object_handle = unsafe { *object };
+        let key_bytes: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees the key buffer is readable for key_len bytes.
+            unsafe { std::slice::from_raw_parts(key_utf8, key_len) }
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: supplied by the active callback and checked against the active Context.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let object = runtime
+            .resolve_temp_handle(host_context, context, object_handle)
+            .map_err(host_error_to_status)?;
+        let value = host_context
+            .read_property(object, key)
+            .map_err(native_property_read_status)?;
+        let handle = runtime
+            .create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller provided writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
 /// Runs a full Runtime collection during an active C host callback.
 ///
 /// Callback argument handles and values created through the C helpers remain
@@ -6874,7 +6949,26 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 4);
+        assert_eq!(OgmaAbiVersion::current().minor, 5);
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_PROPERTY_READS,
+            0,
+            "ABI 1.5 must advertise callback-scoped named-property reads"
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current()),
+            "minor-1.4 consumers may opt into a feature advertised by ABI 1.5"
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, 0),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.4 consumers that do not require the new feature remain compatible"
+        );
         let debugger_poll_enabled = cfg!(any(debug_assertions, feature = "debugger"));
         assert_eq!(
             OgmaAbiVersion::current().features & FEATURE_NATIVE_DEBUGGER_POLLS != 0,

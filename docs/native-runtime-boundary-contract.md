@@ -251,6 +251,34 @@ handler routing remain separate work.
 | Teardown | Native leave plus ActiveCContextGuard reverse cleanup; existing callback error/unwind root tests |
 
 
+### OGM-66 named-property Runtime transition - ABI 1.5
+
+A second bounded Core IR operation is now covered by the native GC/object proof:
+a static js.get_property from a receiver proven as ObjectRef, ArrayRef or
+FunctionRef. The key remains the exact verified Core IR key attribute and
+is embedded as read-only object data. Cranelift and LLVM call the additive
+ogma_context_get_property ABI 1.5 helper; neither backend dereferences a
+Runtime object or property layout. The helper validates the active callback,
+Context, callback-scoped object handle, UTF-8 key and 4096-byte key limit,
+then delegates ordinary own/inherited data-property lookup to the shared
+Runtime.
+
+The generated frame has two exact root slots: receiver slot 0 is live at entry
+and immediately before the helper; the boxed property result is live in slot 1
+after the helper and at return; cleanup is empty. The linked host executes the
+same canonical Core IR function through portable OGMB and through each native
+candidate against the same Runtime object, comparing the exact Number result
+and forcing GC around the helper. The CI report also checks the native object's
+exact Runtime import set, deterministic re-emission, OGMGC01 metadata and
+the matching portable fallback artifact in the hybrid manifest.
+
+This is deliberately not a property inline cache or shape-specialized load.
+Dynamic keys, primitive/unproven receivers, js.get_element, unsupported
+coercion, accessors and Proxy semantics remain on the portable path. The
+current Runtime object model does not claim features it has not implemented.
+This evidence extends the bounded OGM-66 native/interpreter boundary; it does
+not select a production backend or establish broad application AOT coverage.
+
 ## OGM-67 — shared execution budgets, cancellation and helper policy
 
 ABI 1.3 adds the optional `NATIVE_EXECUTION_POLLS` feature. Generated code

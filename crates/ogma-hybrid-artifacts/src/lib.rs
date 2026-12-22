@@ -4802,7 +4802,7 @@ mod tests {
                 .contains("does not match application target")
         );
         let mut wrong_abi = input.clone();
-        wrong_abi.runtime_abi.minimum_minor = 5;
+        wrong_abi.runtime_abi.minimum_minor = 6;
         assert!(
             build_manifest(wrong_abi)
                 .unwrap_err()

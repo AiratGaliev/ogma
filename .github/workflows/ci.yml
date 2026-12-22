@@ -3129,7 +3129,7 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Compile the OGM-70 public C ABI 1.4 header as C11 and C++
+      - name: Compile the OGM-70 public C ABI 1.5 header as C11 and C++
         shell: bash
         run: |
           set -euo pipefail
@@ -3201,9 +3201,10 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
-          assert report["runtime_abi"] == {"major": 1, "minor": 4, "patch": 0}
+          assert report["runtime_abi"] == {"major": 1, "minor": 5, "patch": 0}
           assert report["native_execution_poll_feature"] is True
           assert report["ogm66_transition_proof_scope"].startswith("one synchronous explicit-receiver Core IR js.call")
+          assert report["ogm66_property_read_proof_scope"].startswith("one static named js.get_property")
           assert "all other js.call forms, js.construct and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
           assert report["proof_scope"].startswith("generated host-native OGM-65/66/67/68 objects linked into the real Engine")
           assert report["ogm68_hybrid_proof_scope"].startswith("per-function manifest selection")
@@ -3237,19 +3238,38 @@ jobs:
               assert manifest["build"]["backend_candidate"] == backend
               assert manifest["build"]["native_root_protocol_version"] == report["native_root_protocol_version"]
               assert len(manifest["functions"]) == item["ogm68_hybrid_manifest_function_count"]
+              assert item["ogm68_hybrid_manifest_function_count"] == 14
+              assert manifest["runtime_abi"]["feature_bits"] & (1 << 9)
               functions = {function["function_name"]: function for function in manifest["functions"]}
               native_functions = [
                   function for function in manifest["functions"]
                   if function["primary_path"]["kind"] == "native_aot"
               ]
-              assert len(native_functions) == 1
-              native = native_functions[0]
-              assert native["primary_path"]["object_id"] == "ogm65-native-gc"
+              assert len(native_functions) == 2
+              native_by_object = {
+                  function["primary_path"]["object_id"]: function
+                  for function in native_functions
+              }
+              native = native_by_object["ogm65-native-gc"]
               assert native["primary_path"]["symbol"] == "ogma_ogm65_gc_probe"
               assert native["fallback_policy"] == "portable_on_guard_failure"
               assert native["selection_reason"] == "override.force_native_candidate_diagnostic_only"
               assert native["source_uri"]
               assert len(native["source_sha256"]) == 64
+              property_read = native_by_object["ogm66-native-property-read"]
+              assert property_read["function_name"] == "native_gc_static_property_read"
+              assert property_read["primary_path"]["symbol"] == "ogma_ogm65_property_probe"
+              assert property_read["portable_fallback_artifact_id"] in {
+                  artifact["id"] for artifact in manifest["portable_artifacts"]
+              }
+              assert property_read["fallback_policy"] == "portable_on_guard_failure"
+              assert property_read["selection_reason"] == "override.force_native_candidate_diagnostic_only"
+              assert property_read["source_uri"].endswith("ogm65-native-gc-property-read.json")
+              assert len(property_read["source_sha256"]) == 64
+              property_artifact = {
+                  artifact["id"]: artifact for artifact in manifest["portable_artifacts"]
+              }[property_read["portable_fallback_artifact_id"]]
+              assert property_artifact["function_name"] == property_read["function_name"]
               dynamic = functions["dynamicFallback"]
               assert dynamic["primary_path"]["kind"] == "portable_interpreter"
               assert dynamic["primary_path"]["artifact_id"] == dynamic["portable_fallback_artifact_id"]
@@ -3268,13 +3288,37 @@ jobs:
                   assert len(artifact_bytes) == artifact["size_bytes"]
                   assert hashlib.sha256(artifact_bytes).hexdigest() == artifact["sha256"]
               objects = {obj["id"]: obj for obj in manifest["native_objects"]}
-              assert set(objects) == {"ogm65-native-gc", "ogm66-native-transition"}
+              assert set(objects) == {"ogm65-native-gc", "ogm66-native-property-read", "ogm66-native-transition"}
               for native_object in manifest["native_objects"]:
                   object_path = manifest_path.parent / native_object["relative_path"]
                   assert object_path.is_file()
                   object_bytes = object_path.read_bytes()
                   assert len(object_bytes) == native_object["size_bytes"]
                   assert hashlib.sha256(object_bytes).hexdigest() == native_object["sha256"]
+              property_read_report = item["ogm66_property_read"]
+              assert property_read_report["static_key"] == "score"
+              assert property_read_report["receiver_kind"] == "object"
+              assert property_read_report["metadata_bytes"] == 152
+              assert property_read_report["root_slot_count"] == 2
+              assert property_read_report["entry_root_count"] == 1
+              assert property_read_report["live_root_slots"] == [0]
+              assert property_read_report["result_root_slots"] == [1]
+              property_maps = property_read_report["safepoints"]
+              assert property_maps["entry"]["live_slots"] == [0]
+              assert property_maps["before_operation"]["live_slots"] == [0]
+              assert property_maps["after_operation"]["live_slots"] == [1]
+              assert property_maps["function_return"]["live_slots"] == [1]
+              assert property_maps["cleanup"]["live_slots"] == []
+              assert property_read_report["deterministic_reemission"] is True
+              assert property_read_report["runtime_execution"] == "passed"
+              assert "ogma_context_get_property" in property_read_report["required_runtime_symbols"]
+              assert "ogma_context_release_value" in property_read_report["required_runtime_symbols"]
+              assert "OGM66_NATIVE_PROPERTY_READ_OK" in item["host_stdout"]
+              assert "portable=42 native=42" in item["host_stdout"]
+              assert "invalid_utf8_rejected=true" in item["host_stdout"]
+              assert "oversized_key_rejected=true" in item["host_stdout"]
+              assert "primitive_receiver_rejected=true" in item["host_stdout"]
+              assert "receiver_handle_released_before_post_read_safepoint=true" in item["host_stdout"]
               transition_entries = manifest["native_module_entries"]
               assert len(transition_entries) == 1
               transition = transition_entries[0]

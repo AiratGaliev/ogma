@@ -41,6 +41,10 @@ use ogma_core_ir::{
     BasicBlock, BlockParameter, Effects, ExceptionFlow, FunctionDocument, Representation,
     SemanticType, Source, Terminator, UnreachableReason, verify_document,
 };
+use ogma_embedding::MAX_C_PROPERTY_KEY_BYTES;
+
+/// Shared upper bound for a static UTF-8 key embedded in native property-read objects.
+pub const MAX_NATIVE_PROPERTY_KEY_BYTES: usize = MAX_C_PROPERTY_KEY_BYTES;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::{
@@ -164,6 +168,18 @@ pub enum NativeArithmetic {
     Multiply,
 }
 
+/// Proven object-like receiver category for a static named-property read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeObjectKind {
+    /// Ordinary object reference.
+    Object,
+    /// Array reference, including its Runtime-defined named data properties.
+    Array,
+    /// Function object reference.
+    Function,
+}
+
 /// One operation in the backend-neutral native SSA plan.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -195,6 +211,15 @@ pub enum NativeOperation {
     Copy { value: String },
     /// Managed object allocation delegated to the shared Runtime helper ABI.
     ObjectCreate,
+    /// Static named-property read delegated to the shared Runtime property helper.
+    GetProperty {
+        /// Object-like receiver proven from the Core IR declaration/producer.
+        object: String,
+        /// Exact UTF-8 property key retained from the canonical Core IR attribute.
+        key: String,
+        /// Static object category used to establish that primitive boxing is unnecessary.
+        receiver_kind: NativeObjectKind,
+    },
     /// JavaScript call delegated to the shared Runtime call ABI with an explicit receiver.
     JsCall {
         /// Callee Function handle.
@@ -744,6 +769,18 @@ fn result_fact(
                 NativeType::GcRef => None,
             }
         }
+        "js.get_property"
+            if instruction.operands.len() == 1
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && operand_fact(instruction, 0, facts)
+                    .is_some_and(|fact| fact.value_type == NativeType::GcRef) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
         "js.object_create"
             if instruction.operands.is_empty()
                 && (NativeType::from_declaration(result.semantic_type, result.representation)
@@ -1202,6 +1239,110 @@ fn specialize_gc_frame_for_native_facts(
 }
 /// Return true only for the deliberately narrow Core IR call-boundary profile
 /// that can be lowered through the shared Runtime ABI without synthesizing JS semantics.
+fn declared_native_object_kind(
+    semantic_type: SemanticType,
+    representation: Representation,
+) -> Option<NativeObjectKind> {
+    match (semantic_type, representation) {
+        (
+            SemanticType::Object | SemanticType::Array | SemanticType::Function,
+            Representation::ObjectRef,
+        ) => Some(NativeObjectKind::Object),
+        (SemanticType::Array, Representation::ArrayRef) => Some(NativeObjectKind::Array),
+        (SemanticType::Function, Representation::FunctionRef) => Some(NativeObjectKind::Function),
+        _ => None,
+    }
+}
+
+fn native_object_kind_for_value(
+    function: &ogma_core_ir::Function,
+    value_id: &str,
+    visiting: &mut HashSet<String>,
+) -> Option<NativeObjectKind> {
+    if !visiting.insert(value_id.to_owned()) {
+        return None;
+    }
+    if let Some(parameter) = function
+        .parameters
+        .iter()
+        .find(|parameter| parameter.id == value_id)
+    {
+        return declared_native_object_kind(parameter.semantic_type, parameter.representation);
+    }
+    for block in &function.blocks {
+        if let Some(BlockParameter::Value(parameter)) = block.parameters.iter().find(
+            |parameter| matches!(parameter, BlockParameter::Value(value) if value.id == value_id),
+        ) && let Some(kind) =
+            declared_native_object_kind(parameter.semantic_type, parameter.representation)
+        {
+            return Some(kind);
+        }
+        for instruction in &block.instructions {
+            let Some(result) = instruction
+                .result
+                .as_ref()
+                .filter(|result| result.id == value_id)
+            else {
+                continue;
+            };
+            if let Some(kind) =
+                declared_native_object_kind(result.semantic_type, result.representation)
+            {
+                return Some(kind);
+            }
+            return match instruction.op.as_str() {
+                "js.object_create" if instruction.operands.is_empty() => {
+                    Some(NativeObjectKind::Object)
+                }
+                "js.array_create" if instruction.operands.is_empty() => {
+                    Some(NativeObjectKind::Array)
+                }
+                "js.copy" if instruction.operands.len() == 1 => {
+                    native_object_kind_for_value(function, &instruction.operands[0], visiting)
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn named_property_read_receiver_kind(
+    function: &ogma_core_ir::Function,
+    instruction: &ogma_core_ir::Instruction,
+) -> Option<NativeObjectKind> {
+    if instruction.op != "js.get_property"
+        || instruction.operands.len() != 1
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || !instruction
+            .attributes
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| key.len() <= MAX_C_PROPERTY_KEY_BYTES)
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return None;
+    }
+    native_object_kind_for_value(function, &instruction.operands[0], &mut HashSet::new())
+}
+
+fn is_supported_named_property_read(
+    function: &ogma_core_ir::Function,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    named_property_read_receiver_kind(function, instruction).is_some()
+}
+
 fn is_supported_reentrant_call_profile(
     document: &FunctionDocument,
     instruction: &ogma_core_ir::Instruction,
@@ -1332,10 +1473,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             ));
         }
         let unsupported = match instruction.op.as_str() {
-            "js.get_property" => Some((
-                "native.object_shape_guard_fallback",
-                "Named property reads require a verified object-shape/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
-            )),
+            "js.get_property" if !is_supported_named_property_read(function, instruction) => {
+                Some((
+                    "native.object_shape_guard_fallback",
+                    "Only static named-property reads from a proven ObjectRef/ArrayRef/FunctionRef receiver can use the Runtime helper; dynamic keys, primitive receivers and unsupported declarations remain portable.",
+                ))
+            }
+            "js.get_property" => None,
             "js.get_element" => Some((
                 "native.element_shape_guard_fallback",
                 "Computed element reads require a verified element-kind/bounds/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
@@ -1774,6 +1918,24 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         );
                     }
                 }
+                "js.get_property"
+                    if operand_facts.len() == 1
+                        && operand_facts[0].value_type == NativeType::GcRef
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    let receiver_kind = named_property_read_receiver_kind(function, instruction)
+                        .context("named property read passed the profile gate without a proven object-like receiver")?;
+                    let key = instruction
+                        .attributes
+                        .get("key")
+                        .and_then(JsonValue::as_str)
+                        .context("verified js.get_property is missing its static UTF-8 key")?;
+                    operation = Some(NativeOperation::GetProperty {
+                        object: instruction.operands[0].clone(),
+                        key: key.to_owned(),
+                        receiver_kind,
+                    });
+                }
                 "js.object_create"
                     if operand_facts.is_empty() && result_fact.value_type == NativeType::GcRef =>
                 {
@@ -1833,6 +1995,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             | "js.subtract"
                             | "js.multiply"
                             | "js.object_create"
+                            | "js.get_property"
                             | "js.call"
                     ) =>
                 {
@@ -1850,6 +2013,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 && matches!(&operation, NativeOperation::ObjectCreate)
                 && result_fact.value_type == NativeType::GcRef
                 && operand_facts.is_empty();
+            let native_runtime_property_read = instruction.op == "js.get_property"
+                && matches!(&operation, NativeOperation::GetProperty { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() == 1
+                && operand_facts[0].value_type == NativeType::GcRef;
             let native_runtime_js_call = instruction.op == "js.call"
                 && matches!(&operation, NativeOperation::JsCall { .. })
                 && result_fact.value_type == NativeType::GcRef
@@ -1874,7 +2042,10 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         .to_owned(),
                 );
             }
-            let elided_effects = if native_runtime_object_create || native_runtime_js_call {
+            let elided_effects = if native_runtime_object_create
+                || native_runtime_property_read
+                || native_runtime_js_call
+            {
                 // Runtime helpers preserve allocation, GC, callback and completion effects.
                 Vec::new()
             } else if (matches!(
@@ -2174,6 +2345,7 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         | NativeOperation::ToNumberBoolean { value }
         | NativeOperation::Copy { value } => vec![value],
         NativeOperation::ObjectCreate => Vec::new(),
+        NativeOperation::GetProperty { object, .. } => vec![object],
         NativeOperation::JsCall {
             callee,
             this_value,
@@ -2659,6 +2831,41 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::GetProperty {
+                    object,
+                    key,
+                    receiver_kind,
+                } => {
+                    if instruction.core_ir_operation != "js.get_property"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands != [object.clone()]
+                        || definitions.get(object) != Some(&NativeType::GcRef)
+                        || instruction
+                            .attributes
+                            .get("key")
+                            .and_then(JsonValue::as_str)
+                            != Some(key.as_str())
+                        || key.len() > MAX_C_PROPERTY_KEY_BYTES
+                        || !matches!(
+                            receiver_kind,
+                            NativeObjectKind::Object
+                                | NativeObjectKind::Array
+                                | NativeObjectKind::Function
+                        )
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime named-property read {} has an invalid static key, receiver or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
                 NativeOperation::JsCall {
                     callee,
                     this_value,
@@ -2753,6 +2960,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     &instruction.operation,
                 ),
                 ("js.object_create", NativeOperation::ObjectCreate)
+                    | ("js.get_property", NativeOperation::GetProperty { .. })
                     | ("js.call", NativeOperation::JsCall { .. })
             );
             let expected_elided_effects = if runtime_effects_preserved {
@@ -2801,6 +3009,26 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             {
                 bail!(
                     "native verifier: Runtime object allocation {} lost its GC-capable helper contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::GetProperty { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() != 1
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime named-property read {} lost its Runtime/GC/exception contract",
                     instruction.id
                 );
             }
@@ -3367,6 +3595,12 @@ fn compile_cranelift_inner(
                     NativeOperation::ObjectCreate => {
                         bail!(
                             "Runtime object allocation {} requires the native-root-aware object linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::GetProperty { .. } => {
+                        bail!(
+                            "Runtime named-property read {} requires the native-root-aware property linker",
                             instruction.id
                         )
                     }
@@ -3987,6 +4221,12 @@ fn compile_llvm_inner(
                 NativeOperation::ObjectCreate => {
                     bail!(
                         "Runtime object allocation {} requires the native-root-aware object linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::GetProperty { .. } => {
+                    bail!(
+                        "Runtime named-property read {} requires the native-root-aware property linker",
                         instruction.id
                     )
                 }
@@ -5438,6 +5678,117 @@ mod tests {
                 Some(ExceptionFlow::Edge { .. })
             ));
         }
+    }
+
+    #[test]
+    fn static_named_property_read_lowers_only_for_a_proven_object_reference() {
+        let source = include_str!("../fixtures/ogm65-native-gc-property-read.json");
+        let document = ogma_core_ir::parse_and_verify(source)
+            .expect("static named-property Core IR fixture must verify");
+        let decision = lower_function(&document).expect("lower static named-property read");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("proven ObjectRef static property read should use the Runtime helper profile");
+        };
+        let read = &function.blocks[0].instructions[0];
+        assert_eq!(read.core_ir_operation, "js.get_property");
+        assert_eq!(
+            read.operation,
+            NativeOperation::GetProperty {
+                object: "arg".to_owned(),
+                key: "score".to_owned(),
+                receiver_kind: NativeObjectKind::Object,
+            }
+        );
+        assert!(read.effects.may_allocate && read.effects.may_gc && read.effects.may_throw);
+        assert!(
+            read.effects.may_call_host && read.effects.may_reenter && read.effects.may_mutate_shape
+        );
+        assert!(!read.effects.may_suspend);
+        assert_eq!(read.effect_in.as_deref(), Some("e0"));
+        assert_eq!(read.effect_out.as_deref(), Some("e1"));
+        assert_eq!(read.exception, Some(ExceptionFlow::Propagate));
+        assert!(read.elided_effects.is_empty());
+        assert!(!read.exception_flow_elided);
+        assert_eq!(function.gc_frame.root_slot_count, 2);
+        assert_eq!(
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| map.live_slots.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0], vec![0], vec![1], vec![1], vec![]]
+        );
+        verify_native_function(&function)
+            .expect("verify named-property native Runtime-helper plan");
+    }
+
+    #[test]
+    fn array_and_function_generic_object_refs_are_valid_property_receivers() {
+        let source = include_str!("../fixtures/ogm65-native-gc-property-read.json");
+        for semantic_type in [SemanticType::Array, SemanticType::Function] {
+            let mut document = ogma_core_ir::parse_and_verify(source)
+                .expect("static property-read fixture must verify");
+            document.function.parameters[0].semantic_type = semantic_type;
+            document.function.parameters[0].representation = Representation::ObjectRef;
+            let serialized =
+                serde_json::to_string(&document).expect("serialize generic ObjectRef variant");
+            let document = ogma_core_ir::parse_and_verify(&serialized)
+                .expect("generic Array/Function ObjectRef remains valid Core IR");
+
+            let LoweringDecision::Native { function } =
+                lower_function(&document).expect("lower generic ObjectRef property read")
+            else {
+                panic!("{semantic_type:?} ObjectRef must remain an eligible object receiver");
+            };
+            assert!(matches!(
+                function.blocks[0].instructions[0].operation,
+                NativeOperation::GetProperty {
+                    receiver_kind: NativeObjectKind::Object,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn dynamic_or_unproven_named_property_receivers_remain_portable() {
+        let document = dynamic_property_access_document("js.get_property");
+        let LoweringDecision::PortableFallback { reasons } =
+            lower_function(&document).expect("analyze dynamic named property read")
+        else {
+            panic!("dynamic boxed receiver must remain on the portable Runtime path");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason.code == "native.object_shape_guard_fallback"
+                && reason.operation.as_deref() == Some("js.get_property")
+        }));
+    }
+
+    #[test]
+    fn oversized_static_property_keys_remain_portable() {
+        let mut document = ogma_core_ir::parse_and_verify(include_str!(
+            "../fixtures/ogm65-native-gc-property-read.json"
+        ))
+        .expect("property-read fixture must verify");
+        document.function.blocks[0].instructions[0]
+            .attributes
+            .insert(
+                "key".to_owned(),
+                JsonValue::String("x".repeat(MAX_C_PROPERTY_KEY_BYTES + 1)),
+            );
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized)
+            .expect("Core IR allows the static key; native lowering enforces the ABI bound");
+        let LoweringDecision::PortableFallback { reasons } =
+            lower_function(&document).expect("analyze oversized static key")
+        else {
+            panic!("oversized property key must fail closed");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason.code == "native.object_shape_guard_fallback"
+                && reason.operation.as_deref() == Some("js.get_property")
+        }));
     }
 
     #[test]

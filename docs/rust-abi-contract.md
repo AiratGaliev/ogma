@@ -412,3 +412,38 @@ initialize by guessing from the backend name. Live IDE-client acceptance,
 including VS Code, remains OGM-80; this engineering change is validated
 through contract, integration and protocol tests, not claimed as manual IDE
 acceptance.
+
+
+## Production ABI 1.5 - callback-scoped named-property reads (OGM-52)
+
+The production embedding ABI advertises **1.5.0** and the optional
+FEATURE_PROPERTY_READS bit. ABI 1.4 clients remain compatible when they do
+not require this feature. The revision adds the ogma_context_get_property
+symbol only; it does not change an existing C record layout, calling
+convention, opaque-handle representation or completion record.
+
+The helper is valid only during the active owner-thread host callback and
+requires the active Runtime and Context, a callback-scoped opaque object handle,
+an explicit UTF-8 byte pointer/length pair and writable output handle storage.
+The key is bounded to MAX_C_PROPERTY_KEY_BYTES (4096 bytes), validated as
+UTF-8, and interned by the existing Runtime. The property read is delegated to
+HostCallContext::read_property and the shared Heap, preserving the Runtime's
+ordinary own/inherited data-property and prototype-chain lookup. The helper
+returns a new callback-scoped OgmaHandle; it does not expose an object layout,
+property cell, atom index or raw managed pointer.
+
+This is not a general property-access ABI. The current M1 object model does not
+implement accessors, Proxy traps or primitive boxing, and the helper does not
+claim them. Native lowering currently selects only a verified static
+js.get_property whose receiver is independently proven as ObjectRef,
+ArrayRef or FunctionRef, whose key is a build-time UTF-8 string within the
+ABI bound, and whose canonical Core IR effects/exception continuation are
+preserved. Dynamic keys, primitive/unproven receivers, js.get_element and
+unsupported object semantics remain on the portable Runtime path. Native code
+must publish the returned handle into the exact post-operation shadow-root map
+before another GC-capable operation and release the callback-scoped handle
+when ownership is transferred to the frame/result boundary.
+
+The capability is independently negotiated through FEATURE_PROPERTY_READS;
+a consumer requiring it must not silently fall back to assuming the symbol
+exists on an ABI 1.4 Runtime.
