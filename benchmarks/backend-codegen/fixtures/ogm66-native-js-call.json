@@ -28,6 +28,14 @@
         "representation": "boxed",
         "name": "numeric",
         "binding": "bind_numeric"
+      },
+      {
+        "id": "extra",
+        "kind": "value",
+        "semantic_type": "dynamic",
+        "representation": "boxed",
+        "name": "extra",
+        "binding": "bind_extra"
       }
     ],
     "return": {
@@ -68,6 +76,14 @@
           "mutable": true,
           "semantic_type": "dynamic",
           "representation": "boxed"
+        },
+        {
+          "id": "bind_extra",
+          "name": "extra",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "dynamic",
+          "representation": "boxed"
         }
       ]
     },
@@ -91,7 +107,8 @@
             "operands": [
               "callee",
               "receiver",
-              "numeric"
+              "numeric",
+              "extra"
             ],
             "result": {
               "id": "call_result",

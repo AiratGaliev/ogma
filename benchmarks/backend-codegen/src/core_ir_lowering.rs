@@ -13,6 +13,9 @@
 /// Shared by code generation and the linked host-side metadata verifier.
 pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
 
+/// Maximum explicit arguments in the bounded native-to-interpreter call profile.
+pub const MAX_NATIVE_JS_CALL_ARGUMENTS: usize = 6;
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
@@ -1207,7 +1210,8 @@ fn is_supported_reentrant_call_profile(
     if instruction.op != "js.call"
         || !function.captures.is_empty()
         || function.blocks.len() != 1
-        || function.parameters.len() != 3
+        || function.parameters.len() < 2
+        || function.parameters.len() > MAX_NATIVE_JS_CALL_ARGUMENTS + 2
         || function.parameters[0].semantic_type != SemanticType::Function
         || function.parameters[0].representation != Representation::FunctionRef
         || function.parameters[1..].iter().any(|parameter| {
@@ -5466,7 +5470,7 @@ mod tests {
             panic!("narrow Runtime-backed js.call should have an explicit native boundary plan");
         };
         let function = *function;
-        assert_eq!(function.parameters.len(), 3);
+        assert_eq!(function.parameters.len(), 4);
         assert!(
             function
                 .parameters
@@ -5474,7 +5478,7 @@ mod tests {
                 .all(|parameter| parameter.value_type == NativeType::GcRef)
         );
         assert_eq!(function.return_type, NativeType::GcRef);
-        assert_eq!(function.gc_frame.root_slot_count, 4);
+        assert_eq!(function.gc_frame.root_slot_count, 5);
         let instruction = &function.blocks[0].instructions[0];
         assert_eq!(instruction.core_ir_operation, "js.call");
         assert_eq!(
@@ -5482,7 +5486,7 @@ mod tests {
             NativeOperation::JsCall {
                 callee: "callee".to_owned(),
                 this_value: "receiver".to_owned(),
-                arguments: vec!["numeric".to_owned()],
+                arguments: vec!["numeric".to_owned(), "extra".to_owned()],
             }
         );
         assert!(instruction.elided_effects.is_empty());
@@ -5523,7 +5527,10 @@ mod tests {
             .iter()
             .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FrameCleanup)
             .expect("cleanup root map");
-        assert_eq!(entry.live_values, vec!["callee", "numeric", "receiver"]);
+        assert_eq!(
+            entry.live_values,
+            vec!["callee", "extra", "numeric", "receiver"]
+        );
         assert_eq!(before.live_values, entry.live_values);
         assert_eq!(after.live_values, vec!["call_result"]);
         assert_eq!(returned.live_values, vec!["call_result"]);

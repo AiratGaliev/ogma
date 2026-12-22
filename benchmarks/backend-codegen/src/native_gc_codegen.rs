@@ -8,8 +8,8 @@
 //! no root map is authored independently by this backend module.
 
 use crate::core_ir_lowering::{
-    NativeComparison, NativeFunction, NativeOperation, NativeTerminator, NativeType,
-    verify_native_function,
+    MAX_NATIVE_JS_CALL_ARGUMENTS, NativeComparison, NativeFunction, NativeOperation,
+    NativeTerminator, NativeType, verify_native_function,
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cranelift_codegen::{
@@ -27,7 +27,7 @@ use inkwell::{
     types::BasicMetadataTypeEnum,
     values::BasicMetadataValueEnum,
 };
-use ogma_embedding::OgmaNativeRootSlotV1;
+use ogma_embedding::{OgmaNativeRootSlotV1, OgmaStatus};
 use std::{fs, path::Path};
 
 pub const ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
@@ -157,10 +157,6 @@ pub fn build_reentrant_call_codegen_plan(
 ) -> Result<NativeReentrantCallPlan> {
     verify_native_function(function).context("verify Core IR-derived reentrant call plan")?;
     ensure!(
-        function.parameters.len() == 3,
-        "OGM-66 call proof requires callee, thisArg and one argument"
-    );
-    ensure!(
         function.return_type == NativeType::GcRef,
         "OGM-66 call result must use an opaque managed handle"
     );
@@ -183,11 +179,12 @@ pub fn build_reentrant_call_codegen_plan(
         anyhow::bail!("OGM-66 proof requires the verified NativeOperation::JsCall");
     };
     ensure!(
-        instruction.core_ir_operation == "js.call" && instruction.result_type == NativeType::GcRef
+        function.parameters.len() == arguments.len() + 2
+            && arguments.len() <= MAX_NATIVE_JS_CALL_ARGUMENTS,
+        "OGM-66 call proof requires callee, thisArg and at most six explicit arguments"
     );
     ensure!(
-        arguments.len() == 1,
-        "OGM-66 first call-boundary profile supports exactly one explicit argument"
+        instruction.core_ir_operation == "js.call" && instruction.result_type == NativeType::GcRef
     );
     ensure!(
         function
@@ -196,8 +193,11 @@ pub fn build_reentrant_call_codegen_plan(
             .all(|parameter| parameter.value_type == NativeType::GcRef)
             && function.parameters[0].id == *callee
             && function.parameters[1].id == *this_value
-            && function.parameters[2].id == arguments[0],
-        "OGM-66 native parameter order must be [callee, thisArg, argument]"
+            && function.parameters[2..]
+                .iter()
+                .zip(arguments)
+                .all(|(parameter, argument)| parameter.id == *argument),
+        "OGM-66 native parameter order must be [callee, thisArg, ...arguments]"
     );
     ensure!(
         matches!(&block.terminator, NativeTerminator::Return { value, .. } if value == &instruction.result),
@@ -209,11 +209,16 @@ pub fn build_reentrant_call_codegen_plan(
     let after_call = map_by_kind(function, "InstructionAfter", Some(&instruction.id))?;
     let function_return = map_by_kind(function, "FunctionReturn", None)?;
     let cleanup = map_by_kind(function, "FrameCleanup", None)?;
-    let mut expected_inputs = vec![callee.clone(), this_value.clone(), arguments[0].clone()];
+    let mut expected_inputs = vec![callee.clone(), this_value.clone()];
+    expected_inputs.extend(arguments.iter().cloned());
     expected_inputs.sort();
     ensure!(live_values_for_map(function, &entry)? == expected_inputs);
     ensure!(live_values_for_map(function, &before_call)? == expected_inputs);
-    ensure!(entry.live_slots == before_call.live_slots && entry.live_slots.len() == 3);
+    ensure!(
+        entry.live_slots == before_call.live_slots
+            && entry.live_slots.len() == expected_inputs.len()
+            && function.gc_frame.root_slot_count == expected_inputs.len() as u32 + 1
+    );
     let expected_result = std::slice::from_ref(&instruction.result);
     ensure!(
         live_values_for_map(function, &after_call)? == expected_result
@@ -222,7 +227,10 @@ pub fn build_reentrant_call_codegen_plan(
     ensure!(live_values_for_map(function, &function_return)? == expected_result);
     ensure!(function_return.live_slots == after_call.live_slots);
     ensure!(live_values_for_map(function, &cleanup)?.is_empty() && cleanup.live_slots.is_empty());
-    ensure!(function.gc_frame.root_slot_count == 4 && function.gc_frame.safepoints.len() == 5);
+    ensure!(
+        function.gc_frame.root_slot_count == expected_inputs.len() as u32 + 1
+            && function.gc_frame.safepoints.len() == 5
+    );
     let result_slot = function
         .gc_frame
         .roots
@@ -1722,12 +1730,13 @@ pub const REENTRANT_CALL_PUBLISH_SYMBOL: &str = "ogma_ogm66_publish_completion_r
 
 /// Serialize the exact ABI, function identity and ordered GC maps consumed by the host.
 pub fn reentrant_call_metadata_bytes(plan: &NativeReentrantCallPlan) -> Result<Vec<u8>> {
-    const MAP_BYTES: u32 = 24;
-    const MAP_CAPACITY: usize = 4;
+    const MAP_BYTES: u32 = 40;
+    const MAP_CAPACITY: usize = 8;
     ensure!(plan.ordered_safepoints.len() == 5);
     let total_size = 32_u32 + MAP_BYTES * plan.ordered_safepoints.len() as u32;
+    ensure!(plan.root_slot_count <= (MAX_NATIVE_JS_CALL_ARGUMENTS + 3) as u32);
     let mut bytes = Vec::with_capacity(total_size as usize);
-    bytes.extend_from_slice(b"OGM66R02");
+    bytes.extend_from_slice(b"OGM66R03");
     bytes.extend_from_slice(&total_size.to_le_bytes());
     bytes.extend_from_slice(&1_u32.to_le_bytes());
     bytes.extend_from_slice(&plan.function_id.to_le_bytes());
@@ -1852,6 +1861,28 @@ pub fn emit_reentrant_call_cranelift(function: &NativeFunction, path: &Path) -> 
         let arguments_len = args[8];
         let completion = args[9];
         let result_root = args[10];
+
+        let argument_count_matches = builder.ins().icmp_imm_u(
+            cranelift_codegen::ir::condcodes::IntCC::Equal,
+            arguments_len,
+            plan.arguments.len() as i64,
+        );
+        let valid_argument_count = builder.create_block();
+        let invalid_argument_count = builder.create_block();
+        builder.ins().brif(
+            argument_count_matches,
+            valid_argument_count,
+            &[],
+            invalid_argument_count,
+            &[],
+        );
+        builder.switch_to_block(invalid_argument_count);
+        let invalid_argument_status = builder
+            .ins()
+            .iconst(types::I32, i64::from(OgmaStatus::INVALID_ARGUMENT.0));
+        builder.ins().return_(&[invalid_argument_status]);
+        builder.switch_to_block(valid_argument_count);
+
         let entry_safepoint = builder.ins().iconst(types::I32, i64::from(plan.entry.id));
         let before_safepoint = builder
             .ins()
@@ -2104,11 +2135,33 @@ pub fn emit_reentrant_call_llvm(function: &NativeFunction, path: &Path) -> Resul
     let callee: BasicMetadataValueEnum<'_> = args[5].into();
     let this_value: BasicMetadataValueEnum<'_> = args[6].into();
     let call_arguments: BasicMetadataValueEnum<'_> = args[7].into();
-    let arguments_len: BasicMetadataValueEnum<'_> = args[8].into();
+    let arguments_len_value = args[8].into_int_value();
+    let arguments_len: BasicMetadataValueEnum<'_> = arguments_len_value.into();
     let completion: BasicMetadataValueEnum<'_> = args[9].into();
     let result_root: BasicMetadataValueEnum<'_> = args[10].into();
-    // The frame has capacity for every SSA root, but entry publication must
-    // submit only the three live input records, not the reserved result slot.
+
+    let expected_argument_count = i64_type.const_int(plan.arguments.len() as u64, false);
+    let argument_count_matches = builder.build_int_compare(
+        IntPredicate::EQ,
+        arguments_len_value,
+        expected_argument_count,
+        "argument_count_matches",
+    )?;
+    let valid_argument_count = context.append_basic_block(native, "valid_argument_count");
+    let invalid_argument_count = context.append_basic_block(native, "invalid_argument_count");
+    builder.build_conditional_branch(
+        argument_count_matches,
+        valid_argument_count,
+        invalid_argument_count,
+    )?;
+    builder.position_at_end(invalid_argument_count);
+    let invalid_argument_status =
+        i32_type.const_int(u64::from(OgmaStatus::INVALID_ARGUMENT.0), false);
+    builder.build_return(Some(&invalid_argument_status))?;
+    builder.position_at_end(valid_argument_count);
+
+    // The frame has capacity for every SSA root, but entry publication submits
+    // only the live call inputs, not the reserved result slot.
     let input_root_count = i64_type.const_int(plan.entry.live_slots.len() as u64, false);
     let entry_safepoint = i32_type.const_int(u64::from(plan.entry.id), false);
     let before_safepoint = i32_type.const_int(u64::from(plan.before_call.id), false);
@@ -3285,9 +3338,9 @@ mod tests {
         let function = lower_fixture(include_str!("../fixtures/ogm66-native-js-call.json"));
         let plan = build_reentrant_call_codegen_plan(&function).unwrap();
         let bytes = reentrant_call_metadata_bytes(&plan).unwrap();
-        assert_eq!(bytes.len(), 152);
-        assert_eq!(&bytes[..8], b"OGM66R02");
-        assert_eq!(read_u32(&bytes, 8), 152);
+        assert_eq!(bytes.len(), 232);
+        assert_eq!(&bytes[..8], b"OGM66R03");
+        assert_eq!(read_u32(&bytes, 8), 232);
         assert_eq!(read_u32(&bytes, 12), NATIVE_ROOT_PROTOCOL_VERSION);
         assert_eq!(
             u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
@@ -3296,13 +3349,84 @@ mod tests {
         assert_eq!(read_u32(&bytes, 24), plan.root_slot_count);
         assert_eq!(read_u32(&bytes, 28), 5);
         for (index, map) in plan.ordered_safepoints.iter().enumerate() {
-            let offset = 32 + index * 24;
+            let offset = 32 + index * 40;
             assert_eq!(read_u32(&bytes, offset), map.id);
             assert_eq!(read_u32(&bytes, offset + 4) as usize, map.live_slots.len());
-            for slot_index in 0..4 {
+            for slot_index in 0..8 {
                 let expected = map.live_slots.get(slot_index).copied().unwrap_or(u32::MAX);
                 assert_eq!(read_u32(&bytes, offset + 8 + slot_index * 4), expected);
             }
+        }
+    }
+
+    fn call_fixture_with_arguments(argument_count: usize) -> String {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/ogm66-native-js-call.json")).unwrap();
+        while value["function"]["parameters"].as_array().unwrap().len() > argument_count + 2 {
+            let removed = value["function"]["parameters"]
+                .as_array_mut()
+                .unwrap()
+                .pop()
+                .unwrap();
+            let binding_id = removed["binding"].as_str().unwrap().to_owned();
+            value["function"]["environment"]["bindings"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|binding| binding["id"] != binding_id);
+            value["function"]["blocks"][0]["instructions"][0]["operands"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+        }
+        while value["function"]["parameters"].as_array().unwrap().len() < argument_count + 2 {
+            let index = value["function"]["parameters"].as_array().unwrap().len() - 2;
+            let id = format!("argument_{index}");
+            let binding = format!("bind_argument_{index}");
+            value["function"]["parameters"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": id, "kind": "value", "semantic_type": "dynamic",
+                    "representation": "boxed", "name": id, "binding": binding
+                }));
+            value["function"]["environment"]["bindings"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "id": binding, "name": id, "kind": "parameter", "mutable": true,
+                    "semantic_type": "dynamic", "representation": "boxed"
+                }));
+            value["function"]["blocks"][0]["instructions"][0]["operands"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::Value::String(id));
+        }
+        serde_json::to_string(&value).unwrap()
+    }
+
+    #[test]
+    fn reentrant_call_plan_supports_zero_through_six_arguments_and_rejects_seven() {
+        for argument_count in 0..=MAX_NATIVE_JS_CALL_ARGUMENTS {
+            let source = call_fixture_with_arguments(argument_count);
+            let function = lower_fixture(&source);
+            let plan = build_reentrant_call_codegen_plan(&function).unwrap();
+            assert_eq!(plan.arguments.len(), argument_count);
+            assert_eq!(plan.root_slot_count as usize, argument_count + 3);
+            assert_eq!(plan.entry.live_slots.len(), argument_count + 2);
+            let metadata = reentrant_call_metadata_bytes(&plan).unwrap();
+            assert_eq!(metadata.len(), 232);
+            assert_eq!(&metadata[..8], b"OGM66R03");
+        }
+
+        let source = call_fixture_with_arguments(7);
+        let document = parse_and_verify(&source).unwrap();
+        match lower_function(&document).unwrap() {
+            LoweringDecision::PortableFallback { reasons } => assert!(
+                reasons
+                    .iter()
+                    .any(|reason| reason.code == "native.call_boundary_fallback")
+            ),
+            LoweringDecision::Native { .. } => panic!("seven-argument call must fail closed"),
         }
     }
 

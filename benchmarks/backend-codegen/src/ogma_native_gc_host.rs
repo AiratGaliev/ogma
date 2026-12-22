@@ -957,7 +957,7 @@ impl NativeTransitionCallbackState {
 }
 
 unsafe extern "C" {
-    static ogma_ogm66_native_call_metadata: [u8; 152];
+    static ogma_ogm66_native_call_metadata: [u8; 232];
 
     fn ogma_ogm66_native_call_probe(
         runtime: *const c_void,
@@ -1101,7 +1101,7 @@ unsafe extern "C-unwind" fn native_transition_callback(
     // provides callback-scoped handles for the exact Core IR call-boundary signature.
     let state = unsafe { &*user_data.cast::<NativeTransitionCallbackState>() };
     let plan = &state.plan;
-    if arguments_len != plan.arguments.len() + 2 || plan.arguments.len() != 1 {
+    if arguments_len != plan.arguments.len() + 2 {
         return OgmaStatus::INVALID_ARGUMENT;
     }
     // SAFETY: the dispatcher supplies callback-scoped readable argument handles.
@@ -1134,6 +1134,36 @@ unsafe extern "C-unwind" fn native_transition_callback(
         reserved: 0,
         value: OgmaHandle::default(),
     };
+
+    // Reject the wrong arity before frame entry or Runtime dispatch. If the
+    // generated guard is missing, this non-callable receiver returns TYPE_MISMATCH.
+    let mut rejected_frame = OgmaNativeFrameHandle::default();
+    let mut rejected_completion = OgmaExecutionCompletionV1::default();
+    let mut rejected_result_root = OgmaNativeRootSlotV1 {
+        slot: plan.result_slot,
+        reserved: 0,
+        value: OgmaHandle::default(),
+    };
+    let rejected_status = unsafe {
+        ogma_ogm66_native_call_probe(
+            runtime.cast::<c_void>(),
+            &context,
+            &state.descriptor.descriptor,
+            roots.as_mut_ptr(),
+            &mut rejected_frame,
+            &this_value,
+            &this_value,
+            arguments[2..].as_ptr(),
+            plan.arguments.len().saturating_sub(1) as u64,
+            &mut rejected_completion,
+            &mut rejected_result_root,
+        )
+    };
+    if rejected_status != OgmaStatus::INVALID_ARGUMENT
+        || rejected_frame != OgmaNativeFrameHandle::default()
+    {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
     let mut frame = OgmaNativeFrameHandle::default();
     let mut nested = OgmaExecutionCompletionV1::default();
     // SAFETY: the plan-derived descriptor, exact entry roots, result-root record,
@@ -1171,7 +1201,7 @@ unsafe extern "C-unwind" fn native_transition_callback(
                 out_completion.write(OgmaCompletion {
                     kind: COMPLETION_NORMAL,
                     reserved: 0,
-                    value: arguments[2],
+                    value: this_value,
                 })
             };
             return OgmaStatus::OK;
@@ -1194,11 +1224,11 @@ fn validate_native_transition_metadata(
     descriptor: &NativeTransitionFrameDescriptor,
     plan: &NativeReentrantCallPlan,
 ) -> Result<()> {
-    // SAFETY: both backend objects export this immutable versioned 152-byte metadata record.
+    // SAFETY: both backend objects export this immutable versioned 232-byte metadata record.
     let bytes = unsafe {
         std::slice::from_raw_parts(
             std::ptr::addr_of!(ogma_ogm66_native_call_metadata).cast::<u8>(),
-            152,
+            232,
         )
     };
     let read_u32 = |offset: usize| {
@@ -1207,8 +1237,8 @@ fn validate_native_transition_metadata(
     let read_u64 = |offset: usize| {
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("metadata u64"))
     };
-    ensure!(&bytes[..8] == b"OGM66R02");
-    ensure!(read_u32(8) == 152 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
+    ensure!(&bytes[..8] == b"OGM66R03");
+    ensure!(read_u32(8) == 232 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
     ensure!(read_u64(16) == plan.function_id);
     ensure!(read_u32(24) == plan.root_slot_count);
     ensure!(read_u32(28) == 5);
@@ -1220,7 +1250,7 @@ fn validate_native_transition_metadata(
     ensure!(descriptor._maps.len() == plan.ordered_safepoints.len());
     ensure!(descriptor._live_slots.len() == plan.ordered_safepoints.len());
     for (index, expected) in plan.ordered_safepoints.iter().enumerate() {
-        let offset = 32 + index * 24;
+        let offset = 32 + index * 40;
         let map = &descriptor._maps[index];
         ensure!(read_u32(offset) == expected.id);
         ensure!(read_u32(offset + 4) as usize == expected.live_slots.len());
@@ -1229,7 +1259,7 @@ fn validate_native_transition_metadata(
         ensure!(map.live_slot_count as usize == expected.live_slots.len());
         ensure!(map.live_slots == descriptor._live_slots[index].as_ptr());
         ensure!(descriptor._live_slots[index].as_ref() == expected.live_slots.as_slice());
-        for slot_index in 0..4 {
+        for slot_index in 0..8 {
             let expected_slot = expected.live_slots.get(slot_index).copied().unwrap_or(u32::MAX);
             ensure!(read_u32(offset + 8 + slot_index * 4) == expected_slot);
         }
@@ -1845,7 +1875,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // OGM-66 owns a separate function-ID namespace as well.
     let transition_module_id = context
         .load_module_with_id(compile_module(
-            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(value) { return this.base + value.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(value) { return this.base + value; }; return receiver.bridge(target, receiver, 7); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value) { return { marker: value.marker }; }; return receiver.bridge(target, receiver, { marker: 81 }).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(value) { globalThis.cancelInner(); return this.base + value.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }); }",
+            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); }",
         ))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
