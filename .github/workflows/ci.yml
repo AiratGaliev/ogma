@@ -3201,7 +3201,7 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
-          assert report["runtime_abi"] == {"major": 1, "minor": 3, "patch": 0}
+          assert report["runtime_abi"] == {"major": 1, "minor": 4, "patch": 0}
           assert report["native_execution_poll_feature"] is True
           assert report["ogm66_transition_proof_scope"].startswith("one synchronous explicit-receiver Core IR js.call")
           assert "all other js.call forms, js.construct and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
