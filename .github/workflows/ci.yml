@@ -399,7 +399,7 @@ jobs:
         run: echo "::notice::This ref has no root Cargo.toml; root Rust workspace checks are not applicable."
 
       - name: Require OGM-71 native equivalence proof
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         env:
           OGM71_PROOF_RESULT: ${{ needs.ogm31-dual-backend-execution-proof.result }}
         shell: bash
@@ -1855,7 +1855,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1951,14 +1951,14 @@ jobs:
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 
       - name: Prepare OGM-71 regression snapshot and verifier tests
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         run: |
           set -euo pipefail
           python -m unittest discover -s benchmarks/ogm71 -p "test_*.py" -v
           python benchmarks/ogm71/verify.py --snapshot-only --reproduction-dir "$RUNNER_TEMP/ogm71-reproduction"
 
       - name: Build isolated production Runtime probe for OGM-31/62/63/71
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
 
       - name: Run same-Core-IR dual-backend proof
@@ -2037,7 +2037,7 @@ jobs:
           PY
 
       - name: Run OGM-63 Core IR native lowering and fallback proof
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         env:
           OGM63_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
@@ -2414,7 +2414,7 @@ jobs:
           PY
 
       - name: Validate OGM-71 interpreter/AOT equivalence and target evidence
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         shell: bash
         run: |
           set -euo pipefail
@@ -2430,7 +2430,7 @@ jobs:
             --output "$RUNNER_TEMP/ogm71-equivalence-report.json"
 
       - name: Upload OGM-63 native lowering evidence
-        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         uses: actions/upload-artifact@v4
         with:
           name: ogm63-native-lowering-evidence
@@ -2439,7 +2439,7 @@ jobs:
           retention-days: 90
 
       - name: Upload OGM-71 equivalence and reproduction evidence
-        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         uses: actions/upload-artifact@v4
         with:
           name: ogm71-interpreter-aot-equivalence
@@ -2808,7 +2808,7 @@ jobs:
 
   ogm69-native-debug-info-proof:
     name: OGM-69 native DWARF, source mapping and post-mortem symbol proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-69-native-debug-info')
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-69-native-debug-info') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
