@@ -5731,6 +5731,16 @@ mod tests {
                 .expect("static property-read fixture must verify");
             document.function.parameters[0].semantic_type = semantic_type;
             document.function.parameters[0].representation = Representation::ObjectRef;
+            let parameter_binding_id = document.function.parameters[0].binding.clone();
+            let parameter_binding = document
+                .function
+                .environment
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.id == parameter_binding_id)
+                .expect("parameter lexical binding must exist");
+            parameter_binding.semantic_type = semantic_type;
+            parameter_binding.representation = Representation::ObjectRef;
             let serialized =
                 serde_json::to_string(&document).expect("serialize generic ObjectRef variant");
             let document = ogma_core_ir::parse_and_verify(&serialized)
