@@ -654,8 +654,8 @@ unsafe extern "C-unwind" fn native_gc_callback(
         let direct_number_status = unsafe {
             ogma_context_get_number(
                 runtime,
-                &context,
-                &direct_property_handle,
+                context,
+                direct_property_handle,
                 &mut direct_property_number,
             )
         };
