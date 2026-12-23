@@ -992,31 +992,44 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let slot_one = builder.ins().iconst(types::I32, 1);
         let mut aggregate = builder.ins().iconst(types::I32, 0);
 
-        let call_helper = |builder: &mut FunctionBuilder<'_>,
-                           module: &mut ObjectModule,
-                           helper: cranelift_module::FuncId,
-                           arguments: &[cranelift_codegen::ir::Value],
-                           _aggregate: cranelift_codegen::ir::Value| {
-            let reference = module.declare_func_in_func(helper, builder.func);
-            let call = builder.ins().call(reference, arguments);
-            let status = builder.inst_results(call)[0];
-            let succeeded =
+        // Diagnostic-only sequence tag for the bounded property-read proof.
+        // The callback decodes this marker back to the original ABI status.
+        let mut helper_stage = 0_i64;
+        let mut call_helper =
+            |builder: &mut FunctionBuilder<'_>,
+             module: &mut ObjectModule,
+             helper: cranelift_module::FuncId,
+             arguments: &[cranelift_codegen::ir::Value],
+             _aggregate: cranelift_codegen::ir::Value| {
+                helper_stage += 1;
+                let reference = module.declare_func_in_func(helper, builder.func);
+                let call = builder.ins().call(reference, arguments);
+                let status = builder.inst_results(call)[0];
+                let succeeded = builder.ins().icmp_imm_u(
+                    cranelift_codegen::ir::condcodes::IntCC::Equal,
+                    status,
+                    0,
+                );
+                let success_block = builder.create_block();
+                let failure_block = builder.create_block();
                 builder
                     .ins()
-                    .icmp_imm_u(cranelift_codegen::ir::condcodes::IntCC::Equal, status, 0);
-            let success_block = builder.create_block();
-            let failure_block = builder.create_block();
-            builder
-                .ins()
-                .brif(succeeded, success_block, &[], failure_block, &[]);
-            builder.switch_to_block(failure_block);
-            // Stop immediately: a later allocation or collection must never run
-            // after a failed frame registration or safepoint publication. The
-            // active callback guard unwinds any frame that remains registered.
-            builder.ins().return_(&[status]);
-            builder.switch_to_block(success_block);
-            builder.ins().iconst(types::I32, 0)
-        };
+                    .brif(succeeded, success_block, &[], failure_block, &[]);
+                builder.switch_to_block(failure_block);
+                // Stop immediately: a later allocation or collection must never run
+                // after a failed frame registration or safepoint publication. The
+                // active callback guard unwinds any frame that remains registered.
+                let failure_status = if plan.operation_kind == NativeGcOperationKind::GetProperty {
+                    builder
+                        .ins()
+                        .iadd_imm(status, 0x4f47_0000_i64 | (helper_stage << 8))
+                } else {
+                    status
+                };
+                builder.ins().return_(&[failure_status]);
+                builder.switch_to_block(success_block);
+                builder.ins().iconst(types::I32, 0)
+            };
 
         aggregate = call_helper(
             &mut builder,

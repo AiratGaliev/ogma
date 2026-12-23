@@ -709,6 +709,14 @@ unsafe extern "C-unwind" fn native_gc_callback(
             )
         };
         if status != OgmaStatus::OK {
+            if status.0 & 0xffff_0000 == 0x4f47_0000 {
+                let helper_stage = (status.0 >> 8) & 0xff;
+                let original_status = OgmaStatus(status.0 & 0xff);
+                eprintln!(
+                    "OGM66_PROPERTY_CALLBACK_FAILURE stage=native_entry helper_stage={helper_stage} status={original_status:?}"
+                );
+                return original_status;
+            }
             eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=native_entry status={status:?}");
             return status;
         }
