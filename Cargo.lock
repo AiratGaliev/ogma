@@ -713,9 +713,11 @@ dependencies = [
 name = "ogma-embedding"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "ogma-bindgen",
  "ogma-compiler",
  "ogma-core-ir",
+ "ogma-cranelift-candidate",
  "ogma-frontend",
  "ogma-interpreter",
  "ogma-node-compat",

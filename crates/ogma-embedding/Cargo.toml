@@ -17,6 +17,11 @@ ogma-interpreter.workspace = true
 ogma-node-compat = { workspace = true, optional = true }
 ogma-runtime.workspace = true
 
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+ogma-cranelift-candidate = { path = "../../benchmarks/ogma-cranelift-candidate" }
+libloading.workspace = true
+
 [lints]
 workspace = true
 

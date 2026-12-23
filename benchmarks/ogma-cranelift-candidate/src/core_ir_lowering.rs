@@ -16,7 +16,7 @@ pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
-        AbiParam, Block, InstBuilder, SourceLoc, UserFuncName, Value as ClifValue,
+        AbiParam, Block, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value as ClifValue,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -2938,7 +2938,17 @@ fn verify_native_edge(
 
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_cranelift_inner(function, path, false).map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, false).map(|(elapsed, _, _)| elapsed)
+}
+
+/// Compile one scalar Core IR function with a callback-aware C ABI and bounded Runtime polls.
+///
+/// The generated entry receives opaque execution-context and poll-function pointers,
+/// an output slot, then the original F64 parameters. It polls once at entry and once
+/// after every basic block (including loop back-edges and normal returns). A non-zero
+/// poll status is returned unchanged before any further Core IR work is executed.
+pub fn compile_cranelift_polling(function: &NativeFunction, path: &Path) -> Result<u64> {
+    compile_cranelift_inner(function, path, false, true).map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
@@ -2946,13 +2956,14 @@ pub fn compile_cranelift_with_source_locations(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
-    compile_cranelift_inner(function, path, true)
+    compile_cranelift_inner(function, path, true, false)
 }
 
 fn compile_cranelift_inner(
     function: &NativeFunction,
     path: &Path,
     collect_source_locations: bool,
+    polling_entry: bool,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -2966,17 +2977,35 @@ fn compile_cranelift_inner(
     let isa = cranelift_native::builder()
         .map_err(|error| anyhow!(error))?
         .finish(flags)?;
-    let mut module =
-        ObjectModule::new(ObjectBuilder::new(isa, "ogma-63", default_libcall_names())?);
+    let pointer_type = isa.pointer_type();
+    let mut module = ObjectModule::new(ObjectBuilder::new(
+        isa,
+        "ogma-aot",
+        default_libcall_names(),
+    )?);
     let mut signature = module.make_signature();
+    if polling_entry {
+        ensure!(
+            function.return_type == NativeType::F64,
+            "polling native ABI currently requires an F64 result"
+        );
+        // Opaque Runtime context, C poll callback, and a writable F64 result slot.
+        signature.params.push(AbiParam::new(pointer_type));
+        signature.params.push(AbiParam::new(pointer_type));
+        signature.params.push(AbiParam::new(pointer_type));
+    }
     for parameter in &function.parameters {
         signature
             .params
             .push(AbiParam::new(parameter.value_type.clif()));
     }
-    signature
-        .returns
-        .push(AbiParam::new(function.return_type.clif()));
+    if polling_entry {
+        signature.returns.push(AbiParam::new(types::I32));
+    } else {
+        signature
+            .returns
+            .push(AbiParam::new(function.return_type.clif()));
+    }
     let function_id = module.declare_function(&function.symbol, Linkage::Export, &signature)?;
     let entry_signature = signature.clone();
     let mut context = module.make_context();
@@ -3011,6 +3040,16 @@ fn compile_cranelift_inner(
 
     {
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let poll_signature = if polling_entry {
+            let mut signature = module.make_signature();
+            signature.params.push(AbiParam::new(pointer_type));
+            signature.params.push(AbiParam::new(types::I64));
+            signature.params.push(AbiParam::new(types::I32));
+            signature.returns.push(AbiParam::new(types::I32));
+            Some(builder.import_signature(signature))
+        } else {
+            None
+        };
         let mut clif_blocks = HashMap::<String, Block>::new();
         for block in &function.blocks {
             clif_blocks.insert(block.id.clone(), builder.create_block());
@@ -3030,11 +3069,27 @@ fn compile_cranelift_inner(
                 builder.append_block_param(target, parameter.value_type.clif());
             }
         }
+        let entry_parameters = builder.block_params(entry).to_vec();
+        let (poll_user_data, poll_function, result_pointer) = if polling_entry {
+            ensure!(entry_parameters.len() == function.parameters.len() + 3);
+            (
+                Some(entry_parameters[0]),
+                Some(entry_parameters[1]),
+                Some(entry_parameters[2]),
+            )
+        } else {
+            (None, None, None)
+        };
+        let visible_parameters = if polling_entry {
+            &entry_parameters[3..]
+        } else {
+            &entry_parameters[..]
+        };
         let mut values = HashMap::<String, ClifValue>::new();
         for (parameter, value) in function
             .parameters
             .iter()
-            .zip(builder.block_params(entry).to_vec())
+            .zip(visible_parameters.iter().copied())
         {
             values.insert(parameter.id.clone(), value);
         }
@@ -3049,9 +3104,41 @@ fn compile_cranelift_inner(
             }
         }
 
+        macro_rules! emit_runtime_poll {
+            ($completed_work:expr, $will_continue:expr) => {{
+                let poll_signature = poll_signature.expect("poll signature for polling entry");
+                let user_data = poll_user_data.expect("opaque Runtime context for polling entry");
+                let poll_function = poll_function.expect("poll callback for polling entry");
+                let work = builder.ins().iconst(types::I64, i64::from($completed_work));
+                let will_continue = builder.ins().iconst(types::I32, i64::from($will_continue));
+                let call = builder.ins().call_indirect(
+                    poll_signature,
+                    poll_function,
+                    &[user_data, work, will_continue],
+                );
+                let status = builder.inst_results(call)[0];
+                let zero = builder.ins().iconst(types::I32, 0);
+                let succeeded = builder.ins().icmp(IntCC::Equal, status, zero);
+                let resume = builder.create_block();
+                let interrupted = builder.create_block();
+                builder.append_block_param(interrupted, types::I32);
+                let interrupted_arguments = [BlockArg::Value(status)];
+                builder
+                    .ins()
+                    .brif(succeeded, resume, &[], interrupted, &interrupted_arguments);
+                builder.switch_to_block(interrupted);
+                let returned_status = builder.block_params(interrupted)[0];
+                builder.ins().return_(&[returned_status]);
+                builder.switch_to_block(resume);
+            }};
+        }
+
         for block in &function.blocks {
             let target = *clif_blocks.get(&block.id).unwrap();
             builder.switch_to_block(target);
+            if polling_entry && block.id == function.entry_block {
+                emit_runtime_poll!(0_u32, 1_i64);
+            }
             for instruction in &block.instructions {
                 if collect_source_locations {
                     let source_loc = source_loc_by_id
@@ -3187,6 +3274,21 @@ fn compile_cranelift_inner(
                         })?;
                 builder.set_srcloc(source_loc);
             }
+            if polling_entry {
+                let completed_work = u32::try_from(block.instructions.len())
+                    .context("native block work count exceeds u32")?
+                    .checked_add(1)
+                    .context("native block work count overflow")?;
+                ensure!(
+                    completed_work <= 64,
+                    "native block requires {completed_work} work units between polls; maximum is 64"
+                );
+                let will_continue = match &block.terminator {
+                    NativeTerminator::Return { .. } | NativeTerminator::Unreachable { .. } => 0_i64,
+                    NativeTerminator::Jump { .. } | NativeTerminator::Branch { .. } => 1_i64,
+                };
+                emit_runtime_poll!(completed_work, will_continue);
+            }
             match &block.terminator {
                 NativeTerminator::Jump {
                     target, arguments, ..
@@ -3258,7 +3360,16 @@ fn compile_cranelift_inner(
                     let value = *values
                         .get(value)
                         .context("Cranelift return value missing")?;
-                    builder.ins().return_(&[value]);
+                    if polling_entry {
+                        let result_pointer = result_pointer.expect("result slot for polling entry");
+                        builder
+                            .ins()
+                            .store(MemFlagsData::new(), value, result_pointer, 0);
+                        let status = builder.ins().iconst(types::I32, 0);
+                        builder.ins().return_(&[status]);
+                    } else {
+                        builder.ins().return_(&[value]);
+                    }
                 }
                 NativeTerminator::Unreachable { .. } => {
                     builder

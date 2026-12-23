@@ -12,14 +12,14 @@ use std::path::Path;
 #[allow(missing_docs)]
 pub mod core_ir_lowering;
 
-/// Maximum number of compiler-accounted Core IR work units in a single synchronous native call.
-pub const MAX_NATIVE_WORK_UNITS: u32 = 64;
+/// Maximum number of compiler-accounted Core IR work units between Runtime polls.
+pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 64;
 
 /// Calling convention identifier persisted in hybrid manifests.
 pub const NATIVE_CALLING_CONVENTION: &str = "C";
 
 /// Versioned native entry signature for this initial profile.
-pub const NATIVE_F64_SIGNATURE_PREFIX: &str = "ogma.native-f64";
+pub const NATIVE_F64_SIGNATURE_PREFIX: &str = "ogma.native-f64-poll";
 /// Version of the native F64 entry ABI.
 pub const NATIVE_F64_SIGNATURE_VERSION: u32 = 1;
 
@@ -38,9 +38,9 @@ pub struct NativeObject {
     pub relative_path: String,
     /// Exact relocatable object bytes.
     pub bytes: Vec<u8>,
-    /// Number of F64 function parameters.
+    /// Number of F64 function parameters (the polling ABI adds three hidden parameters).
     pub argument_count: usize,
-    /// Compiler-accounted logical work units charged to the shared Runtime.
+    /// Maximum compiler-accounted logical work units between two shared Runtime polls.
     pub work_units: u32,
     /// Versioned C ABI signature.
     pub signature: String,
@@ -143,48 +143,22 @@ fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunct
         reasons.push("native.production_managed_or_non_scalar_value".to_owned());
     }
 
-    // This candidate has no in-loop safepoint emitter. Any back-edge, or any
-    // non-topological transfer that could invalidate the static instruction bound,
-    // must stay on the verified portable path.
-    let block_order = function
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| (block.id.as_str(), index))
-        .collect::<std::collections::HashMap<_, _>>();
-    for (index, block) in function.blocks.iter().enumerate() {
-        let targets: Vec<&str> = match &block.terminator {
-            core_ir_lowering::NativeTerminator::Jump { target, .. } => vec![target],
-            core_ir_lowering::NativeTerminator::Branch {
-                then_target,
-                else_target,
-                ..
-            } => vec![then_target, else_target],
-            core_ir_lowering::NativeTerminator::Return { .. }
-            | core_ir_lowering::NativeTerminator::Unreachable { .. } => Vec::new(),
-        };
-        if targets.iter().any(|target| {
-            block_order
-                .get(target)
-                .is_none_or(|target_index| *target_index <= index)
-        }) {
-            reasons.push("native.production_loop_or_non_topological_cfg".to_owned());
-            break;
-        }
-    }
+    // The polling-aware emitter invokes the Runtime callback after every basic
+    // block before following any edge, including a loop back-edge. Bound the
+    // maximum work in one block rather than incorrectly bounding the whole CFG.
 
-    let work_units = function.blocks.iter().try_fold(0_u32, |total, block| {
+    let work_units = function.blocks.iter().try_fold(0_u32, |maximum, block| {
         let block_work = u32::try_from(block.instructions.len())
             .ok()?
             .checked_add(1)?;
-        total.checked_add(block_work)
+        Some(maximum.max(block_work))
     });
     let Some(work_units) = work_units else {
         reasons.push("native.production_work_unit_overflow".to_owned());
         return Ok(CandidateFunctionPlan::PortableFallback { reasons });
     };
-    if work_units == 0 || work_units > MAX_NATIVE_WORK_UNITS {
-        reasons.push("native.production_work_exceeds_poll_window".to_owned());
+    if work_units == 0 || work_units > MAX_NATIVE_WORK_UNITS_PER_POLL {
+        reasons.push("native.production_block_exceeds_poll_window".to_owned());
     }
 
     if !reasons.is_empty() {
@@ -218,10 +192,11 @@ pub fn assess_function(document: &FunctionDocument) -> Result<NativeFunctionElig
 /// Compile one verified Core IR function into a Cranelift PIC object, or return explicit fallback.
 ///
 /// The native profile accepts only non-capturing, verifier-proven F64-to-F64
-/// functions with no GC roots, unresolved Runtime effects, suspension, host
-/// callbacks or CFG back-edges. Conservative Core IR effects may be eliminated
-/// only by an operation-specific proof validated by the shared native-plan verifier.
-/// The profile also caps worst-case logical work at one Runtime polling interval.
+/// functions with no GC roots, unresolved Runtime effects, suspension or host
+/// callbacks. Conservative Core IR effects may be eliminated only by an
+/// operation-specific proof validated by the shared native-plan verifier. The
+/// polling-aware ABI calls the active Runtime after every block/edge and caps the
+/// maximum logical work in each block at one polling interval.
 pub fn compile_function(
     document: &FunctionDocument,
     output_directory: &Path,
@@ -246,8 +221,8 @@ pub fn compile_function(
     let object_id = stable_id(&document.function.id);
     let file_name = format!("{object_id}.o");
     let path = output_directory.join(&file_name);
-    let compile_time_ns = core_ir_lowering::compile_cranelift(&function, &path)
-        .context("compile verified Core IR function with Cranelift")?;
+    let compile_time_ns = core_ir_lowering::compile_cranelift_polling(&function, &path)
+        .context("compile verified Core IR function with Runtime-polled Cranelift ABI")?;
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read emitted Cranelift object {}", path.display()))?;
     ensure!(
@@ -274,7 +249,7 @@ pub fn compile_function(
 }
 fn native_f64_signature(argument_count: usize, work_units: u32) -> String {
     format!(
-        "{NATIVE_F64_SIGNATURE_PREFIX}:args={argument_count}:return=f64:work={work_units}.v{NATIVE_F64_SIGNATURE_VERSION}"
+        "{NATIVE_F64_SIGNATURE_PREFIX}:args={argument_count}:return=f64:max_poll={work_units}.v{NATIVE_F64_SIGNATURE_VERSION}"
     )
 }
 
@@ -295,7 +270,10 @@ mod signature_tests {
     #[test]
     fn native_f64_entry_signature_uses_the_versioned_ogm68_suffix() {
         let signature = native_f64_signature(3, 17);
-        assert_eq!(signature, "ogma.native-f64:args=3:return=f64:work=17.v1");
+        assert_eq!(
+            signature,
+            "ogma.native-f64-poll:args=3:return=f64:max_poll=17.v1"
+        );
         assert!(signature.ends_with(".v1"));
     }
 }
@@ -308,7 +286,7 @@ mod bounded_work_tests {
     use ogma_core_ir::parse_and_verify;
 
     #[test]
-    fn canonical_numeric_loop_fails_closed_before_native_object_emission() {
+    fn canonical_numeric_loop_emits_a_runtime_polled_native_object() {
         let document = parse_and_verify(include_str!(
             "../../../tests/core-ir/fixtures/positive-loop-carried-values.json"
         ))
@@ -355,37 +333,34 @@ mod bounded_work_tests {
 
         let eligibility =
             assess_function(&document).expect("candidate admission must return a decision");
-        let NativeFunctionEligibility::PortableFallback {
-            reasons: eligibility_reasons,
-        } = eligibility
-        else {
-            panic!("the public admission API must reject a loop without in-loop polls");
+        let NativeFunctionEligibility::Native { work_units } = eligibility else {
+            panic!(
+                "a scalar CFG with a bounded Runtime poll in every block must be native eligible: {eligibility:?}"
+            );
         };
-        assert!(
-            eligibility_reasons
-                .iter()
-                .any(|reason| reason == "native.production_loop_or_non_topological_cfg"),
-            "the public admission API must explain why the loop remains portable"
-        );
-        assert!(
-            !eligibility_reasons
-                .iter()
-                .any(|reason| reason == "native.production_effectful_or_capturing_function"),
-            "verified operation-specific effect elision must not be rejected by the application gate: {eligibility_reasons:?}"
-        );
+        assert!(work_units > 0 && work_units <= MAX_NATIVE_WORK_UNITS_PER_POLL);
+
         let decision = compile_function(&document, &output_directory)
-            .expect("loop candidate assessment must return an explicit decision");
-        let NativeCompilationDecision::PortableFallback { reasons } = decision else {
-            panic!("loop with no generated OGM-67 polls must remain portable");
+            .expect("loop candidate compilation must return a decision");
+        let NativeCompilationDecision::Native(object) = decision else {
+            panic!("a loop with generated back-edge polls must be emitted natively");
         };
+        assert_eq!(object.work_units, work_units);
+        assert!(object.signature.contains(&format!("max_poll={work_units}")));
         assert!(
-            reasons.contains(&"native.production_loop_or_non_topological_cfg".to_owned()),
-            "loop fallback must identify the missing in-loop safepoint guarantee: {reasons:?}"
+            !object.bytes.is_empty(),
+            "Cranelift must emit the polling-aware CFG object"
         );
+        let object_path = output_directory.join(format!("{}.o", object.object_id));
         assert!(
-            !output_directory.exists(),
-            "a rejected loop must not leave a partially emitted native object directory"
+            object_path.is_file(),
+            "Cranelift must write the loop object"
         );
+        assert_eq!(
+            std::fs::read(object_path).expect("read emitted loop object"),
+            object.bytes
+        );
+        std::fs::remove_dir_all(&output_directory).expect("remove temporary loop object output");
     }
 
     #[test]
@@ -443,7 +418,7 @@ mod bounded_work_tests {
         else {
             panic!("verified F64 forward-branch function must be native eligible");
         };
-        assert!(work_units > 0 && work_units <= MAX_NATIVE_WORK_UNITS);
+        assert!(work_units > 0 && work_units <= MAX_NATIVE_WORK_UNITS_PER_POLL);
 
         let output_directory = std::env::temp_dir().join(format!(
             "ogma-cranelift-forward-branch-{}",
@@ -488,7 +463,7 @@ mod bounded_work_tests {
         };
         assert_eq!(
             work_units, 3,
-            "two operations plus the block terminator are charged"
+            "two operations plus the block terminator are charged in the block poll"
         );
 
         let output_directory = std::env::temp_dir().join(format!(

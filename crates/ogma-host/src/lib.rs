@@ -19,14 +19,18 @@ mod cli {
     pub(crate) const EXIT_INTERRUPTED: u8 = 7;
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use ogma_embedding::NativeF64FunctionDescriptor;
 use ogma_embedding::{Context, NativeProviderRegistry, OgmaAbiVersion};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use ogma_embedding::{
+    NativeF64ExecutionContext, NativeF64FunctionDescriptor, NativeF64PollCallback,
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use ogma_hybrid_artifacts::PrimaryExecutionPath;
 use ogma_hybrid_artifacts::{HostModuleKind, HybridManifest};
 use ogma_packaging::ApplicationManifest;
 use serde_json::Value;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::{
@@ -185,6 +189,7 @@ struct NativeEntryRegistration {
     symbol: String,
     argument_count: usize,
     work_units: u64,
+    polling_entry: bool,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -233,7 +238,8 @@ impl NativeApplicationLibrary {
                     function.function_id
                 ));
             }
-            let (argument_count, work_units) = parse_native_f64_signature(signature)?;
+            let (argument_count, work_units, polling_entry) =
+                parse_native_f64_signature(signature)?;
             if argument_count > ogma_embedding::MAX_NATIVE_F64_ARGUMENTS
                 || work_units == 0
                 || work_units > ogma_embedding::MAX_NATIVE_F64_WORK_UNITS
@@ -249,6 +255,7 @@ impl NativeApplicationLibrary {
                 symbol: symbol.clone(),
                 argument_count,
                 work_units,
+                polling_entry,
             });
         }
         Ok(Self {
@@ -272,6 +279,7 @@ impl NativeApplicationLibrary {
                 descriptor,
                 &entry.symbol,
                 entry.argument_count,
+                entry.polling_entry,
                 Arc::clone(&self.invocations),
             )?;
         }
@@ -283,13 +291,20 @@ impl NativeApplicationLibrary {
     not(all(target_os = "linux", target_arch = "x86_64")),
     allow(dead_code)
 )]
-fn parse_native_f64_signature(signature: &str) -> Result<(usize, u64), String> {
+fn parse_native_f64_signature(signature: &str) -> Result<(usize, u64, bool), String> {
     let versioned_body = signature
         .strip_suffix(".v1")
         .ok_or_else(|| format!("unsupported native entry signature version {signature:?}"))?;
-    let body = versioned_body
-        .strip_prefix("ogma.native-f64:")
-        .ok_or_else(|| format!("unsupported native entry signature namespace {signature:?}"))?;
+    let (body, polling_entry, work_field) =
+        if let Some(body) = versioned_body.strip_prefix("ogma.native-f64-poll:") {
+            (body, true, "max_poll=")
+        } else if let Some(body) = versioned_body.strip_prefix("ogma.native-f64:") {
+            (body, false, "work=")
+        } else {
+            return Err(format!(
+                "unsupported native entry signature namespace {signature:?}"
+            ));
+        };
     let mut fields = body.split(':');
     let argument_count = fields
         .next()
@@ -304,7 +319,7 @@ fn parse_native_f64_signature(signature: &str) -> Result<(usize, u64), String> {
     }
     let work_units = fields
         .next()
-        .and_then(|field| field.strip_prefix("work="))
+        .and_then(|field| field.strip_prefix(work_field))
         .ok_or_else(|| format!("native entry signature {signature:?} is missing its work bound"))?
         .parse::<u64>()
         .map_err(|_| format!("native entry signature {signature:?} has an invalid work bound"))?;
@@ -313,7 +328,17 @@ fn parse_native_f64_signature(signature: &str) -> Result<(usize, u64), String> {
             "native entry signature {signature:?} contains unknown fields"
         ));
     }
-    Ok((argument_count, work_units))
+    if argument_count > ogma_embedding::MAX_NATIVE_F64_ARGUMENTS {
+        return Err(format!(
+            "native entry signature {signature:?} exceeds the supported F64 arity"
+        ));
+    }
+    if work_units == 0 || work_units > ogma_embedding::MAX_NATIVE_F64_WORK_UNITS {
+        return Err(format!(
+            "native entry signature {signature:?} has a work bound outside the Runtime ABI"
+        ));
+    }
+    Ok((argument_count, work_units, polling_entry))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -323,23 +348,57 @@ fn register_native_f64_entry(
     descriptor: NativeF64FunctionDescriptor,
     symbol: &str,
     arity: usize,
+    polling_entry: bool,
     invocations: Arc<AtomicUsize>,
 ) -> Result<(), String> {
     macro_rules! register {
         ($($argument:ident : $index:tt),*) => {{
-            let entry: unsafe extern "C" fn($($argument: f64),*) -> f64 = unsafe {
-                *library
-                    .get::<unsafe extern "C" fn($($argument: f64),*) -> f64>(symbol.as_bytes())
-                    .map_err(|error| format!("native symbol {symbol:?} is not exported: {error}"))?
-            };
-            let invocation_counter = Arc::clone(&invocations);
-            context.register_native_f64_function(descriptor, move |arguments| {
-                let _ = &arguments;
-                invocation_counter.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: VM dispatch checks exact arity and Number values before callback;
-                // the loaded function pointer is kept mapped by NativeApplicationLibrary.
-                unsafe { entry($(arguments[$index]),*) }
-            }).map_err(|error| format!("cannot register native F64 entry {symbol:?}: {error:?}"))?;
+            if polling_entry {
+                type Entry = unsafe extern "C" fn(
+                    *mut c_void,
+                    NativeF64PollCallback,
+                    *mut f64
+                    $(, f64)*
+                ) -> u32;
+                let entry: Entry = unsafe {
+                    *library
+                        .get::<Entry>(symbol.as_bytes())
+                        .map_err(|error| format!("native polling symbol {symbol:?} is not exported: {error}"))?
+                };
+                let invocation_counter = Arc::clone(&invocations);
+                context
+                    .register_native_f64_polling_function(descriptor, move |native, arguments| {
+                        invocation_counter.fetch_add(1, Ordering::Relaxed);
+                        // SAFETY: NativeF64ExecutionContext is valid only for the
+                        // synchronous call below; generated code calls the supplied
+                        // poll callback before returning and does not retain user_data.
+                        let user_data = unsafe { native.as_opaque_ptr() };
+                        let poll = NativeF64ExecutionContext::poll_callback();
+                        let mut result = 0.0_f64;
+                        // SAFETY: the manifest's versioned signature selected this exact
+                        // ABI and the library remains loaded for the Context lifetime.
+                        let status = unsafe {
+                            entry(user_data, poll, &mut result $(, arguments[$index])*)
+                        };
+                        native.finish_entry(status, result)
+                    })
+                    .map_err(|error| format!("cannot register polling native F64 entry {symbol:?}: {error:?}"))?;
+            } else {
+                let entry: unsafe extern "C" fn($($argument: f64),*) -> f64 = unsafe {
+                    *library
+                        .get::<unsafe extern "C" fn($($argument: f64),*) -> f64>(symbol.as_bytes())
+                        .map_err(|error| format!("native symbol {symbol:?} is not exported: {error}"))?
+                };
+                let invocation_counter = Arc::clone(&invocations);
+                context
+                    .register_native_f64_function(descriptor, move |arguments| {
+                        invocation_counter.fetch_add(1, Ordering::Relaxed);
+                        // SAFETY: VM dispatch checks exact arity and Number values before callback;
+                        // the loaded function pointer is kept mapped by NativeApplicationLibrary.
+                        unsafe { entry($(arguments[$index]),*) }
+                    })
+                    .map_err(|error| format!("cannot register native F64 entry {symbol:?}: {error:?}"))?;
+            }
         }};
     }
     match arity {
@@ -776,6 +835,41 @@ where
         Err(error) => {
             eprintln!("{}", error.message);
             error.exit_code.into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_f64_signature_tests {
+    use super::parse_native_f64_signature;
+
+    #[test]
+    fn parses_legacy_one_shot_and_polling_aware_signatures_without_ambiguity() {
+        assert_eq!(
+            parse_native_f64_signature("ogma.native-f64:args=2:return=f64:work=16.v1"),
+            Ok((2, 16, false))
+        );
+        assert_eq!(
+            parse_native_f64_signature("ogma.native-f64-poll:args=3:return=f64:max_poll=4.v1"),
+            Ok((3, 4, true))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_polling_signatures_and_unknown_fields() {
+        for signature in [
+            "ogma.native-f64-poll:args=3:return=f64:work=4.v1",
+            "ogma.native-f64:args=2:return=f64:max_poll=4.v1",
+            "ogma.native-f64-poll:args=3:return=f64:max_poll=0.v1",
+            "ogma.native-f64-poll:args=-1:return=f64:max_poll=4.v1",
+            "ogma.native-f64-poll:args=3:return=f32:max_poll=4.v1",
+            "ogma.native-f64-poll:args=3:return=f64:max_poll=4:extra=true.v1",
+            "ogma.native-f64-poll:args=3:return=f64:max_poll=4.v0",
+        ] {
+            assert!(
+                parse_native_f64_signature(signature).is_err(),
+                "malformed or cross-version signature must fail closed: {signature}"
+            );
         }
     }
 }

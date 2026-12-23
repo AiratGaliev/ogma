@@ -2077,6 +2077,20 @@ impl Context<'_> {
             .register_native_f64_function(descriptor, callback)
     }
 
+    /// Registers a generated F64 native entry that polls the shared Runtime from inside code.
+    pub fn register_native_f64_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.host_functions
+            .register_native_f64_polling_function(descriptor, callback)
+    }
+
     /// Registers an asynchronous Rust host function that returns a Promise.
     pub fn register_async_host_function<F>(
         &self,
@@ -4678,7 +4692,7 @@ pub(crate) struct QueuedPromiseReaction {
     accounting: ogma_runtime::ExternalMemoryCharge,
 }
 
-/// Static descriptor for one application-linked, pure Number/F64 native function.
+/// Static descriptor for one application-linked scalar Number/F64 native function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeF64FunctionDescriptor {
     /// Stable Core IR function identity used by the VM call dispatcher.
@@ -4687,7 +4701,8 @@ pub struct NativeF64FunctionDescriptor {
     pub function_name: String,
     /// Exact number of Number arguments required by the native entry.
     pub argument_count: usize,
-    /// Deterministic Core IR work units charged to the shared Runtime on completion.
+    /// Maximum logical work units between Runtime polls for the polling ABI; total
+    /// compiler-accounted work for the legacy one-shot ABI.
     pub work_units: u64,
 }
 
@@ -4709,12 +4724,174 @@ impl NativeF64FunctionDescriptor {
     }
 }
 
+/// Status returned by a generated polling-aware native F64 entry.
+pub const NATIVE_F64_ENTRY_RETURNED: u32 = 0;
+/// The shared instruction/fuel budget interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_FUEL_EXHAUSTED: u32 = 1;
+/// The shared cancellation token interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_CANCELLED: u32 = 2;
+/// The shared deadline interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_DEADLINE_EXCEEDED: u32 = 3;
+/// The generated entry violated the polling contract or the poll callback failed.
+pub const NATIVE_F64_ENTRY_POLL_FAILED: u32 = 4;
+
+/// C-compatible callback type passed to a polling-aware generated native F64 entry.
+pub type NativeF64PollCallback = unsafe extern "C" fn(*mut c_void, u64, u32) -> u32;
+
 type NativeF64Callback = dyn Fn(&[f64]) -> f64 + 'static;
+type NativeF64PollingCallback = dyn Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+    + 'static;
+
+#[derive(Clone)]
+enum RegisteredNativeF64Callback {
+    /// Legacy one-shot entry; its fixed work bound is charged when it returns.
+    Complete(Rc<NativeF64Callback>),
+    /// Entry that calls the supplied poll callback from inside generated code.
+    Polling(Rc<NativeF64PollingCallback>),
+}
 
 #[derive(Clone)]
 struct RegisteredNativeF64Function {
     descriptor: NativeF64FunctionDescriptor,
-    callback: Rc<NativeF64Callback>,
+    callback: RegisteredNativeF64Callback,
+}
+
+/// Synchronous, callback-scoped access to the active native F64 execution budget.
+///
+/// The value is created by the embedding Runtime immediately before calling a
+/// registered polling-aware native entry. Its opaque pointer is valid only until
+/// that entry returns, on the current owner thread. Generated code must not retain
+/// it, transfer it to another thread, or call the poll callback after returning.
+pub struct NativeF64ExecutionContext {
+    host_context: *mut c_void,
+    native_frame: NativeFrameToken,
+    maximum_work_units: u64,
+    entry_poll_seen: bool,
+    final_poll_seen: bool,
+    last_poll_status: u32,
+    _thread_affinity: PhantomData<Rc<()>>,
+}
+
+impl NativeF64ExecutionContext {
+    fn new(
+        context: &mut HostCallContext<'_>,
+        native_frame: NativeFrameToken,
+        maximum_work_units: u64,
+    ) -> Self {
+        Self {
+            host_context: (context as *mut HostCallContext<'_>).cast(),
+            native_frame,
+            maximum_work_units,
+            entry_poll_seen: false,
+            final_poll_seen: false,
+            last_poll_status: NATIVE_F64_ENTRY_POLL_FAILED,
+            _thread_affinity: PhantomData,
+        }
+    }
+
+    /// Returns the poll callback that generated code must call at function entry,
+    /// after each bounded CFG block/edge, and before a normal return.
+    #[must_use]
+    pub const fn poll_callback() -> NativeF64PollCallback {
+        native_f64_poll_callback
+    }
+
+    /// Returns this callback-scoped context as opaque C user data.
+    ///
+    /// # Safety
+    ///
+    /// The pointer may be passed only to the poll callback returned by
+    /// [`Self::poll_callback`] and only during the synchronous native entry that
+    /// received it. It must not be stored or used after that entry returns.
+    #[must_use]
+    pub unsafe fn as_opaque_ptr(&mut self) -> *mut c_void {
+        (self as *mut Self).cast()
+    }
+
+    /// Validates the native entry's terminal status and converts it to a Runtime
+    /// completion. A normal return is accepted only after an entry poll and a final
+    /// `will_continue = 0` poll; an interruption is accepted only when it matches
+    /// the exact interruption returned by the most recent poll.
+    pub fn finish_entry(&self, status: u32, value: f64) -> Result<HostCallCompletion, HostError> {
+        if !self.entry_poll_seen || self.host_context.is_null() {
+            return Err(HostError::CallbackFailed);
+        }
+        match status {
+            NATIVE_F64_ENTRY_RETURNED
+                if self.final_poll_seen && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED =>
+            {
+                Ok(HostCallCompletion::Normal(Value::number(value)))
+            }
+            NATIVE_F64_ENTRY_FUEL_EXHAUSTED
+            | NATIVE_F64_ENTRY_CANCELLED
+            | NATIVE_F64_ENTRY_DEADLINE_EXCEEDED
+                if self.last_poll_status == status && !self.final_poll_seen =>
+            {
+                let interruption = match status {
+                    NATIVE_F64_ENTRY_FUEL_EXHAUSTED => ExecutionInterruption::FuelExhausted,
+                    NATIVE_F64_ENTRY_CANCELLED => ExecutionInterruption::Cancelled,
+                    NATIVE_F64_ENTRY_DEADLINE_EXCEEDED => ExecutionInterruption::DeadlineExceeded,
+                    _ => unreachable!("status was checked above"),
+                };
+                Ok(HostCallCompletion::Interrupted(interruption))
+            }
+            _ => Err(HostError::CallbackFailed),
+        }
+    }
+
+    fn poll(&mut self, completed_work_units: u64, will_continue: u32) -> u32 {
+        if self.host_context.is_null() || will_continue > 1 || self.final_poll_seen {
+            return NATIVE_F64_ENTRY_POLL_FAILED;
+        }
+        if !self.entry_poll_seen {
+            if completed_work_units != 0 || will_continue != 1 {
+                return NATIVE_F64_ENTRY_POLL_FAILED;
+            }
+            self.entry_poll_seen = true;
+        } else if completed_work_units == 0 || completed_work_units > self.maximum_work_units {
+            return NATIVE_F64_ENTRY_POLL_FAILED;
+        }
+
+        // SAFETY: the Runtime callback owns this HostCallContext for the complete
+        // synchronous native entry; the opaque pointer cannot outlive that call.
+        let context = unsafe { &mut *self.host_context.cast::<HostCallContext<'_>>() };
+        if context
+            .publish_native_safepoint(self.native_frame, 0, &[])
+            .is_err()
+        {
+            self.last_poll_status = NATIVE_F64_ENTRY_POLL_FAILED;
+            return self.last_poll_status;
+        }
+        let interruption = context.poll_native_execution(completed_work_units, will_continue != 0);
+        self.last_poll_status = match interruption {
+            Ok(None) => NATIVE_F64_ENTRY_RETURNED,
+            Ok(Some(ExecutionInterruption::FuelExhausted)) => NATIVE_F64_ENTRY_FUEL_EXHAUSTED,
+            Ok(Some(ExecutionInterruption::Cancelled)) => NATIVE_F64_ENTRY_CANCELLED,
+            Ok(Some(ExecutionInterruption::DeadlineExceeded)) => NATIVE_F64_ENTRY_DEADLINE_EXCEEDED,
+            Err(_) => NATIVE_F64_ENTRY_POLL_FAILED,
+        };
+        if will_continue == 0 && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED {
+            self.final_poll_seen = true;
+        }
+        self.last_poll_status
+    }
+}
+
+unsafe extern "C" fn native_f64_poll_callback(
+    user_data: *mut c_void,
+    completed_work_units: u64,
+    will_continue: u32,
+) -> u32 {
+    if user_data.is_null() {
+        return NATIVE_F64_ENTRY_POLL_FAILED;
+    }
+    // SAFETY: the generated entry receives this exact stack-scoped context through
+    // NativeF64ExecutionContext::as_opaque_ptr and calls the function synchronously.
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (&mut *user_data.cast::<NativeF64ExecutionContext>())
+            .poll(completed_work_units, will_continue)
+    }))
+    .unwrap_or(NATIVE_F64_ENTRY_POLL_FAILED)
 }
 
 /// Registry lookups are snapshotted and all table borrows are released before
@@ -5018,7 +5195,54 @@ impl HostFunctionRegistry {
             descriptor.function_id.clone(),
             RegisteredNativeF64Function {
                 descriptor,
-                callback: Rc::new(callback),
+                callback: RegisteredNativeF64Callback::Complete(Rc::new(callback)),
+            },
+        );
+        state.table_version = state.table_version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Registers a native F64 entry that polls the shared Runtime from generated code.
+    ///
+    /// The descriptor work bound is the maximum work units between any two native
+    /// polls, not the total number of operations in the function. Generated code
+    /// must invoke [`NativeF64ExecutionContext::poll_callback`] with `(0, 1)` at
+    /// entry, a non-zero bounded work count at every CFG edge, and `(work, 0)` at
+    /// normal return. Runtime-backed values are not permitted in this scalar profile.
+    pub fn register_native_f64_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.ensure_owner_thread()?;
+        if descriptor.function_id.is_empty()
+            || descriptor.function_id.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_name.is_empty()
+            || descriptor.function_name.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_id.as_bytes().contains(&0)
+            || descriptor.function_name.as_bytes().contains(&0)
+            || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
+            || descriptor.work_units == 0
+            || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+        {
+            return Err(HostRegistrationError::InvalidDescriptor);
+        }
+        let mut state = self.inner.state.borrow_mut();
+        if state
+            .native_f64_by_function
+            .contains_key(&descriptor.function_id)
+        {
+            return Err(HostRegistrationError::DuplicateFunctionId);
+        }
+        state.native_f64_by_function.insert(
+            descriptor.function_id.clone(),
+            RegisteredNativeF64Function {
+                descriptor,
+                callback: RegisteredNativeF64Callback::Polling(Rc::new(callback)),
             },
         );
         state.table_version = state.table_version.saturating_add(1);
@@ -5470,17 +5694,30 @@ impl Host for HostFunctionRegistry {
                 }
             };
 
-        let invocation = catch_unwind(AssertUnwindSafe(|| (entry.callback)(&numeric_arguments)));
+        let invocation = catch_unwind(AssertUnwindSafe(|| match &entry.callback {
+            RegisteredNativeF64Callback::Complete(callback) => {
+                let value = callback(&numeric_arguments);
+                context
+                    .poll_native_execution(entry.descriptor.work_units, false)
+                    .map(|interruption| {
+                        interruption.map_or(
+                            HostCallCompletion::Normal(Value::number(value)),
+                            HostCallCompletion::Interrupted,
+                        )
+                    })
+                    .map_err(|_| HostError::CallbackFailed)
+            }
+            RegisteredNativeF64Callback::Polling(callback) => {
+                let mut native_context = NativeF64ExecutionContext::new(
+                    context,
+                    native_frame,
+                    entry.descriptor.work_units,
+                );
+                callback(&mut native_context, &numeric_arguments)
+            }
+        }));
         let poll = match invocation {
-            Ok(value) => context
-                .poll_native_execution(entry.descriptor.work_units, false)
-                .map(|interruption| {
-                    interruption.map_or(
-                        HostCallCompletion::Normal(Value::number(value)),
-                        HostCallCompletion::Interrupted,
-                    )
-                })
-                .map_err(|_| HostError::CallbackFailed),
+            Ok(result) => result,
             Err(_) => Err(HostError::Panicked),
         };
         let pop_result = context.pop_native_execution_frame(execution_frame);
