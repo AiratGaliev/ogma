@@ -1740,7 +1740,11 @@ jobs:
           if loop_profile["decision"] == "portable_ogmb_interpreter":
               assert loop_profile["native_comparison"].startswith("not_run")
               assert loop_profile["fallback_reasons"]
-              assert any(reason["code"] == "native.entry_signature_fallback" for reason in loop_profile["fallback_reasons"])
+              assert any(reason["code"] == "native.lexical_environment_fallback" for reason in loop_profile["fallback_reasons"])
+              application_eligibility = loop_profile["application_candidate_eligibility"]
+              assert application_eligibility["decision"] == "portable_interpreter"
+              assert application_eligibility["native_object_emitted"] is False
+              assert "native.lexical_environment_fallback" in application_eligibility["reason_codes"]
           else:
               assert loop_profile["loop_backedge_present"] is True
               assert loop_profile["same_verified_native_plan_for_both_candidates"] is True

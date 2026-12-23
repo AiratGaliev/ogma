@@ -62,20 +62,37 @@ pub enum NativeCompilationDecision {
     },
 }
 
-/// Compile one verified Core IR function into a Cranelift PIC object, or return explicit fallback.
-///
-/// The native profile accepts only non-capturing, pure F64-to-F64 functions with no
-/// GC roots, calls, allocations, throws, suspension, host callbacks or CFG back-edges.
-/// It also caps worst-case logical work at one Runtime polling interval.
-pub fn compile_function(
-    document: &FunctionDocument,
-    output_directory: &Path,
-) -> Result<NativeCompilationDecision> {
+enum CandidateFunctionPlan {
+    Native {
+        function: Box<core_ir_lowering::NativeFunction>,
+        work_units: u32,
+    },
+    PortableFallback {
+        reasons: Vec<String>,
+    },
+}
+
+/// Production-candidate admission result without emitting or writing an object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeFunctionEligibility {
+    /// The shared Cranelift application candidate accepts this bounded native profile.
+    Native {
+        /// Conservative logical work units charged by the Runtime after the call.
+        work_units: u32,
+    },
+    /// The function must remain on the portable interpreter path.
+    PortableFallback {
+        /// Stable fail-closed diagnostics from Core IR lowering or the application profile gate.
+        reasons: Vec<String>,
+    },
+}
+
+fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunctionPlan> {
     let lowered = core_ir_lowering::lower_function(document)?;
     let function = match lowered {
         core_ir_lowering::LoweringDecision::Native { function } => *function,
         core_ir_lowering::LoweringDecision::PortableFallback { reasons } => {
-            return Ok(NativeCompilationDecision::PortableFallback {
+            return Ok(CandidateFunctionPlan::PortableFallback {
                 reasons: reasons.into_iter().map(|reason| reason.code).collect(),
             });
         }
@@ -124,6 +141,9 @@ pub fn compile_function(
         reasons.push("native.production_managed_or_non_scalar_value".to_owned());
     }
 
+    // This candidate has no in-loop safepoint emitter. Any back-edge, or any
+    // non-topological transfer that could invalidate the static instruction bound,
+    // must stay on the verified portable path.
     let block_order = function
         .blocks
         .iter()
@@ -137,9 +157,7 @@ pub fn compile_function(
                 then_target,
                 else_target,
                 ..
-            } => {
-                vec![then_target, else_target]
-            }
+            } => vec![then_target, else_target],
             core_ir_lowering::NativeTerminator::Return { .. }
             | core_ir_lowering::NativeTerminator::Unreachable { .. } => Vec::new(),
         };
@@ -161,18 +179,59 @@ pub fn compile_function(
     });
     let Some(work_units) = work_units else {
         reasons.push("native.production_work_unit_overflow".to_owned());
-        return Ok(NativeCompilationDecision::PortableFallback { reasons });
+        return Ok(CandidateFunctionPlan::PortableFallback { reasons });
     };
     if work_units == 0 || work_units > MAX_NATIVE_WORK_UNITS {
         reasons.push("native.production_work_exceeds_poll_window".to_owned());
     }
 
     if !reasons.is_empty() {
-        return Ok(NativeCompilationDecision::PortableFallback { reasons });
+        return Ok(CandidateFunctionPlan::PortableFallback { reasons });
     }
 
     core_ir_lowering::verify_native_function(&function)
         .context("experimental Cranelift candidate plan verification failed")?;
+    Ok(CandidateFunctionPlan::Native {
+        function: Box::new(function),
+        work_units,
+    })
+}
+
+/// Assess whether a verified function is accepted by the application Cranelift candidate.
+///
+/// This is the same admission gate used by the object compiler. It performs no
+/// code generation, creates no output directory, and does not promote Cranelift
+/// to the production backend.
+pub fn assess_function(document: &FunctionDocument) -> Result<NativeFunctionEligibility> {
+    Ok(match candidate_function_plan(document)? {
+        CandidateFunctionPlan::Native { work_units, .. } => {
+            NativeFunctionEligibility::Native { work_units }
+        }
+        CandidateFunctionPlan::PortableFallback { reasons } => {
+            NativeFunctionEligibility::PortableFallback { reasons }
+        }
+    })
+}
+
+/// Compile one verified Core IR function into a Cranelift PIC object, or return explicit fallback.
+///
+/// The native profile accepts only non-capturing, pure F64-to-F64 functions with no
+/// GC roots, calls, allocations, throws, suspension, host callbacks or CFG back-edges.
+/// It also caps worst-case logical work at one Runtime polling interval.
+pub fn compile_function(
+    document: &FunctionDocument,
+    output_directory: &Path,
+) -> Result<NativeCompilationDecision> {
+    let (function, work_units) = match candidate_function_plan(document)? {
+        CandidateFunctionPlan::Native {
+            function,
+            work_units,
+        } => (*function, work_units),
+        CandidateFunctionPlan::PortableFallback { reasons } => {
+            return Ok(NativeCompilationDecision::PortableFallback { reasons });
+        }
+    };
+
     std::fs::create_dir_all(output_directory).with_context(|| {
         format!(
             "create native object output directory {}",
@@ -209,7 +268,6 @@ pub fn compile_function(
         compile_time_ns,
     }))
 }
-
 fn native_f64_signature(argument_count: usize, work_units: u32) -> String {
     format!(
         "{NATIVE_F64_SIGNATURE_PREFIX}:args={argument_count}:return=f64:work={work_units}.v{NATIVE_F64_SIGNATURE_VERSION}"
@@ -235,5 +293,58 @@ mod signature_tests {
         let signature = native_f64_signature(3, 17);
         assert_eq!(signature, "ogma.native-f64:args=3:return=f64:work=17.v1");
         assert!(signature.ends_with(".v1"));
+    }
+}
+// These tests protect the boundary between a statically bounded native call and a
+// loop that needs generated safepoint polls. The latter must remain portable until
+// the candidate emitter can attach OGM-67 polling metadata to every back-edge.
+#[cfg(test)]
+mod bounded_work_tests {
+    use super::*;
+    use ogma_core_ir::parse_and_verify;
+
+    #[test]
+    fn canonical_numeric_loop_fails_closed_before_native_object_emission() {
+        let document = parse_and_verify(include_str!(
+            "../../../tests/core-ir/fixtures/positive-loop-carried-values.json"
+        ))
+        .expect("canonical positive loop Core IR fixture must verify");
+
+        let output_directory = std::env::temp_dir().join(format!(
+            "ogma-cranelift-loop-fallback-{}",
+            std::process::id()
+        ));
+        if output_directory.exists() {
+            std::fs::remove_dir_all(&output_directory)
+                .expect("remove stale output from a previous interrupted test");
+        }
+
+        let eligibility =
+            assess_function(&document).expect("candidate admission must return a decision");
+        let NativeFunctionEligibility::PortableFallback {
+            reasons: eligibility_reasons,
+        } = eligibility
+        else {
+            panic!("the public admission API must reject a loop without in-loop polls");
+        };
+        assert!(
+            eligibility_reasons
+                .iter()
+                .any(|reason| reason == "native.production_loop_or_non_topological_cfg"),
+            "the public admission API must explain why the loop remains portable"
+        );
+        let decision = compile_function(&document, &output_directory)
+            .expect("loop candidate assessment must return an explicit decision");
+        let NativeCompilationDecision::PortableFallback { reasons } = decision else {
+            panic!("loop with no generated OGM-67 polls must remain portable");
+        };
+        assert!(
+            reasons.contains(&"native.production_loop_or_non_topological_cfg".to_owned()),
+            "loop fallback must identify the missing in-loop safepoint guarantee: {reasons:?}"
+        );
+        assert!(
+            !output_directory.exists(),
+            "a rejected loop must not leave a partially emitted native object directory"
+        );
     }
 }

@@ -35,6 +35,7 @@ ogma-frontend = { path = "../../crates/ogma-frontend" }
 ogma-interpreter = { path = "../../crates/ogma-interpreter" }
 ogma-runtime = { path = "../../crates/ogma-runtime" }
 ogma-embedding = { path = "../../crates/ogma-embedding" }
+ogma-cranelift-candidate = { path = "../ogma-cranelift-candidate" }
 oxc_allocator = "=0.158.0"
 
 inkwell = { version = "=0.11.0", features = ["llvm18-1-prefer-dynamic"] }

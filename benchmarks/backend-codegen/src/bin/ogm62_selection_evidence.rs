@@ -514,6 +514,21 @@ fn run_loop_shaped_profile(
         );
     }
     let document = function_documents[0];
+    let application_candidate_eligibility =
+        match ogma_cranelift_candidate::assess_function(document)? {
+            ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } => json!({
+                "decision": "native_aot_candidate",
+                "work_units": work_units,
+                "work_unit_limit": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS
+            }),
+            ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
+                json!({
+                    "decision": "portable_interpreter",
+                    "reason_codes": reasons,
+                    "native_object_emitted": false
+                })
+            }
+        };
     let frontend_document_names = documents
         .iter()
         .map(|item| item.function.name.as_str())
@@ -580,9 +595,11 @@ fn run_loop_shaped_profile(
                 "function": document.function.name,
                 "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
                 "loop_backedge_present": has_backedge,
+                "application_candidate_eligibility": application_candidate_eligibility,
+                "measurement_scope": "generic backend feasibility only; application admission is decided by the shared Cranelift candidate gate",
                 "fallback_reasons": reasons,
                 "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
-                "native_comparison": "not_run because the production lowerer correctly retained this loop on the portable path"
+                "native_comparison": "not_run because the backend-neutral lowerer retained this loop on the portable path"
             }));
         }
     };
@@ -721,6 +738,8 @@ fn run_loop_shaped_profile(
         "native_symbol": function.symbol,
         "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
         "loop_backedge_present": has_backedge,
+        "application_candidate_eligibility": application_candidate_eligibility,
+        "measurement_scope": "generic backend lowerer feasibility; this does not imply admission by the application Cranelift candidate or production backend selection",
         "core_ir_operation_count": document.function.blocks.iter().map(|block| block.instructions.len()).sum::<usize>(),
         "same_verified_native_plan_for_both_candidates": true,
         "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
@@ -976,20 +995,25 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
     let mut aot_eligible = Vec::new();
     let mut portable_fallback = Vec::new();
     for document in &documents {
-        match lower_function(document)? {
-            LoweringDecision::Native { function } => aot_eligible.push(json!({
-                "function": document.function.name,
-                "symbol": function.symbol,
-                "parameter_count": function.parameters.len(),
-                "return_type": function.return_type,
-                "native_root_slots": function.gc_frame.root_slot_count,
-                "reason_not_executed": "Eligibility is not equivalent to an integrated consumer dispatch; this selection task does not bypass the OGM-64/65 Runtime/host lifecycle."
-            })),
-            LoweringDecision::PortableFallback { reasons } => portable_fallback.push(json!({
-                "function": document.function.name,
-                "reason_codes": reasons.iter().map(|reason| reason.code.as_str()).collect::<Vec<_>>(),
-                "reasons": reasons
-            })),
+        match ogma_cranelift_candidate::assess_function(document)? {
+            ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } => {
+                aot_eligible.push(json!({
+                    "function": document.function.name,
+                    "parameter_count": document.function.parameters.len(),
+                    "work_units": work_units,
+                    "reason_not_executed": "Accepted by the current Cranelift application candidate profile, but not executed in this selection inventory; native EngineApi/host-backed consumer lifecycle remains unproven."
+                }));
+            }
+            ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
+                portable_fallback.push(json!({
+                    "function": document.function.name,
+                    "reason_codes": reasons,
+                    "reasons": reasons.iter().map(|code| json!({
+                        "code": code,
+                        "message": "Rejected by the shared application Cranelift candidate admission policy."
+                    })).collect::<Vec<_>>()
+                }));
+            }
         }
     }
     Ok(json!({
@@ -1005,6 +1029,7 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
             "source_bytes_match_pinned_baseline": true
         },
         "source_frontend_and_compiler_used": true,
+        "eligibility_policy": "ogma-cranelift-candidate::assess_function, shared with the actual hybrid application build path",
         "function_count": documents.len(),
         "ogm100_reported_function_count": 16,
         "function_count_matches_ogm100": documents.len() == 16,
@@ -1919,4 +1944,82 @@ fn main() -> Result<()> {
         output_path.display()
     );
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+    #[test]
+    fn source_loop_is_rejected_by_the_same_application_candidate_gate() -> anyhow::Result<()> {
+        const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts";
+        let source = include_str!("../../sources/ogm62-independent-loop.ts");
+        let documents = compile_frontend_source("ogm62-loop-admission-test", SOURCE_PATH, source)?;
+        let document = documents
+            .iter()
+            .find(|document| document.function.name == "sumFiveMapped")
+            .context("production frontend/compiler must emit sumFiveMapped")?;
+        let has_backedge = document
+            .function
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(index, block)| {
+                if let Terminator::Jump { target, .. } = &block.terminator {
+                    document
+                        .function
+                        .blocks
+                        .iter()
+                        .position(|candidate| &candidate.id == target)
+                        .is_some_and(|target_index| target_index <= index)
+                } else {
+                    false
+                }
+            });
+        anyhow::ensure!(
+            has_backedge,
+            "the pinned source workload must retain its loop back-edge"
+        );
+
+        let eligibility = ogma_cranelift_candidate::assess_function(document)?;
+        let ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } =
+            eligibility
+        else {
+            anyhow::bail!(
+                "application candidate must retain this source workload on the portable path until all Runtime semantics are proven"
+            );
+        };
+        anyhow::ensure!(
+            reasons
+                .iter()
+                .any(|reason| reason == "native.lexical_environment_fallback"),
+            "the source-level loop must remain portable while lexical-environment semantics are not lowered"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn brick_breaker_inventory_uses_the_application_candidate_policy() -> anyhow::Result<()> {
+        let report = assess_brick_breaker_eligibility()?;
+        anyhow::ensure!(report["function_count"] == 16);
+        anyhow::ensure!(report["aot_eligible_count"] == 0);
+        anyhow::ensure!(report["portable_fallback_count"] == 16);
+        anyhow::ensure!(report["native_consumer_execution_performed"] == false);
+        anyhow::ensure!(
+            report["eligibility_policy"]
+                == "ogma-cranelift-candidate::assess_function, shared with the actual hybrid application build path"
+        );
+        let fallbacks = report["portable_fallback_profiles"]
+            .as_array()
+            .context("portable fallback inventory must be an array")?;
+        anyhow::ensure!(fallbacks.len() == 16);
+        for fallback in fallbacks {
+            anyhow::ensure!(
+                fallback["reason_codes"]
+                    .as_array()
+                    .is_some_and(|codes| !codes.is_empty()),
+                "every Brick Breaker function must include candidate fallback reason codes"
+            );
+        }
+        Ok(())
+    }
 }
