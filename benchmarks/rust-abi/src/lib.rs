@@ -521,7 +521,7 @@ fn validate_completion(
     Ok(())
 }
 
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub extern "C" fn ogma_abi_version() -> OgmaAbiVersion {
     OgmaAbiVersion {
         major: ABI_MAJOR,
@@ -536,7 +536,7 @@ pub extern "C" fn ogma_abi_version() -> OgmaAbiVersion {
 
 /// # Safety
 /// out_version must point to writable storage for one OgmaAbiVersion.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_abi_negotiate(
     required_major: u16,
     minimum_minor: u16,
@@ -563,7 +563,7 @@ pub unsafe extern "C" fn ogma_abi_negotiate(
 
 /// # Safety
 /// out_runtime must point to writable storage for an OgmaRuntime pointer.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_runtime_create(out_runtime: *mut *mut OgmaRuntime) -> OgmaStatus {
     guarded(|| {
         if out_runtime.is_null() {
@@ -586,7 +586,7 @@ pub unsafe extern "C" fn ogma_runtime_create(out_runtime: *mut *mut OgmaRuntime)
 
 /// # Safety
 /// runtime_slot must be writable storage containing the unique pointer returned by runtime_create.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_runtime_destroy(runtime_slot: *mut *mut OgmaRuntime) -> OgmaStatus {
     guarded(|| {
         if runtime_slot.is_null() {
@@ -616,7 +616,7 @@ pub unsafe extern "C" fn ogma_runtime_destroy(runtime_slot: *mut *mut OgmaRuntim
 
 /// # Safety
 /// runtime must be live and out_context must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_create(
     runtime: *const OgmaRuntime,
     out_context: *mut OgmaContextHandle,
@@ -639,7 +639,7 @@ pub unsafe extern "C" fn ogma_context_create(
 
 /// # Safety
 /// runtime must be live and the context handle must have been returned by that runtime.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_destroy(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -654,7 +654,7 @@ pub unsafe extern "C" fn ogma_context_destroy(
 
 /// # Safety
 /// runtime must be live and out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_create_number(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -685,7 +685,7 @@ pub unsafe extern "C" fn ogma_context_create_number(
 
 /// # Safety
 /// runtime must be live, value must be 0 or 1, and out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_create_boolean(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -716,7 +716,7 @@ pub unsafe extern "C" fn ogma_context_create_boolean(
 
 /// # Safety
 /// runtime must be live and out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_get_number(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -747,7 +747,7 @@ pub unsafe extern "C" fn ogma_context_get_number(
 
 /// # Safety
 /// runtime must be live and out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_get_boolean(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -779,7 +779,7 @@ pub unsafe extern "C" fn ogma_context_get_boolean(
 
 /// # Safety
 /// runtime must be live and out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_get_i32(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -815,7 +815,7 @@ pub unsafe extern "C" fn ogma_context_get_i32(
 
 /// # Safety
 /// out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_primitive_add_f64(
     left: f64,
     right: f64,
@@ -835,7 +835,7 @@ pub unsafe extern "C" fn ogma_primitive_add_f64(
 /// # Safety
 /// runtime must be live. If count is non-zero, handles must point to count readable handles;
 /// out_sum must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_sum_numbers(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -875,7 +875,7 @@ pub unsafe extern "C" fn ogma_context_sum_numbers(
 
 /// # Safety
 /// runtime must be live and out_scope must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_root_scope_open(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -905,7 +905,7 @@ pub unsafe extern "C" fn ogma_root_scope_open(
 
 /// # Safety
 /// runtime must be live and scope/value handles must originate from this runtime/context.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_root_scope_add(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -943,7 +943,7 @@ pub unsafe extern "C" fn ogma_root_scope_add(
 
 /// # Safety
 /// runtime must be live and scope must be a handle returned for this runtime/context.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_root_scope_close(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -973,7 +973,7 @@ pub unsafe extern "C" fn ogma_root_scope_close(
 
 /// # Safety
 /// runtime must be live; value must be a handle from this context; out_persistent must be writable.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_persistent_create(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1006,7 +1006,7 @@ pub unsafe extern "C" fn ogma_persistent_create(
 
 /// # Safety
 /// runtime must be live and out_value must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_persistent_get(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1043,7 +1043,7 @@ pub unsafe extern "C" fn ogma_persistent_get(
 
 /// # Safety
 /// runtime must be live and persistent must be a handle returned by this runtime/context.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_persistent_release(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1076,7 +1076,7 @@ pub unsafe extern "C" fn ogma_persistent_release(
 
 /// # Safety
 /// runtime must be live and context must belong to it.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_collect_unrooted(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1095,7 +1095,7 @@ pub unsafe extern "C" fn ogma_context_collect_unrooted(
 
 /// # Safety
 /// runtime must be live; callback must be valid for future calls; user_data must remain valid until unregister.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_callback_register(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1135,7 +1135,7 @@ pub unsafe extern "C" fn ogma_callback_register(
 
 /// # Safety
 /// runtime must be live and callback must be a registration from this runtime/context.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_callback_unregister(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1168,7 +1168,7 @@ pub unsafe extern "C" fn ogma_callback_unregister(
 
 /// # Safety
 /// runtime must be live and out_function must point to writable storage.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_mock_function_create(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1207,7 +1207,7 @@ pub unsafe extern "C" fn ogma_mock_function_create(
 /// # Safety
 /// runtime must be live; args must address args_len readable handles; completion must be writable.
 /// The argument array is borrowed only for this call. A callback must persist any value it retains.
-#[no_mangle]
+#[cfg_attr(feature = "c-abi-exports", no_mangle)]
 pub unsafe extern "C" fn ogma_context_call(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
