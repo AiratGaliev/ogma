@@ -4038,7 +4038,7 @@ pub unsafe extern "C" fn ogma_context_release_value(
     }
 }
 
-/// Creates a callback-scoped handle for one managed value in an active native frame.
+/// Creates a callback-scoped handle for one boxed value in an active native frame slot.
 ///
 /// This helper lets inspection tools verify that published roots remain
 /// resolvable while native execution is paused or after a forced collection.
