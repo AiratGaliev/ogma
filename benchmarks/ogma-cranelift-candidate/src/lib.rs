@@ -384,6 +384,49 @@ mod bounded_work_tests {
     }
 
     #[test]
+    fn forward_branch_and_ssa_merge_are_admitted_and_emit_a_native_object() {
+        let document = parse_and_verify(include_str!(
+            "../../../tests/core-ir/fixtures/positive-ssa-branch.json"
+        ))
+        .expect("canonical forward-branch Core IR fixture must verify");
+
+        let NativeFunctionEligibility::Native { work_units } =
+            assess_function(&document).expect("branch candidate assessment must succeed")
+        else {
+            panic!("verified F64 forward-branch function must be native eligible");
+        };
+        assert!(work_units > 0 && work_units <= MAX_NATIVE_WORK_UNITS);
+
+        let output_directory = std::env::temp_dir().join(format!(
+            "ogma-cranelift-forward-branch-{}",
+            std::process::id()
+        ));
+        if output_directory.exists() {
+            std::fs::remove_dir_all(&output_directory)
+                .expect("remove stale output from a previous interrupted test");
+        }
+        let NativeCompilationDecision::Native(object) =
+            compile_function(&document, &output_directory)
+                .expect("verified forward-branch function must compile")
+        else {
+            panic!("verified F64 forward-branch function unexpectedly fell back");
+        };
+        assert!(
+            !object.bytes.is_empty(),
+            "Cranelift must emit machine code for the CFG"
+        );
+        assert_eq!(object.work_units, work_units);
+        let object_path = output_directory.join(format!("{}.o", object.object_id));
+        assert!(object_path.is_file(), "Cranelift must write the CFG object");
+        assert_eq!(
+            std::fs::read(object_path).expect("read emitted forward-branch object"),
+            object.bytes
+        );
+        std::fs::remove_dir_all(&output_directory)
+            .expect("remove temporary forward-branch object output");
+    }
+
+    #[test]
     fn proven_numeric_effects_are_admitted_and_emit_a_native_object() {
         let document = parse_and_verify(include_str!(
             "../../../tests/core-ir/fixtures/positive-native-numeric-arithmetic.json"
