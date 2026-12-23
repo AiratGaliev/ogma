@@ -6,7 +6,7 @@
 #![deny(missing_docs)]
 
 use anyhow::{Context as _, Result, ensure};
-use ogma_core_ir::{Effects, FunctionDocument};
+use ogma_core_ir::FunctionDocument;
 use std::path::Path;
 
 #[allow(missing_docs)]
@@ -112,16 +112,13 @@ fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunct
     {
         reasons.push("native.production_entry_not_all_f64".to_owned());
     }
-    if !document.function.captures.is_empty()
-        || document
-            .function
-            .blocks
-            .iter()
-            .flat_map(|block| &block.instructions)
-            .any(|instruction| {
-                instruction.effects != Effects::default() || instruction.exception.is_some()
-            })
-    {
+    // Core IR operation effects are conservative. `lower_function` has already
+    // either rejected an operation or attached an operation-specific effect and
+    // exception-elision proof that `verify_native_function` independently checks.
+    // Rechecking the original summary here would incorrectly reject proven Number/F64
+    // fast paths (for example, `js.add`) merely because their generic IR contract
+    // conservatively models coercion, allocation and exceptions.
+    if !document.function.captures.is_empty() {
         reasons.push("native.production_effectful_or_capturing_function".to_owned());
     }
     if function.gc_frame.root_slot_count != 0 {
@@ -215,9 +212,11 @@ pub fn assess_function(document: &FunctionDocument) -> Result<NativeFunctionElig
 
 /// Compile one verified Core IR function into a Cranelift PIC object, or return explicit fallback.
 ///
-/// The native profile accepts only non-capturing, pure F64-to-F64 functions with no
-/// GC roots, calls, allocations, throws, suspension, host callbacks or CFG back-edges.
-/// It also caps worst-case logical work at one Runtime polling interval.
+/// The native profile accepts only non-capturing, verifier-proven F64-to-F64
+/// functions with no GC roots, unresolved Runtime effects, suspension, host
+/// callbacks or CFG back-edges. Conservative Core IR effects may be eliminated
+/// only by an operation-specific proof validated by the shared native-plan verifier.
+/// The profile also caps worst-case logical work at one Runtime polling interval.
 pub fn compile_function(
     document: &FunctionDocument,
     output_directory: &Path,
@@ -319,6 +318,36 @@ mod bounded_work_tests {
                 .expect("remove stale output from a previous interrupted test");
         }
 
+        let core_ir_lowering::LoweringDecision::Native { function: lowered } =
+            core_ir_lowering::lower_function(&document)
+                .expect("canonical numeric loop must produce a verified Core IR native plan")
+        else {
+            panic!("canonical numeric loop must be lowerable before the polling policy is applied");
+        };
+        let arithmetic = lowered
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| {
+                matches!(
+                    instruction.operation,
+                    core_ir_lowering::NativeOperation::Arithmetic { .. }
+                )
+            })
+            .expect("canonical loop must contain a specialized numeric operation");
+        assert!(
+            arithmetic.effects.is_effectful(),
+            "the fixture must exercise conservative generic Core IR effects"
+        );
+        assert!(
+            !arithmetic.elided_effects.is_empty(),
+            "the Number/F64 operation must carry the lowerer's explicit effect-elision proof"
+        );
+        assert!(
+            arithmetic.exception_flow_elided,
+            "the operation must carry the lowerer's exception-elision proof"
+        );
+
         let eligibility =
             assess_function(&document).expect("candidate admission must return a decision");
         let NativeFunctionEligibility::PortableFallback {
@@ -333,6 +362,12 @@ mod bounded_work_tests {
                 .any(|reason| reason == "native.production_loop_or_non_topological_cfg"),
             "the public admission API must explain why the loop remains portable"
         );
+        assert!(
+            !eligibility_reasons
+                .iter()
+                .any(|reason| reason == "native.production_effectful_or_capturing_function"),
+            "verified operation-specific effect elision must not be rejected by the application gate: {eligibility_reasons:?}"
+        );
         let decision = compile_function(&document, &output_directory)
             .expect("loop candidate assessment must return an explicit decision");
         let NativeCompilationDecision::PortableFallback { reasons } = decision else {
@@ -346,5 +381,54 @@ mod bounded_work_tests {
             !output_directory.exists(),
             "a rejected loop must not leave a partially emitted native object directory"
         );
+    }
+
+    #[test]
+    fn proven_numeric_effects_are_admitted_and_emit_a_native_object() {
+        let document = parse_and_verify(include_str!(
+            "../../../tests/core-ir/fixtures/positive-native-numeric-arithmetic.json"
+        ))
+        .expect("single-block numeric Core IR fixture must verify");
+
+        let eligibility = assess_function(&document)
+            .expect("candidate admission must accept verifier-proven numeric operations");
+        let NativeFunctionEligibility::Native { work_units } = eligibility else {
+            panic!("proven Number/F64 arithmetic must be admitted; got {eligibility:?}");
+        };
+        assert_eq!(
+            work_units, 3,
+            "two operations plus the block terminator are charged"
+        );
+
+        let output_directory = std::env::temp_dir().join(format!(
+            "ogma-cranelift-proven-effect-elision-{}",
+            std::process::id()
+        ));
+        if output_directory.exists() {
+            std::fs::remove_dir_all(&output_directory)
+                .expect("remove stale output from a previous interrupted test");
+        }
+        let NativeCompilationDecision::Native(object) =
+            compile_function(&document, &output_directory)
+                .expect("verified Number/F64 function must compile")
+        else {
+            panic!("verified Number/F64 function unexpectedly fell back");
+        };
+        assert!(
+            !object.bytes.is_empty(),
+            "Cranelift object must contain machine code"
+        );
+        assert_eq!(object.work_units, work_units);
+        let object_path = output_directory.join(format!("{}.o", object.object_id));
+        assert!(
+            object_path.is_file(),
+            "Cranelift must write the native object to its output directory"
+        );
+        assert_eq!(
+            std::fs::read(object_path).expect("read the emitted Cranelift object"),
+            object.bytes,
+            "the returned object bytes must match the emitted file"
+        );
+        std::fs::remove_dir_all(&output_directory).expect("remove temporary native object output");
     }
 }
