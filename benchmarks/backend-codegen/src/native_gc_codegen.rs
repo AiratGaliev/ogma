@@ -1022,7 +1022,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 let failure_status = if plan.operation_kind == NativeGcOperationKind::GetProperty {
                     builder
                         .ins()
-                        .iadd_imm_u(status, 0x4f47_0000_u64 | ((helper_stage as u64) << 8))
+                        .iadd_imm_u(status, 0x4f47_0000_i64 | (helper_stage << 8))
                 } else {
                     status
                 };
