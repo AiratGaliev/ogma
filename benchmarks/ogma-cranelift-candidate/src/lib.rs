@@ -112,13 +112,18 @@ fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunct
     {
         reasons.push("native.production_entry_not_all_f64".to_owned());
     }
-    // Core IR operation effects are conservative. `lower_function` has already
-    // either rejected an operation or attached an operation-specific effect and
-    // exception-elision proof that `verify_native_function` independently checks.
-    // Rechecking the original summary here would incorrectly reject proven Number/F64
-    // fast paths (for example, `js.add`) merely because their generic IR contract
-    // conservatively models coercion, allocation and exceptions.
-    if !document.function.captures.is_empty() {
+    // Core IR operation effects are conservative. The shared lowerer/verifier may
+    // remove them only with an operation-specific proof. Admit those proven scalar
+    // fast paths, but keep Runtime-backed effects (for example, object allocation),
+    // unhandled exception flow and captures on the portable path until this candidate
+    // has the corresponding Runtime ABI and root protocol.
+    let unresolved_runtime_effects = function.blocks.iter().any(|block| {
+        block.instructions.iter().any(|instruction| {
+            (instruction.effects.is_effectful() && instruction.elided_effects.is_empty())
+                || (instruction.exception.is_some() && !instruction.exception_flow_elided)
+        })
+    });
+    if unresolved_runtime_effects || !document.function.captures.is_empty() {
         reasons.push("native.production_effectful_or_capturing_function".to_owned());
     }
     if function.gc_frame.root_slot_count != 0 {
@@ -380,6 +385,49 @@ mod bounded_work_tests {
         assert!(
             !output_directory.exists(),
             "a rejected loop must not leave a partially emitted native object directory"
+        );
+    }
+
+    #[test]
+    fn runtime_backed_object_allocation_remains_portable() {
+        let document = parse_and_verify(include_str!(
+            "../../../tests/core-ir/fixtures/positive-native-object-create.json"
+        ))
+        .expect("Runtime-backed object allocation Core IR fixture must verify");
+        let core_ir_lowering::LoweringDecision::Native { function } =
+            core_ir_lowering::lower_function(&document).expect(
+                "object allocation must be representable as a verified Runtime-backed plan",
+            )
+        else {
+            panic!("object allocation fixture should reach the application admission policy");
+        };
+        let allocation = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| {
+                matches!(
+                    instruction.operation,
+                    core_ir_lowering::NativeOperation::ObjectCreate
+                )
+            })
+            .expect("lowered function must retain the Runtime object allocation");
+        assert!(allocation.effects.is_effectful());
+        assert!(allocation.elided_effects.is_empty());
+        assert!(!allocation.exception_flow_elided);
+
+        let NativeFunctionEligibility::PortableFallback { reasons } = assess_function(&document)
+            .expect("Runtime-backed allocation must fail closed in the F64-only candidate")
+        else {
+            panic!(
+                "Runtime-backed object allocation must not be admitted to the F64-only candidate"
+            );
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "native.production_effectful_or_capturing_function"),
+            "fallback must identify unresolved Runtime effects: {reasons:?}"
         );
     }
 
