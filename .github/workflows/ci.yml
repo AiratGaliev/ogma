@@ -1817,6 +1817,22 @@ jobs:
           assert consumer["portable_fallback_count"] == len(consumer["portable_fallback_profiles"])
           assert consumer["aot_eligible_count"] + consumer["portable_fallback_count"] == consumer["function_count"]
           assert consumer["native_consumer_execution_performed"] is False
+          assert consumer["eligibility_policy"] == "ogma-cranelift-candidate::assess_function, shared with the actual hybrid application build path"
+          preserves_source_and_effect_context = False
+          for fallback in consumer["portable_fallback_profiles"]:
+              codes = set(fallback["reason_codes"])
+              diagnostics = fallback["reasons"]
+              assert codes and diagnostics
+              assert codes.issubset({diagnostic["code"] for diagnostic in diagnostics})
+              assert all(diagnostic["message"] for diagnostic in diagnostics)
+              preserves_source_and_effect_context |= any(
+                  diagnostic.get("instruction_id")
+                  and diagnostic.get("operation")
+                  and diagnostic.get("source")
+                  and diagnostic.get("effects")
+                  for diagnostic in diagnostics
+              )
+          assert preserves_source_and_effect_context
 
           targets = report["target_matrix"]
           assert targets["initial_production_native_target_matrix"] == []

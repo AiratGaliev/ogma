@@ -995,6 +995,13 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
     let mut aot_eligible = Vec::new();
     let mut portable_fallback = Vec::new();
     for document in &documents {
+        // Preserve operation/source/effect provenance from the backend-neutral lowerer.
+        // The application candidate adds a narrower admission gate; merge only its
+        // candidate-specific reason codes instead of replacing the detailed diagnostics.
+        let lowerer_diagnostics = match lower_function(document)? {
+            LoweringDecision::Native { .. } => Vec::new(),
+            LoweringDecision::PortableFallback { reasons } => reasons,
+        };
         match ogma_cranelift_candidate::assess_function(document)? {
             ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } => {
                 aot_eligible.push(json!({
@@ -1005,13 +1012,26 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
                 }));
             }
             ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
+                let mut detailed_reasons = lowerer_diagnostics
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let mut known_codes = lowerer_diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.code.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                for code in &reasons {
+                    if known_codes.insert(code.as_str()) {
+                        detailed_reasons.push(json!({
+                            "code": code,
+                            "message": "Rejected by the shared application Cranelift candidate admission policy."
+                        }));
+                    }
+                }
                 portable_fallback.push(json!({
                     "function": document.function.name,
                     "reason_codes": reasons,
-                    "reasons": reasons.iter().map(|code| json!({
-                        "code": code,
-                        "message": "Rejected by the shared application Cranelift candidate admission policy."
-                    })).collect::<Vec<_>>()
+                    "reasons": detailed_reasons
                 }));
             }
         }
@@ -2019,7 +2039,29 @@ mod tests {
                     .is_some_and(|codes| !codes.is_empty()),
                 "every Brick Breaker function must include candidate fallback reason codes"
             );
+            anyhow::ensure!(
+                fallback["reasons"]
+                    .as_array()
+                    .is_some_and(|diagnostics| !diagnostics.is_empty()),
+                "every Brick Breaker portable function must retain detailed fallback diagnostics"
+            );
         }
+        let preserves_source_and_effect_context = fallbacks
+            .iter()
+            .filter_map(|fallback| fallback["reasons"].as_array())
+            .flatten()
+            .any(|diagnostic| {
+                diagnostic["code"].is_string()
+                    && diagnostic["message"].is_string()
+                    && diagnostic["instruction_id"].is_string()
+                    && diagnostic["operation"].is_string()
+                    && diagnostic["source"].is_object()
+                    && diagnostic["effects"].is_object()
+            });
+        anyhow::ensure!(
+            preserves_source_and_effect_context,
+            "the pinned Brick Breaker report must preserve operation/source/effect provenance from Core IR fallback diagnostics"
+        );
         Ok(())
     }
 }
