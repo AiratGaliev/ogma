@@ -545,12 +545,22 @@ unsafe extern "C-unwind" fn native_gc_callback(
     user_data: *mut c_void,
 ) -> OgmaStatus {
     if completion.is_null() || arguments_len > 1 || (arguments_len != 0 && arguments.is_null()) {
+        if user_data == ptr::addr_of!(PROPERTY_READ_MODE).cast_mut().cast::<c_void>() {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=callback_guard completion_null={} arguments_len={} arguments_null={}",
+                completion.is_null(),
+                arguments_len,
+                arguments.is_null()
+            );
+        }
         return OgmaStatus::INVALID_ARGUMENT;
     }
     if user_data == ptr::addr_of!(PROPERTY_READ_MODE).cast_mut().cast::<c_void>() {
         if arguments_len != 1 {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=argument_count actual={arguments_len} expected=1");
             return OgmaStatus::INVALID_ARGUMENT;
         }
+        eprintln!("OGM66_PROPERTY_CALLBACK_STAGE entered arguments_len={arguments_len}");
 
         // Exercise the public ABI input contract before the successful native call.
         // Invalid UTF-8 must be rejected before Runtime property-key interning.
@@ -569,6 +579,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
             )
         };
         if invalid_utf8_status != OgmaStatus::INVALID_ARGUMENT {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=invalid_utf8 actual={invalid_utf8_status:?} expected=INVALID_ARGUMENT");
             return OgmaStatus::INTERNAL_ERROR;
         }
 
@@ -585,6 +596,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
             )
         };
         if oversized_key_status != OgmaStatus::INVALID_ARGUMENT {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=oversized_key actual={oversized_key_status:?} expected=INVALID_ARGUMENT");
             return OgmaStatus::INTERNAL_ERROR;
         }
 
@@ -594,6 +606,7 @@ unsafe extern "C-unwind" fn native_gc_callback(
         let primitive_status =
             unsafe { ogma_context_create_number(runtime, context, 7.0, &mut primitive_receiver) };
         if primitive_status != OgmaStatus::OK {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=primitive_create actual={primitive_status:?}");
             return primitive_status;
         }
         let property_key = b"score";
@@ -611,19 +624,70 @@ unsafe extern "C-unwind" fn native_gc_callback(
         let release_status =
             unsafe { ogma_context_release_value(runtime, &context, &primitive_receiver) };
         if release_status != OgmaStatus::OK {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=primitive_release actual={release_status:?}");
             return release_status;
         }
         if primitive_read_status != OgmaStatus::TYPE_MISMATCH {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=primitive_read actual={primitive_read_status:?} expected=TYPE_MISMATCH");
             return OgmaStatus::INTERNAL_ERROR;
         }
 
+        // Isolate the public ABI helper from generated native code before
+        // entering the native probe. This confirms the real callback receiver
+        // and the shared Runtime can resolve the expected own data property.
+        let mut direct_property_handle = OgmaHandle::default();
+        let direct_property_status = unsafe {
+            ogma_context_get_property(
+                runtime,
+                &context,
+                arguments,
+                property_key.as_ptr(),
+                property_key.len(),
+                &mut direct_property_handle,
+            )
+        };
+        if direct_property_status != OgmaStatus::OK {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_read actual={direct_property_status:?}");
+            return direct_property_status;
+        }
+        let mut direct_property_number = 0.0;
+        let direct_number_status = unsafe {
+            ogma_context_get_number(
+                runtime,
+                &context,
+                &direct_property_handle,
+                &mut direct_property_number,
+            )
+        };
+        let direct_release_status =
+            unsafe { ogma_context_release_value(runtime, &context, &direct_property_handle) };
+        if direct_number_status != OgmaStatus::OK {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_number actual={direct_number_status:?}");
+            return direct_number_status;
+        }
+        if direct_release_status != OgmaStatus::OK {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_release actual={direct_release_status:?}");
+            return direct_release_status;
+        }
+        if direct_property_number != 42.0 {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_value actual={direct_property_number}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+        eprintln!("OGM66_PROPERTY_CALLBACK_STAGE direct_property_read_ok value={direct_property_number}");
+
         let property_function = match lower_native_gc_property_function() {
             Ok(function) => function,
-            Err(_) => return OgmaStatus::INTERNAL_ERROR,
+            Err(error) => {
+                eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=lower_property_function error={error:#}");
+                return OgmaStatus::INTERNAL_ERROR;
+            }
         };
         let descriptor = match RuntimeFrameDescriptor::new(&property_function) {
             Ok(value) => value,
-            Err(_) => return OgmaStatus::INTERNAL_ERROR,
+            Err(error) => {
+                eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=frame_descriptor error={error:#}");
+                return OgmaStatus::INTERNAL_ERROR;
+            }
         };
         let mut roots = [
             OgmaNativeRootSlotV1 { slot: 0, ..OgmaNativeRootSlotV1::default() },
@@ -645,8 +709,10 @@ unsafe extern "C-unwind" fn native_gc_callback(
             )
         };
         if status != OgmaStatus::OK {
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=native_entry status={status:?}");
             return status;
         }
+        eprintln!("OGM66_PROPERTY_CALLBACK_STAGE native_entry_ok");
         // SAFETY: the callback supplied writable completion storage.
         unsafe {
             completion.write(OgmaCompletion {
