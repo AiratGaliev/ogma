@@ -81,7 +81,10 @@ impl NativeType {
             | (SemanticType::String, Representation::StringRef)
             | (SemanticType::Symbol, Representation::SymbolRef)
             | (SemanticType::Bigint, Representation::BigintRef)
-            | (SemanticType::Object, Representation::ObjectRef)
+            | (
+                SemanticType::Object | SemanticType::Array | SemanticType::Function,
+                Representation::ObjectRef,
+            )
             | (SemanticType::Array, Representation::ArrayRef)
             | (SemanticType::Function, Representation::FunctionRef)
             | (SemanticType::Exception, Representation::ExceptionRef) => Some(Self::GcRef),
