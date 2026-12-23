@@ -518,8 +518,8 @@ fn run_loop_shaped_profile(
         match ogma_cranelift_candidate::assess_function(document)? {
             ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } => json!({
                 "decision": "native_aot_candidate",
-                "work_units": work_units,
-                "work_unit_limit": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS
+                "max_work_units_per_poll": work_units,
+                "work_unit_limit_per_poll": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL
             }),
             ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
                 json!({
