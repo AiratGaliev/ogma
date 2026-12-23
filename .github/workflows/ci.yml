@@ -1598,7 +1598,7 @@ jobs:
 
   ogm62-native-selection-evidence:
     name: OGM-62 same-Core-IR SIMD and DWARF5 feasibility
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend-evidence')
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend-evidence') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
