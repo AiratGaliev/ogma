@@ -88,7 +88,7 @@ pub enum NativeFunctionEligibility {
 }
 
 fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunctionPlan> {
-    let lowered = core_ir_lowering::lower_function(document)?;
+    let lowered = core_ir_lowering::lower_function_with_number_guard(document)?;
     let function = match lowered {
         core_ir_lowering::LoweringDecision::Native { function } => *function,
         core_ir_lowering::LoweringDecision::PortableFallback { reasons } => {
@@ -277,13 +277,198 @@ mod signature_tests {
         assert!(signature.ends_with(".v1"));
     }
 }
-// These tests protect the boundary between a statically bounded native call and a
-// loop that needs generated safepoint polls. The latter must remain portable until
-// the candidate emitter can attach OGM-67 polling metadata to every back-edge.
+// These tests protect the source semantics and bounded-work contract of the
+// experimental candidate. Loops are admitted only when every generated CFG block
+// and edge has Runtime polling metadata; unsupported operations remain portable.
 #[cfg(test)]
 mod bounded_work_tests {
     use super::*;
-    use ogma_core_ir::parse_and_verify;
+    use ogma_core_ir::{FunctionDocument, parse_and_verify};
+    use ogma_frontend::{ParseRequestOptions, SourceFile, parse_typescript};
+    use oxc_allocator::Allocator;
+
+    fn compile_typescript_function(name: &str, source_text: &str) -> FunctionDocument {
+        let allocator = Allocator::default();
+        let uri = format!("memory:///{name}.ts");
+        let source = SourceFile::new(name, uri.as_str(), None, source_text)
+            .expect("valid TypeScript source");
+        let parsed = parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+            .expect("TypeScript source parses");
+        let module =
+            ogma_compiler::compile(&parsed).expect("production TypeScript compiler emits Core IR");
+        module
+            .functions
+            .into_iter()
+            .find(|document| document.function.name == name)
+            .unwrap_or_else(|| panic!("Core IR does not contain function {name}"))
+    }
+
+    #[test]
+    fn real_typescript_numeric_loop_is_native_eligible_after_runtime_number_guards() {
+        let source_text = include_str!("../../backend-codegen/sources/ogm62-independent-loop.ts");
+        let document = compile_typescript_function("sumFiveMapped", source_text);
+
+        let NativeFunctionEligibility::Native { work_units } =
+            assess_function(&document).expect("candidate admission returns a decision")
+        else {
+            let core_ir_lowering::LoweringDecision::PortableFallback { reasons } =
+                core_ir_lowering::lower_function_with_number_guard(&document)
+                    .expect("guarded lowerer returns fallback diagnostics")
+            else {
+                panic!("candidate and lowerer admission decisions must agree");
+            };
+            panic!(
+                "real OGM-62 TypeScript loop must be native eligible after verified Number guards: {reasons:#?}"
+            );
+        };
+        assert!(work_units > 0 && work_units <= MAX_NATIVE_WORK_UNITS_PER_POLL);
+
+        let core_ir_lowering::LoweringDecision::Native {
+            function: native_plan,
+        } = core_ir_lowering::lower_function_with_number_guard(&document)
+            .expect("lowerer returns its verified native plan")
+        else {
+            panic!("guarded source-level lowerer and candidate admission must agree");
+        };
+        assert_eq!(native_plan.parameters.len(), 3);
+        assert_eq!(native_plan.stack_bindings.len(), 5);
+        assert_eq!(
+            native_plan
+                .stack_bindings
+                .iter()
+                .filter(|binding| binding.kind == ogma_core_ir::BindingKind::Parameter)
+                .count(),
+            3
+        );
+        assert_eq!(
+            native_plan
+                .stack_bindings
+                .iter()
+                .filter(|binding| binding.kind == ogma_core_ir::BindingKind::Let)
+                .count(),
+            2
+        );
+        assert!(native_plan.stack_bindings.iter().all(|binding| {
+            binding.mutable && binding.value_type == core_ir_lowering::NativeType::F64
+        }));
+        let native_binding_operations = native_plan
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| {
+                matches!(
+                    instruction.operation,
+                    core_ir_lowering::NativeOperation::BindingLoad { .. }
+                        | core_ir_lowering::NativeOperation::BindingStore { .. }
+                )
+            })
+            .count();
+        assert!(
+            native_binding_operations > 0,
+            "the source-level plan must contain explicit stack load/store operations"
+        );
+        let mut tampered_plan = (*native_plan).clone();
+        tampered_plan.stack_bindings.clear();
+        assert!(
+            core_ir_lowering::verify_native_function(&tampered_plan).is_err(),
+            "native verifier must reject binding operations without their lexical slot descriptors"
+        );
+
+        let output_directory = std::env::temp_dir().join(format!(
+            "ogma-cranelift-ogm62-source-loop-{}",
+            std::process::id()
+        ));
+        if output_directory.exists() {
+            std::fs::remove_dir_all(&output_directory)
+                .expect("remove stale native source-loop output");
+        }
+        let NativeCompilationDecision::Native(object) =
+            compile_function(&document, &output_directory)
+                .expect("real source-level numeric loop compiles to native object")
+        else {
+            panic!("native eligibility and code generation must share one admission policy");
+        };
+        assert_eq!(object.work_units, work_units);
+        assert!(
+            object
+                .signature
+                .starts_with("ogma.native-f64-poll:args=3:return=f64:")
+        );
+        assert!(!object.bytes.is_empty());
+        assert!(
+            output_directory
+                .join(format!("{}.o", object.object_id))
+                .is_file()
+        );
+        std::fs::remove_dir_all(&output_directory)
+            .expect("remove temporary native source-loop output");
+    }
+
+    #[test]
+    fn numeric_stack_slot_policy_fails_closed_for_captures_dynamic_stores_and_tdz_reads() {
+        let captured = compile_typescript_function(
+            "capturedNumber",
+            r#"
+function capturedNumber(seed: number): number {
+    let value: number = seed;
+    function readValue(): number { return value; }
+    value = value + 1;
+    return readValue();
+}
+"#,
+        );
+        let NativeFunctionEligibility::PortableFallback { reasons } =
+            assess_function(&captured).expect("captured function receives a decision")
+        else {
+            panic!("captured lexical cells must not be lowered to native scalar stack slots");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason == "native.closure_create_fallback"
+                || reason == "native.lexical_environment_fallback"
+        }));
+
+        let dynamic_store = compile_typescript_function(
+            "dynamicStore",
+            r#"
+function dynamicStore(seed: number): number {
+    let value: number = seed;
+    value = "not-a-number" as any;
+    return value as number;
+}
+"#,
+        );
+        let NativeFunctionEligibility::PortableFallback { reasons } =
+            assess_function(&dynamic_store).expect("dynamic store receives a decision")
+        else {
+            panic!("a boxed/non-Number lexical store must not enter an F64 stack slot");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason == "native.lexical_environment_fallback"
+                || reason == "native.dynamic_add_fallback"
+        }));
+
+        let tdz_read = compile_typescript_function(
+            "tdzRead",
+            r#"
+function tdzRead(): number {
+    let value: number;
+    value = value + 1;
+    return value;
+}
+"#,
+        );
+        let NativeFunctionEligibility::PortableFallback { reasons } =
+            assess_function(&tdz_read).expect("read-before-initialization receives a decision")
+        else {
+            panic!("a read before the first lexical initialization store must remain portable");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "native.lexical_environment_fallback"),
+            "TDZ fallback reason must remain explicit: {reasons:#?}"
+        );
+    }
 
     #[test]
     fn canonical_numeric_loop_emits_a_runtime_polled_native_object() {

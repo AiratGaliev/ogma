@@ -1742,9 +1742,13 @@ jobs:
               assert loop_profile["fallback_reasons"]
               assert any(reason["code"] == "native.lexical_environment_fallback" for reason in loop_profile["fallback_reasons"])
               application_eligibility = loop_profile["application_candidate_eligibility"]
-              assert application_eligibility["decision"] == "portable_interpreter"
-              assert application_eligibility["native_object_emitted"] is False
-              assert "native.lexical_environment_fallback" in application_eligibility["reason_codes"]
+              assert application_eligibility["decision"] == "native_aot_candidate"
+              assert application_eligibility["native_object_emitted"] is True
+              assert application_eligibility["native_object_bytes"] > 0
+              assert application_eligibility["native_object_id"]
+              assert application_eligibility["native_entry_signature"].startswith("ogma.native-f64-poll:args=3:return=f64:")
+              assert 0 < application_eligibility["max_work_units_per_poll"] <= application_eligibility["work_unit_limit_per_poll"]
+              assert application_eligibility["linked_and_executed_here"] is False
           else:
               assert loop_profile["loop_backedge_present"] is True
               assert loop_profile["same_verified_native_plan_for_both_candidates"] is True

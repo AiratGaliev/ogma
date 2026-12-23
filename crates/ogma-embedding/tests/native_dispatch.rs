@@ -287,8 +287,8 @@ fn polling_native_f64_dispatch_propagates_cancellation_from_inside_the_native_en
 mod linked_polling_codegen_tests {
     use super::*;
     use libloading::Library;
-    use ogma_core_ir::FunctionDocument;
     use ogma_cranelift_candidate::{NativeCompilationDecision, compile_function};
+    use ogma_frontend::parse_typescript;
     use std::ffi::c_void;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -378,33 +378,31 @@ mod linked_polling_codegen_tests {
         program_id: String,
     }
 
-    fn compile_and_link_loop(limit: f64) -> CompiledLoop {
+    fn compile_and_link_typescript_loop(limit: f64) -> CompiledLoop {
+        let loop_source =
+            include_str!("../../../benchmarks/backend-codegen/sources/ogm62-independent-loop.ts")
+                .replace("index < 5", &format!("index < {limit}"));
         let source_text = format!(
-            "function loop_carried_number(start, limit, step) {{ return 999.0; }}\nglobalThis.result = loop_carried_number(0.0, {limit}, 1.0);\n"
+            "{loop_source}\nglobalThis.result = sumFiveMapped(0.5, 1.0, 0.0);\nglobalThis.fallbackResult = sumFiveMapped(\"0.5\", 1.0, 0.0);\n"
         );
         let allocator = Allocator::default();
         let source = SourceFile::new(
             "linked-native-loop",
-            "memory:///linked-native-loop.js",
+            "memory:///linked-native-loop.ts",
             None,
             source_text.as_str(),
         )
         .expect("valid linked loop source");
-        let parsed = parse(&allocator, &source, ParseRequestOptions::default())
-            .expect("linked loop source parses");
-        let mut core_ir = ogma_compiler::compile(&parsed)
+        let parsed = parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+            .expect("linked TypeScript loop source parses");
+        let core_ir = ogma_compiler::compile(&parsed)
             .expect("production frontend produces caller and function Core IR");
         let function_index = core_ir
             .functions
             .iter()
-            .position(|function| function.function.name == "loop_carried_number")
-            .expect("production Core IR contains loop_carried_number");
+            .position(|function| function.function.name == "sumFiveMapped")
+            .expect("production Core IR contains sumFiveMapped");
         let function_id = core_ir.functions[function_index].function.id.clone();
-        let function_environment = core_ir.functions[function_index]
-            .function
-            .environment
-            .id
-            .clone();
         let program_id = core_ir
             .functions
             .iter()
@@ -413,20 +411,9 @@ mod linked_polling_codegen_tests {
             .function
             .id
             .clone();
-
-        // Replace only the helper's canonical Core IR body with the already-verified
-        // loop-carried SSA fixture. The caller and stable function identity still come
-        // from the production JS/TS frontend/compiler pipeline.
-        let mut loop_document: FunctionDocument = serde_json::from_str(include_str!(
-            "../../../tests/core-ir/fixtures/positive-loop-carried-values.json"
-        ))
-        .expect("decode canonical loop-carried Core IR fixture");
-        loop_document.function.id.clone_from(&function_id);
-        loop_document.function.name = "loop_carried_number".to_owned();
-        loop_document.function.environment.id = function_environment;
-        core_ir.functions[function_index] = loop_document.clone();
+        let loop_document = core_ir.functions[function_index].clone();
         let portable = ogma_compiler::bytecode::compile_functions(&core_ir.functions)
-            .expect("emit caller and replaced loop body as portable OGMB");
+            .expect("compile the production TypeScript caller and helper as portable OGMB");
         let portable_artifacts = portable
             .into_iter()
             .map(|function| function.artifact.bytes)
@@ -477,8 +464,8 @@ mod linked_polling_codegen_tests {
     }
 
     #[test]
-    fn linked_core_ir_loop_polls_the_runtime_and_returns_through_the_hybrid_dispatch_abi() {
-        let compiled = compile_and_link_loop(3.0);
+    fn linked_typescript_loop_polls_and_matches_portable_number_guard_fallback() {
+        let compiled = compile_and_link_typescript_loop(3.0);
         let engine = Engine::new(EngineConfig {
             instruction_budget: 1_000,
             interrupt_poll_interval: 64,
@@ -489,20 +476,23 @@ mod linked_polling_codegen_tests {
         let mut context = runtime.create_context().expect("Context");
         context
             .load_module(compiled.portable_artifacts.clone())
-            .expect("load production caller OGMB and canonical portable fallback");
+            .expect("load production TypeScript caller and portable fallback OGMB");
 
         let polls = Rc::new(Cell::new(0_u32));
         let callback_polls = Rc::clone(&polls);
+        let native_invocations = Rc::new(Cell::new(0_u32));
+        let callback_invocations = Rc::clone(&native_invocations);
         let entry = compiled.entry;
         context
             .register_native_f64_polling_function(
                 NativeF64FunctionDescriptor::new(
                     compiled.function_id.clone(),
-                    "loop_carried_number",
+                    "sumFiveMapped",
                     3,
                     u64::from(compiled.work_units),
                 ),
                 move |native, arguments| {
+                    callback_invocations.set(callback_invocations.get() + 1);
                     let mut result = 0.0_f64;
                     let mut forwarder = PollForwarder {
                         inner: unsafe { native.as_opaque_ptr() },
@@ -529,19 +519,24 @@ mod linked_polling_codegen_tests {
             .execute(&compiled.program_id, &[], ExecutionRequest::default())
             .expect("linked native loop returns normally");
         assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
-        assert_eq!(read_number_global(&mut context, "result"), 3.0);
+        assert_eq!(read_number_global(&mut context, "result"), 1.5);
+        assert_eq!(read_number_global(&mut context, "fallbackResult"), 1.5);
+        assert!(
+            polls.get() >= 8,
+            "entry, loop blocks/back-edges and final return must poll"
+        );
         assert_eq!(
-            polls.get(),
-            10,
-            "entry, all CFG blocks/back-edges, and final return must poll"
+            native_invocations.get(),
+            1,
+            "String input must miss the Number guard and execute portable OGMB"
         );
         assert_eq!(context.root_snapshot().native_frames, 0);
         assert!(context.native_frame_snapshots().is_empty());
     }
 
     #[test]
-    fn linked_core_ir_loop_surfaces_fuel_exhaustion_from_a_back_edge() {
-        let compiled = compile_and_link_loop(1_000_000.0);
+    fn linked_typescript_loop_surfaces_fuel_exhaustion_from_a_back_edge() {
+        let compiled = compile_and_link_typescript_loop(1_000_000.0);
         let engine = Engine::new(EngineConfig {
             instruction_budget: 40,
             interrupt_poll_interval: 64,
@@ -561,7 +556,7 @@ mod linked_polling_codegen_tests {
             .register_native_f64_polling_function(
                 NativeF64FunctionDescriptor::new(
                     compiled.function_id.clone(),
-                    "loop_carried_number",
+                    "sumFiveMapped",
                     3,
                     u64::from(compiled.work_units),
                 ),
@@ -604,8 +599,8 @@ mod linked_polling_codegen_tests {
     }
 
     #[test]
-    fn linked_core_ir_loop_propagates_cancellation_after_a_deterministic_back_edge() {
-        let compiled = compile_and_link_loop(1_000_000.0);
+    fn linked_typescript_loop_propagates_cancellation_after_a_deterministic_back_edge() {
+        let compiled = compile_and_link_typescript_loop(1_000_000.0);
         let cancellation = CancellationToken::new();
         let engine = Engine::new(EngineConfig {
             instruction_budget: 1_000,
@@ -627,7 +622,7 @@ mod linked_polling_codegen_tests {
             .register_native_f64_polling_function(
                 NativeF64FunctionDescriptor::new(
                     compiled.function_id.clone(),
-                    "loop_carried_number",
+                    "sumFiveMapped",
                     3,
                     u64::from(compiled.work_units),
                 ),

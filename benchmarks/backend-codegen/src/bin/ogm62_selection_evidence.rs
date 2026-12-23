@@ -490,6 +490,70 @@ fn benchmark_loop_variant(native: &LoadedNative3, arguments: &[f64; 3], iteratio
     started.elapsed().as_nanos() as f64 / iterations as f64
 }
 
+fn source_loop_application_eligibility(document: &FunctionDocument) -> Result<JsonValue> {
+    match ogma_cranelift_candidate::assess_function(document)? {
+        ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
+            Ok(json!({
+                "decision": "portable_interpreter",
+                "reason_codes": reasons,
+                "native_object_emitted": false,
+                "linked_and_executed_here": false
+            }))
+        }
+        ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } => {
+            let output_directory = std::env::temp_dir().join(format!(
+                "ogm62-source-loop-candidate-{}",
+                std::process::id()
+            ));
+            if output_directory.exists() {
+                fs::remove_dir_all(&output_directory)?;
+            }
+            let decision = ogma_cranelift_candidate::compile_function(document, &output_directory)?;
+            let object = match decision {
+                ogma_cranelift_candidate::NativeCompilationDecision::Native(object) => object,
+                ogma_cranelift_candidate::NativeCompilationDecision::PortableFallback {
+                    reasons,
+                } => {
+                    if output_directory.exists() {
+                        fs::remove_dir_all(&output_directory)?;
+                    }
+                    return Ok(json!({
+                        "decision": "portable_interpreter",
+                        "reason_codes": reasons,
+                        "native_object_emitted": false,
+                        "linked_and_executed_here": false
+                    }));
+                }
+            };
+            let object_path = output_directory.join(format!("{}.o", object.object_id));
+            let object_exists = object_path.is_file();
+            let object_bytes = object.bytes.len();
+            let object_id = object.object_id.clone();
+            let signature = object.signature.clone();
+            let emitted_work_units = object.work_units;
+            fs::remove_dir_all(&output_directory)?;
+            anyhow::ensure!(
+                emitted_work_units == work_units && object_exists && object_bytes > 0,
+                "guarded source-loop candidate did not emit the expected Cranelift object"
+            );
+            anyhow::ensure!(
+                signature.starts_with("ogma.native-f64-poll:args=3:return=f64:"),
+                "guarded source-loop object has an unexpected entry signature"
+            );
+            Ok(json!({
+                "decision": "native_aot_candidate",
+                "native_object_emitted": true,
+                "native_object_id": object_id,
+                "native_object_bytes": object_bytes,
+                "native_entry_signature": signature,
+                "max_work_units_per_poll": work_units,
+                "work_unit_limit_per_poll": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL,
+                "linked_and_executed_here": false
+            }))
+        }
+    }
+}
+
 fn run_loop_shaped_profile(
     artifact_dir: &Path,
     scalar_kernel: &FunctionDocument,
@@ -514,21 +578,7 @@ fn run_loop_shaped_profile(
         );
     }
     let document = function_documents[0];
-    let application_candidate_eligibility =
-        match ogma_cranelift_candidate::assess_function(document)? {
-            ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } => json!({
-                "decision": "native_aot_candidate",
-                "max_work_units_per_poll": work_units,
-                "work_unit_limit_per_poll": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL
-            }),
-            ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
-                json!({
-                    "decision": "portable_interpreter",
-                    "reason_codes": reasons,
-                    "native_object_emitted": false
-                })
-            }
-        };
+    let application_candidate_eligibility = source_loop_application_eligibility(document)?;
     let frontend_document_names = documents
         .iter()
         .map(|item| item.function.name.as_str())
@@ -1970,7 +2020,7 @@ mod tests {
     use super::*;
     use anyhow::Context as _;
     #[test]
-    fn source_loop_is_rejected_by_the_same_application_candidate_gate() -> anyhow::Result<()> {
+    fn source_loop_emits_a_guarded_application_candidate_object() -> anyhow::Result<()> {
         const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts";
         let source = include_str!("../../sources/ogm62-independent-loop.ts");
         let documents = compile_frontend_source("ogm62-loop-admission-test", SOURCE_PATH, source)?;
@@ -1984,16 +2034,23 @@ mod tests {
             .iter()
             .enumerate()
             .any(|(index, block)| {
-                if let Terminator::Jump { target, .. } = &block.terminator {
+                let targets: Vec<&str> = match &block.terminator {
+                    Terminator::Jump { target, .. } => vec![target],
+                    Terminator::Branch {
+                        then_edge,
+                        else_edge,
+                        ..
+                    } => vec![then_edge.target.as_str(), else_edge.target.as_str()],
+                    Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+                };
+                targets.into_iter().any(|target| {
                     document
                         .function
                         .blocks
                         .iter()
-                        .position(|candidate| &candidate.id == target)
+                        .position(|candidate| candidate.id == target)
                         .is_some_and(|target_index| target_index <= index)
-                } else {
-                    false
-                }
+                })
             });
         anyhow::ensure!(
             has_backedge,
@@ -2001,18 +2058,53 @@ mod tests {
         );
 
         let eligibility = ogma_cranelift_candidate::assess_function(document)?;
-        let ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } =
+        let ogma_cranelift_candidate::NativeFunctionEligibility::Native { work_units } =
             eligibility
         else {
             anyhow::bail!(
-                "application candidate must retain this source workload on the portable path until all Runtime semantics are proven"
+                "guarded application candidate must admit sumFiveMapped after Runtime Number guards"
+            );
+        };
+        anyhow::ensure!(
+            work_units > 0
+                && work_units <= ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL
+        );
+
+        let output_directory = std::env::temp_dir().join(format!(
+            "ogm62-source-loop-unit-test-{}",
+            std::process::id()
+        ));
+        if output_directory.exists() {
+            fs::remove_dir_all(&output_directory)?;
+        }
+        let decision = ogma_cranelift_candidate::compile_function(document, &output_directory)?;
+        let ogma_cranelift_candidate::NativeCompilationDecision::Native(object) = decision else {
+            anyhow::bail!("source-loop eligibility and object emission must share one policy");
+        };
+        anyhow::ensure!(
+            object.work_units == work_units
+                && object
+                    .signature
+                    .starts_with("ogma.native-f64-poll:args=3:return=f64:")
+                && !object.bytes.is_empty()
+                && output_directory
+                    .join(format!("{}.o", object.object_id))
+                    .is_file()
+        );
+        fs::remove_dir_all(&output_directory)?;
+
+        // The independent generic SIMD/DWARF lowerer has not yet adopted the guarded
+        // lexical-binding profile. Keep its result separate from application admission.
+        let LoweringDecision::PortableFallback { reasons } = lower_function(document)? else {
+            anyhow::bail!(
+                "generic SIMD/DWARF comparison must remain distinct from guarded application lowering"
             );
         };
         anyhow::ensure!(
             reasons
                 .iter()
-                .any(|reason| reason == "native.lexical_environment_fallback"),
-            "the source-level loop must remain portable while lexical-environment semantics are not lowered"
+                .any(|reason| reason.code == "native.lexical_environment_fallback"),
+            "generic backend comparison must explain why it remains unmeasured"
         );
         Ok(())
     }
