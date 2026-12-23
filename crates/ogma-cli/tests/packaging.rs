@@ -1342,19 +1342,46 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         "the exact linked application library must be bound by the top-level application manifest"
     );
 
-    let bundled_host = bundle.join(&application.runtime_host.path);
+    assert!(
+        !bundle.join("node_modules").exists(),
+        "the hybrid bundle must not retain the source Node package installation"
+    );
+    assert!(
+        !bundle.join("main.js").exists(),
+        "the hybrid bundle must contain compiled artifacts, not the original entry source"
+    );
+
+    // Relocate the completed bundle and remove every source/build input before launching.
+    // This proves that native dispatch and portable fallback are self-contained in the
+    // delivered application, rather than accidentally reading the original project tree.
+    let relocated_bundle = directory.path().join("relocated-hybrid-dist");
+    fs::rename(&bundle, &relocated_bundle).expect("relocate self-contained hybrid bundle");
+    for source_input in [
+        &source,
+        &package_json,
+        &lockfile,
+        &runtime_profile_report,
+        &module_graph,
+    ] {
+        fs::remove_file(source_input).expect("remove original hybrid build input");
+    }
+    application
+        .validate_bundle(&relocated_bundle)
+        .expect("validate relocated hybrid application bundle");
+
+    let bundled_host = relocated_bundle.join(&application.runtime_host.path);
     let host_run = Command::new(&bundled_host)
         .args([
             "run",
-            bundle
+            relocated_bundle
                 .join("application.ogma.json")
                 .to_str()
-                .expect("manifest path"),
+                .expect("relocated manifest path"),
         ])
         .env("PATH", "")
         .env("OGMA_REPORT_NATIVE_DISPATCH", "1")
         .output()
-        .expect("run bundled hybrid host");
+        .expect("run relocated hybrid host without source inputs");
     assert!(
         host_run.status.success(),
         "bundled hybrid host failed: {}",
