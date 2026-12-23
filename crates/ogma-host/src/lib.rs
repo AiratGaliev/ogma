@@ -368,6 +368,7 @@ fn register_native_f64_entry(
                 let invocation_counter = Arc::clone(&invocations);
                 context
                     .register_native_f64_polling_function(descriptor, move |native, arguments| {
+                        let _ = arguments;
                         invocation_counter.fetch_add(1, Ordering::Relaxed);
                         // SAFETY: NativeF64ExecutionContext is valid only for the
                         // synchronous call below; generated code calls the supplied
@@ -392,6 +393,7 @@ fn register_native_f64_entry(
                 let invocation_counter = Arc::clone(&invocations);
                 context
                     .register_native_f64_function(descriptor, move |arguments| {
+                        let _ = arguments;
                         invocation_counter.fetch_add(1, Ordering::Relaxed);
                         // SAFETY: VM dispatch checks exact arity and Number values before callback;
                         // the loaded function pointer is kept mapped by NativeApplicationLibrary.
