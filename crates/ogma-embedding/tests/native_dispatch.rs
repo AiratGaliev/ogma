@@ -288,7 +288,7 @@ mod linked_polling_codegen_tests {
     use super::*;
     use libloading::Library;
     use ogma_core_ir::FunctionDocument;
-    use ogma_cranelift_candidate::{NativeCompilationDecision, NativeObject, compile_function};
+    use ogma_cranelift_candidate::{NativeCompilationDecision, compile_function};
     use std::ffi::c_void;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -358,10 +358,10 @@ mod linked_polling_codegen_tests {
         if status == NATIVE_F64_ENTRY_RETURNED {
             let next = forwarder.poll_count.get().saturating_add(1);
             forwarder.poll_count.set(next);
-            if forwarder.cancel_after == Some(next) {
-                if let Some(cancellation) = &forwarder.cancellation {
-                    cancellation.cancel();
-                }
+            if forwarder.cancel_after == Some(next)
+                && let Some(cancellation) = &forwarder.cancellation
+            {
+                cancellation.cancel();
             }
         }
         status
