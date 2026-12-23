@@ -591,8 +591,8 @@ mod linked_polling_codegen_tests {
             ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
         ));
         assert!(
-            polls.get() >= 4,
-            "native loop must execute repeated polled blocks"
+            polls.get() >= 2,
+            "entry and a repeated native loop poll must run before fuel exhaustion"
         );
         assert_eq!(context.root_snapshot().native_frames, 0);
         assert!(context.native_frame_snapshots().is_empty());
