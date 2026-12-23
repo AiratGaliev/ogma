@@ -358,7 +358,7 @@ fn register_native_f64_entry(
                     *mut c_void,
                     NativeF64PollCallback,
                     *mut f64
-                    $(, f64)*
+                    $(, $argument: f64)*
                 ) -> u32;
                 let entry: Entry = unsafe {
                     *library
