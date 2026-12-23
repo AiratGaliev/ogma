@@ -929,23 +929,6 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         "ogma_context_release_value",
         &[types::I64, types::I64, types::I64],
     )?;
-    let create_object = imported_signature(
-        &mut module,
-        "ogma_context_create_object",
-        &[types::I64, types::I64, types::I64],
-    )?;
-    let get_property = imported_signature(
-        &mut module,
-        "ogma_context_get_property",
-        &[
-            types::I64,
-            types::I64,
-            types::I64,
-            types::I64,
-            types::I64,
-            types::I64,
-        ],
-    )?;
     let retain = imported_signature(
         &mut module,
         "ogma_native_frame_retain_root",
@@ -1156,6 +1139,18 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 );
             }
             NativeGcOperationKind::GetProperty => {
+                let get_property = imported_signature(
+                    &mut module,
+                    "ogma_context_get_property",
+                    &[
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                    ],
+                )?;
                 aggregate = call_helper(
                     &mut builder,
                     &mut module,
@@ -1265,6 +1260,11 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 );
             }
             NativeGcOperationKind::ObjectCreate => {
+                let create_object = imported_signature(
+                    &mut module,
+                    "ogma_context_create_object",
+                    &[types::I64, types::I64, types::I64],
+                )?;
                 // The incoming object is installed in the native frame before any GC-capable call.
                 aggregate = call_helper(
                     &mut builder,
@@ -1518,26 +1518,6 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
     let release = module.add_function(
         "ogma_context_release_value",
         llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
-        None,
-    );
-    let create_object = module.add_function(
-        "ogma_context_create_object",
-        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
-        None,
-    );
-    let get_property = module.add_function(
-        "ogma_context_get_property",
-        llvm_helper_type(
-            &context,
-            &[
-                pointer_type,
-                pointer_type,
-                pointer_type,
-                pointer_type,
-                i64_type.into(),
-                pointer_type,
-            ],
-        ),
         None,
     );
     let retain = module.add_function(
@@ -1800,6 +1780,21 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
         }
         NativeGcOperationKind::GetProperty => {
+            let get_property = module.add_function(
+                "ogma_context_get_property",
+                llvm_helper_type(
+                    &context,
+                    &[
+                        pointer_type,
+                        pointer_type,
+                        pointer_type,
+                        pointer_type,
+                        i64_type.into(),
+                        pointer_type,
+                    ],
+                ),
+                None,
+            );
             aggregate = call_llvm_helper(
                 &builder,
                 &context,
@@ -1935,6 +1930,11 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             )?;
         }
         NativeGcOperationKind::ObjectCreate => {
+            let create_object = module.add_function(
+                "ogma_context_create_object",
+                llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+                None,
+            );
             aggregate = call_llvm_helper(
                 &builder,
                 &context,
