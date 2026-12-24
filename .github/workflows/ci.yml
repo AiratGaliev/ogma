@@ -18,7 +18,12 @@ concurrency:
 jobs:
   fast:
     name: fast-checks
-    needs: [ogm31-dual-backend-execution-proof]
+    needs:
+      - ogm31-dual-backend-execution-proof
+      - ogm62-native-selection-evidence
+      - ogm64-native-object-link-proof
+      - ogm65-native-gc-root-proof
+      - ogm69-native-debug-info-proof
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -397,6 +402,31 @@ jobs:
       - name: Report Rust checks are not applicable yet
         if: hashFiles('Cargo.toml') == ''
         run: echo "::notice::This ref has no root Cargo.toml; root Rust workspace checks are not applicable."
+
+      - name: Require OGM-52 backend, target and Runtime proof matrix
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid')
+        env:
+          OGM62_SELECTION_RESULT: ${{ needs.ogm62-native-selection-evidence.result }}
+          OGM64_TARGET_MATRIX_RESULT: ${{ needs.ogm64-native-object-link-proof.result }}
+          OGM65_RUNTIME_RESULT: ${{ needs.ogm65-native-gc-root-proof.result }}
+          OGM69_DEBUG_RESULT: ${{ needs.ogm69-native-debug-info-proof.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "OGM-62:$OGM62_SELECTION_RESULT" \
+            "OGM-64:$OGM64_TARGET_MATRIX_RESULT" \
+            "OGM-65/66/67/68:$OGM65_RUNTIME_RESULT" \
+            "OGM-69:$OGM69_DEBUG_RESULT"; do
+            name="${entry%%:*}"
+            result="${entry#*:}"
+            if [[ "$result" != "success" ]]; then
+              echo "::error::$name proof gate must succeed for OGM-52 (result=$result)."
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Require OGM-71 native equivalence proof
         if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
