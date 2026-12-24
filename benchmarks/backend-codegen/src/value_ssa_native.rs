@@ -6353,17 +6353,7 @@ fn register_pressure(candidate: Candidate) -> Result<RegisterPressure> {
         abi_float_register_budget,
         abi_vector_register_budget,
         abi_description,
-    ) = match target_triple.as_str() {
-        "x86_64-unknown-linux-gnu" => (
-            14_usize,
-            16_usize,
-            16_usize,
-            "System V AMD64: 14 non-reserved GPRs and 16 XMM registers",
-        ),
-        _ => bail!(
-            "regalloc2 ABI liveness model has no reviewed register budget for {target_triple}"
-        ),
-    };
+    ) = regalloc_abi_register_budget(&target_triple)?;
 
     let mut preferred = [PRegSet::empty(), PRegSet::empty(), PRegSet::empty()];
     for register in 0..abi_integer_register_budget {
@@ -6438,6 +6428,35 @@ fn register_pressure(candidate: Candidate) -> Result<RegisterPressure> {
     })
 }
 
+fn regalloc_abi_register_budget(
+    target_triple: &str,
+) -> Result<(usize, usize, usize, &'static str)> {
+    match target_triple {
+        "x86_64-unknown-linux-gnu" => Ok((
+            14,
+            16,
+            16,
+            "System V AMD64: 14 non-reserved GPRs and 16 XMM registers",
+        )),
+        "x86_64-apple-darwin" => Ok((
+            14,
+            16,
+            16,
+            "Darwin x86-64: 14 non-reserved GPRs and 16 XMM registers",
+        )),
+        "x86_64-pc-windows-msvc" => Ok((
+            15,
+            16,
+            16,
+            "Microsoft x64: 15 allocatable GPRs and 16 XMM registers; callee-save costs are not modeled",
+        )),
+        _ => bail!(
+            "regalloc2 ABI liveness model has no reviewed register budget for {target_triple}"
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn process_peak_rss_bytes() -> Result<u64> {
     let status = fs::read_to_string("/proc/self/status")
         .context("read Linux process peak RSS from /proc/self/status")?;
@@ -6449,6 +6468,74 @@ fn process_peak_rss_bytes() -> Result<u64> {
         .parse::<u64>()
         .context("parse Linux process VmHWM")?;
     Ok(kilobytes.saturating_mul(1024))
+}
+
+#[cfg(target_os = "macos")]
+fn process_peak_rss_bytes() -> Result<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    let result = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    ensure!(
+        result == 0,
+        "getrusage(RUSAGE_SELF) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // Darwin reports ru_maxrss in bytes (unlike Linux, which reports KiB).
+    let peak = unsafe { usage.assume_init().ru_maxrss };
+    ensure!(peak > 0, "macOS process peak RSS is unavailable");
+    Ok(peak as u64)
+}
+
+#[cfg(windows)]
+fn process_peak_rss_bytes() -> Result<u64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    let mut counters = ProcessMemoryCounters {
+        cb: size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let counters_size = counters.cb;
+    let succeeded =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters_size) };
+    ensure!(
+        succeeded != 0,
+        "K32GetProcessMemoryInfo failed: {}",
+        std::io::Error::last_os_error()
+    );
+    ensure!(
+        counters.peak_working_set_size > 0,
+        "Windows process peak working set is unavailable"
+    );
+    Ok(counters.peak_working_set_size as u64)
 }
 
 fn encode_candidate_number_heap(
@@ -7730,6 +7817,38 @@ mod tests {
     }
 
     #[test]
+    fn regalloc_register_budgets_cover_the_approved_x64_abis() {
+        assert_eq!(
+            regalloc_abi_register_budget("x86_64-unknown-linux-gnu").unwrap(),
+            (
+                14,
+                16,
+                16,
+                "System V AMD64: 14 non-reserved GPRs and 16 XMM registers",
+            )
+        );
+        assert_eq!(
+            regalloc_abi_register_budget("x86_64-apple-darwin").unwrap(),
+            (
+                14,
+                16,
+                16,
+                "Darwin x86-64: 14 non-reserved GPRs and 16 XMM registers",
+            )
+        );
+        assert_eq!(
+            regalloc_abi_register_budget("x86_64-pc-windows-msvc").unwrap(),
+            (
+                15,
+                16,
+                16,
+                "Microsoft x64: 15 allocatable GPRs and 16 XMM registers; callee-save costs are not modeled",
+            )
+        );
+        assert!(regalloc_abi_register_budget("aarch64-unknown-linux-gnu").is_err());
+    }
+
+    #[test]
     fn regalloc_reports_physical_register_and_spill_metrics_for_all_candidates() {
         let mut reports = BTreeMap::new();
         for candidate in Candidate::ALL {
@@ -7743,11 +7862,14 @@ mod tests {
             );
             reports.insert(candidate.name(), evidence);
         }
+        let host_target = target_lexicon::HOST.to_string();
+        let (integer_budget, float_budget, vector_budget, description) =
+            regalloc_abi_register_budget(&host_target).expect("reviewed host ABI profile");
         for evidence in reports.values() {
-            assert_eq!(evidence.abi_integer_register_budget, 14);
-            assert_eq!(evidence.abi_float_register_budget, 16);
-            assert_eq!(evidence.abi_vector_register_budget, 16);
-            assert!(evidence.machine_env.contains("System V AMD64"));
+            assert_eq!(evidence.abi_integer_register_budget, integer_budget);
+            assert_eq!(evidence.abi_float_register_budget, float_budget);
+            assert_eq!(evidence.abi_vector_register_budget, vector_budget);
+            assert!(evidence.machine_env.contains(description));
             assert!(
                 evidence
                     .machine_env

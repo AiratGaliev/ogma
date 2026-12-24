@@ -754,6 +754,7 @@ dependencies = [
  "crc32fast",
  "gimli",
  "inkwell",
+ "libc",
  "libloading",
  "llvm-sys",
  "object",

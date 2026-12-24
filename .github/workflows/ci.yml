@@ -2773,28 +2773,18 @@ jobs:
           echo "54ec30358afcc9fb8aa74307db3046f5187f9fb89fb37064cdde906e062ebf36  $archive" | sha256sum --check -
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           prefix="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04"
-          jammy_sources="$RUNNER_TEMP/ogma-jammy.sources"
-          cat > "$jammy_sources" <<'EOF'
-          Types: deb
-          URIs: https://cz.archive.ubuntu.com/ubuntu
-          Suites: jammy-updates
-          Components: universe
-          Architectures: amd64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          security_sources="$RUNNER_TEMP/ogma-jammy-security.sources"
-          cat > "$security_sources" <<'EOF'
-          Types: deb
-          URIs: https://security.ubuntu.com/ubuntu
-          Suites: jammy-security
-          Components: universe
-          Architectures: amd64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          sudo install -m 0644 "$jammy_sources" /etc/apt/sources.list.d/ogma-jammy-updates.sources
-          sudo install -m 0644 "$security_sources" /etc/apt/sources.list.d/ogma-jammy-security.sources
+          tinfo_package="$RUNNER_TEMP/libtinfo5_6.3-2ubuntu0.3_amd64.deb"
+          curl --fail --location --retry 3 \
+            "https://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb" \
+            --output "$tinfo_package"
+          echo "4df4288404108f1a156d014e8764a064e977e34e6d44931ab60451694c03c90d  $tinfo_package" | sha256sum --check -
+          test "$(dpkg-deb -f "$tinfo_package" Package)" = "libtinfo5"
+          test "$(dpkg-deb -f "$tinfo_package" Version)" = "6.3-2ubuntu0.3"
+          test "$(dpkg-deb -f "$tinfo_package" Architecture)" = "amd64"
           sudo apt-get update
-          sudo apt-get install -y build-essential binutils libxml2-dev libtinfo5=6.3-2ubuntu0.3
+          sudo apt-get install -y build-essential binutils libxml2-dev
+          sudo dpkg -i "$tinfo_package"
+          sudo ldconfig
           test -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5
           test -x "$prefix/bin/llvm-config"
           test "$("$prefix/bin/llvm-config" --version)" = "18.1.8"
@@ -2823,7 +2813,10 @@ jobs:
           test "$("$llvm_config" --version)" = "18.1.8"
           echo "LLVM_SYS_181_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$llvm_config" >> "$GITHUB_ENV"
-          echo "DYLD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+          # Do not export DYLD_LIBRARY_PATH globally: rustc/clippy-driver is
+          # built against its own LLVM and would load LLVM 18 instead. Embed
+          # the pinned LLVM directory as an rpath in this job's Rust outputs.
+          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
           echo "$prefix/bin" >> "$GITHUB_PATH"
 
       - name: Install pinned LLVM 18 and XML dependency on Windows x64

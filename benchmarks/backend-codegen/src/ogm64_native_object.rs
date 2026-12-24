@@ -596,10 +596,20 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
             ))
     });
 
+    let architecture = file.architecture();
+    // COFF does not carry the ELF-style class field. The object parser's
+    // is_64 flag is therefore not authoritative for AMD64 COFF objects;
+    // use the machine architecture encoded in the COFF header.
+    let is_64_bit = match architecture {
+        object::Architecture::X86_64 | object::Architecture::Aarch64 => true,
+        object::Architecture::I386 => false,
+        _ => file.is_64(),
+    };
+
     Ok(ObjectInventory {
         object_format: format!("{:?}", file.format()),
-        architecture: format!("{:?}", file.architecture()),
-        is_64_bit: file.is_64(),
+        architecture: format!("{architecture:?}"),
+        is_64_bit,
         little_endian: file.is_little_endian(),
         sections,
         symbols,
@@ -1004,12 +1014,8 @@ mod tests {
 
     #[test]
     fn object_inventory_records_real_external_symbol_relocations() {
-        let nonce = format!(
-            "{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        );
-        let stem = format!("ogm64-relocation-{nonce}");
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("ogm64-relocation-{}-{id}", std::process::id());
         let directory = std::env::temp_dir();
         let source_path = directory.join(format!("{stem}.c"));
         let object_path = directory.join(format!("{stem}.{}", object_extension()));
