@@ -2773,13 +2773,18 @@ jobs:
           echo "54ec30358afcc9fb8aa74307db3046f5187f9fb89fb37064cdde906e062ebf36  $archive" | sha256sum --check -
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           prefix="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04"
-          legacy_tinfo="$RUNNER_TEMP/libtinfo5_6.3-2ubuntu0.3_amd64.deb"
-          curl --fail --location --retry 3 \
-            "https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb" \
-            --output "$legacy_tinfo"
-          echo "4df4288404108f1a156d014e8764a064e977e34e6d44931ab60451694c03c90d  $legacy_tinfo" | sha256sum --check -
+          jammy_sources="$RUNNER_TEMP/ogma-jammy-updates.sources"
+          cat > "$jammy_sources" <<'EOF'
+          Types: deb
+          URIs: https://cz.archive.ubuntu.com/ubuntu
+          Suites: jammy-updates
+          Components: universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo install -m 0644 "$jammy_sources" /etc/apt/sources.list.d/ogma-jammy-updates.sources
           sudo apt-get update
-          sudo apt-get install -y build-essential binutils libxml2-dev "$legacy_tinfo"
+          sudo apt-get install -y build-essential binutils libxml2-dev libtinfo5=6.3-2ubuntu0.3
           test -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5
           test -x "$prefix/bin/llvm-config"
           test "$("$prefix/bin/llvm-config" --version)" = "18.1.8"
