@@ -2751,23 +2751,30 @@ jobs:
           echo "LLVM_CONFIG=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
           echo "$prefix/bin" >> "$GITHUB_PATH"
 
-      - name: Install pinned LLVM 18 on macOS Intel
+      - name: Install pinned LLVM 18.1.8 packages on macOS Intel
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/LLVM-18.1.8-macOS-X64.tar.xz"
+          archive="$RUNNER_TEMP/micromamba-osx-64.tar.bz2"
           curl --fail --location --retry 3 \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/LLVM-18.1.8-macOS-X64.tar.xz" \
+            "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
             --output "$archive"
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          llvm_config="$(find "$RUNNER_TEMP" -type f -name llvm-config -perm -111 | head -n 1)"
-          test -n "$llvm_config"
-          llvm_prefix="$(cd "$(dirname "$llvm_config")/.." && pwd)"
+          tar -xjf "$archive" -C "$RUNNER_TEMP" bin/micromamba
+          micromamba="$RUNNER_TEMP/bin/micromamba"
+          prefix="$RUNNER_TEMP/llvm-18.1.8"
+
+          "$micromamba" create --yes --strict-channel-priority \
+            --prefix "$prefix" --channel conda-forge \
+            "llvmdev=18.1.8=default_h9399c5b_12" \
+            "llvm-tools-18=18.1.8=default_h7797ef1_13"
+          llvm_config="$prefix/bin/llvm-config"
+          test -x "$llvm_config"
           test "$("$llvm_config" --version)" = "18.1.8"
-          echo "LLVM_SYS_181_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_181_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$llvm_config" >> "$GITHUB_ENV"
-          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+          echo "DYLD_LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
 
       - name: Install pinned LLVM 18 and XML dependency on Windows x64
         if: runner.os == 'Windows'
