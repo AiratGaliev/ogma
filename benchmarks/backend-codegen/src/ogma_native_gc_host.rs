@@ -17,7 +17,7 @@ use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
     EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
     EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
-    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS,
+    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS, LoadedModuleId,
     FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES, MAX_C_PROPERTY_KEY_BYTES,
     HostCallCompletion, HostFunctionDescriptor, NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion,
     OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor,
@@ -1742,7 +1742,7 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
 
 fn completion_returns_same_object(
     context: &mut ogma_embedding::Context<'_>,
-    dispatch_module_id: &str,
+    dispatch_module_id: LoadedModuleId,
     same_value_function_id: &str,
     completion: ExecutionCompletion,
     expected: Value,
