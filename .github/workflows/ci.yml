@@ -2745,8 +2745,14 @@ jobs:
           prefix="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04"
           test -x "$prefix/bin/llvm-config"
           test "$("$prefix/bin/llvm-config" --version)" = "18.1.8"
+          legacy_tinfo="$RUNNER_TEMP/libtinfo5_6.3-2ubuntu0.3_amd64.deb"
+          curl --fail --location --retry 3 \
+            "https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb" \
+            --output "$legacy_tinfo"
+          echo "4df4288404108f1a156d014e8764a064e977e34e6d44931ab60451694c03c90d  $legacy_tinfo" | sha256sum --check -
           sudo apt-get update
-          sudo apt-get install -y build-essential binutils libxml2-dev
+          sudo apt-get install -y build-essential binutils libxml2-dev "$legacy_tinfo"
+          test -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5
           echo "LLVM_SYS_181_PREFIX=$prefix" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
           echo "$prefix/bin" >> "$GITHUB_PATH"

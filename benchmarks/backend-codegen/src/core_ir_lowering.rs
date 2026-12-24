@@ -3533,8 +3533,7 @@ pub fn compile_cranelift_with_x86_64_baseline(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<u64> {
-    compile_cranelift_inner(function, path, false, Some("x86-64"))
-        .map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, Some("x86-64")).map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
@@ -4163,7 +4162,13 @@ pub fn compile_llvm_with_debug(
     repository_root: &Path,
     path: &Path,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, None, Some((document, repository_root)), None)
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        Some((document, repository_root)),
+        None,
+    )
 }
 
 pub fn compile_llvm_with_passes(
@@ -4175,10 +4180,7 @@ pub fn compile_llvm_with_passes(
 }
 
 /// Compile an LLVM PIC object for the generic x86-64 CPU baseline.
-pub fn compile_llvm_with_x86_64_baseline(
-    function: &NativeFunction,
-    path: &Path,
-) -> Result<u64> {
+pub fn compile_llvm_with_x86_64_baseline(function: &NativeFunction, path: &Path) -> Result<u64> {
     compile_llvm_inner(function, path, None, None, Some(("x86-64", "")))
 }
 

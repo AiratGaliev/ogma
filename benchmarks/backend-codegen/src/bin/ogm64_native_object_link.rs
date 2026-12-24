@@ -102,8 +102,7 @@ fn first_program_version(candidates: &[(&str, &str)]) -> String {
 }
 
 fn program_version(program: &str, argument: &str) -> String {
-    command_version(program, argument)
-        .unwrap_or_else(|| format!("{program} version unavailable"))
+    command_version(program, argument).unwrap_or_else(|| format!("{program} version unavailable"))
 }
 
 fn llvm_config_version() -> String {
@@ -111,11 +110,20 @@ fn llvm_config_version() -> String {
         return program_version(&program, "--version");
     }
     let candidates: &[(&str, &str)] = if cfg!(windows) {
-        &[("llvm-config.exe", "--version"), ("llvm-config-18.exe", "--version")]
+        &[
+            ("llvm-config.exe", "--version"),
+            ("llvm-config-18.exe", "--version"),
+        ]
     } else if cfg!(target_os = "macos") {
-        &[("llvm-config", "--version"), ("llvm-config-18", "--version")]
+        &[
+            ("llvm-config", "--version"),
+            ("llvm-config-18", "--version"),
+        ]
     } else {
-        &[("llvm-config-18", "--version"), ("llvm-config", "--version")]
+        &[
+            ("llvm-config-18", "--version"),
+            ("llvm-config", "--version"),
+        ]
     };
     first_program_version(candidates)
 }
@@ -353,7 +361,7 @@ fn emit_candidate(
         backend,
         &backend_toolchain,
         target_triple,
-        "x86-64 baseline; SSE2 architectural baseline; host AVX extensions disabled",
+        "x86-64; SSE2 architectural baseline; host AVX extensions disabled",
         runtime_abi,
         &function.id,
         &function.symbol,
