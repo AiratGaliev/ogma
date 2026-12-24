@@ -90,7 +90,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 5;
+pub const ABI_MINOR: u16 = 6;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -114,6 +114,8 @@ pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
 pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
 /// Feature bit for callback-scoped static named-property reads from native code.
 pub const FEATURE_PROPERTY_READS: u64 = 1 << 9;
+/// Feature bit for callback-scoped static named-property writes from native code.
+pub const FEATURE_PROPERTY_WRITES: u64 = 1 << 10;
 
 /// Maximum arity accepted by the first production native F64 profile.
 pub const MAX_NATIVE_F64_ARGUMENTS: usize = 16;
@@ -130,6 +132,7 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_EXECUTION_CALLS
     | FEATURE_NATIVE_EXECUTION_POLLS
     | FEATURE_PROPERTY_READS
+    | FEATURE_PROPERTY_WRITES
     | if cfg!(any(debug_assertions, feature = "debugger")) {
         FEATURE_NATIVE_DEBUGGER_POLLS
     } else {
@@ -4310,6 +4313,13 @@ fn native_property_read_status(error: HeapError) -> OgmaStatus {
     }
 }
 
+fn native_property_write_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::NotObject | HeapError::InvalidObjectKind => OgmaStatus::TYPE_MISMATCH,
+        other => native_heap_status(other),
+    }
+}
+
 /// Reads a named JavaScript property through the active Runtime.
 ///
 /// The key is UTF-8 text with an explicit byte length. The Runtime performs
@@ -4364,6 +4374,68 @@ pub unsafe extern "C" fn ogma_context_get_property(
             .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         // SAFETY: caller provided writable output storage.
         unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Writes a named JavaScript property through the active Runtime.
+///
+/// The helper uses the same property descriptor, prototype and mutation
+/// semantics as the portable interpreter. The receiver and assigned value
+/// remain callback-scoped opaque handles; native code never accesses object
+/// layouts or property storage directly. The value handle is borrowed and is
+/// not consumed by this operation.
+///
+/// # Safety
+/// runtime/context identify the active owner-thread callback. object and
+/// value point to readable callback-scoped handles. key_utf8 points to
+/// key_len readable bytes (or may be null only when key_len is zero). Keys
+/// longer than MAX_C_PROPERTY_KEY_BYTES are rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_set_property(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    object: *const OgmaHandle,
+    value: *const OgmaHandle,
+    key_utf8: *const u8,
+    key_len: usize,
+) -> OgmaStatus {
+    if context.is_null()
+        || object.is_null()
+        || value.is_null()
+        || key_len > MAX_C_PROPERTY_KEY_BYTES
+        || (key_len != 0 && key_utf8.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and callback-scoped handle records.
+        let context = unsafe { *context };
+        let object_handle = unsafe { *object };
+        let value_handle = unsafe { *value };
+        let key_bytes: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees the key buffer is readable for key_len bytes.
+            unsafe { std::slice::from_raw_parts(key_utf8, key_len) }
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: supplied by the active callback and checked against the active Context.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let object = runtime
+            .resolve_temp_handle(host_context, context, object_handle)
+            .map_err(host_error_to_status)?;
+        let value = runtime
+            .resolve_temp_handle(host_context, context, value_handle)
+            .map_err(host_error_to_status)?;
+        host_context
+            .write_property(object, key, value)
+            .map_err(native_property_write_status)?;
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -7186,15 +7258,25 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 5);
+        assert_eq!(OgmaAbiVersion::current().minor, 6);
         assert_ne!(
             OgmaAbiVersion::current().features & FEATURE_PROPERTY_READS,
             0,
             "ABI 1.5 must advertise callback-scoped named-property reads"
         );
         assert_eq!(
-            negotiate_abi(1, 5, FEATURE_PROPERTY_READS),
+            negotiate_abi(1, 6, FEATURE_PROPERTY_WRITES),
             Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS | FEATURE_PROPERTY_WRITES),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.5 callers may opt into capabilities advertised by ABI 1.6"
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.5 property reads remain compatible"
         );
         assert_eq!(
             negotiate_abi(1, 4, FEATURE_PROPERTY_READS),

@@ -18,14 +18,14 @@ use ogma_embedding::{
     EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
     EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
     ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS,
-    FEATURE_PROPERTY_READS, MAX_C_PROPERTY_KEY_BYTES,
+    FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES, MAX_C_PROPERTY_KEY_BYTES,
     HostCallCompletion, HostFunctionDescriptor, NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion,
     OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor,
     OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle, OgmaNativeRootSlotV1,
     OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC,
     NATIVE_SAFEPOINT_COLLECT, Value, ogma_abi_version, ogma_context_call, ogma_context_collect_unrooted,
     ogma_context_create_number, ogma_context_create_object, ogma_context_get_number,
-    ogma_context_get_property,
+    ogma_context_get_property, ogma_context_set_property,
     ogma_context_release_value, ogma_native_frame_enter, ogma_native_frame_retain_root,
     ogma_native_frame_safepoint,
 };
@@ -145,6 +145,17 @@ unsafe extern "C" {
         result_handle: *mut OgmaHandle,
     ) -> OgmaStatus;
 
+    static ogma_ogm65_property_write_gc_metadata: NativeGcMetadataV1;
+
+    fn ogma_ogm65_property_write_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        result_handle: *mut OgmaHandle,
+    ) -> OgmaStatus;
+
     fn ogma_ogm65_cfg_join_probe(
         runtime: *const c_void,
         context: *const OgmaContextHandle,
@@ -163,6 +174,7 @@ static CALLBACK_ERROR_MODE: u8 = 3;
 static CFG_LEFT_MODE: u8 = 4;
 static CFG_RIGHT_MODE: u8 = 5;
 static PROPERTY_READ_MODE: u8 = 6;
+static PROPERTY_WRITE_MODE: u8 = 7;
 #[repr(C)]
 struct NativeExecutionCallbackConfig {
     descriptor: *const OgmaNativeFrameDescriptorV1,
@@ -182,6 +194,21 @@ fn lower_native_gc_function() -> Result<NativeFunction> {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
             anyhow::bail!("OGM-65 Core IR fixture did not enter native lowering: {reasons:?}")
+        }
+    }
+}
+
+fn lower_native_gc_property_write_function() -> Result<NativeFunction> {
+    let document = ogma_core_ir::parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-property-write.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-52 named-property Core IR fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-52 named-property write fixture did not enter native lowering: {reasons:?}")
         }
     }
 }
@@ -544,7 +571,12 @@ unsafe extern "C-unwind" fn native_gc_callback(
     completion: *mut OgmaCompletion,
     user_data: *mut c_void,
 ) -> OgmaStatus {
-    if completion.is_null() || arguments_len > 1 || (arguments_len != 0 && arguments.is_null()) {
+    let is_property_write =
+        user_data == ptr::addr_of!(PROPERTY_WRITE_MODE).cast_mut().cast::<c_void>();
+    if completion.is_null()
+        || arguments_len > if is_property_write { 2 } else { 1 }
+        || (arguments_len != 0 && arguments.is_null())
+    {
         if user_data == ptr::addr_of!(PROPERTY_READ_MODE).cast_mut().cast::<c_void>() {
             eprintln!(
                 "OGM66_PROPERTY_CALLBACK_FAILURE stage=callback_guard completion_null={} arguments_len={} arguments_null={}",
@@ -1074,6 +1106,171 @@ unsafe extern "C-unwind" fn native_execution_callback(
         return status;
     }
     // SAFETY: the host dispatcher supplied writable completion storage.
+    unsafe {
+        completion.write(OgmaCompletion {
+            kind: COMPLETION_NORMAL,
+            reserved: 0,
+            value: result_handle,
+        });
+    }
+    OgmaStatus::OK
+}
+
+unsafe extern "C-unwind" fn native_property_write_callback(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    completion: *mut OgmaCompletion,
+    user_data: *mut c_void,
+) -> OgmaStatus {
+    if runtime.is_null()
+        || completion.is_null()
+        || arguments.is_null()
+        || arguments_len != 2
+        || user_data != ptr::addr_of!(PROPERTY_WRITE_MODE).cast_mut().cast::<c_void>()
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: the Runtime dispatcher supplies exactly two callback-scoped handles.
+    let arguments = unsafe { std::slice::from_raw_parts(arguments, 2) };
+    let receiver = arguments[0];
+    let assigned = arguments[1];
+    let key = b"score";
+
+    let invalid_utf8_key = [0xff_u8];
+    let invalid_utf8 = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &receiver,
+            &assigned,
+            invalid_utf8_key.as_ptr(),
+            invalid_utf8_key.len(),
+        )
+    };
+    if invalid_utf8 != OgmaStatus::INVALID_ARGUMENT {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+    let oversized = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &receiver,
+            &assigned,
+            ptr::null(),
+            MAX_C_PROPERTY_KEY_BYTES + 1,
+        )
+    };
+    if oversized != OgmaStatus::INVALID_ARGUMENT {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+
+    let mut primitive_receiver = OgmaHandle::default();
+    let create_status =
+        unsafe { ogma_context_create_number(runtime, context, 7.0, &mut primitive_receiver) };
+    if create_status != OgmaStatus::OK {
+        return create_status;
+    }
+    let primitive_status = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &primitive_receiver,
+            &assigned,
+            key.as_ptr(),
+            key.len(),
+        )
+    };
+    let release_status =
+        unsafe { ogma_context_release_value(runtime, &context, &primitive_receiver) };
+    if release_status != OgmaStatus::OK {
+        return release_status;
+    }
+    if primitive_status != OgmaStatus::TYPE_MISMATCH {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+
+    let mut stale_value = OgmaHandle::default();
+    let create_status =
+        unsafe { ogma_context_create_number(runtime, context, 123.0, &mut stale_value) };
+    if create_status != OgmaStatus::OK {
+        return create_status;
+    }
+    let release_status =
+        unsafe { ogma_context_release_value(runtime, &context, &stale_value) };
+    if release_status != OgmaStatus::OK {
+        return release_status;
+    }
+    let stale_status = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &receiver,
+            &stale_value,
+            key.as_ptr(),
+            key.len(),
+        )
+    };
+    if stale_status != OgmaStatus::STALE_HANDLE {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+
+    let function = match lower_native_gc_property_write_function() {
+        Ok(function) => function,
+        Err(error) => {
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=lower error={error:#}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+    };
+    let descriptor = match RuntimeFrameDescriptor::new(&function) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=descriptor error={error:#}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+    };
+    let mut roots = [
+        OgmaNativeRootSlotV1 {
+            slot: 0,
+            value: receiver,
+            reserved: 0,
+        },
+        OgmaNativeRootSlotV1 {
+            slot: 1,
+            value: assigned,
+            reserved: 0,
+        },
+        OgmaNativeRootSlotV1 {
+            slot: 2,
+            ..OgmaNativeRootSlotV1::default()
+        },
+    ];
+    let mut frame = OgmaNativeFrameHandle::default();
+    let mut result_handle = OgmaHandle::default();
+    // SAFETY: the exact descriptor and all callback handle storage remain valid for
+    // this synchronous generated entry; its Runtime helper publishes the precise roots.
+    let status = unsafe {
+        ogma_ogm65_property_write_probe(
+            runtime.cast::<c_void>(),
+            &context,
+            &descriptor.descriptor,
+            roots.as_mut_ptr(),
+            &mut frame,
+            &mut result_handle,
+        )
+    };
+    if status != OgmaStatus::OK {
+        if status.0 & 0xffff_0000 == 0x4f47_0000 {
+            let stage = (status.0 >> 8) & 0xff;
+            let original = OgmaStatus(status.0 & 0xff);
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=native_entry helper_stage={stage} status={original:?}");
+            return original;
+        }
+        return status;
+    }
+    // SAFETY: the Runtime dispatcher supplied writable completion storage and the
+    // returned assigned-value handle is still callback-scoped.
     unsafe {
         completion.write(OgmaCompletion {
             kind: COMPLETION_NORMAL,
@@ -1626,6 +1823,14 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         abi.features & FEATURE_PROPERTY_READS != 0,
         "Runtime does not advertise callback-scoped static named-property reads"
     );
+    ensure!(
+        abi.features & FEATURE_PROPERTY_WRITES != 0,
+        "Runtime does not advertise callback-scoped static named-property writes"
+    );
+    ensure!(
+        abi.features & FEATURE_PROPERTY_WRITES != 0,
+        "Runtime does not advertise callback-scoped static named-property writes"
+    );
     let native_execution_function = lower_native_execution_loop_function()?;
     let native_execution_metadata = validate_linked_execution_metadata(&native_execution_function)?;
     let native_execution_frame_descriptor =
@@ -1824,7 +2029,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // JS helper IDs through the mutable active-module selection.
     let js_dispatch_module_id = context
         .load_module_with_id(compile_module(
-            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runProperty(callback, object) { return callback(object); } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
+            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runProperty(callback, object) { return callback(object); } function runPropertyWrite(callback, object, value) { return callback(object, value); } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
         ))
         .map_err(|error| anyhow::anyhow!("load JS callback dispatch module: {error:?}"))?;
     let functions = context
@@ -1840,6 +2045,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .iter()
         .find(|function| function.name == "runProperty")
         .ok_or_else(|| anyhow::anyhow!("missing runProperty(callback,object) entry point"))?
+        .id
+        .clone();
+    let run_property_write_id = functions
+        .iter()
+        .find(|function| function.name == "runPropertyWrite")
+        .ok_or_else(|| anyhow::anyhow!("missing runPropertyWrite(callback,object,value) entry point"))?
         .id
         .clone();
     let run_execution_id = functions
@@ -1884,6 +2095,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         b"native.gc.property-read",
         ptr::addr_of!(PROPERTY_READ_MODE).cast_mut().cast::<c_void>(),
     );
+    let mut property_write_descriptor = host_descriptor(
+        0x6509,
+        b"native.gc.property-write",
+        ptr::addr_of!(PROPERTY_WRITE_MODE).cast_mut().cast::<c_void>(),
+    );
+    property_write_descriptor.generic_callback = Some(native_property_write_callback);
     let mut native_execution_descriptor = host_descriptor(
         0x6701,
         b"native.execution.poll",
@@ -1922,6 +2139,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let property_read_slot =
         unsafe { context.register_c_host_function(&property_read_descriptor) }
             .map_err(|error| anyhow::anyhow!("register native property-read callback: {error:?}"))?;
+    let property_write_slot =
+        unsafe { context.register_c_host_function(&property_write_descriptor) }
+            .map_err(|error| anyhow::anyhow!("register native property-write callback: {error:?}"))?;
     let native_execution_slot =
         unsafe { context.register_c_host_function(&native_execution_descriptor) }.map_err(
             |error| anyhow::anyhow!("register OGM-67 native execution callback: {error:?}"),
@@ -1950,6 +2170,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let property_read_function = context
         .create_host_function(property_read_slot)
         .map_err(|error| anyhow::anyhow!("create native property-read callback handle: {error:?}"))?;
+    let property_write_function = context
+        .create_host_function(property_write_slot)
+        .map_err(|error| anyhow::anyhow!("create native property-write callback handle: {error:?}"))?;
     let native_execution_function_handle = context
         .create_host_function(native_execution_slot)
         .map_err(|error| anyhow::anyhow!("create OGM-67 native execution Function: {error:?}"))?;
@@ -2047,6 +2270,135 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             && context.native_frame_snapshots().is_empty(),
         "native property-read return leaked its GC frame or shadow roots"
     );
+    // Compile and execute the same Core IR setter through the portable OGMB
+    // interpreter and each linked native candidate. Use managed object values
+    // so both receiver and assigned-value shadow roots are required across GC.
+    let property_write_document = parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-property-write.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify property-write Core IR fixture: {diagnostics:?}")
+    })?;
+    let property_write_portable =
+        ogma_compiler::bytecode::compile_function(&property_write_document).map_err(
+            |diagnostics| {
+                anyhow::anyhow!("compile portable property-write fixture: {diagnostics:?}")
+            },
+        )?;
+    let property_write_module = context
+        .load_module_with_id([property_write_portable.artifact.bytes])
+        .map_err(|error| anyhow::anyhow!("load portable property-write OGMB: {error:?}"))?;
+    let property_write_id = context
+        .functions_in_module(property_write_module)
+        .map_err(|error| anyhow::anyhow!("enumerate property-write OGMB: {error:?}"))?
+        .into_iter()
+        .find(|function| function.name == "native_gc_static_property_write")
+        .context("portable property-write function is absent from its OGMB artifact")?
+        .id;
+
+    let portable_write_receiver = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create portable setter receiver: {error:?}"))?;
+    let portable_write_receiver_root = context
+        .persist(portable_write_receiver)
+        .map_err(|error| anyhow::anyhow!("persist portable setter receiver: {error:?}"))?;
+    let portable_write_receiver = context
+        .resolve(portable_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("resolve portable setter receiver: {error:?}"))?;
+    context
+        .define_own_data_property(portable_write_receiver, "score", Value::number(42.0))
+        .map_err(|error| anyhow::anyhow!("initialize portable setter property: {error:?}"))?;
+    let portable_assigned = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create portable assigned object: {error:?}"))?;
+    let portable_write_report = context
+        .execute_in_module(
+            property_write_module,
+            &property_write_id,
+            &[portable_write_receiver, portable_assigned],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute portable named-property write: {error:?}"))?;
+    ensure!(
+        matches!(portable_write_report.completion, ExecutionCompletion::Return(value) if value == portable_assigned),
+        "portable property assignment did not return the assigned object: {:?}",
+        portable_write_report.completion
+    );
+    let portable_read_after_write = context
+        .execute_in_module(
+            property_portable_module,
+            &property_portable_id,
+            &[portable_write_receiver],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("read portable property after write: {error:?}"))?;
+    ensure!(
+        matches!(portable_read_after_write.completion, ExecutionCompletion::Return(value) if value == portable_assigned),
+        "portable property assignment did not update the own property"
+    );
+
+    let native_write_receiver = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create native setter receiver: {error:?}"))?;
+    let native_write_receiver_root = context
+        .persist(native_write_receiver)
+        .map_err(|error| anyhow::anyhow!("persist native setter receiver: {error:?}"))?;
+    let native_write_receiver = context
+        .resolve(native_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("resolve native setter receiver: {error:?}"))?;
+    context
+        .define_own_data_property(native_write_receiver, "score", Value::number(42.0))
+        .map_err(|error| anyhow::anyhow!("initialize native setter property: {error:?}"))?;
+    let native_assigned = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create native assigned object: {error:?}"))?;
+    let property_write_callback = context
+        .resolve(property_write_function)
+        .map_err(|error| anyhow::anyhow!("resolve native property-write callback: {error:?}"))?;
+    let property_write_baseline = context.heap_stats();
+    let native_write_report = context
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_property_write_id,
+            &[property_write_callback, native_write_receiver, native_assigned],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute linked native property write: {error:?}"))?;
+    ensure!(
+        matches!(native_write_report.completion, ExecutionCompletion::Return(value) if value == native_assigned),
+        "native property assignment did not return the assigned object: {:?}",
+        native_write_report.completion
+    );
+    let native_read_after_write = context
+        .execute_in_module(
+            property_portable_module,
+            &property_portable_id,
+            &[native_write_receiver],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("read property after native write: {error:?}"))?;
+    ensure!(
+        matches!(native_read_after_write.completion, ExecutionCompletion::Return(value) if value == native_assigned),
+        "native property assignment did not publish the assigned object into the shared Runtime"
+    );
+    let property_write_after = context.heap_stats();
+    ensure!(
+        property_write_after.collections >= property_write_baseline.collections + 3,
+        "native property write did not collect before, after and at the return safepoint"
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "native property-write return leaked its GC frame or shadow roots"
+    );
+    context
+        .release(portable_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("release portable setter receiver root: {error:?}"))?;
+    context
+        .release(native_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("release native setter receiver root: {error:?}"))?;
+
     context
         .release(property_object_root)
         .map_err(|error| anyhow::anyhow!("release property-read test receiver root: {error:?}"))?;
@@ -2747,6 +3099,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .release(property_read_function)
         .map_err(|error| anyhow::anyhow!("release property-read callback handle: {error:?}"))?;
     context
+        .release(property_write_function)
+        .map_err(|error| anyhow::anyhow!("release property-write callback handle: {error:?}"))?;
+    context
         .unregister_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("unregister normal callback: {error:?}"))?;
     context
@@ -2767,10 +3122,17 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     context
         .unregister_host_function(property_read_slot)
         .map_err(|error| anyhow::anyhow!("unregister property-read callback: {error:?}"))?;
+    context
+        .unregister_host_function(property_write_slot)
+        .map_err(|error| anyhow::anyhow!("unregister property-write callback: {error:?}"))?;
 
     println!(
         "OGM66_NATIVE_PROPERTY_READ_OK backend={backend} key=score portable=42 native=42 forced_collections={} receiver_kind=object invalid_utf8_rejected=true oversized_key_rejected=true primitive_receiver_rejected=true receiver_handle_released_before_post_read_safepoint=true",
         property_after.collections - property_baseline.collections
+    );
+    println!(
+        "OGM52_NATIVE_PROPERTY_WRITE_OK backend={backend} key=score portable=managed-object native=managed-object receiver_rooted=true assigned_value_rooted_across_forced_gc=true result_is_assigned_value=true invalid_utf8_rejected=true oversized_key_rejected=true primitive_receiver_rejected=true stale_value_rejected=true forced_collections={}",
+        property_write_after.collections - property_write_baseline.collections
     );
     println!(
         "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} roots={} cfg_function_id={} cfg_safepoints={} cfg_roots={} live_objects={} collections={} reclaimed={}",

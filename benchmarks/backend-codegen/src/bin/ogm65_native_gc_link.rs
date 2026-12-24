@@ -113,6 +113,21 @@ fn output_directory() -> PathBuf {
     output.unwrap_or_else(|| env::temp_dir().join("ogma-ogm65-native-gc"))
 }
 
+fn lower_native_gc_property_write_fixture() -> Result<NativeFunction> {
+    let source = include_str!("../../fixtures/ogm65-native-gc-property-write.json");
+    let document = parse_and_verify(source).map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-52 property-write Core IR: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-52 static property-write fixture did not lower natively: {reasons:?}"
+            )
+        }
+    }
+}
+
 fn lower_native_gc_property_fixture() -> Result<NativeFunction> {
     let source = include_str!("../../fixtures/ogm65-native-gc-property-read.json");
     let document = parse_and_verify(source).map_err(|diagnostics| {
@@ -132,6 +147,7 @@ fn build_hybrid_manifest(
     root: &Path,
     allocation_object: &Path,
     property_object: &Path,
+    property_write_object: &Path,
     transition_object: &Path,
 ) -> Result<(PathBuf, String, usize)> {
     let backend_candidate = match backend {
@@ -155,6 +171,15 @@ fn build_hybrid_manifest(
     let property_function = compile_function(&property_document).map_err(|diagnostics| {
         anyhow::anyhow!("compile OGM-65 static property-read portable OGMB: {diagnostics:?}")
     })?;
+    let property_write_source = include_str!("../../fixtures/ogm65-native-gc-property-write.json");
+    let property_write_document =
+        parse_and_verify(property_write_source).map_err(|diagnostics| {
+            anyhow::anyhow!("verify OGM-52 property-write portable Core IR: {diagnostics:?}")
+        })?;
+    let property_write_function =
+        compile_function(&property_write_document).map_err(|diagnostics| {
+            anyhow::anyhow!("compile OGM-52 property-write portable OGMB: {diagnostics:?}")
+        })?;
 
     let dynamic_source = include_str!("../../fixtures/ogm68-hybrid.js");
     let dynamic_uri = "memory:///ogm68-hybrid.js";
@@ -203,10 +228,13 @@ fn build_hybrid_manifest(
 
     let allocation_module_id = "ogm65-native-gc";
     let property_module_id = "ogm66-native-property-read";
+    let property_write_module_id = "ogm52-native-property-write";
     let dynamic_module_id = "ogm68-hybrid";
     let allocation_relative_path = "portable/ogm65-native-gc/ogm65-native-gc-allocation.ogmb";
     let property_relative_path =
         "portable/ogm66-native-property-read/ogm66-native-property-read.ogmb";
+    let property_write_relative_path =
+        "portable/ogm52-native-property-write/ogm52-native-property-write.ogmb";
     let dynamic_relative_path = "portable/ogm68-hybrid/ogm68-dynamic-fallback.ogmb";
     let allocation_artifact_path = backend_dir.join(allocation_relative_path);
     fs::create_dir_all(
@@ -225,6 +253,16 @@ fn build_hybrid_manifest(
             .context("property-read artifact has no parent")?,
     )?;
     fs::write(&property_artifact_path, &property_function.artifact.bytes)?;
+    let property_write_artifact_path = backend_dir.join(property_write_relative_path);
+    fs::create_dir_all(
+        property_write_artifact_path
+            .parent()
+            .context("property-write artifact has no parent")?,
+    )?;
+    fs::write(
+        &property_write_artifact_path,
+        &property_write_function.artifact.bytes,
+    )?;
 
     let mut dynamic_portable_artifacts = Vec::with_capacity(dynamic_module.functions.len());
     let mut dynamic_function_selections = Vec::with_capacity(dynamic_module.functions.len());
@@ -285,6 +323,12 @@ fn build_hybrid_manifest(
             property_object.display()
         )
     })?;
+    let property_write_object_bytes = fs::read(property_write_object).with_context(|| {
+        format!(
+            "read native static property-write object {}",
+            property_write_object.display()
+        )
+    })?;
     let transition_object_bytes = fs::read(transition_object).with_context(|| {
         format!(
             "read native transition object {}",
@@ -337,6 +381,10 @@ fn build_hybrid_manifest(
 
     let allocation_id = format!("ogmb:{allocation_module_id}:{}", allocation_function.id);
     let property_id = format!("ogmb:{property_module_id}:{}", property_function.id);
+    let property_write_id = format!(
+        "ogmb:{property_write_module_id}:{}",
+        property_write_function.id
+    );
     let mut portable_artifacts = vec![
         PortableArtifactInput {
             id: allocation_id.clone(),
@@ -353,6 +401,14 @@ fn build_hybrid_manifest(
             function_name: property_function.name.clone(),
             relative_path: property_relative_path.to_owned(),
             bytes: property_function.artifact.bytes,
+        },
+        PortableArtifactInput {
+            id: property_write_id.clone(),
+            module_id: property_write_module_id.to_owned(),
+            function_id: property_write_function.id.clone(),
+            function_name: property_write_function.name.clone(),
+            relative_path: property_write_relative_path.to_owned(),
+            bytes: property_write_function.artifact.bytes,
         },
     ];
     portable_artifacts.extend(dynamic_portable_artifacts);
@@ -393,6 +449,24 @@ fn build_hybrid_manifest(
             .to_owned(),
         source_sha256: sha256_hex(property_source.as_bytes()),
     });
+    functions.push(FunctionSelectionInput {
+        module_id: property_write_module_id.to_owned(),
+        function_id: property_write_function.id.clone(),
+        function_name: property_write_function.name.clone(),
+        portable_artifact_id: property_write_id,
+        native_candidate: Some(NativeEntryCandidate {
+            object_id: "ogm52-native-property-write".to_owned(),
+            symbol: native_gc_codegen::PROPERTY_WRITE_ENTRY_SYMBOL.to_owned(),
+            calling_convention: "C".to_owned(),
+            signature: "ogma.native.gc-property-write.v1".to_owned(),
+        }),
+        native_ineligibility_reasons: Vec::new(),
+        profitability: None,
+        selection_override: SelectionOverride::ForceNativeCandidate,
+        source_uri: "benchmarks/backend-codegen/fixtures/ogm65-native-gc-property-write.json"
+            .to_owned(),
+        source_sha256: sha256_hex(property_write_source.as_bytes()),
+    });
     functions.extend(dynamic_function_selections);
 
     let manifest = build_manifest(HybridBuildInput {
@@ -408,7 +482,8 @@ fn build_hybrid_manifest(
             patch: abi.patch,
             feature_bits: ogma_embedding::FEATURE_NATIVE_ROOT_FRAMES
                 | ogma_embedding::FEATURE_NATIVE_EXECUTION_POLLS
-                | ogma_embedding::FEATURE_PROPERTY_READS,
+                | ogma_embedding::FEATURE_PROPERTY_READS
+                | ogma_embedding::FEATURE_PROPERTY_WRITES,
         },
         feature_flags: BTreeSet::new(),
         runtime_component_profile: None,
@@ -423,6 +498,11 @@ fn build_hybrid_manifest(
                 id: "ogm66-native-property-read".to_owned(),
                 relative_path: "ogma-native-property-read.o".to_owned(),
                 bytes: property_object_bytes,
+            },
+            NativeObjectInput {
+                id: "ogm52-native-property-write".to_owned(),
+                relative_path: "ogma-native-property-write.o".to_owned(),
+                bytes: property_write_object_bytes,
             },
             NativeObjectInput {
                 id: "ogm66-native-transition".to_owned(),
@@ -539,6 +619,22 @@ fn property_read_object_inventory(path: &Path) -> Result<(usize, usize, usize, V
     )
 }
 
+fn property_write_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+    object_inventory_with_symbols(
+        path,
+        BTreeSet::from([
+            "ogma_context_set_property".to_owned(),
+            "ogma_context_release_value".to_owned(),
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_retain_root".to_owned(),
+            "ogma_native_frame_safepoint".to_owned(),
+        ]),
+        native_gc_codegen::PROPERTY_WRITE_ENTRY_SYMBOL,
+        native_gc_codegen::PROPERTY_WRITE_METADATA_SYMBOL,
+    )
+}
+
 fn cfg_join_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
     object_inventory_with_symbols(
         path,
@@ -598,6 +694,7 @@ struct NativeCandidateObjects<'a> {
     allocation: &'a Path,
     cfg_join: &'a Path,
     property_read: &'a Path,
+    property_write: &'a Path,
     transition: &'a Path,
     execution: &'a Path,
 }
@@ -631,6 +728,8 @@ fn link_and_run_host(
         .arg(format!("link-arg={}", objects.cfg_join.display()))
         .arg("-C")
         .arg(format!("link-arg={}", objects.property_read.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", objects.property_write.display()))
         .arg("-C")
         .arg(format!("link-arg={}", objects.transition.display()))
         .arg("-C")
@@ -692,6 +791,10 @@ fn link_and_run_host(
         "{backend} linked Runtime host did not execute native property-read proof\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     ensure!(
+        stdout.contains("OGM52_NATIVE_PROPERTY_WRITE_OK"),
+        "{backend} linked Runtime host did not execute native property-write proof\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    ensure!(
         stdout.contains("OGM65_NATIVE_GC_OK")
             && stdout.contains("OGM66_NATIVE_INTERPRETER_OK")
             && stdout.contains("OGM67_NATIVE_EXECUTION_OK")
@@ -716,11 +819,15 @@ fn emit_candidate(
     let cfg_repeated_path = backend_dir.join("ogma-native-gc-cfg-join-repeat.o");
     let property_object_path = backend_dir.join("ogma-native-property-read.o");
     let property_repeated_path = backend_dir.join("ogma-native-property-read-repeat.o");
+    let property_write_object_path = backend_dir.join("ogma-native-property-write.o");
+    let property_write_repeated_path = backend_dir.join("ogma-native-property-write-repeat.o");
     let transition_object_path = backend_dir.join("ogma-native-interpreter-transition.o");
     let transition_repeated_path = backend_dir.join("ogma-native-interpreter-transition-repeat.o");
     let cfg_function = lower_native_gc_join_fixture()?;
     let property_function = lower_native_gc_property_fixture()?;
     let property_plan = native_gc_codegen::build_codegen_plan(&property_function)?;
+    let property_write_function = lower_native_gc_property_write_fixture()?;
+    let property_write_plan = native_gc_codegen::build_codegen_plan(&property_write_function)?;
     let transition_function = lower_native_reentrant_call_fixture()?;
     let transition_plan =
         native_gc_codegen::build_reentrant_call_codegen_plan(&transition_function)?;
@@ -743,6 +850,16 @@ fn emit_candidate(
                 .context("emit Cranelift OGM-66 static property-read object")?;
             native_gc_codegen::emit_cranelift(&property_function, &property_repeated_path)
                 .context("repeat Cranelift OGM-66 static property-read emission")?;
+            native_gc_codegen::emit_cranelift(
+                &property_write_function,
+                &property_write_object_path,
+            )
+            .context("emit Cranelift OGM-52 static property-write object")?;
+            native_gc_codegen::emit_cranelift(
+                &property_write_function,
+                &property_write_repeated_path,
+            )
+            .context("repeat Cranelift OGM-52 static property-write emission")?;
             native_gc_codegen::emit_reentrant_call_cranelift(
                 &transition_function,
                 &transition_object_path,
@@ -771,6 +888,10 @@ fn emit_candidate(
                 .context("emit LLVM OGM-66 static property-read object")?;
             native_gc_codegen::emit_llvm(&property_function, &property_repeated_path)
                 .context("repeat LLVM OGM-66 static property-read emission")?;
+            native_gc_codegen::emit_llvm(&property_write_function, &property_write_object_path)
+                .context("emit LLVM OGM-52 static property-write object")?;
+            native_gc_codegen::emit_llvm(&property_write_function, &property_write_repeated_path)
+                .context("repeat LLVM OGM-52 static property-write emission")?;
             native_gc_codegen::emit_reentrant_call_llvm(
                 &transition_function,
                 &transition_object_path,
@@ -807,6 +928,12 @@ fn emit_candidate(
         property_object_bytes == property_repeated_bytes,
         "{backend} OGM-66 static property-read object emission is not deterministic"
     );
+    let property_write_object_bytes = fs::read(&property_write_object_path)?;
+    let property_write_repeated_bytes = fs::read(&property_write_repeated_path)?;
+    ensure!(
+        property_write_object_bytes == property_write_repeated_bytes,
+        "{backend} OGM-52 static property-write object emission is not deterministic"
+    );
     let transition_object_bytes = fs::read(&transition_object_path)?;
     let transition_repeated_bytes = fs::read(&transition_repeated_path)?;
     ensure!(
@@ -830,6 +957,16 @@ fn emit_candidate(
     let (property_sections, property_symbols, property_relocations, property_required_symbols) =
         property_read_object_inventory(&property_object_path)?;
     let property_metadata_size = native_gc_codegen::metadata_bytes(&property_plan)?.len();
+    let property_write_object_crc32 =
+        format!("{:08x}", crc32fast::hash(&property_write_object_bytes));
+    let (
+        property_write_sections,
+        property_write_symbols,
+        property_write_relocations,
+        property_write_required_symbols,
+    ) = property_write_object_inventory(&property_write_object_path)?;
+    let property_write_metadata_size =
+        native_gc_codegen::metadata_bytes(&property_write_plan)?.len();
     let transition_object_crc32 = format!("{:08x}", crc32fast::hash(&transition_object_bytes));
     let (
         transition_sections,
@@ -899,6 +1036,7 @@ fn emit_candidate(
             root,
             &object_path,
             &property_object_path,
+            &property_write_object_path,
             &transition_object_path,
         )?;
     let (host, host_stdout) = link_and_run_host(
@@ -907,6 +1045,7 @@ fn emit_candidate(
             allocation: &object_path,
             cfg_join: &cfg_object_path,
             property_read: &property_object_path,
+            property_write: &property_write_object_path,
             transition: &transition_object_path,
             execution: &execution_object_path,
         },
@@ -916,8 +1055,33 @@ fn emit_candidate(
     fs::remove_file(&repeated_path).ok();
     fs::remove_file(&cfg_repeated_path).ok();
     fs::remove_file(&property_repeated_path).ok();
+    fs::remove_file(&property_write_repeated_path).ok();
     fs::remove_file(&transition_repeated_path).ok();
     fs::remove_file(&execution_repeated_path).ok();
+    let property_write_evidence = json!({
+        "object_file": property_write_object_path.display().to_string(),
+        "object_size_bytes": property_write_object_bytes.len(),
+        "object_crc32": property_write_object_crc32,
+        "object_sections": property_write_sections,
+        "object_symbols": property_write_symbols,
+        "object_relocations": property_write_relocations,
+        "required_runtime_symbols": property_write_required_symbols,
+        "deterministic_reemission": true,
+        "metadata_bytes": property_write_metadata_size,
+        "function_id": property_write_plan.function_id,
+        "operation_id": property_write_plan.operation_id,
+        "static_key": property_write_plan.property_key,
+        "assigned_value": property_write_plan.property_value,
+        "receiver_kind": "object",
+        "root_slot_count": property_write_plan.root_slot_count,
+        "entry_root_count": property_write_plan.entry.live_slots.len(),
+        "entry_live_slots": property_write_plan.entry.live_slots,
+        "before_operation_live_slots": property_write_plan.before_operation.live_slots,
+        "after_operation_live_slots": property_write_plan.after_operation.live_slots,
+        "return_live_slots": property_write_plan.function_return.live_slots,
+        "cleanup_live_slots": property_write_plan.cleanup.live_slots,
+        "runtime_execution": "passed"
+    });
     let property_read_evidence = json!({
         "object_file": property_object_path.display().to_string(),
         "object_size_bytes": property_object_bytes.len(),
@@ -993,6 +1157,7 @@ fn emit_candidate(
         "cfg_join_root_slot_count": cfg_plan.root_slot_count,
         "cfg_join_safepoints": cfg_safepoints,
         "ogm66_property_read": property_read_evidence,
+        "ogm52_property_write": property_write_evidence,
         "ogm66_transition_object_file": transition_object_path.display().to_string(),
         "ogm66_transition_object_size_bytes": transition_object_bytes.len(),
         "ogm66_transition_object_crc32": transition_object_crc32,
@@ -1078,6 +1243,7 @@ fn main() -> Result<()> {
         "ogm68_hybrid_proof_scope": "per-function manifest selection binds a native AOT function and its verified OGMB fallback, plus a native OGM-66 interpreter-transition module entry; the real Runtime executes both fallback paths and the linked native/interpreter transition; dynamic addition remains portable",
         "ogm66_transition_proof_scope": "one synchronous explicit-receiver Core IR js.call with callback-scoped boxed handles is lowered through the shared Runtime ABI 1.2 adapter and precise native shadow-root maps; all other js.call forms, js.construct and host.call remain portable fallback",
         "ogm66_property_read_proof_scope": "one static named js.get_property from a proven ObjectRef receiver is lowered through callback-scoped ABI 1.5 Runtime property access; the same Core IR is compiled to portable OGMB and both paths return the same own data property under forced GC",
+        "ogm52_property_write_proof_scope": "one static named js.set_property to a proven ObjectRef receiver is lowered through callback-scoped ABI 1.6 Runtime mutation; the same Core IR is compiled to portable OGMB, both paths return the assigned managed object, both native input roots remain live across forced GC and dynamic/computed writes remain portable",
         "ogm67_execution_proof_scope": "canonical verified Core IR Number/F64 loop with one canonical work unit per operation/CFG edge, entry/back-edge/safepoint polling and exact empty GC root maps; production backend selection remains disabled",
         "production_backend_selected": false,
         "target": target,

@@ -447,3 +447,31 @@ when ownership is transferred to the frame/result boundary.
 The capability is independently negotiated through FEATURE_PROPERTY_READS;
 a consumer requiring it must not silently fall back to assuming the symbol
 exists on an ABI 1.4 Runtime.
+
+## Production ABI 1.6 - callback-scoped named-property writes (OGM-52)
+
+The production embedding ABI advertises **1.6.0** and the optional
+FEATURE_PROPERTY_WRITES bit. ABI 1.5 clients remain compatible when they do
+not require this feature. The additive revision introduces
+ogma_context_set_property without changing any existing record layout,
+calling convention or completion structure.
+
+The helper resolves both the receiver and assigned value from the active
+owner-thread callback's opaque handle registry, validates a bounded UTF-8
+static key, and delegates the write to HostCallContext::write_property and
+the shared Heap. Both callback-scoped handles remain borrowed and valid for
+the duration of the helper call. The setter never exposes raw managed
+pointers, object layouts, shape IDs or property storage to native code.
+
+Native lowering may select only a verified js.set_property with a static
+UTF-8 key, a receiver proven as ObjectRef/ArrayRef/FunctionRef, and a boxed
+assigned value/result. Its before-operation shadow-root map must retain
+both values; the result map must retain the assigned value returned by the
+Core IR operation. Dynamic keys, unproven/primitive receivers, computed
+element writes, local exception edges, suspension and object semantics not
+implemented by the current Runtime remain portable.
+
+The helper preserves the current Runtime's write behavior and error path;
+it does not claim support for accessors or Proxy traps that the object model
+does not implement. FEATURE_PROPERTY_WRITES is independently negotiated;
+consumers must require it before using the new symbol.

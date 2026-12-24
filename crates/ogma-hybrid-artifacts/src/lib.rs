@@ -3488,7 +3488,7 @@ mod tests {
                 "1.0.0",
                 1,
                 3,
-                5,
+                6,
                 BTreeSet::from([target.clone()]),
                 requirements.clone(),
                 BTreeSet::new(),
@@ -3642,7 +3642,7 @@ mod tests {
                 "1.0.0",
                 1,
                 3,
-                5,
+                6,
                 BTreeSet::from([target_lexicon::HOST.to_string()]),
                 BTreeSet::from(["native.crypto.digest".to_owned()]),
                 BTreeSet::new(),
@@ -3673,7 +3673,7 @@ mod tests {
                 "1.0.0",
                 1,
                 3,
-                5,
+                6,
                 BTreeSet::from([target_lexicon::HOST.to_string()]),
                 BTreeSet::from(["native.crypto.dev-only".to_owned()]),
                 BTreeSet::new(),
@@ -4805,7 +4805,7 @@ mod tests {
                 .contains("does not match application target")
         );
         let mut wrong_abi = input.clone();
-        wrong_abi.runtime_abi.minimum_minor = 6;
+        wrong_abi.runtime_abi.minimum_minor = 7;
         assert!(
             build_manifest(wrong_abi)
                 .unwrap_err()

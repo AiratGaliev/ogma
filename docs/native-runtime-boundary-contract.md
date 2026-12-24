@@ -395,3 +395,30 @@ inline/tail-call reconstruction and native unwind/exception metadata remain
 unsupported. Neither candidate is selected as the production backend:
 OGM-62 remains NO-GO. This proof does not claim native-AOT execution on Windows,
 macOS or ARM64 and does not replace the OGM-80 real-IDE acceptance.
+
+
+## OGM-52 ? Static named-property writes through the shared Runtime (ABI 1.6)
+
+Embedding ABI 1.6 adds the independently negotiated FEATURE_PROPERTY_WRITES
+capability and ogma_context_set_property. The helper accepts callback-scoped
+opaque receiver/value handles and a bounded UTF-8 key, resolves both handles
+against the active Runtime and delegates mutation to HostCallContext::write_property
+and the shared Heap. It does not expose object layouts, shapes, property cells
+or raw managed pointers. The assigned-value handle is borrowed; the helper
+does not consume or release it.
+
+The current native proof admits only a verified js.set_property with a
+static key and a receiver proven as ObjectRef, ArrayRef or FunctionRef. The
+native shadow frame publishes both the receiver and assigned value before the
+Runtime helper. The Core IR assignment result is then published in its own
+result slot, preserving the ECMAScript value-of-assignment contract. The
+linked proof forces collection before and after the setter and at the return
+safepoint, compares the result and property value with portable OGMB, and
+checks callback handle validation and frame cleanup.
+
+Computed element writes, dynamic keys, primitive/unproven receivers, local
+exception handlers, suspension, accessors and Proxy traps remain portable or
+unimplemented according to the current Runtime object model. This is a
+bounded host proof on x86_64-unknown-linux-gnu; it does not select a
+production backend, approve a product target matrix or claim broad consumer
+AOT eligibility. OGM-62 remains NO-GO.

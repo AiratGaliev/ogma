@@ -265,3 +265,24 @@ cross-target or ARM64 support is inferred by this host-native result. The OGM-64
 CI artifact retains both objects, manifests, linked Rust host executables and the
 machine-readable report. The production interpreter-only dependency graph remains
 unchanged; its existing Fast-CI dependency boundary checks continue to run.
+
+
+## OGM-52 ? Static named-property write proof
+
+The OGM-52 extension to the OGM-65/66/67/68 linked Runtime proof admits one
+verified Core IR js.set_property profile: a static UTF-8 key, a proven
+ObjectRef/ArrayRef/FunctionRef receiver and a boxed assigned value. The
+generated Cranelift and LLVM candidates call the additive ABI 1.6
+ogma_context_set_property helper; mutation remains owned by the shared
+Runtime and no managed object layout is exposed to native code.
+
+The five-safepoint OGMGC01 plan uses three frame slots: receiver, assigned
+value and assignment result. The entry and pre-operation maps keep both input
+values live; post-operation and return maps keep the assigned value live in
+its distinct result slot. The linked Rust host compares portable and native
+execution under forced collection and checks invalid UTF-8/oversized keys,
+primitive receivers, stale assigned-value handles and frame cleanup.
+Dynamic/computed writes and unsupported object semantics remain portable.
+The proof remains host-only on x86_64-unknown-linux-gnu; it does not change
+the OGM-62 NO-GO production-backend decision or establish product target
+support.

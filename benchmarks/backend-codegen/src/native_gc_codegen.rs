@@ -34,6 +34,8 @@ pub const ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
 pub const METADATA_SYMBOL: &str = "ogma_ogm65_native_gc_metadata";
 pub const PROPERTY_ENTRY_SYMBOL: &str = "ogma_ogm65_property_probe";
 pub const PROPERTY_METADATA_SYMBOL: &str = "ogma_ogm65_property_gc_metadata";
+pub const PROPERTY_WRITE_ENTRY_SYMBOL: &str = "ogma_ogm65_property_write_probe";
+pub const PROPERTY_WRITE_METADATA_SYMBOL: &str = "ogma_ogm65_property_write_gc_metadata";
 pub const CFG_JOIN_ENTRY_SYMBOL: &str = "ogma_ogm65_cfg_join_probe";
 pub const CFG_JOIN_METADATA_SYMBOL: &str = "ogma_ogm65_cfg_gc_metadata";
 pub const COLLECT_FLAG: u32 = 1;
@@ -60,6 +62,8 @@ pub enum NativeGcOperationKind {
     ObjectCreate,
     /// Static named-property lookup delegated to the shared Runtime.
     GetProperty,
+    /// Static named-property write delegated to the shared Runtime.
+    SetProperty,
 }
 
 /// Validated codegen inputs derived from the real native lowering output.
@@ -69,8 +73,10 @@ pub struct NativeGcCodegenPlan {
     pub root_slot_count: u32,
     pub operation_kind: NativeGcOperationKind,
     pub operation_id: String,
-    /// Static UTF-8 key embedded in the property-read native object.
+    /// Static UTF-8 key embedded in the property-read/write native object.
     pub property_key: Option<String>,
+    /// Assigned-value SSA identity for the property-write profile.
+    pub property_value: Option<String>,
     pub entry: NativeGcMetadataMap,
     pub before_operation: NativeGcMetadataMap,
     pub after_operation: NativeGcMetadataMap,
@@ -277,23 +283,30 @@ pub fn build_reentrant_call_codegen_plan(
 pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPlan> {
     verify_native_function(function).context("verify Core IR-derived native function")?;
     ensure!(
-        function.parameters.len() == 1,
-        "GC proof supports one managed entry parameter"
+        matches!(function.parameters.len(), 1 | 2),
+        "GC proof supports one managed entry parameter or a receiver/value pair"
     );
     ensure!(
-        format!("{:?}", function.parameters[0].value_type) == "GcRef"
-            && format!("{:?}", function.return_type) == "GcRef",
-        "GC proof requires ObjectRef/GcRef input and return types"
+        function
+            .parameters
+            .iter()
+            .all(|parameter| parameter.value_type == NativeType::GcRef)
+            && function.return_type == NativeType::GcRef,
+        "GC proof requires opaque GcRef inputs and return type"
     );
     ensure!(
         function.blocks.len() == 1,
         "GC proof currently supports one basic block"
     );
     let block = &function.blocks[0];
-    let (operation_kind, operation_id, source_value, destination_value, property_key) = match block
-        .instructions
-        .as_slice()
-    {
+    let (
+        operation_kind,
+        operation_id,
+        source_value,
+        destination_value,
+        property_key,
+        property_value,
+    ) = match block.instructions.as_slice() {
         [instruction] => match &instruction.operation {
             NativeOperation::Copy { value } => {
                 ensure!(
@@ -312,6 +325,7 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
                     instruction.id.clone(),
                     value.clone(),
                     instruction.result.clone(),
+                    None,
                     None,
                 )
             }
@@ -355,9 +369,59 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
                     object.clone(),
                     instruction.result.clone(),
                     Some(key.clone()),
+                    None,
                 )
             }
-            _ => anyhow::bail!("GC single-operation proof requires a copy or static property read"),
+            NativeOperation::SetProperty {
+                object,
+                value,
+                key,
+                receiver_kind,
+            } => {
+                ensure!(
+                    function.parameters.len() == 2
+                        && function.parameters[0].id == *object
+                        && function.parameters[1].id == *value
+                        && instruction.core_ir_operation == "js.set_property"
+                        && instruction.operands == vec![object.clone(), value.clone()]
+                        && instruction.result_type == function.return_type
+                        && instruction
+                            .attributes
+                            .get("key")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(key.as_str())
+                        && key.len() <= MAX_NATIVE_PROPERTY_KEY_BYTES
+                        && matches!(
+                            receiver_kind,
+                            NativeObjectKind::Object
+                                | NativeObjectKind::Array
+                                | NativeObjectKind::Function
+                        )
+                        && instruction.effects.may_allocate
+                        && instruction.effects.may_gc
+                        && instruction.effects.may_throw
+                        && !instruction.effects.may_suspend
+                        && instruction.effects.may_call_host
+                        && instruction.effects.may_reenter
+                        && instruction.effects.may_mutate_shape,
+                    "property-write proof requires a boxed receiver/value pair and a GC-capable static-key Runtime helper"
+                );
+                ensure!(
+                    matches!(&block.terminator, NativeTerminator::Return { value: returned, .. } if returned == &instruction.result),
+                    "property-write proof expects the assigned value to be returned"
+                );
+                (
+                    NativeGcOperationKind::SetProperty,
+                    instruction.id.clone(),
+                    object.clone(),
+                    instruction.result.clone(),
+                    Some(key.clone()),
+                    Some(value.clone()),
+                )
+            }
+            _ => anyhow::bail!(
+                "GC single-operation proof requires a copy or static property read/write"
+            ),
         },
         [allocation, keep_input_live] => {
             ensure!(
@@ -390,10 +454,11 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
                 function.parameters[0].id.clone(),
                 allocation.result.clone(),
                 None,
+                None,
             )
         }
         _ => anyhow::bail!(
-            "GC proof accepts a copy, static property read or allocation-plus-live-input profile"
+            "GC proof accepts a copy, static property read/write or allocation-plus-live-input profile"
         ),
     };
 
@@ -415,26 +480,53 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         .iter()
         .find(|root| root.value_id == destination_value)
         .context("native GC liveness omitted the operation destination")?;
-    ensure!(
-        source.slot == 0 && destination.slot == 1,
-        "proof expects source/destination slots [0, 1]"
-    );
-    ensure!(
-        function.gc_frame.root_slot_count == 2,
-        "proof expects two precise native root slots"
-    );
-    ensure!(
-        entry.live_slots == vec![source.slot],
-        "entry map does not keep the argument live"
-    );
-    ensure!(
-        before_operation.live_slots == vec![source.slot],
-        "pre-operation map does not keep the managed input live"
-    );
+    let assigned_value = property_value
+        .as_ref()
+        .map(|value_id| {
+            function
+                .gc_frame
+                .roots
+                .iter()
+                .find(|root| root.value_id == *value_id)
+                .with_context(|| "native GC liveness omitted the assigned property value")
+        })
+        .transpose()?;
+    if operation_kind == NativeGcOperationKind::SetProperty {
+        let assigned_value =
+            assigned_value.context("property-write plan omitted its assigned value")?;
+        ensure!(
+            function.gc_frame.root_slot_count == 3
+                && source.slot == 0
+                && assigned_value.slot == 1
+                && destination.slot == 2,
+            "property-write proof expects receiver/value/result slots [0, 1, 2]"
+        );
+        ensure!(
+            entry.live_slots == vec![source.slot, assigned_value.slot],
+            "entry map must keep receiver and assigned value live"
+        );
+        ensure!(
+            before_operation.live_slots == vec![source.slot, assigned_value.slot],
+            "pre-write map must keep receiver and assigned value live"
+        );
+    } else {
+        ensure!(
+            function.gc_frame.root_slot_count == 2 && source.slot == 0 && destination.slot == 1,
+            "proof expects source/destination slots [0, 1]"
+        );
+        ensure!(
+            entry.live_slots == vec![source.slot],
+            "entry map does not keep the argument live"
+        );
+        ensure!(
+            before_operation.live_slots == vec![source.slot],
+            "pre-operation map does not keep the managed input live"
+        );
+    }
     let expected_after = match operation_kind {
-        NativeGcOperationKind::Copy | NativeGcOperationKind::GetProperty => {
-            vec![destination.slot]
-        }
+        NativeGcOperationKind::Copy
+        | NativeGcOperationKind::GetProperty
+        | NativeGcOperationKind::SetProperty => vec![destination.slot],
         NativeGcOperationKind::ObjectCreate => vec![source.slot, destination.slot],
     };
     ensure!(
@@ -460,6 +552,7 @@ pub fn build_codegen_plan(function: &NativeFunction) -> Result<NativeGcCodegenPl
         operation_kind,
         operation_id,
         property_key,
+        property_value,
         entry,
         before_operation,
         after_operation,
@@ -805,9 +898,15 @@ pub fn metadata_bytes(plan: &NativeGcCodegenPlan) -> Result<Vec<u8>> {
         &plan.function_return,
         &plan.cleanup,
     ];
-    ensure!(plan.function_id != 0 && plan.root_slot_count == 2);
+    ensure!(
+        plan.function_id != 0 && matches!(plan.root_slot_count, 2 | 3),
+        "native GC proof metadata supports two-slot profiles and three-slot property writes"
+    );
     for map in maps {
-        ensure!(map.live_slots.len() <= plan.root_slot_count as usize);
+        ensure!(
+            map.live_slots.len() <= 2,
+            "OGMGC01 stores at most two live slot indexes per safepoint map"
+        );
         ensure!(map.live_slots.windows(2).all(|pair| pair[0] < pair[1]));
         ensure!(
             map.live_slots
@@ -868,6 +967,9 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
     let metadata_bytes = metadata_bytes(&plan)?;
     let (entry_symbol, metadata_symbol) = match plan.operation_kind {
         NativeGcOperationKind::GetProperty => (PROPERTY_ENTRY_SYMBOL, PROPERTY_METADATA_SYMBOL),
+        NativeGcOperationKind::SetProperty => {
+            (PROPERTY_WRITE_ENTRY_SYMBOL, PROPERTY_WRITE_METADATA_SYMBOL)
+        }
         NativeGcOperationKind::Copy | NativeGcOperationKind::ObjectCreate => {
             (ENTRY_SYMBOL, METADATA_SYMBOL)
         }
@@ -973,8 +1075,15 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let root0_handle = builder.ins().iadd_imm_u(roots, ROOT_VALUE_OFFSET);
         let root1_entry = builder.ins().iadd_imm_u(roots, ROOT_SLOT_BYTES);
         let root1_handle = builder.ins().iadd_imm_u(root1_entry, ROOT_VALUE_OFFSET);
+        let root2_entry = builder.ins().iadd_imm_u(roots, ROOT_SLOT_BYTES * 2);
+        let root2_handle = builder.ins().iadd_imm_u(root2_entry, ROOT_VALUE_OFFSET);
         let one_root = builder.ins().iconst(types::I64, 1);
         let two_roots = builder.ins().iconst(types::I64, 2);
+        let entry_roots = if plan.operation_kind == NativeGcOperationKind::SetProperty {
+            two_roots
+        } else {
+            one_root
+        };
         let no_roots = builder.ins().iconst(types::I64, 0);
         let collect = builder.ins().iconst(types::I32, COLLECT_FLAG as i64);
         let entry_safepoint = builder.ins().iconst(types::I32, plan.entry.id as i64);
@@ -990,6 +1099,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
         let cleanup_safepoint = builder.ins().iconst(types::I32, plan.cleanup.id as i64);
         let slot_zero = builder.ins().iconst(types::I32, 0);
         let slot_one = builder.ins().iconst(types::I32, 1);
+        let slot_two = builder.ins().iconst(types::I32, 2);
         let mut aggregate = builder.ins().iconst(types::I32, 0);
 
         // Diagnostic-only sequence tag for the bounded property-read proof.
@@ -1019,7 +1129,10 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 // Stop immediately: a later allocation or collection must never run
                 // after a failed frame registration or safepoint publication. The
                 // active callback guard unwinds any frame that remains registered.
-                let failure_status = if plan.operation_kind == NativeGcOperationKind::GetProperty {
+                let failure_status = if matches!(
+                    plan.operation_kind,
+                    NativeGcOperationKind::GetProperty | NativeGcOperationKind::SetProperty
+                ) {
                     builder
                         .ins()
                         .iadd_imm_u(status, 0x4f47_0000_i64 | (helper_stage << 8))
@@ -1041,7 +1154,7 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                 descriptor,
                 entry_safepoint,
                 roots,
-                one_root,
+                entry_roots,
                 frame_out,
             ],
             aggregate,
@@ -1272,6 +1385,157 @@ pub fn emit_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
                     aggregate,
                 );
             }
+            NativeGcOperationKind::SetProperty => {
+                let set_property = imported_signature(
+                    &mut module,
+                    "ogma_context_set_property",
+                    &[
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                        types::I64,
+                    ],
+                )?;
+                // Reacquire both boxed inputs from the registered native frame. They
+                // remain live across the setter because the Runtime may allocate/collect.
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root1_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_zero, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_one, root1_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        before_safepoint,
+                        collect,
+                        roots,
+                        two_roots,
+                    ],
+                    aggregate,
+                );
+                let key_data =
+                    property_key_data.context("property-write plan omitted its embedded key")?;
+                let key_global = module.declare_data_in_func(key_data, builder.func);
+                let key_pointer = builder.ins().symbol_value(types::I64, key_global);
+                let key_length = builder.ins().iconst(
+                    types::I64,
+                    plan.property_key
+                        .as_ref()
+                        .context("property-write key is missing")?
+                        .len() as i64,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    set_property,
+                    &[
+                        runtime,
+                        context_handle,
+                        root0_handle,
+                        root1_handle,
+                        key_pointer,
+                        key_length,
+                    ],
+                    aggregate,
+                );
+                // Assignment evaluates to the assigned value. Publish a distinct SSA
+                // result slot using the Runtime-owned frame value.
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_one, root2_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root0_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root1_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        after_safepoint,
+                        collect,
+                        root2_entry,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    safepoint,
+                    &[
+                        runtime,
+                        context_handle,
+                        frame_out,
+                        return_safepoint,
+                        collect,
+                        root2_entry,
+                        one_root,
+                    ],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    retain,
+                    &[runtime, context_handle, frame_out, slot_two, result_handle],
+                    aggregate,
+                );
+                aggregate = call_helper(
+                    &mut builder,
+                    &mut module,
+                    release,
+                    &[runtime, context_handle, root2_handle],
+                    aggregate,
+                );
+            }
             NativeGcOperationKind::ObjectCreate => {
                 let create_object = imported_signature(
                     &mut module,
@@ -1469,6 +1733,9 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
     let metadata_bytes = metadata_bytes(&plan)?;
     let (entry_symbol, metadata_symbol) = match plan.operation_kind {
         NativeGcOperationKind::GetProperty => (PROPERTY_ENTRY_SYMBOL, PROPERTY_METADATA_SYMBOL),
+        NativeGcOperationKind::SetProperty => {
+            (PROPERTY_WRITE_ENTRY_SYMBOL, PROPERTY_WRITE_METADATA_SYMBOL)
+        }
         NativeGcOperationKind::Copy | NativeGcOperationKind::ObjectCreate => {
             (ENTRY_SYMBOL, METADATA_SYMBOL)
         }
@@ -1605,8 +1872,29 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             "root1_handle",
         )?
     };
+    let root2_entry = unsafe {
+        builder.build_gep(
+            context.i8_type(),
+            roots,
+            &[i64_type.const_int((ROOT_SLOT_BYTES * 2) as u64, false)],
+            "root2_entry",
+        )?
+    };
+    let root2_handle = unsafe {
+        builder.build_gep(
+            context.i8_type(),
+            root2_entry,
+            &[i64_type.const_int(ROOT_VALUE_OFFSET as u64, false)],
+            "root2_handle",
+        )?
+    };
     let one_root = i64_type.const_int(1, false);
     let two_roots = i64_type.const_int(2, false);
+    let entry_roots = if plan.operation_kind == NativeGcOperationKind::SetProperty {
+        two_roots
+    } else {
+        one_root
+    };
     let property_key_global = if let Some(key) = plan.property_key.as_deref() {
         let mut bytes = key.as_bytes().to_vec();
         bytes.push(0);
@@ -1640,7 +1928,7 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
             descriptor.into(),
             i32_type.const_int(plan.entry.id as u64, false).into(),
             roots.into(),
-            one_root.into(),
+            entry_roots.into(),
             frame_out.into(),
         ],
         aggregate,
@@ -1940,6 +2228,201 @@ pub fn emit_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
                 &[runtime.into(), context_handle.into(), root1_handle.into()],
                 aggregate,
                 "release_named_property_result_handle",
+            )?;
+        }
+        NativeGcOperationKind::SetProperty => {
+            let set_property = module.add_function(
+                "ogma_context_set_property",
+                llvm_helper_type(
+                    &context,
+                    &[
+                        pointer_type,
+                        pointer_type,
+                        pointer_type,
+                        pointer_type,
+                        pointer_type,
+                        i64_type.into(),
+                    ],
+                ),
+                None,
+            );
+            // Reacquire both boxed inputs from the registered native frame.
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                release,
+                &[runtime.into(), context_handle.into(), root0_handle.into()],
+                aggregate,
+                "release_initial_receiver_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                release,
+                &[runtime.into(), context_handle.into(), root1_handle.into()],
+                aggregate,
+                "release_initial_assigned_value_handle",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_zero().into(),
+                    root0_handle.into(),
+                ],
+                aggregate,
+                "reacquire_receiver_root",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(1, false).into(),
+                    root1_handle.into(),
+                ],
+                aggregate,
+                "reacquire_assigned_value_root",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type
+                        .const_int(plan.before_operation.id as u64, false)
+                        .into(),
+                    collect.into(),
+                    roots.into(),
+                    two_roots.into(),
+                ],
+                aggregate,
+                "gc_before_named_property_write",
+            )?;
+            let key_global =
+                property_key_global.context("property-write plan omitted its embedded key")?;
+            let key_pointer = key_global.as_pointer_value();
+            let key_length = i64_type.const_int(
+                plan.property_key
+                    .as_ref()
+                    .context("property-write key is missing")?
+                    .len() as u64,
+                false,
+            );
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                set_property,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    root0_handle.into(),
+                    root1_handle.into(),
+                    key_pointer.into(),
+                    key_length.into(),
+                ],
+                aggregate,
+                "runtime_named_property_write",
+            )?;
+            // Assignment evaluates to its assigned value. Publish a separate SSA
+            // result slot from the Runtime-owned second input before dropping it.
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(1, false).into(),
+                    root2_handle.into(),
+                ],
+                aggregate,
+                "publish_assigned_value_result",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                release,
+                &[runtime.into(), context_handle.into(), root0_handle.into()],
+                aggregate,
+                "release_dead_receiver_root",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                release,
+                &[runtime.into(), context_handle.into(), root1_handle.into()],
+                aggregate,
+                "release_assigned_value_input_root",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type
+                        .const_int(plan.after_operation.id as u64, false)
+                        .into(),
+                    collect.into(),
+                    root2_entry.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_after_named_property_write",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                safepoint,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type
+                        .const_int(plan.function_return.id as u64, false)
+                        .into(),
+                    collect.into(),
+                    root2_entry.into(),
+                    one_root.into(),
+                ],
+                aggregate,
+                "gc_at_named_property_write_return",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                retain,
+                &[
+                    runtime.into(),
+                    context_handle.into(),
+                    frame_out.into(),
+                    i32_type.const_int(2, false).into(),
+                    result_handle.into(),
+                ],
+                aggregate,
+                "transfer_named_property_write_return",
+            )?;
+            aggregate = call_llvm_helper(
+                &builder,
+                &context,
+                release,
+                &[runtime.into(), context_handle.into(), root2_handle.into()],
+                aggregate,
+                "release_named_property_write_result_handle",
             )?;
         }
         NativeGcOperationKind::ObjectCreate => {
@@ -3879,10 +4362,37 @@ mod tests {
 
         let bytes = metadata_bytes(&plan).expect("serialize named-property native GC maps");
         assert_eq!(bytes.len(), 152);
-        assert_eq!(&bytes[..8], b"OGMGC01\\0");
+        assert_eq!(&bytes[..8], b"OGMGC01\0");
         assert_eq!(read_u32(&bytes, 8), 152);
         assert_eq!(read_u32(&bytes, 24), 2);
         assert_eq!(read_u32(&bytes, 28), 5);
+    }
+
+    #[test]
+    fn property_write_codegen_plan_roots_both_inputs_and_returns_the_assigned_value() {
+        let function = lower_fixture(include_str!(
+            "../fixtures/ogm65-native-gc-property-write.json"
+        ));
+        let plan = build_codegen_plan(&function).expect("build named-property write GC plan");
+        assert_eq!(plan.operation_kind, NativeGcOperationKind::SetProperty);
+        assert_eq!(plan.operation_id, "write_static_property");
+        assert_eq!(plan.property_key.as_deref(), Some("score"));
+        assert_eq!(plan.property_value.as_deref(), Some("assigned"));
+        assert_eq!(plan.root_slot_count, 3);
+        assert_eq!(plan.entry.live_slots, vec![0, 1]);
+        assert_eq!(plan.before_operation.live_slots, vec![0, 1]);
+        assert_eq!(plan.after_operation.live_slots, vec![2]);
+        assert_eq!(plan.function_return.live_slots, vec![2]);
+        assert!(plan.cleanup.live_slots.is_empty());
+
+        let bytes = metadata_bytes(&plan).expect("serialize property-write native GC maps");
+        assert_eq!(bytes.len(), 152);
+        assert_eq!(&bytes[..8], b"OGMGC01\0");
+        assert_eq!(read_u32(&bytes, 8), 152);
+        assert_eq!(read_u32(&bytes, 24), 3);
+        assert_eq!(read_u32(&bytes, 28), 5);
+        assert_eq!(read_u32(&bytes, 32 + 2 * 24 + 8), 1);
+        assert_eq!(read_u32(&bytes, 32 + 2 * 24 + 16), 2);
     }
 
     #[test]
@@ -3907,7 +4417,7 @@ mod tests {
 
         let bytes = cfg_join_metadata_bytes(&plan).unwrap();
         assert_eq!(bytes.len(), 272);
-        assert_eq!(&bytes[..8], b"OGMGC01\\0");
+        assert_eq!(&bytes[..8], b"OGMGC01\0");
         assert_eq!(read_u32(&bytes, 8), 272);
         assert_eq!(read_u32(&bytes, 24), 4);
         assert_eq!(read_u32(&bytes, 28), 10);
