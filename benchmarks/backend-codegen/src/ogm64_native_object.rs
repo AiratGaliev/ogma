@@ -749,7 +749,7 @@ mod tests {
         let object_path = directory.join(format!("{stem}.{}", object_extension()));
         std::fs::write(
             &source_path,
-            "static double ogma_test_local(double left, double right) { return left + right; }\ndouble ogma_test_entry(double left, double right) { return left == right ? left : right; }\n",
+            "static double ogma_test_local(double left, double right) { return left + right; }\ndouble ogma_test_entry(double left, double right) { return ogma_test_local(left, right); }\n",
         )
         .unwrap();
 
@@ -1154,6 +1154,16 @@ mod tests {
     fn manifest_rejects_non_global_entry_points_and_unsupported_abis() {
         let bytes = compile_manifest_test_object();
         let (manifest, target) = manifest_for_test_object(&bytes);
+        let inventory = inspect_object(&bytes).unwrap();
+        assert!(
+            inventory.symbols.iter().any(|symbol| {
+                symbol.name == "ogma_test_local"
+                    && !symbol.undefined
+                    && symbol.kind == "Text"
+                    && !symbol.global
+            }),
+            "manifest test fixture must contain a non-global text definition"
+        );
 
         let mut local_entry = manifest.clone();
         local_entry.entry_point.symbol = "ogma_test_local".to_owned();
