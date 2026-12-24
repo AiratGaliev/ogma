@@ -371,9 +371,10 @@ fn validate_linked_execution_metadata(
     Ok(value)
 }
 
-fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
-    // SAFETY: the linked object defines this immutable, aligned data symbol.
-    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
+fn validate_metadata_value(
+    value: NativeGcMetadataV1,
+    function: &NativeFunction,
+) -> Result<NativeGcMetadataV1> {
     ensure!(
         value.magic == *b"OGMGC01\0",
         "linked object has no OGMGC01 metadata"
@@ -405,6 +406,22 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
         }
     }
     Ok(value)
+}
+
+fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
+    // SAFETY: the linked object defines this immutable, aligned data symbol.
+    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
+    validate_metadata_value(value, function)
+}
+
+fn validate_linked_property_write_metadata(
+    function: &NativeFunction,
+) -> Result<NativeGcMetadataV1> {
+    // SAFETY: the linked setter object defines this immutable, aligned metadata symbol.
+    let value = unsafe {
+        ptr::read(ptr::addr_of!(ogma_ogm65_property_write_gc_metadata))
+    };
+    validate_metadata_value(value, function)
 }
 
 fn validate_linked_cfg_metadata(function: &NativeFunction) -> Result<NativeGcCfgMetadataV1> {
@@ -1223,6 +1240,23 @@ unsafe extern "C-unwind" fn native_property_write_callback(
             return OgmaStatus::INTERNAL_ERROR;
         }
     };
+    let linked_metadata = match validate_linked_property_write_metadata(&function) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=metadata error={error:#}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+    };
+    if linked_metadata.root_slot_count != 3
+        || linked_metadata.maps[0].live_slots[..2] != [0, 1]
+        || linked_metadata.maps[1].live_slots[..2] != [0, 1]
+        || linked_metadata.maps[2].live_slots[0] != 2
+        || linked_metadata.maps[3].live_slots[0] != 2
+        || linked_metadata.maps[4].live_slot_count != 0
+    {
+        eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=metadata_liveness_mismatch");
+        return OgmaStatus::INTERNAL_ERROR;
+    }
     let descriptor = match RuntimeFrameDescriptor::new(&function) {
         Ok(value) => value,
         Err(error) => {
