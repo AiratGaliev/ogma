@@ -2817,8 +2817,7 @@ jobs:
 
           "$micromamba" create --yes --strict-channel-priority \
             --prefix "$prefix" --channel conda-forge \
-            "llvmdev=18.1.8=default_h9399c5b_12" \
-            "llvm-tools-18=18.1.8=default_h7797ef1_13"
+            "llvmdev=18.1.8=default_h9399c5b_12"
           llvm_config="$prefix/bin/llvm-config"
           test -x "$llvm_config"
           test "$("$llvm_config" --version)" = "18.1.8"
