@@ -4199,26 +4199,30 @@ fn compile_llvm_inner(
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
-    let (cpu, features) = if let Some(profile) = target_cpu_profile {
+    let (cpu, features): (String, String) = if let Some((cpu, features)) = target_cpu_profile {
         ensure!(
             target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
             "the x86-64 CPU baseline can only be emitted by an x86-64 host runner"
         );
-        profile
+        (cpu.to_owned(), features.to_owned())
     } else {
         let cpu = TargetMachine::get_host_cpu_name();
         let features = TargetMachine::get_host_cpu_features();
-        let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
+        let cpu = cpu
+            .to_str()
+            .context("LLVM host CPU name is not UTF-8")?
+            .to_owned();
         let features = features
             .to_str()
-            .context("LLVM CPU features are not UTF-8")?;
+            .context("LLVM CPU features are not UTF-8")?
+            .to_owned();
         (cpu, features)
     };
     let machine = target
         .create_target_machine(
             &triple,
-            cpu,
-            features,
+            &cpu,
+            &features,
             OptimizationLevel::Default,
             RelocMode::PIC,
             CodeModel::Default,

@@ -453,6 +453,16 @@ impl NativeObjectManifest {
     }
 }
 
+fn normalize_object_symbol_name(format: object::BinaryFormat, name: &str) -> String {
+    if format == object::BinaryFormat::MachO {
+        // Mach-O stores external C symbols with a leading underscore. The
+        // artifact manifest stores the canonical ABI symbol without it.
+        name.strip_prefix('_').unwrap_or(name).to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Parses and inventories the target object file's sections, symbols and relocations.
 pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     let file = object::File::parse(bytes).context("parse target-native object file")?;
