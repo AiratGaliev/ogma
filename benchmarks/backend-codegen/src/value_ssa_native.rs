@@ -3,7 +3,7 @@
 //! The generated function is a numeric lowering of the canonical
 //! positive-loop-carried-values Core IR fixture. It is deliberately not a
 //! production ECMAScript Runtime or a general Core IR compiler.
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{AbiParam, BlockArg, InstBuilder, MemFlagsData, Signature, Value, types},
     settings::{self, Configurable},

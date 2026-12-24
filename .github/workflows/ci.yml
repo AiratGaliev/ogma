@@ -1628,7 +1628,9 @@ jobs:
 
   ogm62-native-selection-evidence:
     name: OGM-62 same-Core-IR SIMD and DWARF5 feasibility
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend-evidence') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
+    needs:
+      - ogm64-native-object-link-proof
+    if: always() && github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend-evidence') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1703,6 +1705,7 @@ jobs:
           assert workload["canonical_core_ir_has_simd_types_or_ops"] is False
           assert workload["same_verified_native_plan_for_all_candidates"] is True
           assert workload["frontend_source_emitted"] is False
+          assert report["simd_comparison"]["target_cpu_baseline"] == "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled for every candidate"
           candidates = {item["name"]: item for item in report["simd_comparison"]["candidates"]}
           assert set(candidates) == {"cranelift_scalar", "cranelift_explicit_f64x2", "llvm_o2_auto_vectorizer"}
           for name, item in candidates.items():
@@ -1879,7 +1882,7 @@ jobs:
           }
           assert all(item["status"].startswith("approved;") for item in approved_targets.values())
           assert targets["minimum_cpu_baselines"] == "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled"
-          assert targets["target_validation"].startswith("pending exact-target")
+          assert targets["target_validation"].startswith("delegated to the exact-head OGM-64 target job matrix")
           assert "aarch64-unknown-linux-gnu" in targets["unverified_targets"]
           assert "aarch64-apple-darwin" in targets["unverified_targets"]
           assert targets["portable_interpreter_support_is_separate"] is True
@@ -2775,7 +2778,7 @@ jobs:
           prefix="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04"
           tinfo_package="$RUNNER_TEMP/libtinfo5_6.3-2ubuntu0.3_amd64.deb"
           curl --fail --location --retry 3 \
-            "https://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb" \
+            "https://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.3_amd64.deb" \
             --output "$tinfo_package"
           echo "4df4288404108f1a156d014e8764a064e977e34e6d44931ab60451694c03c90d  $tinfo_package" | sha256sum --check -
           test "$(dpkg-deb -f "$tinfo_package" Package)" = "libtinfo5"

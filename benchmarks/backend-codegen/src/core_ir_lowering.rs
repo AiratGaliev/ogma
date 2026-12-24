@@ -3956,10 +3956,29 @@ fn compile_cranelift_inner(
     ))
 }
 
-/// Compile one shared native plan into an LLVM PIC object.
+/// Compile the explicit F64X2 selection kernel using host CPU features.
+///
+/// Kept for historical local experiments. OGM-62's product comparison must use
+/// the reviewed generic x86-64/SSE2 baseline below.
 pub fn compile_cranelift_f64x2_selection_kernel(
     function: &NativeFunction,
     path: &Path,
+) -> Result<u64> {
+    compile_cranelift_f64x2_selection_kernel_inner(function, path, false)
+}
+
+/// Compile the explicit F64X2 selection kernel for the generic x86-64/SSE2 baseline.
+pub fn compile_cranelift_f64x2_selection_kernel_with_x86_64_baseline(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_f64x2_selection_kernel_inner(function, path, true)
+}
+
+fn compile_cranelift_f64x2_selection_kernel_inner(
+    function: &NativeFunction,
+    path: &Path,
+    x86_64_baseline: bool,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -4087,9 +4106,19 @@ pub fn compile_cranelift_f64x2_selection_kernel(
     flag_builder.set("opt_level", "speed")?;
     flag_builder.set("is_pic", "true")?;
     let flags = settings::Flags::new(flag_builder);
-    let isa = cranelift_native::builder()
-        .map_err(|error| anyhow!(error))?
-        .finish(flags)?;
+    let isa = if x86_64_baseline {
+        ensure!(
+            target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
+            "the x86-64 SIMD selection kernel can only be emitted by an x86-64 host runner"
+        );
+        cranelift_codegen::isa::lookup(target_lexicon::HOST.clone())
+            .map_err(|error| anyhow!("look up Cranelift x86-64 baseline ISA: {error}"))?
+            .finish(flags)?
+    } else {
+        cranelift_native::builder()
+            .map_err(|error| anyhow!(error))?
+            .finish(flags)?
+    };
     let mut module = ObjectModule::new(ObjectBuilder::new(
         isa,
         "ogma-62-simd-f64x2",
@@ -4182,6 +4211,16 @@ pub fn compile_llvm_with_passes(
 /// Compile an LLVM PIC object for the generic x86-64 CPU baseline.
 pub fn compile_llvm_with_x86_64_baseline(function: &NativeFunction, path: &Path) -> Result<u64> {
     compile_llvm_inner(function, path, None, None, Some(("x86-64", "")))
+}
+
+/// Compile an LLVM PIC object with the generic x86-64/SSE2 baseline and a
+/// caller-selected optimization pipeline (for example LLVM's default<O2>).
+pub fn compile_llvm_with_x86_64_baseline_and_passes(
+    function: &NativeFunction,
+    path: &Path,
+    pass_pipeline: Option<&str>,
+) -> Result<u64> {
+    compile_llvm_inner(function, path, pass_pipeline, None, Some(("x86-64", "")))
 }
 
 fn compile_llvm_inner(

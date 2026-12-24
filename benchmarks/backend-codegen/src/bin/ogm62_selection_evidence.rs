@@ -12,8 +12,10 @@ mod core_ir_lowering;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use core_ir_lowering::{
-    LoweringDecision, NativeFunction, compile_cranelift, compile_cranelift_f64x2_selection_kernel,
-    compile_llvm_with_passes, lower_function,
+    LoweringDecision, NativeFunction,
+    compile_cranelift_f64x2_selection_kernel_with_x86_64_baseline,
+    compile_cranelift_with_x86_64_baseline, compile_llvm_with_x86_64_baseline_and_passes,
+    lower_function,
 };
 use gimli::{
     Encoding, Format, LineEncoding, LittleEndian,
@@ -672,8 +674,10 @@ fn run_loop_shaped_profile(
     let llvm_object = artifact_dir.join("ogm62-loop-llvm-o2.o");
     let cranelift_shared = artifact_dir.join("libogm62-loop-cranelift-scalar.so");
     let llvm_shared = artifact_dir.join("libogm62-loop-llvm-o2.so");
-    let cranelift_compile_ns = compile_cranelift(&function, &cranelift_object)?;
-    let llvm_compile_ns = compile_llvm_with_passes(&function, &llvm_object, Some("default<O2>"))?;
+    let cranelift_compile_ns =
+        compile_cranelift_with_x86_64_baseline(&function, &cranelift_object)?;
+    let llvm_compile_ns =
+        compile_llvm_with_x86_64_baseline_and_passes(&function, &llvm_object, Some("default<O2>"))?;
     let cranelift_link_ns = link_shared(&[&cranelift_object], &cranelift_shared)?;
     let llvm_link_ns = link_shared(&[&llvm_object], &llvm_shared)?;
     let candidates = [
@@ -867,8 +871,10 @@ fn run_synthetic_core_ir_loop_profile(artifact_dir: &Path) -> Result<JsonValue> 
     let llvm_object = artifact_dir.join("ogm62-synthetic-loop-llvm-o2.o");
     let cranelift_shared = artifact_dir.join("libogm62-synthetic-loop-cranelift-scalar.so");
     let llvm_shared = artifact_dir.join("libogm62-synthetic-loop-llvm-o2.so");
-    let cranelift_compile_ns = compile_cranelift(&function, &cranelift_object)?;
-    let llvm_compile_ns = compile_llvm_with_passes(&function, &llvm_object, Some("default<O2>"))?;
+    let cranelift_compile_ns =
+        compile_cranelift_with_x86_64_baseline(&function, &cranelift_object)?;
+    let llvm_compile_ns =
+        compile_llvm_with_x86_64_baseline_and_passes(&function, &llvm_object, Some("default<O2>"))?;
     let cranelift_link_ns = link_shared(&[&cranelift_object], &cranelift_shared)?;
     let llvm_link_ns = link_shared(&[&llvm_object], &llvm_shared)?;
     let candidates = [
@@ -1727,10 +1733,14 @@ fn main() -> Result<()> {
     let cranelift_simd_shared = artifact_dir.join("libogm62-cranelift-f64x2.so");
     let llvm_shared = artifact_dir.join("libogm62-llvm-o2-auto.so");
 
-    let cranelift_compile_ns = compile_cranelift(&function, &cranelift_object)?;
-    let cranelift_simd_compile_ns =
-        compile_cranelift_f64x2_selection_kernel(&function, &cranelift_simd_object)?;
-    let llvm_compile_ns = compile_llvm_with_passes(&function, &llvm_object, Some("default<O2>"))?;
+    let cranelift_compile_ns =
+        compile_cranelift_with_x86_64_baseline(&function, &cranelift_object)?;
+    let cranelift_simd_compile_ns = compile_cranelift_f64x2_selection_kernel_with_x86_64_baseline(
+        &function,
+        &cranelift_simd_object,
+    )?;
+    let llvm_compile_ns =
+        compile_llvm_with_x86_64_baseline_and_passes(&function, &llvm_object, Some("default<O2>"))?;
 
     let cranelift_debug_report = emit_debug_companion(
         &cranelift_object,
@@ -1941,10 +1951,11 @@ fn main() -> Result<()> {
         },
         "simd_comparison": {
             "profiles": ["Cranelift scalar", "Cranelift explicit F64X2 (2 lanes)", "LLVM O2 auto-vectorizer"],
+            "target_cpu_baseline": "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled for every candidate",
             "optimization_goals": {
-                "cranelift_scalar": "opt_level=speed, PIC",
-                "cranelift_explicit_f64x2": "opt_level=speed, PIC; vector instructions emitted explicitly inside the isolated backend probe",
-                "llvm_o2_auto_vectorizer": "default<O2>, PIC, native host CPU/features"
+                "cranelift_scalar": "opt_level=speed, PIC, target CPU=x86-64 generic/SSE2; host-specific features disabled",
+                "cranelift_explicit_f64x2": "opt_level=speed, PIC, target CPU=x86-64 generic/SSE2; explicit F64X2 instructions are backend-private and use the SSE2 baseline",
+                "llvm_o2_auto_vectorizer": "default<O2>, PIC, target CPU=x86-64, target features empty (generic/SSE2 baseline)"
             },
             "cranelift_explicit_vector_width_bits": 128,
             "lanes_per_vector": 2,
@@ -1991,7 +2002,7 @@ fn main() -> Result<()> {
                 "aarch64-apple-darwin"
             ],
             "minimum_cpu_baselines": "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled",
-            "target_validation": "pending exact-target Cranelift and LLVM object, relocation, link and real Rust-host execution on each approved runner",
+            "target_validation": "delegated to the exact-head OGM-64 target job matrix in this workflow run; this report does not itself authorize production support",
             "physical_low_mid_range_arm64": "deferred; Native AOT remains unsupported until physical-device validation",
             "low_mid_range_arm64": "conditional / not measured on physical hardware",
             "portable_interpreter_support_is_separate": true
