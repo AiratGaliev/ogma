@@ -1978,17 +1978,21 @@ fn main() -> Result<()> {
         },
         "target_matrix": {
             "initial_production_native_target_matrix": [],
-            "decision": "No production native target is claimed while the backend selection is NO-GO.",
+            "decision": "The initial product target scope is approved; production support remains unclaimed until exact-target link/execute evidence and one backend selection are accepted.",
             "proof_target": "x86_64-unknown-linux-gnu",
             "verified_candidates": ["cranelift", "llvm"],
+            "approved_initial_native_target_scope": [
+                {"triple": "x86_64-pc-windows-msvc", "object_format": "Coff", "status": "approved; validation pending", "cpu_baseline": "x86-64; SSE2"},
+                {"triple": "x86_64-unknown-linux-gnu", "object_format": "Elf", "status": "approved; Linux host proof exists, generic-baseline rerun pending", "cpu_baseline": "x86-64; SSE2"},
+                {"triple": "x86_64-apple-darwin", "object_format": "MachO", "status": "approved; validation pending", "cpu_baseline": "x86-64; SSE2"}
+            ],
             "unverified_targets": [
                 "aarch64-unknown-linux-gnu",
-                "x86_64-pc-windows-msvc",
-                "x86_64-apple-darwin",
                 "aarch64-apple-darwin"
             ],
-            "minimum_cpu_baselines": "not_ratified",
-            "physical_low_mid_range_arm64": "conditional_unsupported_until_measured",
+            "minimum_cpu_baselines": "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled",
+            "target_validation": "pending exact-target Cranelift and LLVM object, relocation, link and real Rust-host execution on each approved runner",
+            "physical_low_mid_range_arm64": "deferred; Native AOT remains unsupported until physical-device validation",
             "low_mid_range_arm64": "conditional / not measured on physical hardware",
             "portable_interpreter_support_is_separate": true
         },

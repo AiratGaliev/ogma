@@ -3525,7 +3525,16 @@ fn verify_native_edge(
 
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_cranelift_inner(function, path, false).map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, None).map(|(elapsed, _, _)| elapsed)
+}
+
+/// Compile a Cranelift PIC object for the generic x86-64 CPU baseline.
+pub fn compile_cranelift_with_x86_64_baseline(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_inner(function, path, false, Some("x86-64"))
+        .map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
@@ -3533,13 +3542,14 @@ pub fn compile_cranelift_with_source_locations(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
-    compile_cranelift_inner(function, path, true)
+    compile_cranelift_inner(function, path, true, None)
 }
 
 fn compile_cranelift_inner(
     function: &NativeFunction,
     path: &Path,
     collect_source_locations: bool,
+    target_cpu: Option<&str>,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -3550,9 +3560,19 @@ fn compile_cranelift_inner(
     flag_builder.set("opt_level", "speed")?;
     flag_builder.set("is_pic", "true")?;
     let flags = settings::Flags::new(flag_builder);
-    let isa = cranelift_native::builder()
-        .map_err(|error| anyhow!(error))?
-        .finish(flags)?;
+    let isa_builder = if target_cpu.is_some() {
+        ensure!(
+            target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
+            "the x86-64 CPU baseline can only be emitted by an x86-64 host runner"
+        );
+        // The generic x64 ISA builder uses Cranelift's architectural baseline
+        // defaults (x86-64/SSE2) and does not inherit host CPUID feature flags.
+        cranelift_codegen::isa::lookup(target_lexicon::HOST.clone())
+            .map_err(|error| anyhow!("look up Cranelift host ISA: {error}"))?
+    } else {
+        cranelift_native::builder().map_err(|error| anyhow!(error))?
+    };
+    let isa = isa_builder.finish(flags)?;
     let mut module =
         ObjectModule::new(ObjectBuilder::new(isa, "ogma-63", default_libcall_names())?);
     let mut signature = module.make_signature();
@@ -4143,7 +4163,7 @@ pub fn compile_llvm_with_debug(
     repository_root: &Path,
     path: &Path,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, None, Some((document, repository_root)))
+    compile_llvm_inner(function, path, None, Some((document, repository_root)), None)
 }
 
 pub fn compile_llvm_with_passes(
@@ -4151,7 +4171,15 @@ pub fn compile_llvm_with_passes(
     path: &Path,
     pass_pipeline: Option<&str>,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, pass_pipeline, None)
+    compile_llvm_inner(function, path, pass_pipeline, None, None)
+}
+
+/// Compile an LLVM PIC object for the generic x86-64 CPU baseline.
+pub fn compile_llvm_with_x86_64_baseline(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_llvm_inner(function, path, None, None, Some(("x86-64", "")))
 }
 
 fn compile_llvm_inner(
@@ -4159,6 +4187,7 @@ fn compile_llvm_inner(
     path: &Path,
     pass_pipeline: Option<&str>,
     debug_document: Option<(&FunctionDocument, &Path)>,
+    target_cpu_profile: Option<(&str, &str)>,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -4168,12 +4197,21 @@ fn compile_llvm_inner(
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
-    let cpu = TargetMachine::get_host_cpu_name();
-    let features = TargetMachine::get_host_cpu_features();
-    let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
-    let features = features
-        .to_str()
-        .context("LLVM CPU features are not UTF-8")?;
+    let (cpu, features) = if let Some(profile) = target_cpu_profile {
+        ensure!(
+            target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
+            "the x86-64 CPU baseline can only be emitted by an x86-64 host runner"
+        );
+        profile
+    } else {
+        let cpu = TargetMachine::get_host_cpu_name();
+        let features = TargetMachine::get_host_cpu_features();
+        let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
+        let features = features
+            .to_str()
+            .context("LLVM CPU features are not UTF-8")?;
+        (cpu, features)
+    };
     let machine = target
         .create_target_machine(
             &triple,

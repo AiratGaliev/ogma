@@ -12,7 +12,7 @@ mod core_ir_lowering;
 mod ogm64_native_object;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use core_ir_lowering::{LoweringDecision, compile_cranelift, compile_llvm, lower_function};
+use core_ir_lowering::{LoweringDecision, lower_function};
 use ogm64_native_object::{
     LinkRecord, NativeObjectManifest, RuntimeAbiVersion, format_link_failure,
 };
@@ -76,15 +76,70 @@ fn runtime_abi() -> RuntimeAbiVersion {
     }
 }
 
+fn command_version(program: &str, argument: &str) -> Option<String> {
+    let output = Command::new(program).arg(argument).output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    combined
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.to_ascii_lowercase().contains("not recognized")
+                && !line.to_ascii_lowercase().contains("command not found")
+        })
+        .map(str::to_owned)
+}
+
+fn first_program_version(candidates: &[(&str, &str)]) -> String {
+    candidates
+        .iter()
+        .find_map(|(program, argument)| command_version(program, argument))
+        .unwrap_or_else(|| "version unavailable (no supported tool command found)".to_owned())
+}
+
 fn program_version(program: &str, argument: &str) -> String {
-    Command::new(program)
-        .arg(argument)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
+    command_version(program, argument)
         .unwrap_or_else(|| format!("{program} version unavailable"))
+}
+
+fn llvm_config_version() -> String {
+    if let Ok(program) = env::var("LLVM_CONFIG") {
+        return program_version(&program, "--version");
+    }
+    let candidates: &[(&str, &str)] = if cfg!(windows) {
+        &[("llvm-config.exe", "--version"), ("llvm-config-18.exe", "--version")]
+    } else if cfg!(target_os = "macos") {
+        &[("llvm-config", "--version"), ("llvm-config-18", "--version")]
+    } else {
+        &[("llvm-config-18", "--version"), ("llvm-config", "--version")]
+    };
+    first_program_version(candidates)
+}
+
+fn c_compiler_version() -> String {
+    if cfg!(windows) {
+        first_program_version(&[
+            ("cl.exe", "/Bv"),
+            ("clang-cl.exe", "--version"),
+            ("clang.exe", "--version"),
+        ])
+    } else {
+        first_program_version(&[("cc", "--version"), ("clang", "--version")])
+    }
+}
+
+fn system_linker_version() -> String {
+    if cfg!(windows) {
+        first_program_version(&[("link.exe", "/?"), ("lld-link.exe", "--version")])
+    } else if cfg!(target_os = "macos") {
+        first_program_version(&[("ld", "-v"), ("ld64.lld", "--version")])
+    } else {
+        first_program_version(&[("ld", "--version"), ("ld.lld", "--version")])
+    }
 }
 
 fn rustc_version() -> String {
@@ -218,8 +273,8 @@ fn compile_and_run_rust_host(
         env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_else(|_| "<unset>".to_owned())
     );
     let working_directory = repository_root.display().to_string();
-    let cc_toolchain_version = program_version("cc", "--version");
-    let system_linker_version = program_version("ld", "--version");
+    let cc_toolchain_version = c_compiler_version();
+    let system_linker_version = system_linker_version();
     let link_record = LinkRecord {
         driver: "cargo rustc -> rustc with its configured target linker".to_owned(),
         driver_version,
@@ -254,19 +309,22 @@ fn emit_candidate(
     let backend_dir = output_dir.join(backend);
     fs::create_dir_all(&backend_dir)
         .with_context(|| format!("create output directory {}", backend_dir.display()))?;
-    let object_path = backend_dir.join("ogma-native.o");
-    let repeated_path = backend_dir.join("ogma-native-repeat.o");
+    let object_extension = if cfg!(windows) { "obj" } else { "o" };
+    let object_path = backend_dir.join(format!("ogma-native.{object_extension}"));
+    let repeated_path = backend_dir.join(format!("ogma-native-repeat.{object_extension}"));
 
     match backend {
         "cranelift" => {
-            compile_cranelift(function, &object_path)
-                .context("emit Cranelift PIC native object")?;
-            compile_cranelift(function, &repeated_path)
-                .context("repeat Cranelift native object emission")?;
+            core_ir_lowering::compile_cranelift_with_x86_64_baseline(function, &object_path)
+                .context("emit Cranelift PIC native object for x86-64 baseline")?;
+            core_ir_lowering::compile_cranelift_with_x86_64_baseline(function, &repeated_path)
+                .context("repeat Cranelift x86-64 baseline object emission")?;
         }
         "llvm" => {
-            compile_llvm(function, &object_path).context("emit LLVM PIC native object")?;
-            compile_llvm(function, &repeated_path).context("repeat LLVM native object emission")?;
+            core_ir_lowering::compile_llvm_with_x86_64_baseline(function, &object_path)
+                .context("emit LLVM PIC native object for x86-64 baseline")?;
+            core_ir_lowering::compile_llvm_with_x86_64_baseline(function, &repeated_path)
+                .context("repeat LLVM x86-64 baseline object emission")?;
         }
         other => bail!("unknown native backend candidate {other}"),
     }
@@ -282,10 +340,7 @@ fn emit_candidate(
 
     let backend_toolchain = match backend {
         "cranelift" => "cranelift-codegen 0.137.2; cranelift-object 0.137.2".to_owned(),
-        "llvm" => format!(
-            "LLVM {}; Inkwell 0.11.0",
-            program_version("llvm-config-18", "--version")
-        ),
+        "llvm" => format!("LLVM {}; Inkwell 0.11.0", llvm_config_version()),
         _ => unreachable!(),
     };
     let crc32 = format!("{:08x}", crc32fast::hash(&object_bytes));
@@ -298,7 +353,7 @@ fn emit_candidate(
         backend,
         &backend_toolchain,
         target_triple,
-        "host CPU feature autodetection; no portable CPU baseline is claimed",
+        "x86-64 baseline; SSE2 architectural baseline; host AVX extensions disabled",
         runtime_abi,
         &function.id,
         &function.symbol,
@@ -412,6 +467,7 @@ fn main() -> Result<()> {
             "patch": runtime_abi.patch
         },
         "target": target_triple,
+        "target_cpu_baseline": "x86-64; SSE2 architectural baseline; host AVX extensions disabled",
         "rustc": rustc_version,
         "runtime_host": "ogma-embedding Engine -> Runtime -> Context",
         "native_candidates": candidates
