@@ -1740,6 +1740,30 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn completion_returns_same_object(
+    context: &mut ogma_embedding::Context<'_>,
+    dispatch_module_id: &str,
+    same_value_function_id: &str,
+    completion: ExecutionCompletion,
+    expected: Value,
+) -> Result<bool> {
+    let ExecutionCompletion::Return(actual) = completion else {
+        return Ok(false);
+    };
+    let comparison = context
+        .execute_in_module(
+            dispatch_module_id,
+            same_value_function_id,
+            &[actual, expected],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("compare managed JavaScript object identity: {error:?}"))?;
+    Ok(matches!(
+        comparison.completion,
+        ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+    ))
+}
+
 pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // The manifest is re-read and every object/OGMB digest and verifier result is
     // checked before the Runtime accepts either execution path.
@@ -2063,7 +2087,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // JS helper IDs through the mutable active-module selection.
     let js_dispatch_module_id = context
         .load_module_with_id(compile_module(
-            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runProperty(callback, object) { return callback(object); } function runPropertyWrite(callback, object, value) { return callback(object, value); } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
+            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runProperty(callback, object) { return callback(object); } function runPropertyWrite(callback, object, value) { return callback(object, value); } function sameValue(left, right) { return left === right; } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
         ))
         .map_err(|error| anyhow::anyhow!("load JS callback dispatch module: {error:?}"))?;
     let functions = context
@@ -2085,6 +2109,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .iter()
         .find(|function| function.name == "runPropertyWrite")
         .ok_or_else(|| anyhow::anyhow!("missing runPropertyWrite(callback,object,value) entry point"))?
+        .id
+        .clone();
+    let same_value_function_id = functions
+        .iter()
+        .find(|function| function.name == "sameValue")
+        .ok_or_else(|| anyhow::anyhow!("missing sameValue(left,right) identity assertion helper"))?
         .id
         .clone();
     let run_execution_id = functions
@@ -2354,9 +2384,14 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("execute portable named-property write: {error:?}"))?;
     ensure!(
-        matches!(portable_write_report.completion, ExecutionCompletion::Return(value) if value == portable_assigned),
-        "portable property assignment did not return the assigned object: {:?}",
-        portable_write_report.completion
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            portable_write_report.completion,
+            portable_assigned,
+        )?,
+        "portable property assignment did not return the same managed JavaScript object"
     );
     let portable_read_after_write = context
         .execute_in_module(
@@ -2367,7 +2402,13 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("read portable property after write: {error:?}"))?;
     ensure!(
-        matches!(portable_read_after_write.completion, ExecutionCompletion::Return(value) if value == portable_assigned),
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            portable_read_after_write.completion,
+            portable_assigned,
+        )?,
         "portable property assignment did not update the own property"
     );
 
@@ -2399,9 +2440,14 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("execute linked native property write: {error:?}"))?;
     ensure!(
-        matches!(native_write_report.completion, ExecutionCompletion::Return(value) if value == native_assigned),
-        "native property assignment did not return the assigned object: {:?}",
-        native_write_report.completion
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            native_write_report.completion,
+            native_assigned,
+        )?,
+        "native property assignment did not return the same managed JavaScript object"
     );
     let native_read_after_write = context
         .execute_in_module(
@@ -2412,7 +2458,13 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         )
         .map_err(|error| anyhow::anyhow!("read property after native write: {error:?}"))?;
     ensure!(
-        matches!(native_read_after_write.completion, ExecutionCompletion::Return(value) if value == native_assigned),
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            native_read_after_write.completion,
+            native_assigned,
+        )?,
         "native property assignment did not publish the assigned object into the shared Runtime"
     );
     let property_write_after = context.heap_stats();
