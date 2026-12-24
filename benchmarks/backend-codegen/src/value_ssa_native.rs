@@ -3,7 +3,7 @@
 //! The generated function is a numeric lowering of the canonical
 //! positive-loop-carried-values Core IR fixture. It is deliberately not a
 //! production ECMAScript Runtime or a general Core IR compiler.
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 use cranelift_codegen::{
     ir::{AbiParam, BlockArg, InstBuilder, MemFlagsData, Signature, Value, types},
     settings::{self, Configurable},
@@ -6474,14 +6474,14 @@ fn process_peak_rss_bytes() -> Result<u64> {
 fn process_peak_rss_bytes() -> Result<u64> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     let result = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    ensure!(
+    anyhow::ensure!(
         result == 0,
         "getrusage(RUSAGE_SELF) failed: {}",
         std::io::Error::last_os_error()
     );
     // Darwin reports ru_maxrss in bytes (unlike Linux, which reports KiB).
     let peak = unsafe { usage.assume_init().ru_maxrss };
-    ensure!(peak > 0, "macOS process peak RSS is unavailable");
+    anyhow::ensure!(peak > 0, "macOS process peak RSS is unavailable");
     Ok(peak as u64)
 }
 
@@ -6526,12 +6526,12 @@ fn process_peak_rss_bytes() -> Result<u64> {
     let counters_size = counters.cb;
     let succeeded =
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters_size) };
-    ensure!(
+    anyhow::ensure!(
         succeeded != 0,
         "K32GetProcessMemoryInfo failed: {}",
         std::io::Error::last_os_error()
     );
-    ensure!(
+    anyhow::ensure!(
         counters.peak_working_set_size > 0,
         "Windows process peak working set is unavailable"
     );
