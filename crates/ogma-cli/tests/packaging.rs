@@ -1,9 +1,11 @@
 //! Integration tests for package dependency planning through the public CLI.
 
 #[cfg(feature = "cranelift-candidate")]
-use ogma_compiler::compile_to_bytecode;
+use ogma_compiler::{compile, compile_to_bytecode};
 #[cfg(feature = "cranelift-candidate")]
-use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_cranelift_candidate::{NativeFunctionEligibility, assess_function};
+#[cfg(feature = "cranelift-candidate")]
+use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
 use ogma_packaging::{
     ApplicationArtifactReference, ApplicationManifest, PnpmLockfile, PnpmPlanOptions,
 };
@@ -1153,6 +1155,35 @@ fn bundled_host_library_rejects_runtime_abi_incompatibility() {
 
 #[cfg(feature = "cranelift-candidate")]
 #[test]
+fn brick_breaker_paddle_raw_velocity_leaf_is_admitted_by_the_application_candidate() {
+    let allocator = Allocator::default();
+    let source_text = include_str!(
+        "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
+    );
+    let source = SourceFile::new(
+        "ogm62-brick-breaker-paddle-raw-velocity",
+        "memory:///ogm62-brick-breaker-paddle-raw-velocity.ts",
+        None,
+        source_text,
+    )
+    .expect("valid extracted consumer source");
+    let parsed = parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
+        .expect("extracted Brick Breaker function parses");
+    let module = compile(&parsed).expect("production frontend emits canonical Core IR");
+    let function = module
+        .functions
+        .iter()
+        .find(|document| document.function.name == "brickBreakerPaddleRawVelocity")
+        .expect("pinned consumer leaf is present in Core IR");
+    let eligibility = assess_function(function).expect("application candidate admission");
+    assert!(
+        matches!(eligibility, NativeFunctionEligibility::Native { .. }),
+        "extracted Brick Breaker raw-velocity leaf must have a concrete native candidate: {eligibility:?}"
+    );
+}
+
+#[cfg(feature = "cranelift-candidate")]
+#[test]
 fn hybrid_candidate_source_fixture_compiles_with_the_production_frontend() {
     let source_text = format!(
         "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
@@ -1189,7 +1220,7 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     let directory = TestDirectory::new();
     let package_json = directory.path().join("package.json");
     let lockfile = directory.path().join("pnpm-lock.yaml");
-    let source = directory.path().join("main.js");
+    let source = directory.path().join("main.ts");
     let runtime_profile_report = directory.path().join("runtime-profile-report.json");
     let module_graph = directory.path().join("module-graph.json");
     let bundle = directory.path().join("hybrid-dist");
@@ -1205,8 +1236,11 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     )
     .expect("write pnpm lockfile");
     let source_text = format!(
-        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
-        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
+        "{}\n{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\nif (brickBreakerPaddleRawVelocity(-1) !== -8.0) throw 'negative velocity mismatch';\nif (brickBreakerPaddleRawVelocity(-0.5) !== -4.0) throw 'negative fractional velocity mismatch';\nif (brickBreakerPaddleRawVelocity(0) !== 0.0) throw 'zero velocity mismatch';\nif (brickBreakerPaddleRawVelocity(0.5) !== 4.0) throw 'positive fractional velocity mismatch';\nif (brickBreakerPaddleRawVelocity(1) !== 8.0) throw 'positive velocity mismatch';\nif (brickBreakerPaddleRawVelocity(2) !== 16.0) throw 'scaled velocity mismatch';\n",
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js"),
+        include_str!(
+            "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
+        )
     );
     fs::write(&source, source_text).expect("write hybrid entry source");
     fs::write(
@@ -1283,8 +1317,8 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     assert_eq!(summary["profile"], "hybrid-candidate");
     assert_eq!(summary["target"], "x86_64-unknown-linux-gnu");
     assert!(
-        summary["native_functions"].as_u64().unwrap_or_default() >= 1,
-        "at least one production Core IR function must be emitted as native: {summary}"
+        summary["native_functions"].as_u64().unwrap_or_default() >= 2,
+        "the original native branch and extracted Brick Breaker numeric leaf must both be emitted: {summary}"
     );
 
     let hybrid_path = bundle.join("manifest.ogma.json");
@@ -1300,10 +1334,11 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         .as_array()
         .expect("hybrid function records");
     assert!(
-        functions
-            .iter()
-            .any(|function| function["primary_path"]["kind"] == "native_aot"),
-        "the hybrid manifest must select at least one actual native function"
+        functions.iter().any(|function| {
+            function["function_name"] == "brickBreakerPaddleRawVelocity"
+                && function["primary_path"]["kind"] == "native_aot"
+        }),
+        "the extracted Brick Breaker paddle velocity leaf must be selected as native AOT"
     );
     assert!(
         functions
@@ -1347,7 +1382,7 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         "the hybrid bundle must not retain the source Node package installation"
     );
     assert!(
-        !bundle.join("main.js").exists(),
+        !bundle.join("main.ts").exists(),
         "the hybrid bundle must contain compiled artifacts, not the original entry source"
     );
 
@@ -1388,11 +1423,19 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         String::from_utf8_lossy(&host_run.stderr)
     );
     let stdout = String::from_utf8_lossy(&host_run.stdout);
+    let native_dispatches = stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("OGMA_NATIVE_DISPATCHES=")
+            .and_then(|value| value.parse::<u64>().ok())
+    });
+    let native_dispatches = native_dispatches.unwrap_or_default();
     assert!(
-        stdout
-            .lines()
-            .any(|line| line.trim() == "OGMA_NATIVE_DISPATCHES=1"),
-        "the VM must actually invoke the linked native entry, not merely load the .so; stdout: {stdout}"
+        native_dispatches >= 7,
+        "the VM must invoke the original native function and six extracted consumer-leaf calls; stdout: {stdout}"
+    );
+    println!(
+        "OGM62_BRICK_BREAKER_NATIVE_LEAF_OK function=brickBreakerPaddleRawVelocity target=x86_64-unknown-linux-gnu native_functions={} native_dispatches={} portable_fallback=true",
+        summary["native_functions"], native_dispatches
     );
 }
 

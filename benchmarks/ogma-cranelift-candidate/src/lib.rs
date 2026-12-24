@@ -304,6 +304,42 @@ mod bounded_work_tests {
     }
 
     #[test]
+    fn pinned_brick_breaker_paddle_raw_velocity_leaf_is_native_eligible_and_emits() {
+        let source_text = include_str!(
+            "../../backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
+        );
+        let document = compile_typescript_function("brickBreakerPaddleRawVelocity", source_text);
+        let eligibility =
+            assess_function(&document).expect("Brick Breaker raw paddle velocity leaf admission");
+        let NativeFunctionEligibility::Native { work_units } = eligibility else {
+            panic!(
+                "extracted Number/F64 paddle raw-velocity leaf must be native eligible: {eligibility:?}"
+            );
+        };
+        assert!(work_units > 0 && work_units <= MAX_NATIVE_WORK_UNITS_PER_POLL);
+
+        let output_directory = std::env::temp_dir().join(format!(
+            "ogma-brick-breaker-paddle-velocity-{}",
+            std::process::id()
+        ));
+        if output_directory.exists() {
+            std::fs::remove_dir_all(&output_directory)
+                .expect("remove stale output from a previous interrupted test");
+        }
+        let NativeCompilationDecision::Native(object) =
+            compile_function(&document, &output_directory)
+                .expect("compile extracted Brick Breaker leaf")
+        else {
+            panic!("extracted Brick Breaker leaf unexpectedly fell back");
+        };
+        assert_eq!(object.work_units, work_units);
+        assert!(!object.bytes.is_empty());
+        let object_path = output_directory.join(format!("{}.o", object.object_id));
+        assert_eq!(std::fs::read(&object_path).unwrap(), object.bytes);
+        std::fs::remove_dir_all(&output_directory).expect("remove temporary native output");
+    }
+
+    #[test]
     fn real_typescript_numeric_loop_is_native_eligible_after_runtime_number_guards() {
         let source_text = include_str!("../../backend-codegen/sources/ogm62-independent-loop.ts");
         let document = compile_typescript_function("sumFiveMapped", source_text);
