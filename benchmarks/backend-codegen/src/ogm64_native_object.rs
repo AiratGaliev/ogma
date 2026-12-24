@@ -562,9 +562,7 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     for symbol in file.symbols() {
         let name = normalize_object_symbol_name(
             file.format(),
-            symbol
-                .name()
-                .context("object symbol name is unreadable")?,
+            symbol.name().context("object symbol name is unreadable")?,
         );
         if name.is_empty() {
             continue;

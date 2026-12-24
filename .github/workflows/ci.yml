@@ -2773,7 +2773,7 @@ jobs:
           echo "54ec30358afcc9fb8aa74307db3046f5187f9fb89fb37064cdde906e062ebf36  $archive" | sha256sum --check -
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           prefix="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04"
-          jammy_sources="$RUNNER_TEMP/ogma-jammy-updates.sources"
+          jammy_sources="$RUNNER_TEMP/ogma-jammy.sources"
           cat > "$jammy_sources" <<'EOF'
           Types: deb
           URIs: https://cz.archive.ubuntu.com/ubuntu
@@ -2782,7 +2782,17 @@ jobs:
           Architectures: amd64
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
+          security_sources="$RUNNER_TEMP/ogma-jammy-security.sources"
+          cat > "$security_sources" <<'EOF'
+          Types: deb
+          URIs: https://security.ubuntu.com/ubuntu
+          Suites: jammy-security
+          Components: universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
           sudo install -m 0644 "$jammy_sources" /etc/apt/sources.list.d/ogma-jammy-updates.sources
+          sudo install -m 0644 "$security_sources" /etc/apt/sources.list.d/ogma-jammy-security.sources
           sudo apt-get update
           sudo apt-get install -y build-essential binutils libxml2-dev libtinfo5=6.3-2ubuntu0.3
           test -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5
