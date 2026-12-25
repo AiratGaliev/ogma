@@ -37,6 +37,7 @@ use ogma_runtime::{Heap, HeapConfig, Value};
 use oxc_allocator::Allocator;
 use serde_json::{Value as JsonValue, json};
 use std::{
+    ffi::c_void,
     fs,
     hint::black_box,
     io::Write,
@@ -46,6 +47,88 @@ use std::{
 };
 
 type NativeFn3 = unsafe extern "C" fn(f64, f64, f64) -> f64;
+
+type NativePollCallback = unsafe extern "C" fn(*mut c_void, u64, u32) -> i32;
+type NativePolledFn3 =
+    unsafe extern "C" fn(*mut c_void, NativePollCallback, *mut f64, f64, f64, f64) -> i32;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NativePollObservation {
+    calls: u32,
+    maximum_work_units: u32,
+    terminal_polls: u32,
+}
+
+unsafe extern "C" fn continue_native_poll(
+    user_data: *mut c_void,
+    work_units: u64,
+    will_continue: u32,
+) -> i32 {
+    let Some(observation) = (unsafe { user_data.cast::<NativePollObservation>().as_mut() }) else {
+        return 1;
+    };
+    let Ok(work_units) = u32::try_from(work_units) else {
+        return 1;
+    };
+    observation.calls = observation.calls.saturating_add(1);
+    observation.maximum_work_units = observation.maximum_work_units.max(work_units);
+    if will_continue == 0 {
+        observation.terminal_polls = observation.terminal_polls.saturating_add(1);
+    }
+    if work_units <= ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL {
+        0
+    } else {
+        1
+    }
+}
+
+struct LoadedPolledNative3 {
+    _library: Library,
+    entry: NativePolledFn3,
+}
+
+impl LoadedPolledNative3 {
+    fn load(path: &Path, symbol: &str) -> Result<Self> {
+        let library = unsafe { Library::new(path) }
+            .with_context(|| format!("load polled source-loop object {}", path.display()))?;
+        let mut symbol_name = symbol.as_bytes().to_vec();
+        symbol_name.push(0);
+        let entry = unsafe {
+            *library
+                .get::<NativePolledFn3>(symbol_name.as_slice())
+                .with_context(|| format!("resolve Runtime-polled native function {symbol}"))?
+        };
+        Ok(Self {
+            _library: library,
+            entry,
+        })
+    }
+
+    fn invoke(&self, arguments: &[f64; 3]) -> Result<(f64, NativePollObservation)> {
+        let mut observation = NativePollObservation::default();
+        let mut result = f64::NAN;
+        let status = unsafe {
+            (self.entry)(
+                (&mut observation as *mut NativePollObservation).cast(),
+                continue_native_poll,
+                &mut result,
+                arguments[0],
+                arguments[1],
+                arguments[2],
+            )
+        };
+        anyhow::ensure!(status == 0, "native source-loop entry returned poll status {status}");
+        anyhow::ensure!(
+            observation.calls >= 2,
+            "native source-loop entry did not poll on entry and its CFG blocks"
+        );
+        anyhow::ensure!(
+            observation.terminal_polls > 0,
+            "native source-loop entry did not report its terminal block to Runtime"
+        );
+        Ok((result, observation))
+    }
+}
 
 struct LoadedNative3 {
     _library: Library,
@@ -492,7 +575,10 @@ fn benchmark_loop_variant(native: &LoadedNative3, arguments: &[f64; 3], iteratio
     started.elapsed().as_nanos() as f64 / iterations as f64
 }
 
-fn source_loop_application_eligibility(document: &FunctionDocument) -> Result<JsonValue> {
+fn source_loop_application_eligibility(
+    document: &FunctionDocument,
+    documents: &[FunctionDocument],
+) -> Result<JsonValue> {
     match ogma_cranelift_candidate::assess_function(document)? {
         ogma_cranelift_candidate::NativeFunctionEligibility::PortableFallback { reasons } => {
             Ok(json!({
@@ -510,7 +596,8 @@ fn source_loop_application_eligibility(document: &FunctionDocument) -> Result<Js
             if output_directory.exists() {
                 fs::remove_dir_all(&output_directory)?;
             }
-            let decision = ogma_cranelift_candidate::compile_function(document, &output_directory)?;
+            let decision =
+                ogma_cranelift_candidate::compile_function(document, &output_directory)?;
             let object = match decision {
                 ogma_cranelift_candidate::NativeCompilationDecision::Native(object) => object,
                 ogma_cranelift_candidate::NativeCompilationDecision::PortableFallback {
@@ -528,34 +615,80 @@ fn source_loop_application_eligibility(document: &FunctionDocument) -> Result<Js
                 }
             };
             let object_path = output_directory.join(format!("{}.o", object.object_id));
-            let object_exists = object_path.is_file();
-            let object_bytes = object.bytes.len();
-            let object_id = object.object_id.clone();
-            let signature = object.signature.clone();
-            let emitted_work_units = object.work_units;
+            anyhow::ensure!(
+                object_path.is_file() && !object.bytes.is_empty(),
+                "guarded source-loop candidate did not emit its expected Cranelift object"
+            );
+            anyhow::ensure!(
+                fs::read(&object_path)? == object.bytes,
+                "source-loop object bytes differ from the compiler result"
+            );
+            anyhow::ensure!(
+                object.work_units == work_units
+                    && (0 < work_units
+                        && work_units <= ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL),
+                "source-loop object work budget differs from its eligibility proof"
+            );
+            anyhow::ensure!(
+                object.signature.starts_with("ogma.native-f64-poll:args=3:return=f64:"),
+                "guarded source-loop object has an unexpected Runtime-polled ABI signature"
+            );
+
+            let shared_path = output_directory.join(format!("{}.so", object.object_id));
+            let link_time_ns = link_shared(&[&object_path], &shared_path)?;
+            let native = LoadedPolledNative3::load(&shared_path, &object.symbol)?;
+            let cases: [[f64; 3]; 4] = [
+                [0.5, 1.0, 0.0],
+                [-2.0, 0.125, 7.0],
+                [2.0, -0.75, -3.0],
+                [-0.0, 1.0, 5.0],
+            ];
+            let mut native_execution_cases = Vec::with_capacity(cases.len());
+            for (case, arguments) in cases.iter().enumerate() {
+                let expected = loop_interpreter_result(documents, "sumFiveMapped", arguments)?;
+                let (actual, observation) = native.invoke(arguments)?;
+                anyhow::ensure!(
+                    actual.to_bits() == expected.to_bits(),
+                    "Runtime-polled Cranelift source loop diverged from OGMB interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
+                    expected.to_bits(),
+                    actual.to_bits()
+                );
+                anyhow::ensure!(
+                    observation.maximum_work_units == work_units,
+                    "Runtime observed {} work units per poll, admission proof declared {work_units}",
+                    observation.maximum_work_units
+                );
+                native_execution_cases.push(json!({
+                    "case": case,
+                    "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
+                    "interpreter_result_bits": format!("0x{:016x}", expected.to_bits()),
+                    "native_result_bits": format!("0x{:016x}", actual.to_bits()),
+                    "poll_callback_calls": observation.calls,
+                    "terminal_poll_calls": observation.terminal_polls,
+                    "observed_maximum_work_units_per_poll": observation.maximum_work_units,
+                    "matches_interpreter_exactly": true
+                }));
+            }
+            drop(native);
             fs::remove_dir_all(&output_directory)?;
-            anyhow::ensure!(
-                emitted_work_units == work_units && object_exists && object_bytes > 0,
-                "guarded source-loop candidate did not emit the expected Cranelift object"
-            );
-            anyhow::ensure!(
-                signature.starts_with("ogma.native-f64-poll:args=3:return=f64:"),
-                "guarded source-loop object has an unexpected entry signature"
-            );
+
             Ok(json!({
                 "decision": "native_aot_candidate",
                 "native_object_emitted": true,
-                "native_object_id": object_id,
-                "native_object_bytes": object_bytes,
-                "native_entry_signature": signature,
+                "native_object_id": object.object_id,
+                "native_object_bytes": object.object_size_bytes,
+                "native_object_compile_time_ns": object.compile_time_ns,
+                "native_object_link_time_ns": link_time_ns,
+                "native_entry_signature": object.signature,
                 "max_work_units_per_poll": work_units,
                 "work_unit_limit_per_poll": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL,
-                "linked_and_executed_here": false
+                "linked_and_executed_here": true,
+                "native_interpreter_equivalence": true,
+                "native_execution_cases": native_execution_cases
             }))
         }
     }
 }
-
 fn run_loop_shaped_profile(
     artifact_dir: &Path,
     scalar_kernel: &FunctionDocument,
@@ -580,7 +713,7 @@ fn run_loop_shaped_profile(
         );
     }
     let document = function_documents[0];
-    let application_candidate_eligibility = source_loop_application_eligibility(document)?;
+    let application_candidate_eligibility = source_loop_application_eligibility(document, &documents)?;
     let frontend_document_names = documents
         .iter()
         .map(|item| item.function.name.as_str())

@@ -3738,6 +3738,43 @@ fn compile_cranelift_inner(
         for block in &function.blocks {
             let target = *clif_blocks.get(&block.id).unwrap();
             builder.switch_to_block(target);
+            if block.id == function.entry_block {
+                // Materialize mutable Number parameters in their verified lexical stack
+                // slots before the first Runtime poll or any Core IR instruction. A
+                // BindingLoad of a Parameter must never observe uninitialized stack memory.
+                for binding in function
+                    .stack_bindings
+                    .iter()
+                    .filter(|binding| binding.kind == BindingKind::Parameter)
+                {
+                    let parameter = function
+                        .parameters
+                        .iter()
+                        .find(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str()))
+                        .with_context(|| {
+                            format!(
+                                "Cranelift parameter stack binding {} has no function ABI argument",
+                                binding.id
+                            )
+                        })?;
+                    ensure!(
+                        parameter.value_type == NativeType::F64
+                            && binding.value_type == NativeType::F64,
+                        "Cranelift parameter stack binding {} is not F64",
+                        binding.id
+                    );
+                    let slot = *binding_slots.get(&binding.id).with_context(|| {
+                        format!("Cranelift stack slot missing for parameter binding {}", binding.id)
+                    })?;
+                    let value = *values.get(&parameter.id).with_context(|| {
+                        format!(
+                            "Cranelift ABI value missing for parameter binding {}",
+                            binding.id
+                        )
+                    })?;
+                    builder.ins().stack_store(pointer_type, value, slot, 0);
+                }
+            }
             if polling_entry && block.id == function.entry_block {
                 emit_runtime_poll!(0_u32, 1_i64);
             }
