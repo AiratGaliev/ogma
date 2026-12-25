@@ -2769,6 +2769,7 @@ jobs:
       CARGO_TARGET_DIR: target-ogm64-${{matrix.artifact_suffix}}
       EXPECTED_TARGET: ${{matrix.target}}
       EXPECTED_OBJECT_FORMAT: ${{matrix.object_format}}
+      EXPECTED_SOURCE_REVISION: ${{github.event.pull_request.head.sha}}
     steps:
       - name: Checkout exact tested PR head
         uses: actions/checkout@v4
@@ -2916,10 +2917,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          test "$actual_head" = "$EXPECTED_SOURCE_REVISION"
           cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release --locked -j 1 \
             --bin ogma-ogm64-native-object-link -- \
             --output-dir "$RUNNER_TEMP/ogm64-native-object-link" \
-            --revision "$GITHUB_SHA"
+            --revision "$EXPECTED_SOURCE_REVISION"
 
       - name: Validate target-native objects, manifests and real Runtime host execution
         shell: bash
@@ -2934,6 +2937,7 @@ jobs:
           report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           expected_target = os.environ["EXPECTED_TARGET"]
           expected_format = os.environ["EXPECTED_OBJECT_FORMAT"]
+          expected_source_revision = os.environ["EXPECTED_SOURCE_REVISION"]
           baseline = "x86-64; SSE2 architectural baseline; host AVX extensions disabled"
           allowed_external_symbols = {
               "x86_64-pc-windows-msvc": {"_fltused"},
@@ -2945,6 +2949,7 @@ jobs:
           assert report["result"] == "passed"
           assert report["production_backend_selected"] is False
           assert report["target"] == expected_target
+          assert report["source_revision"] == expected_source_revision
           assert report["target_cpu_baseline"] == baseline
           assert report["proof_scope"] == "host-native target only; no product target-support claim"
           assert report["runtime_host"] == "ogma-embedding Engine -> Runtime -> Context"
@@ -2979,6 +2984,7 @@ jobs:
               assert manifest["target"]["triple"] == expected_target
               assert manifest["target"]["object_format"] == expected_format
               assert manifest["target"]["cpu_features"] == baseline
+              assert manifest["build"]["source_revision"] == expected_source_revision
               assert manifest["runtime_abi"]["major"] == report["runtime_abi"]["major"]
               link = manifest["link"]
               assert link["execution_status"].startswith("passed;")
