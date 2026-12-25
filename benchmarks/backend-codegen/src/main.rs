@@ -905,7 +905,7 @@ fn audit_brick_breaker_consumer() -> JsonValue {
         "ogm62-cge-brick-breaker",
         SOURCE_PATH,
         Some(UPSTREAM_REVISION.into()),
-        &source_text,
+        source_text.as_str(),
     ) {
         Ok(source) => source,
         Err(error) => {
