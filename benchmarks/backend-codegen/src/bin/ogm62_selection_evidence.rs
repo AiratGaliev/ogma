@@ -117,7 +117,10 @@ impl LoadedPolledNative3 {
                 arguments[2],
             )
         };
-        anyhow::ensure!(status == 0, "native source-loop entry returned poll status {status}");
+        anyhow::ensure!(
+            status == 0,
+            "native source-loop entry returned poll status {status}"
+        );
         anyhow::ensure!(
             observation.calls >= 2,
             "native source-loop entry did not poll on entry and its CFG blocks"
@@ -596,8 +599,7 @@ fn source_loop_application_eligibility(
             if output_directory.exists() {
                 fs::remove_dir_all(&output_directory)?;
             }
-            let decision =
-                ogma_cranelift_candidate::compile_function(document, &output_directory)?;
+            let decision = ogma_cranelift_candidate::compile_function(document, &output_directory)?;
             let object = match decision {
                 ogma_cranelift_candidate::NativeCompilationDecision::Native(object) => object,
                 ogma_cranelift_candidate::NativeCompilationDecision::PortableFallback {
@@ -630,7 +632,9 @@ fn source_loop_application_eligibility(
                 "source-loop object work budget differs from its eligibility proof"
             );
             anyhow::ensure!(
-                object.signature.starts_with("ogma.native-f64-poll:args=3:return=f64:"),
+                object
+                    .signature
+                    .starts_with("ogma.native-f64-poll:args=3:return=f64:"),
                 "guarded source-loop object has an unexpected Runtime-polled ABI signature"
             );
 
@@ -713,7 +717,8 @@ fn run_loop_shaped_profile(
         );
     }
     let document = function_documents[0];
-    let application_candidate_eligibility = source_loop_application_eligibility(document, &documents)?;
+    let application_candidate_eligibility =
+        source_loop_application_eligibility(document, &documents)?;
     let frontend_document_names = documents
         .iter()
         .map(|item| item.function.name.as_str())

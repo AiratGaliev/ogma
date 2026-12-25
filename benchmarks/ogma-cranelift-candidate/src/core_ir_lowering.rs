@@ -3764,7 +3764,10 @@ fn compile_cranelift_inner(
                         binding.id
                     );
                     let slot = *binding_slots.get(&binding.id).with_context(|| {
-                        format!("Cranelift stack slot missing for parameter binding {}", binding.id)
+                        format!(
+                            "Cranelift stack slot missing for parameter binding {}",
+                            binding.id
+                        )
                     })?;
                     let value = *values.get(&parameter.id).with_context(|| {
                         format!(
