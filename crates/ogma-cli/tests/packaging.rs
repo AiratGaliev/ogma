@@ -5,7 +5,7 @@ use ogma_compiler::{compile, compile_to_bytecode};
 #[cfg(feature = "cranelift-candidate")]
 use ogma_cranelift_candidate::{NativeFunctionEligibility, assess_function};
 #[cfg(feature = "cranelift-candidate")]
-use ogma_frontend::{ParseRequestOptions, SourceFile, parse, parse_typescript};
+use ogma_frontend::{ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse_typescript};
 use ogma_packaging::{
     ApplicationArtifactReference, ApplicationManifest, PnpmLockfile, PnpmPlanOptions,
 };
@@ -1186,7 +1186,13 @@ fn brick_breaker_paddle_raw_velocity_leaf_is_admitted_by_the_application_candida
 #[test]
 fn hybrid_candidate_source_fixture_compiles_with_the_production_frontend() {
     let source_text = format!(
-        "{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
+        "{}\n{}\n{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\n",
+        include_str!(
+            "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-host-slice.ts"
+        ),
+        include_str!(
+            "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
+        ),
         include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
     );
     let allocator = Allocator::default();
@@ -1197,8 +1203,16 @@ fn hybrid_candidate_source_fixture_compiles_with_the_production_frontend() {
         source_text.as_str(),
     )
     .expect("valid hybrid candidate source");
-    let parsed = parse(&allocator, &source, ParseRequestOptions::default())
-        .expect("hybrid candidate source parses");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Module,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("hybrid TypeScript/ESM candidate source parses");
     let compiled =
         compile_to_bytecode(&parsed).expect("hybrid candidate source compiles to verified OGMB");
     assert!(
@@ -1235,12 +1249,30 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         include_str!("../../../tests/node-compat/pnpm-fixture/pnpm-lock.yaml"),
     )
     .expect("write pnpm lockfile");
+    let host_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/application-host/Cargo.toml")
+        .canonicalize()
+        .expect("resolve Brick Breaker test application host Cargo.toml");
     let source_text = format!(
-        "{}\n{}\nlet result = ogm63_native_dispatch(ogm63_source_branch);\nif (result !== 11.0) throw 'hybrid execution mismatch';\nif (brickBreakerPaddleRawVelocity(-1) !== -8.0) throw 'negative velocity mismatch';\nif (brickBreakerPaddleRawVelocity(-0.5) !== -4.0) throw 'negative fractional velocity mismatch';\nif (brickBreakerPaddleRawVelocity(0) !== 0.0) throw 'zero velocity mismatch';\nif (brickBreakerPaddleRawVelocity(0.5) !== 4.0) throw 'positive fractional velocity mismatch';\nif (brickBreakerPaddleRawVelocity(1) !== 8.0) throw 'positive velocity mismatch';\nif (brickBreakerPaddleRawVelocity(2) !== 16.0) throw 'scaled velocity mismatch';\n",
-        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js"),
+        "{}\n{}\n{}\n\
+         let result = ogm63_native_dispatch(ogm63_source_branch);\n\
+         if (result !== 11.0) throw 'hybrid execution mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, -1, 0) !== -8.0) throw 'left paddle velocity mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, -0.5, 0) !== -4.0) throw 'fractional paddle velocity mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, 0, 0) !== 0.0) throw 'stationary paddle velocity mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, 0.5, 0) !== 4.0) throw 'positive paddle velocity mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, 1, 0) !== 8.0) throw 'maximum paddle velocity mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, 2, 0) !== 8.0) throw 'input clamp mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, -1, -3.95) !== 0.0) throw 'left wall boundary mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, 1, 3.95) !== 0.0) throw 'right wall boundary mismatch';\n\
+         if (brickBreakerUpdatePaddle(42, -1, -3.94) !== -8.0) throw 'left wall interior mismatch';\n",
+        include_str!(
+            "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-host-slice.ts"
+        ),
         include_str!(
             "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
-        )
+        ),
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
     );
     fs::write(&source, source_text).expect("write hybrid entry source");
     fs::write(
@@ -1262,20 +1294,42 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         }"#,
     )
     .expect("write experimental hybrid runtime profile");
+    let module_graph_contents = serde_json::json!({
+        "format": "ogma.application-module-graph",
+        "version": 1,
+        "modules": [{
+            "specifier": "ogma:brick-breaker-engine",
+            "version": "1.0.0",
+            "kind": "host",
+            "dependencies": [],
+            "exports": ["setLinearVelocity"],
+            "required_features": [],
+            "required_capabilities": [],
+            "native_requirements": [],
+            "node_profile": null
+        }],
+        "roots": ["ogma:brick-breaker-engine"],
+        "runtime_imports": [{
+            "from": "application",
+            "specifier": "ogma:brick-breaker-engine",
+            "imported_names": ["setLinearVelocity"]
+        }],
+        "native_module_references": [],
+        "granted_capabilities": [],
+        "enabled_native_requirements": [],
+        "application_host": {
+            "cargo_manifest": host_manifest,
+            "host_package_manifest": host_manifest,
+            "binary_target": "ogma-brick-breaker-test-host",
+            "features": []
+        }
+    });
     fs::write(
         &module_graph,
-        r#"{
-            "format": "ogma.application-module-graph",
-            "version": 1,
-            "modules": [],
-            "roots": [],
-            "runtime_imports": [],
-            "native_module_references": [],
-            "granted_capabilities": [],
-            "enabled_native_requirements": []
-        }"#,
+        serde_json::to_vec_pretty(&module_graph_contents)
+            .expect("serialize Brick Breaker EngineApi module graph"),
     )
-    .expect("write empty module graph");
+    .expect("write Brick Breaker module graph");
 
     let compiler_revision = "a".repeat(40);
     let runtime_revision = "b".repeat(40);
@@ -1330,6 +1384,13 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     assert_eq!(hybrid["build"]["production_backend_selected"], false);
     assert_eq!(hybrid["target"]["triple"], "x86_64-unknown-linux-gnu");
     assert_eq!(hybrid["target"]["support_status"], "host-proof-only");
+    assert_eq!(
+        hybrid["module_graph"]["included_modules"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "the relocated hybrid bundle must include the Brick Breaker EngineApi Host Module"
+    );
     let functions = hybrid["functions"]
         .as_array()
         .expect("hybrid function records");
@@ -1430,11 +1491,19 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     });
     let native_dispatches = native_dispatches.unwrap_or_default();
     assert!(
-        native_dispatches >= 7,
-        "the VM must invoke the original native function and six extracted consumer-leaf calls; stdout: {stdout}"
+        native_dispatches >= 10,
+        "the VM must invoke the original native branch and nine consumer-leaf calls from the portable EngineApi wrapper; stdout: {stdout}"
+    );
+    let host_summary = stdout
+        .lines()
+        .find(|line| line.starts_with("OGMA_BRICK_BREAKER_PHYSICS_CALLS="))
+        .expect("the custom Rust host must report EngineApi physics callback observations");
+    assert_eq!(
+        host_summary, "OGMA_BRICK_BREAKER_PHYSICS_CALLS=9,ENTITY_ID=42,VX=-8,VY=0",
+        "the complete wrapper slice must dispatch all paddle velocity changes through the host ABI"
     );
     println!(
-        "OGM62_BRICK_BREAKER_NATIVE_LEAF_OK function=brickBreakerPaddleRawVelocity target=x86_64-unknown-linux-gnu native_functions={} native_dispatches={} portable_fallback=true",
+        "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK native_leaf=brickBreakerPaddleRawVelocity host_module=ogma:brick-breaker-engine host_calls=9 native_functions={} native_dispatches={} portable_wrapper=true boundary_guards=true",
         summary["native_functions"], native_dispatches
     );
 }
