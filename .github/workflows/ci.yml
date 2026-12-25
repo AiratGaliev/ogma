@@ -1792,27 +1792,29 @@ jobs:
               assert loop_profile["native_comparison"].startswith("not_run")
               assert loop_profile["fallback_reasons"]
               assert any(reason["code"] == "native.lexical_environment_fallback" for reason in loop_profile["fallback_reasons"])
-              application_eligibility = loop_profile["application_candidate_eligibility"]
-              assert application_eligibility["decision"] == "native_aot_candidate"
-              assert application_eligibility["native_object_emitted"] is True
-              assert application_eligibility["native_object_bytes"] > 0
-              assert application_eligibility["native_object_id"]
-              assert application_eligibility["native_entry_signature"].startswith("ogma.native-f64-poll:args=3:return=f64:")
-              assert 0 < application_eligibility["max_work_units_per_poll"] <= application_eligibility["work_unit_limit_per_poll"]
-              assert application_eligibility["linked_and_executed_here"] is True
-              assert application_eligibility["native_interpreter_equivalence"] is True
-              native_execution = application_eligibility["native_execution_cases"]
-              assert len(native_execution) == 4
-              assert all(item["matches_interpreter_exactly"] is True for item in native_execution)
-              assert all(item["poll_callback_calls"] >= 2 for item in native_execution)
-              assert all(item["terminal_poll_calls"] > 0 for item in native_execution)
-              assert all(
-                  item["observed_maximum_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
-                  for item in native_execution
-              )
           else:
               assert loop_profile["loop_backedge_present"] is True
               assert loop_profile["same_verified_native_plan_for_both_candidates"] is True
+              assert len([item for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")]) == 8
+
+          application_eligibility = loop_profile["application_candidate_eligibility"]
+          assert application_eligibility["decision"] == "native_aot_candidate"
+          assert application_eligibility["native_object_emitted"] is True
+          assert application_eligibility["native_object_bytes"] > 0
+          assert application_eligibility["native_object_id"]
+          assert application_eligibility["native_entry_signature"].startswith("ogma.native-f64-poll:args=3:return=f64:")
+          assert 0 < application_eligibility["max_work_units_per_poll"] <= application_eligibility["work_unit_limit_per_poll"]
+          assert application_eligibility["linked_and_executed_here"] is True
+          assert application_eligibility["native_interpreter_equivalence"] is True
+          native_execution = application_eligibility["native_execution_cases"]
+          assert len(native_execution) == 4
+          assert all(item["matches_interpreter_exactly"] is True for item in native_execution)
+          assert all(item["poll_callback_calls"] >= 2 for item in native_execution)
+          assert all(item["terminal_poll_calls"] > 0 for item in native_execution)
+          assert all(
+              item["observed_maximum_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
+              for item in native_execution
+          )
           synthetic_loop = report["synthetic_core_ir_loop_profile"]
           synthetic_loop_artifact = json.loads((artifact_dir / "ogm62-synthetic-core-ir-loop-profile.json").read_text(encoding="utf-8"))
           assert synthetic_loop_artifact == synthetic_loop
