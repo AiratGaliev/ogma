@@ -1795,6 +1795,15 @@ jobs:
           else:
               assert loop_profile["loop_backedge_present"] is True
               assert loop_profile["same_verified_native_plan_for_both_candidates"] is True
+              assert loop_profile["native_entry_guard"] == "every_argument_is_number"
+              guard_contract = loop_profile["native_entry_guard_contract"]
+              assert guard_contract["kind"] == "every_argument_is_number"
+              assert "Value::as_number" in guard_contract["runtime_checks"][-1]
+              assert "original verified OGMB function body" in guard_contract["guard_miss"]
+              assert "native_f64_argument_guard_falls_back_to_the_original_ogmb_body" in guard_contract["regression_test"]
+              boundary = loop_profile["native_comparison_measurement_boundary"]
+              assert "exclude Runtime registry lookup" in boundary
+              assert "whole-consumer cost gate" in boundary
               assert len([item for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")]) == 8
 
           application_eligibility = loop_profile["application_candidate_eligibility"]

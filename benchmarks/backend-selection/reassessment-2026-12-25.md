@@ -14,6 +14,18 @@
 
 The exact-head run passed the OGM-62 same-Core-IR SIMD/DWARF5 job, all three OGM-64 object/link/execute target jobs, the OGM-65/66/67/68 hybrid/Runtime evidence, OGM-69 debug evidence, and general Fast CI. The artifacts are bounded feasibility proofs and do not constitute a production backend selection.
 
+## 2026-12-25 follow-up — guarded source-loop A/B implementation
+
+The follow-up implementation closes the previously documented mismatch between the application Cranelift admission path and the backend-neutral comparative lowerer, without turning the benchmark path into a production backend or widening the production OGM-63 lowerer.
+
+- NativeEntryGuard::EveryArgumentIsNumber is now a typed part of both the shared and Cranelift-candidate native plans. The verifier no longer infers the guard from the human-readable entry_contract string and rejects any guarded plan with a non-F64 native parameter.
+- Guarded specialization is limited to Dynamic/Boxed entry parameters whose Runtime call boundary validates every argument as Number. Mutable Dynamic/Boxed Let bindings are admitted only from a dominating F64 initializer, with a real read and F64-proven values at every load/store. The ordinary unguarded lower_function() remains fail-closed.
+- The source-generated sumFiveMapped plan must be identical across the backend-neutral and Cranelift-candidate lowerers for executable fields and source-mapped optimization sites. Optimizer proof wording is compared separately. The store-only Dynamic/Boxed regression fixture remains portable in both lowerers.
+- Runtime dispatch checks descriptor argument count, the declared work bound against interrupt_poll_interval, and Value::as_number for every argument. A guard miss returns no native completion, after which the VM executes the original verified OGMB function. This is covered by the existing native_f64_argument_guard_falls_back_to_the_original_ogmb_body regression test.
+- The source-loop A/B timings call the already-specialized native entry with F64 arguments. They do not include registry lookup, argument-count/work-budget/Number guard checks or portable fallback dispatch; these costs remain in the whole-consumer cost gate.
+
+Windows local verification passed after these changes: cargo fmt --check, Clippy with -D warnings, and the complete benchmarks/backend-codegen test suite (101 library, 20 main binary, 57 OGM-62 evidence, 62 OGM-63 lowering; doc-tests passed). Exact-head Linux native A/B measurements and CI evidence for this follow-up are intentionally pending until the updated PR head completes its task-scoped workflow. The production backend decision remains NO-GO; no production codegen crate or native backend dependency is added.
+
 ## 1. Initial product target scope and target validation
 
 The product scope was explicitly approved on **2026-12-24**:

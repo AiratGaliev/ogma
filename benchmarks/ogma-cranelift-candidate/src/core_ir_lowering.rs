@@ -340,6 +340,15 @@ pub struct NativeStackBinding {
     pub value_type: NativeType,
 }
 
+/// Runtime checks required before dispatching a specialized native entry.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeEntryGuard {
+    /// Every public entry argument must pass Runtime Value::as_number.
+    /// A failed guard dispatches the original function through portable OGMB.
+    EveryArgumentIsNumber,
+}
+
 /// Verified native function plan shared by both code-generation candidates.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NativeFunction {
@@ -373,7 +382,9 @@ pub struct NativeFunction {
     pub inline_operation_count: usize,
     /// Number of conservative Core IR effects removed only after a proof.
     pub elided_effect_operation_count: usize,
-    /// Required call-site contract for the specialized native entry.
+    /// Machine-readable Runtime argument guard required before native dispatch.
+    pub entry_guard: Option<NativeEntryGuard>,
+    /// Human-readable call-site contract for the specialized native entry.
     pub entry_contract: String,
 }
 
@@ -783,29 +794,26 @@ fn result_fact(
 fn native_return_type(
     document: &FunctionDocument,
     facts: &HashMap<String, ValueFact>,
+    number_guarded_entry: bool,
 ) -> Option<NativeType> {
     let function = &document.function;
     let signature = function.return_signature.as_ref()?;
-    if let Some(value_type) =
-        NativeType::from_declaration(signature.semantic_type, signature.representation)
-    {
-        return Some(value_type);
-    }
-    if signature.semantic_type != SemanticType::Dynamic
-        || signature.representation != Representation::Boxed
-    {
-        return None;
+    let guarded_dynamic_signature = number_guarded_entry
+        && signature.semantic_type == SemanticType::Dynamic
+        && signature.representation == Representation::Boxed;
+    if !guarded_dynamic_signature {
+        return NativeType::from_declaration(signature.semantic_type, signature.representation);
     }
 
-    // A dynamic/boxed signature can be specialized only when every return has
-    // a concrete, matching scalar representation. Bare returns and mixed values
-    // remain portable; Number results are safe behind the guarded F64 entry.
+    // A Runtime-guarded Number entry may specialize a dynamic/boxed return
+    // signature only when every reachable Core IR return has one proven native
+    // representation (F64 or an opaque GC reference), with no mixed return types.
     let mut inferred = None;
-    let mut saw_return = false;
     for block in &function.blocks {
-        if let Terminator::Return { value, .. } = &block.terminator {
-            saw_return = true;
-            let value = value.as_ref()?;
+        if let Terminator::Return {
+            value: Some(value), ..
+        } = &block.terminator
+        {
             let value_type = facts.get(value)?.value_type;
             if !matches!(value_type, NativeType::F64 | NativeType::GcRef)
                 || inferred.is_some_and(|previous| previous != value_type)
@@ -815,7 +823,7 @@ fn native_return_type(
             inferred = Some(value_type);
         }
     }
-    if saw_return { inferred } else { None }
+    inferred
 }
 
 fn numeric_arithmetic_has_proven_f64_operands(
@@ -1005,6 +1013,143 @@ fn binding_initialization_dominates_all_accesses(
     })
 }
 
+fn dominating_let_initializer<'a>(
+    function: &'a ogma_core_ir::Function,
+    binding_id: &str,
+) -> Option<&'a ogma_core_ir::Instruction> {
+    if function
+        .parameters
+        .iter()
+        .any(|parameter| parameter.binding == binding_id)
+    {
+        return None;
+    }
+    let mut predecessors = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.clone(), Vec::<String>::new()))
+        .collect::<HashMap<_, _>>();
+    for block in &function.blocks {
+        let targets: Vec<&str> = match &block.terminator {
+            Terminator::Jump { target, .. } => vec![target],
+            Terminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => vec![then_edge.target.as_str(), else_edge.target.as_str()],
+            Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+        };
+        for target in targets {
+            predecessors.get_mut(target)?.push(block.id.clone());
+        }
+    }
+
+    let all_blocks = function
+        .blocks
+        .iter()
+        .map(|block| block.id.clone())
+        .collect::<HashSet<_>>();
+    let mut dominators = function
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.id.clone(),
+                if block.id == function.entry_block {
+                    HashSet::from([block.id.clone()])
+                } else {
+                    all_blocks.clone()
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            if block.id == function.entry_block {
+                continue;
+            }
+            let incoming = predecessors.get(&block.id)?;
+            let mut next = incoming
+                .first()
+                .and_then(|first| dominators.get(first).cloned())
+                .unwrap_or_default();
+            for predecessor in incoming.iter().skip(1) {
+                let previous = dominators.get(predecessor)?;
+                next.retain(|candidate| previous.contains(candidate));
+            }
+            next.insert(block.id.clone());
+            if dominators.get(&block.id) != Some(&next) {
+                dominators.insert(block.id.clone(), next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let accesses = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    matches!(instruction.op.as_str(), "env.load" | "env.store")
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, _)| (block.id.as_str(), index))
+        })
+        .collect::<Vec<_>>();
+    if !accesses
+        .iter()
+        .any(|(block, _)| {
+            function
+                .blocks
+                .iter()
+                .find(|candidate| candidate.id == *block)
+                .is_some_and(|candidate| {
+                    candidate.instructions.iter().any(|instruction| {
+                        instruction.op == "env.load"
+                            && instruction_binding(instruction) == Some(binding_id)
+                    })
+                })
+        })
+    {
+        return None;
+    }
+
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    instruction.op == "env.store"
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, instruction)| (block.id.as_str(), index, instruction))
+        })
+        .find(|(initializer_block, initializer_index, _)| {
+            accesses.iter().all(|(access_block, access_index)| {
+                if initializer_block == access_block {
+                    initializer_index <= access_index
+                } else {
+                    dominators
+                        .get(*access_block)
+                        .is_some_and(|items| items.contains(*initializer_block))
+                }
+            })
+        })
+        .map(|(_, _, instruction)| instruction)
+}
+
 /// Select only mutable Parameter/Let bindings whose reads are dominated by an
 /// initialization store and whose complete store set is proven Number/F64.
 /// No captured binding, outer binding, TDZ path, or non-numeric mutation is admitted.
@@ -1097,7 +1242,12 @@ fn analyse_value_facts(
         let guarded_number = number_guarded_entry
             && parameter.semantic_type == SemanticType::Dynamic
             && parameter.representation == Representation::Boxed;
-        if let Some(value_type) = declared.or(guarded_number.then_some(NativeType::F64)) {
+        let value_type = if guarded_number {
+            Some(NativeType::F64)
+        } else {
+            declared
+        };
+        if let Some(value_type) = value_type {
             facts.insert(
                 parameter.id.clone(),
                 ValueFact {
@@ -1143,20 +1293,30 @@ fn analyse_value_facts(
         .sum::<usize>();
     for _ in 0..instruction_count.saturating_add(1).max(8) {
         let mut changed = false;
-        for block in &function.blocks {
-            for instruction in &block.instructions {
-                if instruction.op == "env.store"
-                    && instruction.operands.len() == 1
-                    && let Some(binding) = instruction_binding(instruction)
-                    && is_uncaptured_mutable_local(document, binding)
-                    && !binding_types.contains_key(binding)
+        if number_guarded_entry {
+            for binding in &function.environment.bindings {
+                if binding.kind == BindingKind::Let
+                    && binding.semantic_type == SemanticType::Dynamic
+                    && binding.representation == Representation::Boxed
+                    && !binding_types.contains_key(&binding.id)
+                    && is_uncaptured_mutable_local(document, &binding.id)
+                    && let Some(initializer) =
+                        dominating_let_initializer(function, &binding.id)
+                    && initializer.operands.len() == 1
                     && facts
-                        .get(&instruction.operands[0])
+                        .get(&initializer.operands[0])
                         .is_some_and(|fact| fact.value_type == NativeType::F64)
                 {
-                    binding_types.insert(binding.to_owned(), NativeType::F64);
+                    binding_types.insert(binding.id.clone(), NativeType::F64);
                     changed = true;
                 }
+            }
+        }
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                // Dynamic/Boxed Let bindings are seeded only from a dominating
+                // initializer after all entry arguments have passed the Runtime F64 guard.
+                // Subsequent loads/stores must still prove F64 independently.
                 if instruction.op == "env.load"
                     && let Some(binding) = instruction_binding(instruction)
                     && binding_types.get(binding) == Some(&NativeType::F64)
@@ -1544,8 +1704,19 @@ fn lower_function_internal(
             None,
         ));
     }
+    if number_guarded_entry
+        && function.parameters.iter().any(|parameter| {
+            facts.get(&parameter.id).map(|fact| fact.value_type) != Some(NativeType::F64)
+        })
+    {
+        reasons.push(fallback(
+            "native.number_entry_guard_fallback",
+            "The Runtime Number entry guard validates every argument with Value::as_number; functions with any non-F64 parameter must keep the original OGMB dispatcher.",
+            None,
+        ));
+    }
     if !matches!(
-        native_return_type(document, &facts),
+        native_return_type(document, &facts, number_guarded_entry),
         Some(NativeType::F64 | NativeType::GcRef)
     ) {
         reasons.push(fallback(
@@ -1727,7 +1898,7 @@ fn lower_function_internal(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let return_type = native_return_type(document, &facts)
+    let return_type = native_return_type(document, &facts, number_guarded_entry)
         .ok_or_else(|| anyhow!("native function return type has no supported representation"))?;
     let mut blocks = Vec::with_capacity(function.blocks.len());
     let mut source_map = Vec::new();
@@ -2441,8 +2612,9 @@ fn lower_function_internal(
         optimizations,
         inline_operation_count,
         elided_effect_operation_count,
+        entry_guard: number_guarded_entry.then_some(NativeEntryGuard::EveryArgumentIsNumber),
         entry_contract: if number_guarded_entry {
-            "Runtime-guarded Number/F64 entry: every argument must pass Value::as_number or dispatch falls back to portable OGMB. Uncaptured mutable Parameter/Let bindings use F64 stack slots only when every store is F64 and a store dominates every load."
+            "Runtime-guarded Number/F64 entry: Value::as_number checks every parameter before native dispatch; guard misses fall back to portable OGMB. Dynamic/Boxed Parameter slots are initialized from guarded F64 arguments; Dynamic/Boxed Let slots require a dominating F64 initializer, at least one read, and F64-only accesses."
                 .to_owned()
         } else {
             "Specialized internal Number/F64 or opaque GC-reference ABI. GC-managed references require a native-root-aware caller that registers the attached frame plan; dynamic callers remain on portable OGMB/interpreter."
@@ -2555,15 +2727,34 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     if !matches!(function.return_type, NativeType::F64 | NativeType::GcRef) {
         bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
     }
+    let guarded_number_entry =
+        function.entry_guard == Some(NativeEntryGuard::EveryArgumentIsNumber);
+    if guarded_number_entry
+        && function
+            .parameters
+            .iter()
+            .any(|parameter| parameter.value_type != NativeType::F64)
+    {
+        bail!(
+            "native verifier: an all-Number entry guard requires every native parameter to be F64"
+        );
+    }
     if !function.captures.is_empty() && !function.stack_bindings.is_empty() {
         bail!("native verifier: captured environments cannot use scalar stack bindings");
     }
     let mut stack_binding_ids = HashSet::new();
     for binding in &function.stack_bindings {
+        let declared_number =
+            binding.semantic_type == SemanticType::Number
+                && binding.representation == Representation::F64;
+        let guarded_dynamic = guarded_number_entry
+            && binding.semantic_type == SemanticType::Dynamic
+            && binding.representation == Representation::Boxed;
         if binding.id.is_empty()
             || !stack_binding_ids.insert(binding.id.as_str())
             || !binding.mutable
             || !matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+            || !(declared_number || guarded_dynamic)
             || binding.value_type != NativeType::F64
             || (binding.kind == BindingKind::Parameter
                 && !function.parameters.iter().any(|parameter| {
@@ -2837,6 +3028,21 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             if !has_dominating_initializer {
                 bail!(
                     "native verifier: Let stack binding {} has no initialization store that dominates every load/store",
+                    binding.id
+                );
+            }
+            if binding.semantic_type == SemanticType::Dynamic
+                && binding.representation == Representation::Boxed
+                && !accesses.iter().any(|(_, _, operation)| {
+                    matches!(
+                        operation,
+                        NativeOperation::BindingLoad { binding: used }
+                            if used == &binding.id
+                    )
+                })
+            {
+                bail!(
+                    "native verifier: Dynamic/Boxed Let binding {} requires at least one F64-proven read before it can use a guarded stack slot",
                     binding.id
                 );
             }

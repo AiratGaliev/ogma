@@ -773,7 +773,7 @@ fn run_loop_shaped_profile(
             "matches_bitwise": true
         }));
     }
-    let function = match lower_function(document)? {
+    let function = match core_ir_lowering::lower_function_with_number_guard(document)? {
         LoweringDecision::Native { function } => *function,
         LoweringDecision::PortableFallback { reasons } => {
             return Ok(json!({
@@ -786,7 +786,7 @@ fn run_loop_shaped_profile(
                 "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
                 "loop_backedge_present": has_backedge,
                 "application_candidate_eligibility": application_candidate_eligibility,
-                "measurement_scope": "generic backend feasibility only; application admission is decided by the shared Cranelift candidate gate",
+                "measurement_scope": "Runtime-guarded backend-neutral source-loop comparison; whole-consumer execution and cost gates remain separate",
                 "fallback_reasons": reasons,
                 "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
                 "native_comparison": "not_run because the backend-neutral lowerer retained this loop on the portable path"
@@ -931,9 +931,22 @@ fn run_loop_shaped_profile(
         "core_ir_blocks": document.function.blocks.iter().map(|block| block.id.as_str()).collect::<Vec<_>>(),
         "loop_backedge_present": has_backedge,
         "application_candidate_eligibility": application_candidate_eligibility,
-        "measurement_scope": "generic backend lowerer feasibility; this does not imply admission by the application Cranelift candidate or production backend selection",
+        "measurement_scope": "Runtime-guarded source-derived backend comparison; this does not imply production backend selection or a whole-consumer cost result",
         "core_ir_operation_count": document.function.blocks.iter().map(|block| block.instructions.len()).sum::<usize>(),
         "same_verified_native_plan_for_both_candidates": true,
+        "native_entry_guard": function.entry_guard,
+        "native_entry_guard_contract": {
+            "kind": "every_argument_is_number",
+            "runtime_checks": [
+                "exact argument count matches the registered native descriptor",
+                "declared work bound does not exceed the Runtime interrupt poll interval",
+                "every argument passes Value::as_number before entering native code"
+            ],
+            "guard_miss": "the Runtime returns no native completion and the VM continues with the original verified OGMB function body",
+            "implementation": "ogma-embedding::HostFunctionRegistry::call_native_f64_with_context and ogma-interpreter VM call dispatch",
+            "regression_test": "ogma-embedding::tests::native_f64_argument_guard_falls_back_to_the_original_ogmb_body"
+        },
+        "native_comparison_measurement_boundary": "Cranelift/LLVM A/B timings call the already-specialized native entry with F64 arguments. They exclude Runtime registry lookup, argument-count/work-budget/Value::as_number guards and portable fallback dispatch costs; these remain part of the separate whole-consumer cost gate.",
         "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
         "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
         "correctness": correctness,
@@ -2255,18 +2268,136 @@ mod tests {
         );
         fs::remove_dir_all(&output_directory)?;
 
-        // The independent generic SIMD/DWARF lowerer has not yet adopted the guarded
-        // lexical-binding profile. Keep its result separate from application admission.
+        // The ordinary entry remains fail-closed for Dynamic/Boxed ABI parameters.
+        // Only the explicitly guarded profile may specialize these values to F64.
         let LoweringDecision::PortableFallback { reasons } = lower_function(document)? else {
-            anyhow::bail!(
-                "generic SIMD/DWARF comparison must remain distinct from guarded application lowering"
-            );
+            anyhow::bail!("unguarded source-loop entry must remain portable");
         };
         anyhow::ensure!(
             reasons
                 .iter()
                 .any(|reason| reason.code == "native.lexical_environment_fallback"),
-            "generic backend comparison must explain why it remains unmeasured"
+            "unguarded source-loop lexical bindings must retain portable Runtime semantics; got {reasons:#?}"
+        );
+
+        let shared_plan = match core_ir_lowering::lower_function_with_number_guard(document)? {
+            LoweringDecision::Native { function } => function,
+            LoweringDecision::PortableFallback { reasons } => {
+                anyhow::bail!(
+                    "backend-neutral Runtime-guarded source-loop plan must be native eligible: {reasons:#?}"
+                );
+            }
+        };
+        anyhow::ensure!(
+            shared_plan.parameters.len() == 3
+                && shared_plan
+                    .parameters
+                    .iter()
+                    .all(|parameter| { parameter.value_type == core_ir_lowering::NativeType::F64 })
+                && shared_plan.stack_bindings.len() == 5,
+            "guarded source-loop plan must preserve the three guarded F64 parameters and five proven lexical stack slots"
+        );
+        let mut forged_guard = (*shared_plan).clone();
+        forged_guard.entry_guard = None;
+        forged_guard.entry_contract =
+            "Runtime-guarded Number/F64 entry: text alone is not a runtime guard".to_owned();
+        anyhow::ensure!(
+            core_ir_lowering::verify_native_function(&forged_guard).is_err(),
+            "Dynamic/Boxed stack slots must not be admitted by a descriptive entry-contract string"
+        );
+        let mut incompatible_guard = (*shared_plan).clone();
+        incompatible_guard.parameters[0].value_type = core_ir_lowering::NativeType::GcRef;
+        anyhow::ensure!(
+            core_ir_lowering::verify_native_function(&incompatible_guard).is_err(),
+            "an all-Number Runtime guard must reject any non-F64 native entry parameter"
+        );
+        let ogma_cranelift_crate_plan =
+            ogma_cranelift_candidate::core_ir_lowering::lower_function_with_number_guard(document)?;
+        let ogma_cranelift_candidate_plan = match ogma_cranelift_crate_plan {
+            ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::Native { function } => {
+                *function
+            }
+            ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::PortableFallback {
+                reasons,
+            } => anyhow::bail!(
+                "Cranelift candidate's guarded plan diverged from shared admission: {reasons:#?}"
+            ),
+        };
+        let mut shared_plan_json = serde_json::to_value(&*shared_plan)?;
+        let mut candidate_plan_json = serde_json::to_value(&ogma_cranelift_candidate_plan)?;
+        let shared_optimizations = shared_plan_json
+            .as_object_mut()
+            .and_then(|plan| plan.remove("optimizations"));
+        let candidate_optimizations = candidate_plan_json
+            .as_object_mut()
+            .and_then(|plan| plan.remove("optimizations"));
+        anyhow::ensure!(
+            shared_plan_json == candidate_plan_json,
+            "Cranelift candidate and backend-neutral source-loop lowering must agree on the complete executable plan; optimizer proof wording is normalized separately"
+        );
+        let optimization_sites =
+            |records: Option<serde_json::Value>| -> Vec<(String, String, serde_json::Value)> {
+                records
+                    .and_then(|value| value.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|record| {
+                        let instruction = record
+                            .get("instruction_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let operation = record
+                            .get("operation")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let source = record
+                            .get("source")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        (instruction, operation, source)
+                    })
+                    .collect()
+            };
+        anyhow::ensure!(
+            optimization_sites(shared_optimizations) == optimization_sites(candidate_optimizations),
+            "Cranelift candidate and backend-neutral plans must attach optimization proofs to the same Core IR instructions and source ranges"
+        );
+
+        let dynamic_store = parse_and_verify(include_str!(
+            "../../../../tests/core-ir/fixtures/positive-dynamic-environment-store.json"
+        ))
+        .map_err(|diagnostics| {
+            anyhow!("dynamic lexical-store fallback fixture failed verification: {diagnostics:?}")
+        })?;
+        let LoweringDecision::PortableFallback { reasons } =
+            core_ir_lowering::lower_function_with_number_guard(&dynamic_store)?
+        else {
+            anyhow::bail!("guarded entry must not specialize a Dynamic/Boxed local store");
+        };
+        anyhow::ensure!(
+            reasons.iter().any(|reason| {
+                reason.instruction_id.as_deref() == Some("store_dynamic")
+                    && reason.code == "native.lexical_environment_fallback"
+            }),
+            "Dynamic/Boxed lexical store must retain an operation-scoped portable fallback"
+        );
+        let candidate_dynamic_store =
+            ogma_cranelift_candidate::core_ir_lowering::lower_function_with_number_guard(
+                &dynamic_store,
+            )?;
+        let ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::PortableFallback {
+            reasons,
+        } = candidate_dynamic_store
+        else {
+            anyhow::bail!("Cranelift candidate must reject a Dynamic/Boxed store-only function");
+        };
+        anyhow::ensure!(
+            reasons
+                .iter()
+                .any(|reason| reason.code == "native.lexical_environment_fallback"),
+            "Cranelift candidate and shared lowerer must keep store-only Dynamic/Boxed bindings portable"
         );
         Ok(())
     }
