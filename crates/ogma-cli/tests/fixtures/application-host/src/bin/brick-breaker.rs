@@ -1,8 +1,6 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use ogma_embedding::{
-    Context, ExportFunctionDescriptor, ExportModuleDescriptor, ogma_export,
-};
+use ogma_embedding::{Context, ExportFunctionDescriptor, ExportModuleDescriptor, ogma_export};
 use ogma_host::{ApplicationHostBindings, run_with_initializer};
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -41,13 +39,23 @@ fn initialize(context: &mut Context<'_>) -> Result<ApplicationHostBindings, Stri
 }
 
 fn main() {
-    let exit_code = run_with_initializer(initialize);
-    println!(
-        "OGMA_BRICK_BREAKER_PHYSICS_CALLS={},ENTITY_ID={},VX={},VY={}",
-        CALLS.load(Ordering::SeqCst),
-        f64::from_bits(LAST_ENTITY_ID.load(Ordering::SeqCst)),
-        f64::from_bits(LAST_VELOCITY_X.load(Ordering::SeqCst)),
-        f64::from_bits(LAST_VELOCITY_Y.load(Ordering::SeqCst)),
+    let metadata_query = matches!(
+        std::env::args_os().nth(1).as_deref(),
+        Some(flag)
+            if flag == std::ffi::OsStr::new("--target-triple")
+                || flag == std::ffi::OsStr::new("--runtime-abi-json")
+                || flag == std::ffi::OsStr::new("--help")
+                || flag == std::ffi::OsStr::new("-h")
     );
+    let exit_code = run_with_initializer(initialize);
+    if !metadata_query {
+        println!(
+            "OGMA_BRICK_BREAKER_PHYSICS_CALLS={},ENTITY_ID={},VX={},VY={}",
+            CALLS.load(Ordering::SeqCst),
+            f64::from_bits(LAST_ENTITY_ID.load(Ordering::SeqCst)),
+            f64::from_bits(LAST_VELOCITY_X.load(Ordering::SeqCst)),
+            f64::from_bits(LAST_VELOCITY_Y.load(Ordering::SeqCst)),
+        );
+    }
     std::process::exit(exit_code);
 }
