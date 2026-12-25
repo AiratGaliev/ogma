@@ -618,6 +618,25 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     })
 }
 
+/// Returns unresolved object symbols that are not supplied by the target's
+/// platform ABI/runtime contract.
+///
+/// MSVC-compatible COFF objects containing floating-point operations may
+/// reference `_fltused`. The Microsoft CRT provides this marker and uses it
+/// to pull in its floating-point support. Keep it visible in the manifest and
+/// let the real Rust-host link prove that the CRT resolves it; no other
+/// external symbol is implicitly accepted.
+pub fn unsupported_required_symbols(
+    target_triple: &str,
+    required_symbols: &[String],
+) -> Vec<String> {
+    required_symbols
+        .iter()
+        .filter(|symbol| !(*symbol == "_fltused" && target_triple == "x86_64-pc-windows-msvc"))
+        .cloned()
+        .collect()
+}
+
 /// Formats linker failures with the inputs needed to reproduce the failed invocation.
 pub fn format_link_failure(
     backend: &str,
@@ -1185,6 +1204,34 @@ mod tests {
             error
                 .to_string()
                 .contains("calling convention or signature")
+        );
+    }
+
+    #[test]
+    fn required_symbols_allow_only_the_msvc_floating_point_marker() {
+        let fltused = vec!["_fltused".to_owned()];
+        assert!(unsupported_required_symbols("x86_64-pc-windows-msvc", &fltused).is_empty());
+
+        let windows_unknown = vec!["_fltused".to_owned(), "ogma_missing_host_api".to_owned()];
+        assert_eq!(
+            unsupported_required_symbols("x86_64-pc-windows-msvc", &windows_unknown),
+            vec!["ogma_missing_host_api".to_owned()]
+        );
+
+        assert_eq!(
+            unsupported_required_symbols("x86_64-unknown-linux-gnu", &fltused),
+            vec!["_fltused".to_owned()]
+        );
+        assert_eq!(
+            unsupported_required_symbols("x86_64-apple-darwin", &fltused),
+            vec!["_fltused".to_owned()]
+        );
+        assert_eq!(
+            unsupported_required_symbols(
+                "x86_64-pc-windows-msvc",
+                &["ogma_runtime_dispatch".to_owned()]
+            ),
+            vec!["ogma_runtime_dispatch".to_owned()]
         );
     }
 

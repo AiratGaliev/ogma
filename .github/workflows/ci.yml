@@ -2917,6 +2917,12 @@ jobs:
           expected_target = os.environ["EXPECTED_TARGET"]
           expected_format = os.environ["EXPECTED_OBJECT_FORMAT"]
           baseline = "x86-64; SSE2 architectural baseline; host AVX extensions disabled"
+          allowed_external_symbols = {
+              "x86_64-pc-windows-msvc": {"_fltused"},
+              "x86_64-unknown-linux-gnu": set(),
+              "x86_64-apple-darwin": set(),
+          }
+          assert expected_target in allowed_external_symbols
           assert report["task"] == "OGM-64"
           assert report["result"] == "passed"
           assert report["production_backend_selected"] is False
@@ -2935,7 +2941,14 @@ jobs:
               assert item["deterministic_reemission"] is True
               assert item["calling_convention"] == "C"
               assert item["signature"] == "extern C fn(f64, f64) -> f64"
-              assert item["required_host_runtime_symbols"] == []
+              required_symbols = set(item["required_host_runtime_symbols"])
+              assert required_symbols <= allowed_external_symbols[expected_target], (
+                  backend,
+                  expected_target,
+                  sorted(required_symbols),
+              )
+              if expected_target != "x86_64-pc-windows-msvc":
+                  assert not required_symbols
               assert item["link_and_execution"] == "passed"
               assert "OGM64_RUST_HOST_OK" in item["host_stdout"]
               assert Path(item["object_file"]).is_file()

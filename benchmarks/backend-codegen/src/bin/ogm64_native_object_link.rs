@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use core_ir_lowering::{LoweringDecision, lower_function};
 use ogm64_native_object::{
     LinkRecord, NativeObjectManifest, RuntimeAbiVersion, format_link_failure,
+    unsupported_required_symbols,
 };
 use ogma_core_ir::{FunctionDocument, parse_and_verify};
 use serde_json::{Value as JsonValue, json};
@@ -376,10 +377,14 @@ fn emit_candidate(
     // Re-parse and validate target, object inventory, external symbols, calling
     // convention, Runtime ABI and deterministic-emission evidence before link.
     manifest.validate(&object_bytes, target_triple, runtime_abi)?;
+    let unsupported_symbols = unsupported_required_symbols(
+        target_triple,
+        &manifest.object_file.inventory.required_symbols,
+    );
     ensure!(
-        manifest.object_file.inventory.required_symbols.is_empty(),
-        "the narrow numeric branch proof unexpectedly introduced external object dependencies: {:?}",
-        manifest.object_file.inventory.required_symbols
+        unsupported_symbols.is_empty(),
+        "the narrow numeric branch proof unexpectedly introduced unsupported external object dependencies: {:?}",
+        unsupported_symbols
     );
     // Persist the validated object contract before the linker runs, so a
     // failed link still leaves a complete artifact inventory for diagnosis.
