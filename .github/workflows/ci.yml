@@ -2850,6 +2850,14 @@ jobs:
           & $vcpkg install libxml2:x64-windows-static --disable-metrics
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg libxml2 static installation failed' }
 
+          # Git Bash places its Unix utilities ahead of the Visual Studio tools.
+          # Rust otherwise resolves Git's unrelated usr\bin\link.exe instead of
+          # the MSVC linker when this job invokes Cargo from Bash.
+          if (-not $env:VCToolsInstallDir) { throw 'MSVC VCToolsInstallDir was not configured' }
+          $msvcLinker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $msvcLinker)) { throw "MSVC linker is missing: $msvcLinker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLinker" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
           "LLVM_SYS_181_PREFIX=$($prefix.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "LLVM_CONFIG=$llvmConfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "OGMA_LLVM_SYSTEM_LIB_DIR=$(Join-Path $vcpkgRoot 'installed\x64-windows-static\lib')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
