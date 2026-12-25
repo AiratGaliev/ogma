@@ -932,7 +932,7 @@ fn numeric_arithmetic_has_proven_f64_operands(
 
 /// Derive physical SSA facts from verified value definitions and proven
 /// primitive operations. The canonical Core IR document is never rewritten.
-/// Whether a binding can be materialized as a scalar stack slot in a non-capturing function.
+/// Whether an uncaptured local binding can be materialized as a scalar stack slot.
 fn is_uncaptured_mutable_local(document: &FunctionDocument, binding_id: &str) -> bool {
     let mut matches = document
         .function
@@ -946,6 +946,11 @@ fn is_uncaptured_mutable_local(document: &FunctionDocument, binding_id: &str) ->
     matches.next().is_none()
         && binding.mutable
         && matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+        && !document
+            .function
+            .captures
+            .iter()
+            .any(|capture| capture.binding == binding_id)
         && (binding.kind != BindingKind::Parameter
             || document
                 .function
@@ -1108,9 +1113,6 @@ fn native_stack_binding_ids(
     binding_types: &HashMap<String, NativeType>,
 ) -> HashSet<String> {
     let function = &document.function;
-    if !function.captures.is_empty() {
-        return HashSet::new();
-    }
     let mut used = HashSet::new();
     for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
         if matches!(instruction.op.as_str(), "env.load" | "env.store") {
