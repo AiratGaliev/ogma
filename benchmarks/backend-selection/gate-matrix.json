@@ -1,11 +1,11 @@
 {
-  "schema_version": 8,
+  "schema_version": 9,
   "task": "OGM-62",
   "repository": "AiratGaliev/ogma",
-  "audited_revision": "40f161f797f1b371058029b6b03f36b5d4f63f0c",
-  "final_verified_head": "d90c34c107b5453af5da44860d72e31a6c28186c",
-  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
-  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/49569083140",
+  "audited_revision": "c6731af562d4abaac20dba1804733612b0bebf96",
+  "final_verified_head": "c6731af562d4abaac20dba1804733612b0bebf96",
+  "workflow_run": "https://github.com/AiratGaliev/ogma/actions/runs/51774666349",
+  "final_fast_ci_run": "https://github.com/AiratGaliev/ogma/actions/runs/51774666349",
   "decision": "NO_GO",
   "production_backend": null,
   "production_codegen_crate_added": false,
@@ -1172,33 +1172,33 @@
     },
     {
       "id": "production-source-core-ir",
-      "status": "verified (OGM-63 bounded subset; broader coverage partial)",
+      "status": "verified for bounded source admission; general A/B remains partial",
       "required_for_go": true,
-      "reason": "OGM-63 is merged: both candidates consume the same verified backend-neutral native plan; 8 native profiles, 12 explicit portable fallbacks and exact interpreter/native checksum parity. Generic dynamic operations without guards, calls/closures/host/async and local exception-handler paths retain fallback. Evidence: PR #68 / CI 48962775055."
+      "reason": "The production frontend/compiler parsed the loop-shaped TypeScript profile sumFiveMapped with a real CFG backedge and four bitwise interpreter-equivalence cases. The Cranelift application candidate gate emitted a 1,176-byte native object (14 work units, poll limit 64), but the backend-neutral comparative lowerer still selected portable OGMB for the same source function; no Cranelift/LLVM source-loop link/execute comparison was run. This is candidate-admission evidence, not a paired native source result."
     },
     {
       "id": "production-runtime-host-abi",
-      "status": "partial (OGM-64/65 real Runtime host proofs; no general dispatch)",
+      "status": "partial (bounded OGM-64 host link/run across all approved x64 targets; no general source-program dispatch)",
       "required_for_go": true,
-      "reason": "OGM-64 links both candidates into Rust hosts and calls through Engine -> Runtime -> Context on x86_64 Linux (ABI 1.0.0); OGM-65 exercises allocation/CFG native frames and roots through the real Runtime host (ABI 1.1). Bounded proof, not general AOT dispatch or hybrid execution."
+      "reason": "Exact-head OGM-64 on run 51774666349 linked both candidates into the actual ogma-embedding Engine -> Runtime -> Context host and executed extern C fn(f64,f64)->f64 returning 7,5 on x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc and x86_64-apple-darwin. Runtime ABI 1.6.0. These are bounded object/ABI proofs, not general production source-program dispatch."
     },
     {
       "id": "brick-breaker-consumer-source-and-fallback",
-      "status": "per-function eligibility audit complete: 0/16 eligible; native consumer lifecycle not run",
+      "status": "eligibility audit: 0/16 original functions accepted; one extracted pure numeric leaf has a separate host-slice execution proof",
       "required_for_go": true,
-      "reason": "The task runner recompiles the pinned byte-identical TypeScript source through the production frontend/compiler and classifies all 16 FunctionDocuments with the OGM-63 fail-closed lowerer. It found 0 AOT-eligible and 16 portable fallbacks. This is a result for the current bounded lowerer subset, not a claim that the game is inherently non-AOT-capable; the EngineApi/Runtime/native game lifecycle is not executed."
+      "reason": "The pinned byte-identical cge-experiments TypeScript module still yields 16 FunctionDocuments and 0/16 AOT-eligible under the current general OGM-63 lowerer; all 16 retain portable fallback. Separately, the extracted pure F64 leaf brickBreakerPaddleRawVelocity executed in a packaged Rust-host test with host_calls=9, native_functions=2, native_dispatches=10, portable_wrapper=true and boundary_guards=true (artifact 17845462827). This is not the full game lifecycle."
     },
     {
       "id": "calls-dynamic-operations-exceptions-effects",
-      "status": "partial",
+      "status": "partial (bounded synchronous js.call arity 0..6 and host/interpreter boundary proof; other forms fail closed)",
       "required_for_go": true,
-      "reason": "OGM-63 proves a bounded native subset with explicit fallback. OGM-65 validates frame cleanup on normal return, Throw, transport error and C-unwind panic; general native/interpreter transitions and exception/continuation routing remain fail-closed (OGM-66 Todo)."
+      "reason": "PR #83 exact-head CI validates a synchronous FunctionRef js.call profile with 0..6 boxed explicit arguments, Runtime-owned receiver/closure state and bounded Return/Throw/Interrupted/callback handling. Other js.call forms, construct, host.call, local handler routes and captured native entry functions retain portable fallback."
     },
     {
       "id": "simd-vectorization",
-      "status": "partial — identical scalar Core IR and bounded typed-loop probes measured; production SIMD path not proven",
+      "status": "partial — identical scalar Core IR register-only SIMD comparison completed; production memory/TypedArray and loop vectorization remain unproven",
       "required_for_go": true,
-      "reason": "Exact-head OGM-62 run 49569083140: identical verified unrolled scalar Core IR passed 15 bitwise checks. On AMD EPYC 7763, p50 was 3.9974 ns/call Cranelift scalar, 4.6888 explicit F64X2 and 3.9003 LLVM O2; F64X2 was slower, LLVM emitted no packed FP instructions. A synthetic loop-carried CFG passed 8 parity checks but neither backend vectorized it; production TypeScript loop remained portable. OGM-30's supplemental C memory kernel vectorized to LLVM 8 lanes and used explicit Cranelift 2 lanes, with 11 exact-bit length checks; it is not canonical Core IR/JS/TypedArray and assumes disjoint buffers without runtime alias guards. Independent-lane canonical Core IR loop, JS memory/type/alias/bounds guards and fallback costs remain open; production SIMD is not proven."
+      "reason": "Exact-head OGM-62 run 51774666349 compared one verified 12-Number scalar Core IR kernel across Cranelift scalar, explicit backend-private F64X2 and LLVM O2. Fifteen bitwise interpreter checks and 101 interleaved samples per candidate passed. p50 ns/call: 3.9634 Cranelift scalar, 4.6196 Cranelift F64X2, 3.8401 LLVM O2. Cranelift emitted 128-bit mulpd/subpd; LLVM emitted no packed FP instructions. A separate synthetic loop-carried CFG passed eight parity checks but neither candidate vectorized it. No JS/TypedArray memory, alias/type/bounds guards or guard/fallback costs were measured."
     },
     {
       "id": "matched-throughput-and-size-profiles",
@@ -1214,15 +1214,15 @@
     },
     {
       "id": "target-object-link-execution",
-      "status": "partial (OGM-64/65 x86_64 Linux only; no ratified matrix)",
+      "status": "verified for bounded candidate host ABI on all approved initial x64 targets; production support still unclaimed",
       "required_for_go": true,
-      "reason": "OGM-64/65 emit/link/execute both candidate backends on x86_64-unknown-linux-gnu. The initial native product target matrix is not ratified; AArch64/Windows/macOS have no object/link/execute evidence."
+      "reason": "Exact-head OGM-64 run 51774666349 emitted, manifested, deterministically re-emitted, linked and executed both Cranelift and LLVM candidate objects in the real Rust Runtime host on the approved x64 triples: Windows MSVC (artifact 17844878348), Linux GNU (17844832796) and Intel macOS (17844869291). All used generic x86-64/SSE2 with AVX disabled and Runtime ABI 1.6.0. This verifies bounded feasibility; production support remains unclaimed while NO-GO stands."
     },
     {
       "id": "physical-low-mid-range-arm64",
-      "status": "not_met / conditional",
-      "required_for_go": true,
-      "reason": "No physical low-/mid-range ARM64 evidence exists. ARM64 remains conditional and is not claimed supported."
+      "status": "deferred — ARM64 excluded from initial Native AOT scope; portable interpreter only",
+      "required_for_go": false,
+      "reason": "The approved 2026-12-24 initial Native AOT scope is x86-64 Windows/Linux/Intel macOS. AArch64 is explicitly interpreter-only and deferred until physical low-/mid-range device validation; no ARM64 Native AOT support is claimed."
     },
     {
       "id": "abi-roots-safepoints-exceptions-debug",
@@ -1238,26 +1238,26 @@
     },
     {
       "id": "general-native-interpreter-transitions",
-      "status": "not_met",
+      "status": "partial — bounded js.call profile verified; unsupported call/closure/handler forms remain portable",
       "required_for_go": true,
-      "reason": "OGM-66 is Todo. General native/interpreter calls, closure/environment lifetime across tiers, reentrant callbacks and completion/exception propagation are not proven; unsupported handoffs remain fail-closed."
+      "reason": "The exact-head PR #83 exercises a bounded synchronous FunctionRef call with arities 0..6 and Runtime-owned state/callback/completion. This does not generalize to construct, host.call, local handler routing, captured native entry functions or async/continuation paths; unsupported forms remain fail closed."
     },
     {
       "id": "native-debug-metadata",
-      "status": "partial — minimal DWARF5 companions linked and verified; production debug integration open",
+      "status": "verified for bounded DWARF5 feasibility; deeper source debugger/unwind coverage remains partial",
       "required_for_go": true,
-      "reason": "Exact-head OGM-62 run 49569083140 emitted and linked Gimli DWARF5 companions for Cranelift scalar, Cranelift explicit F64X2 and LLVM O2; each had 7 relocations with .debug_info/.debug_abbrev/.debug_line and passed llvm-dwarfdump-18 inspection. This does not prove variable locations, inline info, CFI/unwind, debugger frame reconstruction or source stepping; OGM-69/70 remain owners."
+      "reason": "Exact-head OGM-62 produced and linked DWARF5 companion objects for Cranelift scalar, Cranelift F64X2 and LLVM O2; each contains a function DIE, one entry source-line row and seven relocations, and was inspected with llvm-dwarfdump-18. This feasibility probe does not include variable locations, inline call sites, CFI/unwind, frame reconstruction or end-to-end stepping."
     },
     {
       "id": "ratified-product-native-target-matrix",
-      "status": "explicit NO-GO validation matrix; zero production targets supported, CPU baselines not ratified",
+      "status": "approved initial x64 scope and bounded link/run validated on all three targets; production support still unclaimed",
       "required_for_go": true,
-      "reason": "Architecture direction is Windows/Linux/macOS and ARM64, but exact supported OS/ABI/architecture/minimum-CPU matrix is not ratified. OGM-64/65 prove only x86_64-unknown-linux-gnu."
+      "reason": "The product scope was approved 2026-12-24: x86_64-pc-windows-msvc, x86_64-unknown-linux-gnu and x86_64-apple-darwin, generic x86-64/SSE2. The exact-head OGM-64 run validated both candidate objects and the Runtime host on each. The production-supported matrix remains empty because no backend is selected. ARM64 is excluded initially and remains portable-only."
     },
     {
       "id": "representative-consumer-native-aot-cost-model",
-      "status": "not_met",
-      "reason": "Per-function Brick Breaker eligibility inventory is added, but native EngineApi/Runtime consumer execution has not run. Whole-consumer native runtime, memory, helper/boxing, GC and package costs remain unmeasured."
+      "status": "partial — one extracted source-derived leaf host-slice ran; full consumer lifecycle and cost model absent",
+      "reason": "The extracted Brick Breaker paddle numeric leaf ran through a packaged Rust host/portable wrapper, but the original 16-function game remains 0/16 AOT-eligible under the general lowerer and the full game EngineApi/Runtime lifecycle did not run. Whole-consumer compile/link/runtime/RSS/heap/GC/helper/boxing/package cost is unmeasured."
     },
     {
       "id": "build-time-dependency-license-msrv-maintenance",
@@ -1271,48 +1271,113 @@
     }
   ],
   "reopen_when": [
-    "Ratify the product native target matrix and obtain object emission, relocation, linking and execution for every claimed target; low-/mid-range ARM64 remains conditional until physical-device evidence exists.",
-    "Complete OGM-66 native/interpreter transitions, closure/environment lifetime, reentrant callbacks, exception/completion propagation and continuation handling.",
-    "Complete OGM-71/81 interpreter/AOT semantic equivalence, negative coverage and target-specific CI.",
-    "Identify at least one pinned Brick Breaker function that is legitimately AOT-eligible under an agreed lowering/runtime subset, then execute it through the actual EngineApi/Runtime/host lifecycle with interpreter equivalence and whole-consumer cost evidence.",
-    "Extend the identical scalar Core IR comparison to a genuinely loop-shaped independent-lane workload and production-relevant memory/TypedArray paths with proven type, bounds and alias guards; assess both LLVM auto-vectorization and Cranelift lowering rather than inferring vectorization from the backend.",
-    "Measure whole-consumer native latency, compile/link time, peak RSS/heap/GC/helper/boxing costs and shipped package footprint on ratified targets.",
-    "Complete production native debug metadata and debugger integration under OGM-69/70, including variable locations, inline information, CFI/unwind and source stepping.",
-    "Complete the full transitive dependency license/MSRV and toolchain maintenance review before adding any production codegen dependency.",
-    "Re-evaluate backend selection only after all mandatory runtime, consumer, SIMD, debug, target and cost gates have reproducible evidence in one reviewable run."
+    "Unify guarded source-derived loop admission and generic Cranelift/LLVM comparison on one verified backend-neutral plan; otherwise preserve portable fallback and document the boundary.",
+    "Run representative source-derived consumer functions through the complete EngineApi/Runtime/host lifecycle and produce a whole-consumer cost model (compile/link, cold start, p50/p95/p99, RSS/heap/GC/helpers/boxing and package footprint).",
+    "Extend SIMD proof to production-relevant independent-lane loops and memory/TypedArray paths only where the compatibility profile supports them, with runtime type/bounds/alias guards, scalar tails, fallback, emitted-code inspection and exact interpreter parity.",
+    "Reconsider ARM64 only after physical low-/mid-range device validation; initial Native AOT scope is x86-64 Windows/Linux/Intel macOS.",
+    "Complete remaining production debug/unwind and transitive dependency licensing/MSRV/toolchain-maintenance evidence before a GO decision."
   ],
   "target_matrix": {
     "production_support_claimed": false,
     "production_backend_selected": false,
-    "proof_target": {
-      "triple": "x86_64-unknown-linux-gnu",
-      "status": "Both Cranelift and LLVM candidates emitted objects, linked Rust hosts and executed bounded Runtime/GC proofs; engineering evidence only, not product support."
-    },
-    "unverified_targets": [
-      "aarch64-unknown-linux-gnu",
-      "x86_64-pc-windows-msvc",
-      "x86_64-apple-darwin",
-      "aarch64-apple-darwin"
-    ],
-    "low_mid_range_physical_arm64": "not measured; not claimed supported",
-    "target_lookup_only": [
-      {
-        "triple": "aarch64-unknown-linux-gnu",
-        "status": "target lookup only; no object/link/execute"
-      },
+    "approved_initial_native_target_scope": [
       {
         "triple": "x86_64-pc-windows-msvc",
-        "status": "target lookup only; no object/link/execute"
+        "os": "Windows x86-64 / MSVC",
+        "cpu_baseline": "x86-64 generic / SSE2; host AVX/AVX2 disabled",
+        "approved_on": "2026-12-24",
+        "bounded_candidate_link_execute": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844878348,
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "runtime_abi": "1.6.0"
       },
       {
-        "triple": "aarch64-apple-darwin",
-        "status": "target lookup only; no object/link/execute"
+        "triple": "x86_64-unknown-linux-gnu",
+        "os": "Linux x86-64 / GNU",
+        "cpu_baseline": "x86-64 generic / SSE2; host AVX/AVX2 disabled",
+        "approved_on": "2026-12-24",
+        "bounded_candidate_link_execute": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844832796,
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "runtime_abi": "1.6.0"
       },
       {
         "triple": "x86_64-apple-darwin",
-        "status": "unverified; no object/link/execute claim"
+        "os": "macOS x86-64 / Intel",
+        "cpu_baseline": "x86-64 generic / SSE2; host AVX/AVX2 disabled",
+        "approved_on": "2026-12-24",
+        "bounded_candidate_link_execute": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844869291,
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "runtime_abi": "1.6.0"
       }
     ],
+    "proof_target": {
+      "triple": "x86_64-unknown-linux-gnu",
+      "status": "Primary OGM-62 evidence host; supplemented by actual OGM-64 Rust-host link/execute on Windows MSVC and Intel macOS x64."
+    },
+    "validated_candidate_host_targets": [
+      {
+        "triple": "x86_64-pc-windows-msvc",
+        "status": "bounded_native_object_link_execute",
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "object_link_execute": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844878348
+      },
+      {
+        "triple": "x86_64-unknown-linux-gnu",
+        "status": "bounded_native_object_link_execute",
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "object_link_execute": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844832796
+      },
+      {
+        "triple": "x86_64-apple-darwin",
+        "status": "bounded_native_object_link_execute",
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "object_link_execute": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844869291
+      }
+    ],
+    "unverified_targets": [
+      "aarch64-unknown-linux-gnu",
+      "aarch64-apple-darwin"
+    ],
+    "target_lookup_only": [
+      {
+        "triple": "aarch64-unknown-linux-gnu",
+        "status": "no native object/link/execute; portable interpreter initially"
+      },
+      {
+        "triple": "aarch64-apple-darwin",
+        "status": "no native object/link/execute; portable interpreter initially"
+      }
+    ],
+    "low_mid_range_physical_arm64": "deferred; excluded from initial Native AOT scope; not claimed supported",
     "product_platform_direction_from_architecture": [
       "Windows",
       "Linux",
@@ -1330,42 +1395,61 @@
     ],
     "validation_matrix": [
       {
-        "target": "x86_64-unknown-linux-gnu",
-        "status": "bounded_native_proof",
+        "target": "x86_64-pc-windows-msvc",
+        "status": "bounded_candidate_link_execute_verified",
         "candidates": [
           "cranelift",
           "llvm"
         ],
         "object_link_execute": true,
         "selection_probe": true,
-        "representative_consumer": "per-function OGM-63 eligibility audit completed (0/16 AOT-eligible); EngineApi/Runtime native lifecycle not executed"
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844878348,
+        "representative_consumer": "one extracted Brick Breaker pure numeric leaf host-slice only; full game lifecycle not executed"
+      },
+      {
+        "target": "x86_64-unknown-linux-gnu",
+        "status": "bounded_candidate_link_execute_verified",
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "object_link_execute": true,
+        "selection_probe": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844832796,
+        "representative_consumer": "one extracted Brick Breaker pure numeric leaf host-slice only; full game lifecycle not executed"
+      },
+      {
+        "target": "x86_64-apple-darwin",
+        "status": "bounded_candidate_link_execute_verified",
+        "candidates": [
+          "cranelift",
+          "llvm"
+        ],
+        "object_link_execute": true,
+        "selection_probe": true,
+        "workflow_run_id": 51774666349,
+        "artifact_id": 17844869291,
+        "representative_consumer": "one extracted Brick Breaker pure numeric leaf host-slice only; full game lifecycle not executed"
       },
       {
         "target": "aarch64-unknown-linux-gnu",
-        "status": "unverified",
+        "status": "deferred_portable_only",
         "object_link_execute": false,
         "physical_low_mid_range_device": "not_tested"
       },
       {
-        "target": "x86_64-pc-windows-msvc",
-        "status": "unverified",
-        "object_link_execute": false
-      },
-      {
-        "target": "x86_64-apple-darwin",
-        "status": "unverified",
-        "object_link_execute": false
-      },
-      {
         "target": "aarch64-apple-darwin",
-        "status": "unverified",
-        "object_link_execute": false
+        "status": "deferred_portable_only",
+        "object_link_execute": false,
+        "physical_low_mid_range_device": "not_tested"
       }
     ],
-    "product_target_support_decision": "none_claimed_while_no_go",
-    "minimum_cpu_baselines": "not_ratified",
-    "physical_low_mid_range_arm64": "conditional_unsupported_until_measured",
-    "reason": "Only x86_64-unknown-linux-gnu has bounded object/link/execute evidence for the two candidates. The NO-GO decision claims no production native target."
+    "product_target_support_decision": "scope_approved_and_bounded_validation_complete_but_no_production_targets_claimed_while_no_go",
+    "minimum_cpu_baselines": "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled for all three approved x64 targets",
+    "physical_low_mid_range_arm64": "deferred_portable_interpreter_only",
+    "reason": "The user-approved initial x64 target scope has bounded real object/link/execute evidence for both candidates on all three OS/ABI triples. This does not select a backend or declare production support. ARM64 is explicitly excluded from the initial AOT scope."
   },
   "assessment": {
     "assessment_date": "2026-12-15",
@@ -1422,113 +1506,185 @@
     ]
   },
   "latest_reassessment": {
-    "date": "2026-12-20",
-    "baseline_revision": "40f161f797f1b371058029b6b03f36b5d4f63f0c",
+    "date": "2026-12-25",
+    "baseline_revision": "c6731af562d4abaac20dba1804733612b0bebf96",
     "decision": "NO_GO",
     "production_backend": null,
     "production_codegen_crate_added": false,
     "preferred_candidate_for_next_round": "cranelift",
     "preferred_candidate_is_production_selection": false,
-    "approved_production_targets": [],
-    "experimental_proof_targets": [
+    "approved_initial_native_target_scope": [
+      {
+        "triple": "x86_64-pc-windows-msvc",
+        "os": "Windows x86-64 / MSVC",
+        "cpu_baseline": "x86-64 generic / SSE2",
+        "approved_on": "2026-12-24"
+      },
       {
         "triple": "x86_64-unknown-linux-gnu",
-        "status": "native object/link/execute and bounded Runtime/GC/transition/debug proofs; experimental CI host only"
+        "os": "Linux x86-64 / GNU",
+        "cpu_baseline": "x86-64 generic / SSE2",
+        "approved_on": "2026-12-24"
+      },
+      {
+        "triple": "x86_64-apple-darwin",
+        "os": "macOS x86-64 / Intel",
+        "cpu_baseline": "x86-64 generic / SSE2",
+        "approved_on": "2026-12-24"
+      }
+    ],
+    "production_supported_targets": [],
+    "bounded_candidate_host_targets": [
+      {
+        "triple": "x86_64-pc-windows-msvc",
+        "artifact_id": 17844878348,
+        "workflow_run_id": 51774666349,
+        "link_execute": true
+      },
+      {
+        "triple": "x86_64-unknown-linux-gnu",
+        "artifact_id": 17844832796,
+        "workflow_run_id": 51774666349,
+        "link_execute": true
+      },
+      {
+        "triple": "x86_64-apple-darwin",
+        "artifact_id": 17844869291,
+        "workflow_run_id": 51774666349,
+        "link_execute": true
       }
     ],
     "unverified_targets": [
       {
         "triple": "aarch64-unknown-linux-gnu",
-        "status": "target lookup only; no native link/execute or physical low-/mid-range device proof"
-      },
-      {
-        "triple": "x86_64-pc-windows-msvc",
-        "status": "target lookup only; no native link/execute proof"
+        "status": "deferred; portable interpreter only; no physical device validation"
       },
       {
         "triple": "aarch64-apple-darwin",
-        "status": "target lookup only; no native link/execute or physical Apple Silicon proof"
-      },
-      {
-        "triple": "x86_64-apple-darwin",
-        "status": "no native object/link/execute evidence in the reviewed OGM-62 report"
+        "status": "deferred; portable interpreter only; no physical device validation"
       }
     ],
-    "newly_merged_evidence": [
-      {
-        "issue": "OGM-66",
-        "pr": 73,
-        "head": "ff0e82e4e0cb8acff1b17416ed1f1bcc54517f59",
-        "ci_run": 49628322655,
-        "conclusion": "success",
-        "scope": "bounded native-to-interpreter adapter proof; general Core IR js.call/host.call lowering remains fail-closed"
+    "exact_head_validation": {
+      "pr": 83,
+      "branch": "feat/ogm-52-m3-production-aot-hybrid",
+      "head": "c6731af562d4abaac20dba1804733612b0bebf96",
+      "workflow_run_id": 51774666349,
+      "workflow_run_url": "https://github.com/AiratGaliev/ogma/actions/runs/51774666349",
+      "conclusion": "success",
+      "passed_jobs": [
+        "OGM-62 same-Core-IR SIMD and DWARF5 feasibility",
+        "OGM-64 Linux x86-64 GNU object/link/execute",
+        "OGM-64 Windows x86-64 MSVC object/link/execute",
+        "OGM-64 Intel macOS x86-64 object/link/execute",
+        "OGM-65/66/67/68 hybrid/runtime evidence",
+        "OGM-69 debug evidence",
+        "fast-checks"
+      ]
+    },
+    "simd_comparison": {
+      "workload": "verified scalar Core IR; 12 Number/F64 inputs; four complete two-lane vector elements plus one scalar tail; no memory/TypedArray",
+      "samples_per_candidate": 101,
+      "iterations_per_sample": 10000,
+      "warmups": 5,
+      "interpreter_parity_observations": 15,
+      "candidates": [
+        {
+          "name": "cranelift_scalar",
+          "p50_ns_per_call": 3.9634,
+          "p95": 5.2748,
+          "p99": 6.1044,
+          "compile_ns": 263611,
+          "link_ns": 10946530,
+          "object_bytes": 728,
+          "packed_fp": false
+        },
+        {
+          "name": "cranelift_explicit_f64x2",
+          "p50_ns_per_call": 4.6196,
+          "p95": 4.7147,
+          "p99": 6.2777,
+          "compile_ns": 183732,
+          "link_ns": 10260905,
+          "object_bytes": 768,
+          "packed_fp": true,
+          "vector_width_bits": 128
+        },
+        {
+          "name": "llvm_o2_auto_vectorizer",
+          "p50_ns_per_call": 3.8401,
+          "p95": 3.8532,
+          "p99": 6.0773,
+          "compile_ns": 21089775,
+          "link_ns": 10178310,
+          "object_bytes": 640,
+          "packed_fp": false
+        }
+      ],
+      "synthetic_loop_carried_core_ir": {
+        "bitwise_parity_cases": 8,
+        "packed_fp_emitted": false
       },
-      {
-        "issue": "OGM-67",
-        "pr": 74,
-        "head": "60ed8c5b06938330c7dedff021e8b7d37f52a0e0",
-        "ci_run": 49778830612,
-        "conclusion": "success",
-        "scope": "canonical Number/F64 loop polling proof"
-      },
-      {
-        "issue": "OGM-68",
-        "pr": 75,
-        "head": "b6ac89321c4377d6ceece12e5c2a7bbbfc04d1d1",
-        "ci_run": 49992241497,
-        "conclusion": "success",
-        "scope": "hybrid manifest and host-proof-only native/fallback selection"
-      },
-      {
-        "issue": "OGM-69",
-        "pr": 76,
-        "head": "87968a26d65971a040fa0215b5bf7caea13419c1",
-        "ci_run": 50103064144,
-        "conclusion": "success",
-        "scope": "bounded x86_64 Linux DWARF 5 artifacts"
-      },
-      {
-        "issue": "OGM-70",
-        "pr": 77,
-        "head": "ca9b96f98b45d332ce2ba8a99708c1d570c632e0",
-        "ci_run": 50319562591,
-        "conclusion": "success",
-        "scope": "Debugger/DAP native-frame integration with host-backed fixture; not generated production AOT"
-      },
-      {
-        "issue": "OGM-71",
-        "pr": 78,
-        "head": "8fcd3c5b2e1534a59cc54cec593528f31dfa3378",
-        "ci_run": 50372663907,
-        "conclusion": "success",
-        "scope": "five canonical Core IR fixtures and bounded source proof; product target matrix explicitly empty"
-      }
-    ],
+      "conclusion": "Explicit Cranelift F64X2 emits packed 128-bit FP but is slower than Cranelift scalar for this register-only workload; LLVM O2 has the lowest p50 but emits no packed FP. Production memory/TypedArray alias/type/bounds guards and profitable loop vectorization remain unproven."
+    },
+    "source_loop_profile": {
+      "function": "sumFiveMapped",
+      "production_frontend_used": true,
+      "loop_backedge_present": true,
+      "interpreter_equivalence_cases": 4,
+      "all_bitwise_equal": true,
+      "application_candidate_decision": "native_aot_candidate",
+      "native_object_emitted": true,
+      "native_object_bytes": 1176,
+      "max_work_units_per_poll": 14,
+      "work_unit_limit_per_poll": 64,
+      "backend_neutral_comparison": "portable_ogmb_interpreter",
+      "native_comparison_run": false,
+      "linked_and_executed_here": false
+    },
     "consumer_audit": {
       "name": "cge-experiments Brick Breaker",
-      "functions": 16,
-      "accepted_by_current_ogm63_lowerer_for_aot": 0,
-      "portable_fallback": 16,
-      "classification_scope": "task-scoped lower_function pass; zero current accepts does not prove inherent AOT ineligibility",
-      "baseline_ogm30_native_eligibility": "not_assessed",
-      "native_lifecycle_executed": false
+      "commit": "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c",
+      "source_blob": "404916d5416077528920d9dbbf5a4769f5c8a502",
+      "function_count": 16,
+      "aot_eligible_count": 0,
+      "portable_fallback_count": 16,
+      "extracted_leaf_host_slice": {
+        "function": "brickBreakerPaddleRawVelocity",
+        "host_calls": 9,
+        "native_functions": 2,
+        "native_dispatches": 10,
+        "portable_wrapper": true,
+        "boundary_guards": true,
+        "artifact_id": 17845462827
+      },
+      "full_game_native_lifecycle_executed": false,
+      "whole_consumer_cost_model_measured": false
+    },
+    "debug_metadata": {
+      "format": "DWARF5",
+      "candidates": [
+        "cranelift_scalar",
+        "cranelift_explicit_f64x2",
+        "llvm_o2_auto_vectorizer"
+      ],
+      "linked_companion_objects": 3,
+      "function_die": true,
+      "entry_line_rows": 1,
+      "relocations_per_object": 7,
+      "limitation": "No variable locations, inline call sites, CFI/unwind, debugger frame reconstruction or end-to-end source stepping."
     },
     "remaining_hard_gates": [
-      "Representative production-produced Core IR workload corpus across both candidates and general native source-call/host-call lowering.",
-      "At least one genuinely AOT-eligible real consumer function executed through the complete EngineApi/Runtime/host lifecycle with portable fallback.",
-      "Core IR/JS independent-lane SIMD evidence with real alias/type guards, tails and semantic parity; Cranelift auto-vectorization assessed.",
-      "Whole-consumer compile/link, runtime latency, heap/GC/helper/boxing, cold-start, RSS and shipped-package cost.",
-      "Ratified OS/ABI/minimum-CPU target matrix plus real object/relocation/link/execute proof on every claimed target; physical ARM64 evidence where required.",
-      "Exception/debugger and toolchain/license/MSRV risks reconciled with real generated production artifacts."
+      "A guarded source-derived loop must be compared on one equivalent backend-neutral native plan or remain explicitly portable; current application candidate admission and generic backend comparison disagree for sumFiveMapped.",
+      "The pinned Brick Breaker module remains 0/16 generally AOT-eligible; the extracted numeric leaf host-slice is not the complete EngineApi/Runtime game lifecycle.",
+      "No whole-consumer compile/link/runtime/RSS/heap/GC/helper/boxing/package cost model exists on the approved x64 targets.",
+      "Production-relevant independent-lane memory/TypedArray SIMD, type/bounds/alias guards, scalar tails and fallback costs remain unmeasured; the current register-only F64X2 path is slower than Cranelift scalar.",
+      "ARM64 is excluded from initial Native AOT scope and remains portable-only until physical low-/mid-range validation.",
+      "The DWARF5 probe is bounded to function DIE/entry-line rows; deeper variable/inline/CFI/unwind and source stepping are not covered by this probe.",
+      "The full transitive dependency license/MSRV and long-term toolchain maintenance review must be complete before any production backend dependency is introduced."
     ],
-    "decision_record": "benchmarks/backend-selection/reassessment-2026-12-20.md",
+    "decision_record": "benchmarks/backend-selection/reassessment-2026-12-25.md",
     "ci_runs": [
-      "https://github.com/AiratGaliev/ogma/actions/runs/49628322655",
-      "https://github.com/AiratGaliev/ogma/actions/runs/49778830612",
-      "https://github.com/AiratGaliev/ogma/actions/runs/49992241497",
-      "https://github.com/AiratGaliev/ogma/actions/runs/50103064144",
-      "https://github.com/AiratGaliev/ogma/actions/runs/50319562591",
-      "https://github.com/AiratGaliev/ogma/actions/runs/50372663907"
+      "https://github.com/AiratGaliev/ogma/actions/runs/51774666349"
     ]
   }
 }
