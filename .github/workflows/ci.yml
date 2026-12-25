@@ -1803,7 +1803,9 @@ jobs:
               assert "native_f64_argument_guard_falls_back_to_the_original_ogmb_body" in guard_contract["regression_test"]
               boundary = loop_profile["native_comparison_measurement_boundary"]
               assert "exclude Runtime registry lookup" in boundary
-              assert "whole-consumer cost gate" in boundary
+              assert "per-CFG Runtime poll callback overhead" in boundary
+              assert "separate Cranelift application-candidate proof exercises the polling ABI" in boundary
+              assert "whole-consumer gate" in boundary
               assert len([item for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")]) == 8
 
           application_eligibility = loop_profile["application_candidate_eligibility"]

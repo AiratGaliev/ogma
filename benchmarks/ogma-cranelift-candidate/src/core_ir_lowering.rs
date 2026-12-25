@@ -1104,21 +1104,18 @@ fn dominating_let_initializer<'a>(
                 .map(move |(index, _)| (block.id.as_str(), index))
         })
         .collect::<Vec<_>>();
-    if !accesses
-        .iter()
-        .any(|(block, _)| {
-            function
-                .blocks
-                .iter()
-                .find(|candidate| candidate.id == *block)
-                .is_some_and(|candidate| {
-                    candidate.instructions.iter().any(|instruction| {
-                        instruction.op == "env.load"
-                            && instruction_binding(instruction) == Some(binding_id)
-                    })
+    if !accesses.iter().any(|(block, _)| {
+        function
+            .blocks
+            .iter()
+            .find(|candidate| candidate.id == *block)
+            .is_some_and(|candidate| {
+                candidate.instructions.iter().any(|instruction| {
+                    instruction.op == "env.load"
+                        && instruction_binding(instruction) == Some(binding_id)
                 })
-        })
-    {
+            })
+    }) {
         return None;
     }
 
@@ -1300,8 +1297,7 @@ fn analyse_value_facts(
                     && binding.representation == Representation::Boxed
                     && !binding_types.contains_key(&binding.id)
                     && is_uncaptured_mutable_local(document, &binding.id)
-                    && let Some(initializer) =
-                        dominating_let_initializer(function, &binding.id)
+                    && let Some(initializer) = dominating_let_initializer(function, &binding.id)
                     && initializer.operands.len() == 1
                     && facts
                         .get(&initializer.operands[0])
@@ -2744,9 +2740,8 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     }
     let mut stack_binding_ids = HashSet::new();
     for binding in &function.stack_bindings {
-        let declared_number =
-            binding.semantic_type == SemanticType::Number
-                && binding.representation == Representation::F64;
+        let declared_number = binding.semantic_type == SemanticType::Number
+            && binding.representation == Representation::F64;
         let guarded_dynamic = guarded_number_entry
             && binding.semantic_type == SemanticType::Dynamic
             && binding.representation == Representation::Boxed;

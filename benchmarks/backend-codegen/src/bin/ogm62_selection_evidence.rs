@@ -946,7 +946,7 @@ fn run_loop_shaped_profile(
             "implementation": "ogma-embedding::HostFunctionRegistry::call_native_f64_with_context and ogma-interpreter VM call dispatch",
             "regression_test": "ogma-embedding::tests::native_f64_argument_guard_falls_back_to_the_original_ogmb_body"
         },
-        "native_comparison_measurement_boundary": "Cranelift/LLVM A/B timings call the already-specialized native entry with F64 arguments. They exclude Runtime registry lookup, argument-count/work-budget/Value::as_number guards and portable fallback dispatch costs; these remain part of the separate whole-consumer cost gate.",
+        "native_comparison_measurement_boundary": "Cranelift/LLVM A/B timings call the already-specialized unpolled native entry with F64 arguments. They exclude Runtime registry lookup, argument-count/work-budget/Value::as_number guards, per-CFG Runtime poll callback overhead and portable fallback dispatch costs. The separate Cranelift application-candidate proof exercises the polling ABI, but these A/B timings do not; complete dispatch/poll costs remain in the whole-consumer gate.",
         "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
         "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
         "correctness": correctness,
