@@ -1671,6 +1671,24 @@ jobs:
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
       - name: Run backend evidence crate tests
         run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+      - name: Execute Brick Breaker native leaf through the portable EngineApi host wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_log="$RUNNER_TEMP/ogm62-brick-breaker-native-host-slice.log"
+          cargo test --manifest-path crates/ogma-cli/Cargo.toml \
+            --features cranelift-candidate --test packaging --locked -- \
+            hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime \
+            --exact --nocapture 2>&1 | tee "$evidence_log"
+          grep -Fq "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK" "$evidence_log"
+      - name: Upload Brick Breaker native host-slice evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm62-brick-breaker-native-host-slice
+          path: ${{ runner.temp }}/ogm62-brick-breaker-native-host-slice.log
+          if-no-files-found: warn
+          retention-days: 90
       - name: Run same-Core-IR SIMD and DWARF5 selection probe
         env:
           OGMA_SOURCE_REVISION: ${{ github.event.pull_request.head.sha }}
@@ -3019,12 +3037,12 @@ jobs:
             dumpbin /symbols $_.FullName
           }
           Get-ChildItem $root -Recurse -Filter 'ogma-ogm64-native-host-*' | ForEach-Object {
-            $host = $_
-            $dumpbinOutput = @(dumpbin /dependents $host.FullName)
+            $nativeHost = $_
+            $dumpbinOutput = @(dumpbin /dependents $nativeHost.FullName)
             if ($LASTEXITCODE -ne 0) {
-              throw "dumpbin /dependents failed for $($host.FullName)"
+              throw "dumpbin /dependents failed for $($nativeHost.FullName)"
             }
-            $dumpbinOutput | Out-File -FilePath "$($host.FullName).dynamic-dependencies.txt"
+            $dumpbinOutput | Out-File -FilePath "$($nativeHost.FullName).dynamic-dependencies.txt"
             # Parse only PE import names. The raw dumpbin header contains the
             # executable path (including the backend directory name), which
             # must never be mistaken for a loaded code-generation DLL.
@@ -3034,16 +3052,16 @@ jobs:
                 Where-Object { $_ -match '^[A-Za-z0-9_.+-]+\.dll$' }
             )
             if ($dependencyNames.Count -eq 0) {
-              throw "dumpbin did not report PE import names for $($host.FullName)"
+              throw "dumpbin did not report PE import names for $($nativeHost.FullName)"
             }
             $dependencyNames |
-              Out-File -FilePath "$($host.FullName).dynamic-dependency-names.txt"
+              Out-File -FilePath "$($nativeHost.FullName).dynamic-dependency-names.txt"
             $codegenDependencies = @(
               $dependencyNames |
                 Where-Object { $_ -match '(?i)^(?:lib)?(?:llvm|clang|cranelift)[A-Za-z0-9_.+-]*\.dll$' }
             )
             if ($codegenDependencies.Count -gt 0) {
-              throw "Code-generation DLL dependencies found in $($host.FullName): $($codegenDependencies -join ', ')"
+              throw "Code-generation DLL dependencies found in $($nativeHost.FullName): $($codegenDependencies -join ', ')"
             }
           }
 
