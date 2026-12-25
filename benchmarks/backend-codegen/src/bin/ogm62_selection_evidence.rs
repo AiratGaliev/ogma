@@ -1034,12 +1034,20 @@ fn git_blob_sha1(source: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
+fn normalize_checkout_line_endings(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
 fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
     const SOURCE_PATH: &str =
         "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
     const SOURCE_COMMIT: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
     const SOURCE_BLOB: &str = "404916d5416077528920d9dbbf5a4769f5c8a502";
-    let source_text = include_str!("../../sources/cge-experiments-brick-breaker-game.ts");
+    // Canonicalize checkout line endings before hashing and frontend compilation.
+    // Git's pinned source blob uses LF even when core.autocrlf checks out CRLF.
+    let source_text = normalize_checkout_line_endings(include_str!(
+        "../../sources/cge-experiments-brick-breaker-game.ts"
+    ));
     let actual_source_blob = git_blob_sha1(source_text.as_bytes())?;
     if actual_source_blob != SOURCE_BLOB {
         bail!(
@@ -1047,7 +1055,7 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
         );
     }
     let documents =
-        compile_frontend_source("ogm62-pinned-brick-breaker", SOURCE_PATH, source_text)?;
+        compile_frontend_source("ogm62-pinned-brick-breaker", SOURCE_PATH, &source_text)?;
     let mut aot_eligible = Vec::new();
     let mut portable_fallback = Vec::new();
     for document in &documents {
@@ -1100,7 +1108,8 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
             "typescript_source": "scripts/game.ts",
             "source_blob": SOURCE_BLOB,
             "actual_source_blob_sha1": actual_source_blob,
-            "source_blob_hash_verification": "git hash-object --stdin",
+            "source_blob_hash_verification": "git hash-object --stdin after CRLF-to-LF normalization",
+            "source_line_endings_normalization": "CRLF to LF before source identity verification and frontend compilation",
             "verified_copy_in_ogma_repo": SOURCE_PATH,
             "source_bytes_match_pinned_baseline": true
         },
@@ -2120,6 +2129,19 @@ mod tests {
                 .iter()
                 .any(|reason| reason.code == "native.lexical_environment_fallback"),
             "generic backend comparison must explain why it remains unmeasured"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_brick_breaker_blob_is_stable_across_checkout_line_endings() -> anyhow::Result<()> {
+        const SOURCE_BLOB: &str = "404916d5416077528920d9dbbf5a4769f5c8a502";
+        let lf = include_str!("../../sources/cge-experiments-brick-breaker-game.ts");
+        let canonical = normalize_checkout_line_endings(lf);
+        let crlf = canonical.replace("\n", "\r\n");
+        anyhow::ensure!(git_blob_sha1(canonical.as_bytes())? == SOURCE_BLOB);
+        anyhow::ensure!(
+            git_blob_sha1(normalize_checkout_line_endings(&crlf).as_bytes())? == SOURCE_BLOB
         );
         Ok(())
     }
