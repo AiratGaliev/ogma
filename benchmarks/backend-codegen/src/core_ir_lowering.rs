@@ -1231,18 +1231,9 @@ fn analyse_value_facts(
         let mut changed = false;
         for block in &function.blocks {
             for instruction in &block.instructions {
-                if instruction.op == "env.store"
-                    && instruction.operands.len() == 1
-                    && let Some(binding) = instruction_binding(instruction)
-                    && is_uncaptured_mutable_local(document, binding)
-                    && !binding_types.contains_key(binding)
-                    && facts
-                        .get(&instruction.operands[0])
-                        .is_some_and(|fact| fact.value_type == NativeType::F64)
-                {
-                    binding_types.insert(binding.to_owned(), NativeType::F64);
-                    changed = true;
-                }
+                // A numeric store operand does not specialize a dynamic/boxed lexical
+                // binding. Only the declaration (or a typed ABI parameter) may select
+                // the F64 stack-slot representation; otherwise retain Runtime semantics.
                 if instruction.op == "env.load"
                     && let Some(binding) = instruction_binding(instruction)
                     && binding_types.get(binding) == Some(&NativeType::F64)
