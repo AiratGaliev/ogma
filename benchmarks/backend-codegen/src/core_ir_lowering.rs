@@ -38,8 +38,8 @@ use inkwell::{
     values::{BasicValueEnum, PhiValue},
 };
 use ogma_core_ir::{
-    BasicBlock, BlockParameter, Effects, ExceptionFlow, FunctionDocument, Representation,
-    SemanticType, Source, Terminator, UnreachableReason, verify_document,
+    BasicBlock, BindingKind, BlockParameter, Effects, ExceptionFlow, FunctionDocument,
+    Representation, SemanticType, Source, Terminator, UnreachableReason, verify_document,
 };
 use ogma_embedding::MAX_C_PROPERTY_KEY_BYTES;
 
@@ -212,6 +212,10 @@ pub enum NativeOperation {
     ToNumberBoolean { value: String },
     /// Representation-preserving copy or proven ToNumber(Number) identity.
     Copy { value: String },
+    /// Read a verifier-approved uncaptured mutable Number binding from a native stack slot.
+    BindingLoad { binding: String },
+    /// Write a verifier-approved uncaptured mutable Number binding to a native stack slot.
+    BindingStore { binding: String, value: String },
     /// Managed object allocation delegated to the shared Runtime helper ABI.
     ObjectCreate,
     /// Static named-property read delegated to the shared Runtime property helper.
@@ -282,7 +286,20 @@ pub struct NativeInstruction {
 pub struct NativeParameter {
     /// Stable SSA identity.
     pub id: String,
+    /// Lexical binding identity for a selected function parameter; absent for CFG parameters.
+    pub binding: Option<String>,
     /// Physical representation.
+    pub value_type: NativeType,
+}
+
+/// Lexical binding proven safe for a scalar native stack slot.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeStackBinding {
+    pub id: String,
+    pub kind: BindingKind,
+    pub mutable: bool,
+    pub semantic_type: SemanticType,
+    pub representation: Representation,
     pub value_type: NativeType,
 }
 
@@ -407,6 +424,10 @@ pub struct NativeFunction {
     pub effect_entry: Option<String>,
     /// Specialized native function parameters.
     pub parameters: Vec<NativeParameter>,
+    /// Captured environments are ineligible for native scalar stack slots.
+    pub captures: Vec<String>,
+    /// Lexical bindings independently validated as native scalar stack slots.
+    pub stack_bindings: Vec<NativeStackBinding>,
     /// Specialized native return type.
     pub return_type: NativeType,
     /// Precise GC-root and safepoint plan derived from the verified source Core IR.
@@ -910,21 +931,266 @@ fn numeric_arithmetic_has_proven_f64_operands(
 
 /// Derive physical SSA facts from verified value definitions and proven
 /// primitive operations. The canonical Core IR document is never rewritten.
-fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact> {
+/// Whether a binding can be materialized as a scalar stack slot in a non-capturing function.
+fn is_uncaptured_mutable_local(document: &FunctionDocument, binding_id: &str) -> bool {
+    let mut matches = document
+        .function
+        .environment
+        .bindings
+        .iter()
+        .filter(|binding| binding.id == binding_id);
+    let Some(binding) = matches.next() else {
+        return false;
+    };
+    matches.next().is_none()
+        && binding.mutable
+        && matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+        && (binding.kind != BindingKind::Parameter
+            || document
+                .function
+                .parameters
+                .iter()
+                .any(|parameter| parameter.binding == binding_id))
+}
+
+fn instruction_binding(instruction: &ogma_core_ir::Instruction) -> Option<&str> {
+    instruction.attributes.get("binding")?.as_str()
+}
+
+/// Prove that every lexical load is preceded by an initialization store on all paths.
+/// Stores in the same block must precede the load; stores in another block must dominate it.
+fn binding_initialization_dominates_all_accesses(
+    function: &ogma_core_ir::Function,
+    binding_id: &str,
+) -> bool {
+    let is_parameter = function
+        .parameters
+        .iter()
+        .any(|parameter| parameter.binding == binding_id);
+    let mut predecessors = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.clone(), Vec::<String>::new()))
+        .collect::<HashMap<_, _>>();
+    for block in &function.blocks {
+        let targets: Vec<&str> = match &block.terminator {
+            Terminator::Jump { target, .. } => vec![target],
+            Terminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => vec![then_edge.target.as_str(), else_edge.target.as_str()],
+            Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+        };
+        for target in targets {
+            let Some(items) = predecessors.get_mut(target) else {
+                return false;
+            };
+            items.push(block.id.clone());
+        }
+    }
+
+    let all_blocks = function
+        .blocks
+        .iter()
+        .map(|block| block.id.clone())
+        .collect::<HashSet<_>>();
+    let mut dominators = function
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.id.clone(),
+                if block.id == function.entry_block {
+                    HashSet::from([block.id.clone()])
+                } else {
+                    all_blocks.clone()
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            if block.id == function.entry_block {
+                continue;
+            }
+            let incoming = &predecessors[&block.id];
+            let mut next = incoming
+                .first()
+                .map(|first| dominators[first].clone())
+                .unwrap_or_default();
+            for predecessor in incoming.iter().skip(1) {
+                let previous = &dominators[predecessor];
+                next.retain(|candidate| previous.contains(candidate));
+            }
+            next.insert(block.id.clone());
+            if dominators[&block.id] != next {
+                dominators.insert(block.id.clone(), next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let accesses = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    matches!(instruction.op.as_str(), "env.load" | "env.store")
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, _)| (block.id.as_str(), index))
+        })
+        .collect::<Vec<_>>();
+    if accesses.is_empty() {
+        return false;
+    }
+
+    if is_parameter {
+        // The function argument initializes the F64 stack slot in the entry
+        // prologue, before the first Runtime poll and before every Core IR op.
+        return accesses.iter().all(|(block, _)| {
+            dominators
+                .get(*block)
+                .is_some_and(|items| items.contains(&function.entry_block))
+        });
+    }
+
+    let stores = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    instruction.op == "env.store"
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, _)| (block.id.as_str(), index))
+        })
+        .collect::<Vec<_>>();
+    if stores.is_empty() {
+        return false;
+    }
+
+    // One initializer must dominate every subsequent read and write. This rejects
+    // branch-local initialization, possible TDZ paths and loop-only initialization.
+    stores.iter().any(|(initializer_block, initializer_index)| {
+        accesses.iter().all(|(access_block, access_index)| {
+            if initializer_block == access_block {
+                initializer_index <= access_index
+            } else {
+                dominators
+                    .get(*access_block)
+                    .is_some_and(|items| items.contains(*initializer_block))
+            }
+        })
+    })
+}
+
+/// Select only mutable Parameter/Let bindings whose reads are dominated by an
+/// initialization store and whose complete store set is proven Number/F64.
+/// No captured binding, outer binding, TDZ path, or non-numeric mutation is admitted.
+fn native_stack_binding_ids(
+    document: &FunctionDocument,
+    facts: &HashMap<String, ValueFact>,
+    binding_types: &HashMap<String, NativeType>,
+) -> HashSet<String> {
+    let function = &document.function;
+    if !function.captures.is_empty() {
+        return HashSet::new();
+    }
+    let mut used = HashSet::new();
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        if matches!(instruction.op.as_str(), "env.load" | "env.store") {
+            let Some(binding) = instruction_binding(instruction) else {
+                return HashSet::new();
+            };
+            used.insert(binding.to_owned());
+        }
+    }
+
+    used.retain(|binding_id| {
+        if !is_uncaptured_mutable_local(document, binding_id)
+            || binding_types.get(binding_id) != Some(&NativeType::F64)
+            || !binding_initialization_dominates_all_accesses(function, binding_id)
+        {
+            return false;
+        }
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| {
+                matches!(instruction.op.as_str(), "env.load" | "env.store")
+                    && instruction_binding(instruction) == Some(binding_id.as_str())
+            })
+            .all(|instruction| {
+                let no_non_throw_effects = !instruction.effects.may_allocate
+                    && !instruction.effects.may_gc
+                    && !instruction.effects.may_suspend
+                    && !instruction.effects.may_call_host
+                    && !instruction.effects.may_reenter
+                    && !instruction.effects.may_mutate_shape;
+                let supported_exception = instruction.exception.is_none()
+                    || matches!(instruction.exception, Some(ExceptionFlow::Propagate));
+                let valid_value = match instruction.op.as_str() {
+                    "env.load" => {
+                        instruction.operands.is_empty()
+                            && instruction.result.as_ref().is_some_and(|result| {
+                                facts
+                                    .get(&result.id)
+                                    .is_some_and(|fact| fact.value_type == NativeType::F64)
+                            })
+                    }
+                    "env.store" => {
+                        instruction.operands.len() == 1
+                            && facts
+                                .get(&instruction.operands[0])
+                                .is_some_and(|fact| fact.value_type == NativeType::F64)
+                            && instruction.result.as_ref().is_some_and(|result| {
+                                facts
+                                    .get(&result.id)
+                                    .is_some_and(|fact| fact.value_type == NativeType::F64)
+                            })
+                    }
+                    _ => false,
+                };
+                no_non_throw_effects && supported_exception && valid_value
+            })
+    });
+    used
+}
+
+fn analyse_value_facts(
+    document: &FunctionDocument,
+) -> (HashMap<String, ValueFact>, HashMap<String, NativeType>) {
     let function = &document.function;
     let mut facts = HashMap::new();
-
+    let mut binding_types = HashMap::new();
     for parameter in &function.parameters {
-        if let Some(value_type) =
-            NativeType::from_declaration(parameter.semantic_type, parameter.representation)
+        if let Some(value_type) = NativeType::from_declaration(parameter.semantic_type, parameter.representation) {
+            facts.insert(parameter.id.clone(), ValueFact { value_type, constant: None });
+            if is_uncaptured_mutable_local(document, &parameter.binding) && value_type == NativeType::F64 {
+                binding_types.insert(parameter.binding.clone(), value_type);
+            }
+        }
+    }
+    for binding in &function.environment.bindings {
+        if is_uncaptured_mutable_local(document, &binding.id)
+            && NativeType::from_declaration(binding.semantic_type, binding.representation) == Some(NativeType::F64)
         {
-            facts.insert(
-                parameter.id.clone(),
-                ValueFact {
-                    value_type,
-                    constant: None,
-                },
-            );
+            binding_types.insert(binding.id.clone(), NativeType::F64);
         }
     }
     for block in &function.blocks {
@@ -932,25 +1198,47 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
             if let BlockParameter::Value(value) = parameter
                 && let Some(value_type) = NativeType::from_block_value(value)
             {
-                facts.insert(
-                    value.id.clone(),
-                    ValueFact {
-                        value_type,
-                        constant: None,
-                    },
-                );
+                facts.insert(value.id.clone(), ValueFact { value_type, constant: None });
             }
         }
     }
-
-    for _ in 0..function.blocks.len().saturating_mul(4).max(8) {
+    let instruction_count = function.blocks.iter().map(|block| block.instructions.len()).sum::<usize>();
+    for _ in 0..instruction_count.saturating_add(1).max(8) {
         let mut changed = false;
         for block in &function.blocks {
             for instruction in &block.instructions {
-                let Some(result) = instruction.result.as_ref() else {
-                    continue;
-                };
-                if let Some(fact) = result_fact(instruction, &facts)
+                if instruction.op == "env.store" && instruction.operands.len() == 1
+                    && let Some(binding) = instruction_binding(instruction)
+                    && is_uncaptured_mutable_local(document, binding)
+                    && !binding_types.contains_key(binding)
+                    && facts.get(&instruction.operands[0]).is_some_and(|fact| fact.value_type == NativeType::F64)
+                {
+                    binding_types.insert(binding.to_owned(), NativeType::F64);
+                    changed = true;
+                }
+                if instruction.op == "env.load"
+                    && let Some(binding) = instruction_binding(instruction)
+                    && binding_types.get(binding) == Some(&NativeType::F64)
+                    && let Some(result) = instruction.result.as_ref()
+                {
+                    let fact = ValueFact { value_type: NativeType::F64, constant: None };
+                    if facts.get(&result.id).copied() != Some(fact) {
+                        facts.insert(result.id.clone(), fact);
+                        changed = true;
+                    }
+                }
+                if instruction.op == "env.store" && instruction.operands.len() == 1
+                    && let Some(result) = instruction.result.as_ref()
+                    && facts.get(&instruction.operands[0]).is_some_and(|fact| fact.value_type == NativeType::F64)
+                {
+                    let fact = ValueFact { value_type: NativeType::F64, constant: None };
+                    if facts.get(&result.id).copied() != Some(fact) {
+                        facts.insert(result.id.clone(), fact);
+                        changed = true;
+                    }
+                }
+                if let Some(result) = instruction.result.as_ref()
+                    && let Some(fact) = result_fact(instruction, &facts)
                     && facts.get(&result.id).copied() != Some(fact)
                 {
                     facts.insert(result.id.clone(), fact);
@@ -958,11 +1246,9 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
                 }
             }
         }
-        if !changed {
-            break;
-        }
+        if !changed { break; }
     }
-    facts
+    (facts, binding_types)
 }
 
 fn edge_values(
@@ -1483,7 +1769,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let function = &document.function;
     let gc_frame = analyze_native_gc_liveness(document)
         .map_err(|error| anyhow!("derive native GC frame plan: {error:#}"))?;
-    let facts = analyse_value_facts(document);
+    let (facts, binding_types) = analyse_value_facts(document);
+    let stack_binding_ids = native_stack_binding_ids(document, &facts, &binding_types);
     let gc_frame = specialize_gc_frame_for_native_facts(gc_frame, &facts, Some(document))?;
     let mut reasons = Vec::new();
 
@@ -1581,10 +1868,15 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 "native.closure_create_fallback",
                 "Closure allocation requires the Runtime function table, captured environment materialization and GC root lifecycle.",
             )),
-            "env.load" | "env.store" => Some((
-                "native.lexical_environment_fallback",
-                "Lexical environment operations require the shared Runtime binding-cell, TDZ and capture-alias semantics.",
-            )),
+            "env.load" | "env.store"
+                if instruction_binding(instruction).is_none_or(|binding| !stack_binding_ids.contains(binding)) =>
+            {
+                Some((
+                    "native.lexical_environment_fallback",
+                    "Only uncaptured mutable Parameter/Let Number bindings with F64-only stores and dominating initialization can use native stack slots; all other lexical accesses preserve Runtime TDZ/cell/capture semantics.",
+                ))
+            }
+            "env.load" | "env.store" => None,
             "js.throw" => Some((
                 "native.throw_completion_fallback",
                 "Throw requires an explicit native completion convention and handler/activation propagation; retain the operation on portable OGMB.",
@@ -1673,6 +1965,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         return Ok(LoweringDecision::PortableFallback { reasons });
     }
 
+    let stack_bindings = function.environment.bindings.iter()
+        .filter(|binding| stack_binding_ids.contains(&binding.id))
+        .map(|binding| NativeStackBinding {
+            id: binding.id.clone(), kind: binding.kind, mutable: binding.mutable,
+            semantic_type: binding.semantic_type, representation: binding.representation,
+            value_type: NativeType::F64,
+        }).collect::<Vec<_>>();
     let parameters = function
         .parameters
         .iter()
@@ -1687,6 +1986,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     })?;
             Ok(NativeParameter {
                 id: parameter.id.clone(),
+                binding: stack_binding_ids.contains(&parameter.binding).then(|| parameter.binding.clone()),
                 value_type,
             })
         })
@@ -1813,6 +2113,19 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             let mut operation = None;
             let mut proof = None;
             match instruction.op.as_str() {
+                "env.load" if instruction_binding(instruction).is_some_and(|binding| stack_binding_ids.contains(binding))
+                    && instruction.operands.is_empty() && result_fact.value_type == NativeType::F64 => {
+                    let binding = instruction_binding(instruction).expect("verified binding load identity");
+                    operation = Some(NativeOperation::BindingLoad { binding: binding.to_owned() });
+                    proof = Some(format!("binding {binding} is an uncaptured mutable Parameter/Let Number slot whose initialization dominates every access"));
+                }
+                "env.store" if instruction_binding(instruction).is_some_and(|binding| stack_binding_ids.contains(binding))
+                    && instruction.operands.len() == 1 && operand_facts[0].value_type == NativeType::F64
+                    && result_fact.value_type == NativeType::F64 => {
+                    let binding = instruction_binding(instruction).expect("verified binding store identity");
+                    operation = Some(NativeOperation::BindingStore { binding: binding.to_owned(), value: instruction.operands[0].clone() });
+                    proof = Some(format!("binding {binding} is an uncaptured mutable Parameter/Let Number slot; every write is proven F64"));
+                }
                 "js.constant" if instruction.operands.is_empty() => {
                     operation = constant_from_instruction(instruction)
                         .and_then(|fact| fact.constant)
@@ -2091,6 +2404,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             | "js.get_property"
                             | "js.set_property"
                             | "js.call"
+                            | "env.load"
+                            | "env.store"
                     ) =>
                 {
                     reasons.push(fallback(
@@ -2150,7 +2465,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             {
                 // Runtime helpers preserve allocation, GC, callback and completion effects.
                 Vec::new()
-            } else if (matches!(
+            } else if (matches!(instruction.op.as_str(), "env.load" | "env.store") && proof.is_some())
+                || (matches!(
                 instruction.op.as_str(),
                 "js.add"
                     | "js.to_number"
@@ -2423,6 +2739,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         entry_block: function.entry_block.clone(),
         effect_entry: function.effect_entry.clone(),
         parameters,
+        captures: function.captures.clone(),
+        stack_bindings,
         return_type,
         gc_frame,
         blocks,
@@ -2445,8 +2763,9 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         | NativeOperation::Arithmetic { left, right, .. } => vec![left, right],
         NativeOperation::ToBoolean { value, .. }
         | NativeOperation::ToNumberBoolean { value }
-        | NativeOperation::Copy { value } => vec![value],
-        NativeOperation::ObjectCreate => Vec::new(),
+        | NativeOperation::Copy { value }
+        | NativeOperation::BindingStore { value, .. } => vec![value],
+        NativeOperation::BindingLoad { .. } | NativeOperation::ObjectCreate => Vec::new(),
         NativeOperation::GetProperty { object, .. } => vec![object],
         NativeOperation::SetProperty { object, value, .. } => vec![object, value],
         NativeOperation::JsCall {
@@ -2549,6 +2868,37 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     }
     if !matches!(function.return_type, NativeType::F64 | NativeType::GcRef) {
         bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
+    }
+    let mut stack_bindings_by_id = HashMap::<&str, &NativeStackBinding>::new();
+    if !function.stack_bindings.is_empty() && !function.captures.is_empty() {
+        bail!("native verifier: captured functions cannot own scalar lexical stack slots");
+    }
+    for binding in &function.stack_bindings {
+        if stack_bindings_by_id.insert(&binding.id, binding).is_some() {
+            bail!("native verifier: duplicate lexical stack binding {}", binding.id);
+        }
+        if !binding.mutable || !matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+            || binding.semantic_type != SemanticType::Number || binding.representation != Representation::F64
+            || binding.value_type != NativeType::F64 {
+            bail!("native verifier: lexical stack binding {} is not a mutable Number/F64 Parameter or Let", binding.id);
+        }
+    }
+    for parameter in &function.parameters {
+        if let Some(binding_id) = &parameter.binding {
+            let binding = stack_bindings_by_id.get(binding_id.as_str()).ok_or_else(|| anyhow!("native verifier: parameter {} references missing stack binding {binding_id}", parameter.id))?;
+            if binding.kind != BindingKind::Parameter || parameter.value_type != NativeType::F64 {
+                bail!("native verifier: parameter {} has invalid lexical binding", parameter.id);
+            }
+            if function.parameters.iter().filter(|candidate| candidate.binding.as_deref() == Some(binding_id.as_str())).count() != 1 {
+                bail!("native verifier: parameter stack binding {binding_id} is not uniquely mapped");
+            }
+        }
+    }
+    for binding in &function.stack_bindings {
+        let count = function.parameters.iter().filter(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str())).count();
+        if (binding.kind == BindingKind::Parameter && count != 1) || (binding.kind == BindingKind::Let && count != 0) {
+            bail!("native verifier: stack binding {} has inconsistent ABI mapping", binding.id);
+        }
     }
     function.gc_frame.validate()?;
     if function.gc_frame.root_slot_count > 4096 {
@@ -2731,6 +3081,48 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         }
     }
 
+    let mut binding_accesses = HashMap::<String, Vec<(String, usize, bool)>>::new();
+    for block in &function.blocks {
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            let (binding_id, is_store) = match &instruction.operation {
+                NativeOperation::BindingLoad { binding } => (Some(binding.as_str()), false),
+                NativeOperation::BindingStore { binding, .. } => (Some(binding.as_str()), true),
+                _ => (None, false),
+            };
+            let Some(binding_id) = binding_id else { continue };
+            if !stack_bindings_by_id.contains_key(binding_id)
+                || instruction.attributes.get("binding").and_then(JsonValue::as_str) != Some(binding_id)
+                || instruction.result_type != NativeType::F64
+                || instruction.effects.may_allocate || instruction.effects.may_gc || instruction.effects.may_suspend
+                || instruction.effects.may_call_host || instruction.effects.may_reenter || instruction.effects.may_mutate_shape
+                || !matches!(instruction.exception, None | Some(ExceptionFlow::Propagate)) {
+                bail!("native verifier: lexical stack access {} violates its F64/effect contract", instruction.id);
+            }
+            binding_accesses.entry(binding_id.to_owned()).or_default().push((block.id.clone(), index, is_store));
+        }
+    }
+    if binding_accesses.len() != stack_bindings_by_id.len() {
+        bail!("native verifier: lexical stack descriptors and accesses differ");
+    }
+    for (binding_id, binding) in &stack_bindings_by_id {
+        let accesses = binding_accesses.get(*binding_id).ok_or_else(|| anyhow!("native verifier: stack binding {binding_id} has no accesses"))?;
+        if binding.kind == BindingKind::Parameter {
+            for (block_id, _, _) in accesses {
+                if !dominators.get(block_id).is_some_and(|items| items.contains(&function.entry_block)) {
+                    bail!("native verifier: parameter stack binding {binding_id} is accessed outside its initialized entry region");
+                }
+            }
+        } else {
+            let stores = accesses.iter().filter(|(_, _, is_store)| *is_store).collect::<Vec<_>>();
+            if stores.is_empty() { bail!("native verifier: Let binding {binding_id} has no initialization store"); }
+            let initialized = stores.iter().any(|(store_block, store_index, _)| accesses.iter().all(|(access_block, access_index, _)| {
+                if store_block == access_block { store_index <= access_index }
+                else { dominators.get(access_block).is_some_and(|items| items.contains(store_block)) }
+            }));
+            if !initialized { bail!("native verifier: no initialization store for Let binding {binding_id} dominates every access"); }
+        }
+    }
+
     let mut expected_source_ids = HashSet::<String>::new();
     for block in &function.blocks {
         let mut current_effect = match (
@@ -2875,6 +3267,21 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                             "native verifier: ToNumber(Boolean) {} has an invalid operation or representation",
                             instruction.id
                         );
+                    }
+                }
+                NativeOperation::BindingLoad { binding } => {
+                    if instruction.core_ir_operation != "env.load" || !instruction.operands.is_empty()
+                        || instruction.result_type != NativeType::F64 || !stack_bindings_by_id.contains_key(binding.as_str())
+                        || instruction.attributes.get("binding").and_then(JsonValue::as_str) != Some(binding.as_str()) {
+                        bail!("native verifier: lexical stack load {} has invalid identity or representation", instruction.id);
+                    }
+                }
+                NativeOperation::BindingStore { binding, value } => {
+                    if instruction.core_ir_operation != "env.store" || instruction.operands != [value.clone()]
+                        || instruction.result_type != NativeType::F64 || definitions.get(value) != Some(&NativeType::F64)
+                        || !stack_bindings_by_id.contains_key(binding.as_str())
+                        || instruction.attributes.get("binding").and_then(JsonValue::as_str) != Some(binding.as_str()) {
+                        bail!("native verifier: lexical stack store {} has invalid identity or representation", instruction.id);
                     }
                 }
                 NativeOperation::Copy { value } => {
@@ -3215,6 +3622,11 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             }
             if has_observable_effect_metadata {
                 let proof_allowed = runtime_effects_preserved
+                    || matches!(
+                        (instruction.core_ir_operation.as_str(), &instruction.operation),
+                        ("env.load", NativeOperation::BindingLoad { .. })
+                            | ("env.store", NativeOperation::BindingStore { .. })
+                    )
                     || matches!(
                         (
                             instruction.core_ir_operation.as_str(),
