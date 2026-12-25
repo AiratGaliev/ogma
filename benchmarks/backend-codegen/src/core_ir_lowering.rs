@@ -19,7 +19,8 @@ pub const MAX_NATIVE_JS_CALL_ARGUMENTS: usize = 6;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
-        AbiParam, Block, InstBuilder, SourceLoc, UserFuncName, Value as ClifValue,
+        AbiParam, Block, InstBuilder, SourceLoc, StackSlotData, StackSlotKind, UserFuncName,
+        Value as ClifValue,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -3984,6 +3985,7 @@ fn compile_cranelift_inner(
         cranelift_native::builder().map_err(|error| anyhow!(error))?
     };
     let isa = isa_builder.finish(flags)?;
+    let pointer_type = isa.pointer_type();
     let mut module =
         ObjectModule::new(ObjectBuilder::new(isa, "ogma-63", default_libcall_names())?);
     let mut signature = module.make_signature();
@@ -4029,6 +4031,15 @@ fn compile_cranelift_inner(
 
     {
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let mut binding_slots = HashMap::new();
+        for binding in &function.stack_bindings {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            binding_slots.insert(binding.id.clone(), slot);
+        }
         let mut clif_blocks = HashMap::<String, Block>::new();
         for block in &function.blocks {
             clif_blocks.insert(block.id.clone(), builder.create_block());
@@ -4070,6 +4081,15 @@ fn compile_cranelift_inner(
         for block in &function.blocks {
             let target = *clif_blocks.get(&block.id).unwrap();
             builder.switch_to_block(target);
+            if block.id == function.entry_block {
+                for binding in function.stack_bindings.iter().filter(|binding| binding.kind == BindingKind::Parameter) {
+                    let parameter = function.parameters.iter().find(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str()))
+                        .with_context(|| format!("Cranelift ABI parameter missing for stack binding {}", binding.id))?;
+                    let slot = *binding_slots.get(&binding.id).with_context(|| format!("Cranelift slot missing for parameter binding {}", binding.id))?;
+                    let value = *values.get(&parameter.id).with_context(|| format!("Cranelift value missing for parameter binding {}", binding.id))?;
+                    builder.ins().stack_store(pointer_type, value, slot, 0);
+                }
+            }
             for instruction in &block.instructions {
                 if collect_source_locations {
                     let source_loc = source_loc_by_id
@@ -4184,6 +4204,16 @@ fn compile_cranelift_inner(
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
+                    NativeOperation::BindingLoad { binding } => {
+                        let slot = *binding_slots.get(binding).with_context(|| format!("Cranelift stack slot missing for binding {binding}"))?;
+                        builder.ins().stack_load(pointer_type, types::F64, slot, 0)
+                    }
+                    NativeOperation::BindingStore { binding, value } => {
+                        let slot = *binding_slots.get(binding).with_context(|| format!("Cranelift stack slot missing for binding {binding}"))?;
+                        let input = *values.get(value).with_context(|| format!("Cranelift stack store value missing in {}", instruction.id))?;
+                        builder.ins().stack_store(pointer_type, input, slot, 0);
+                        input
+                    }
                     NativeOperation::ObjectCreate => {
                         bail!(
                             "Runtime object allocation {} requires the native-root-aware object linker",
@@ -4724,6 +4754,22 @@ fn compile_llvm_inner(
         values.insert(parameter.id.clone(), value);
     }
 
+    let entry = *llvm_blocks.get(&function.entry_block).context("LLVM entry block missing")?;
+    builder.position_at_end(entry);
+    let mut binding_slots = HashMap::new();
+    for binding in &function.stack_bindings {
+        let slot = builder.build_alloca(context.f64_type(), &binding.id)
+            .with_context(|| format!("allocate LLVM stack slot for binding {}", binding.id))?;
+        binding_slots.insert(binding.id.clone(), slot);
+    }
+    for binding in function.stack_bindings.iter().filter(|binding| binding.kind == BindingKind::Parameter) {
+        let parameter = function.parameters.iter().find(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str()))
+            .with_context(|| format!("LLVM ABI parameter missing for stack binding {}", binding.id))?;
+        let slot = *binding_slots.get(&binding.id).context("LLVM parameter stack slot missing")?;
+        let value = values.get(&parameter.id).copied().with_context(|| format!("LLVM parameter value missing for binding {}", binding.id))?;
+        builder.build_store(slot, value).with_context(|| format!("initialize LLVM stack slot for parameter {}", binding.id))?;
+    }
+
     let mut phis = HashMap::<String, PhiValue>::new();
     for block in &function.blocks {
         if block.id == function.entry_block {
@@ -4874,6 +4920,17 @@ fn compile_llvm_inner(
                     .get(value)
                     .copied()
                     .with_context(|| format!("LLVM copy source {value} missing"))?,
+                NativeOperation::BindingLoad { binding } => {
+                    let slot = *binding_slots.get(binding).with_context(|| format!("LLVM stack slot missing for binding {binding}"))?;
+                    builder.build_load(context.f64_type(), slot, &instruction.result)
+                        .with_context(|| format!("load LLVM stack binding {binding}"))?
+                }
+                NativeOperation::BindingStore { binding, value } => {
+                    let slot = *binding_slots.get(binding).with_context(|| format!("LLVM stack slot missing for binding {binding}"))?;
+                    let input = values.get(value).copied().with_context(|| format!("LLVM stack store value {value} missing"))?;
+                    builder.build_store(slot, input).with_context(|| format!("store LLVM stack binding {binding}"))?;
+                    input
+                }
                 NativeOperation::ObjectCreate => {
                     bail!(
                         "Runtime object allocation {} requires the native-root-aware object linker",
