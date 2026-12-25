@@ -590,12 +590,15 @@ function tdzRead(): number {
             "../../../tests/core-ir/fixtures/positive-native-object-create.json"
         ))
         .expect("Runtime-backed object allocation Core IR fixture must verify");
-        let core_ir_lowering::LoweringDecision::Native { function } =
-            core_ir_lowering::lower_function(&document).expect(
-                "object allocation must be representable as a verified Runtime-backed plan",
-            )
-        else {
-            panic!("object allocation fixture should reach the application admission policy");
+        let function = match core_ir_lowering::lower_function(&document)
+            .expect("object allocation must be representable as a verified Runtime-backed plan")
+        {
+            core_ir_lowering::LoweringDecision::Native { function } => *function,
+            core_ir_lowering::LoweringDecision::PortableFallback { reasons } => {
+                panic!(
+                    "object allocation fixture should reach the application admission policy: {reasons:#?}"
+                );
+            }
         };
         let allocation = function
             .blocks

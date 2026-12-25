@@ -794,36 +794,34 @@ fn result_fact(
 fn native_return_type(
     document: &FunctionDocument,
     facts: &HashMap<String, ValueFact>,
-    number_guarded_entry: bool,
 ) -> Option<NativeType> {
     let function = &document.function;
     let signature = function.return_signature.as_ref()?;
-    let guarded_dynamic_signature = number_guarded_entry
-        && signature.semantic_type == SemanticType::Dynamic
-        && signature.representation == Representation::Boxed;
-    if !guarded_dynamic_signature {
-        return NativeType::from_declaration(signature.semantic_type, signature.representation);
+    if signature.semantic_type == SemanticType::Dynamic
+        && signature.representation == Representation::Boxed
+    {
+        // The declared Dynamic/Boxed signature does not identify the physical
+        // return ABI. Specialize only when every Core IR return carries one
+        // proven native representation; bare and mixed returns stay portable.
+        let mut inferred = None;
+        let mut saw_return = false;
+        for block in &function.blocks {
+            if let Terminator::Return { value, .. } = &block.terminator {
+                saw_return = true;
+                let value = value.as_ref()?;
+                let value_type = facts.get(value)?.value_type;
+                if !matches!(value_type, NativeType::F64 | NativeType::GcRef)
+                    || inferred.is_some_and(|previous| previous != value_type)
+                {
+                    return None;
+                }
+                inferred = Some(value_type);
+            }
+        }
+        return if saw_return { inferred } else { None };
     }
 
-    // A Runtime-guarded Number entry may specialize a dynamic/boxed return
-    // signature only when every reachable Core IR return has one proven native
-    // representation (F64 or an opaque GC reference), with no mixed return types.
-    let mut inferred = None;
-    for block in &function.blocks {
-        if let Terminator::Return {
-            value: Some(value), ..
-        } = &block.terminator
-        {
-            let value_type = facts.get(value)?.value_type;
-            if !matches!(value_type, NativeType::F64 | NativeType::GcRef)
-                || inferred.is_some_and(|previous| previous != value_type)
-            {
-                return None;
-            }
-            inferred = Some(value_type);
-        }
-    }
-    inferred
+    NativeType::from_declaration(signature.semantic_type, signature.representation)
 }
 
 fn numeric_arithmetic_has_proven_f64_operands(
@@ -1712,7 +1710,7 @@ fn lower_function_internal(
         ));
     }
     if !matches!(
-        native_return_type(document, &facts, number_guarded_entry),
+        native_return_type(document, &facts),
         Some(NativeType::F64 | NativeType::GcRef)
     ) {
         reasons.push(fallback(
@@ -1894,7 +1892,7 @@ fn lower_function_internal(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let return_type = native_return_type(document, &facts, number_guarded_entry)
+    let return_type = native_return_type(document, &facts)
         .ok_or_else(|| anyhow!("native function return type has no supported representation"))?;
     let mut blocks = Vec::with_capacity(function.blocks.len());
     let mut source_map = Vec::new();
