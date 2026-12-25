@@ -2027,6 +2027,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 match facts.get(&value.id) {
                     Some(fact) => native_parameters.push(NativeParameter {
                         id: value.id.clone(),
+                        binding: None,
                         value_type: fact.value_type,
                     }),
                     None => reasons.push(fallback(
