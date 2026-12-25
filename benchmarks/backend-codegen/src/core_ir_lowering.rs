@@ -425,7 +425,7 @@ pub struct NativeFunction {
     pub effect_entry: Option<String>,
     /// Specialized native function parameters.
     pub parameters: Vec<NativeParameter>,
-    /// Captured environments are ineligible for native scalar stack slots.
+    /// Original lexical binding IDs captured by this function.
     pub captures: Vec<String>,
     /// Lexical bindings independently validated as native scalar stack slots.
     pub stack_bindings: Vec<NativeStackBinding>,
@@ -2806,7 +2806,11 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         entry_block: function.entry_block.clone(),
         effect_entry: function.effect_entry.clone(),
         parameters,
-        captures: function.captures.clone(),
+        captures: function
+            .captures
+            .iter()
+            .map(|capture| capture.binding.clone())
+            .collect(),
         stack_bindings,
         return_type,
         gc_frame,
@@ -2937,8 +2941,12 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
     }
     let mut stack_bindings_by_id = HashMap::<&str, &NativeStackBinding>::new();
-    if !function.stack_bindings.is_empty() && !function.captures.is_empty() {
-        bail!("native verifier: captured functions cannot own scalar lexical stack slots");
+    if function
+        .stack_bindings
+        .iter()
+        .any(|binding| function.captures.contains(&binding.id))
+    {
+        bail!("native verifier: a captured lexical binding cannot use a scalar stack slot");
     }
     for binding in &function.stack_bindings {
         if stack_bindings_by_id.insert(&binding.id, binding).is_some() {
