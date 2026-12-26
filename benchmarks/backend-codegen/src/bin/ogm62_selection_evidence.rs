@@ -579,6 +579,49 @@ fn benchmark_loop_variant(native: &LoadedNative3, arguments: &[f64; 3], iteratio
     started.elapsed().as_nanos() as f64 / iterations as f64
 }
 
+const SOURCE_LOOP_RANDOM_CASE_COUNT: usize = 256;
+const SOURCE_LOOP_RANDOM_SEED: u64 = 0x4f47_4d41_3632_0001;
+
+fn source_loop_numeric_cases() -> Vec<[f64; 3]> {
+    let mut cases = vec![
+        [0.5, 1.0, 0.0],
+        [-2.0, 0.125, 7.0],
+        [2.0, -0.75, -3.0],
+        [-0.0, 1.0, 5.0],
+        [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
+        [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
+        [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
+        [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
+        [0.0, -0.0, -0.0],
+        [f64::from_bits(1), 0.0, f64::from_bits(1)],
+        [f64::INFINITY, 0.0, 0.0],
+        [f64::NEG_INFINITY, 1.0, 0.0],
+        [1.0, f64::INFINITY, 0.0],
+        [f64::NAN, 0.0, 0.0],
+        [1.0, f64::NAN, 0.0],
+    ];
+
+    let mut state = SOURCE_LOOP_RANDOM_SEED;
+    let mut next_number = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let mantissa = (state >> 11) as f64;
+        (mantissa / 9_007_199_254_740_992.0) * 2_000_000.0 - 1_000_000.0
+    };
+    for _ in 0..SOURCE_LOOP_RANDOM_CASE_COUNT {
+        cases.push([next_number(), next_number(), next_number()]);
+    }
+    cases
+}
+
+/// JavaScript Number arithmetic preserves signed zero and infinities. NaN is a
+/// semantic value rather than a payload bit pattern, so different quiet-NaN
+/// payloads are equivalent while every non-NaN result remains bit-exact.
+fn js_number_equivalent(expected: f64, actual: f64) -> bool {
+    (expected.is_nan() && actual.is_nan()) || expected.to_bits() == actual.to_bits()
+}
+
 fn source_loop_application_eligibility(
     document: &FunctionDocument,
     documents: &[FunctionDocument],
@@ -642,24 +685,13 @@ fn source_loop_application_eligibility(
             let shared_path = output_directory.join(format!("{}.so", object.object_id));
             let link_time_ns = link_shared(&[&object_path], &shared_path)?;
             let native = LoadedPolledNative3::load(&shared_path, &object.symbol)?;
-            let cases: [[f64; 3]; 10] = [
-                [0.5, 1.0, 0.0],
-                [-2.0, 0.125, 7.0],
-                [2.0, -0.75, -3.0],
-                [-0.0, 1.0, 5.0],
-                [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
-                [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
-                [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
-                [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
-                [0.0, -0.0, -0.0],
-                [f64::from_bits(1), 0.0, f64::from_bits(1)],
-            ];
+            let cases = source_loop_numeric_cases();
             let mut native_execution_cases = Vec::with_capacity(cases.len());
             for (case, arguments) in cases.iter().enumerate() {
                 let expected = loop_interpreter_result(documents, "sumFiveMapped", arguments)?;
                 let (actual, observation) = native.invoke(arguments)?;
                 anyhow::ensure!(
-                    actual.to_bits() == expected.to_bits(),
+                    js_number_equivalent(expected, actual),
                     "Runtime-polled Cranelift source loop diverged from OGMB interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
                     expected.to_bits(),
                     actual.to_bits()
@@ -677,7 +709,7 @@ fn source_loop_application_eligibility(
                     "poll_callback_calls": observation.calls,
                     "terminal_poll_calls": observation.terminal_polls,
                     "observed_maximum_work_units_per_poll": observation.maximum_work_units,
-                    "matches_interpreter_exactly": true
+                    "matches_interpreter_js_number_semantics": true
                 }));
             }
             drop(native);
@@ -695,7 +727,14 @@ fn source_loop_application_eligibility(
                 "work_unit_limit_per_poll": ogma_cranelift_candidate::MAX_NATIVE_WORK_UNITS_PER_POLL,
                 "linked_and_executed_here": true,
                 "native_interpreter_equivalence": true,
-                "native_execution_cases": native_execution_cases
+                "native_execution_cases": native_execution_cases,
+                "numeric_corpus": {
+                    "edge_case_count": 15,
+                    "deterministic_generated_case_count": SOURCE_LOOP_RANDOM_CASE_COUNT,
+                    "generated_case_seed": format!("0x{SOURCE_LOOP_RANDOM_SEED:016x}"),
+                    "generated_finite_range": [-1_000_000.0, 1_000_000.0],
+                    "nan_equivalence": "all NaN payloads are semantically equivalent; every non-NaN value remains bit-exact"
+                }
             }))
         }
     }
@@ -747,18 +786,7 @@ fn run_loop_shaped_profile(
                 false
             }
         });
-    let cases: Vec<[f64; 3]> = vec![
-        [0.5, 1.0, 0.0],
-        [-2.0, 0.125, 7.0],
-        [2.0, -0.75, -3.0],
-        [-0.0, 1.0, 5.0],
-        [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
-        [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
-        [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
-        [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
-        [0.0, -0.0, -0.0],
-        [f64::from_bits(1), 0.0, f64::from_bits(1)],
-    ];
+    let cases = source_loop_numeric_cases();
     let mut unrolled_equivalence = Vec::new();
     for (case, arguments) in cases.iter().enumerate() {
         let loop_expected = loop_interpreter_result(&documents, "sumFiveMapped", arguments)?;
@@ -770,7 +798,7 @@ fn run_loop_shaped_profile(
         unrolled_arguments[10] = arguments[0];
         unrolled_arguments[11] = arguments[2];
         let unrolled_expected = interpreter_result(scalar_kernel, &unrolled_arguments)?;
-        if loop_expected.to_bits() != unrolled_expected.to_bits() {
+        if !js_number_equivalent(loop_expected, unrolled_expected) {
             bail!(
                 "frontend loop and unrolled canonical Core IR disagree on case {case}: loop=0x{:016x}, unrolled=0x{:016x}",
                 loop_expected.to_bits(),
@@ -783,7 +811,7 @@ fn run_loop_shaped_profile(
             "bias_bits": format!("0x{:016x}", arguments[1].to_bits()),
             "loop_result_bits": format!("0x{:016x}", loop_expected.to_bits()),
             "unrolled_core_ir_result_bits": format!("0x{:016x}", unrolled_expected.to_bits()),
-            "matches_bitwise": true
+            "matches_js_number_semantics": true
         }));
     }
     let function = match core_ir_lowering::lower_function_with_number_guard(document)? {
@@ -855,7 +883,7 @@ fn run_loop_shaped_profile(
         let expected = loop_interpreter_result(&documents, "sumFiveMapped", arguments)?;
         for (index, native) in loaded.iter().enumerate() {
             let actual = native.invoke(arguments);
-            if actual.to_bits() != expected.to_bits() {
+            if !js_number_equivalent(expected, actual) {
                 bail!(
                     "loop Core IR candidate {} diverged from interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
                     candidates[index].0,
@@ -867,7 +895,7 @@ fn run_loop_shaped_profile(
                 "candidate": candidates[index].0,
                 "case": case,
                 "result_bits": format!("0x{:016x}", actual.to_bits()),
-                "matches_interpreter_exactly": true
+                "matches_interpreter_js_number_semantics": true
             }));
         }
     }
@@ -961,6 +989,13 @@ fn run_loop_shaped_profile(
             "regression_test": "ogma-embedding::tests::native_f64_argument_guard_falls_back_to_the_original_ogmb_body"
         },
         "native_comparison_measurement_boundary": "Cranelift/LLVM A/B timings call the already-specialized unpolled native entry with F64 arguments. They exclude Runtime registry lookup, argument-count/work-budget/Value::as_number guards, per-CFG Runtime poll callback overhead and portable fallback dispatch costs. The separate Cranelift application-candidate proof exercises the polling ABI, but these A/B timings do not; complete dispatch/poll costs remain in the whole-consumer gate.",
+        "numeric_corpus": {
+            "edge_case_count": 15,
+            "deterministic_generated_case_count": SOURCE_LOOP_RANDOM_CASE_COUNT,
+            "generated_case_seed": format!("0x{SOURCE_LOOP_RANDOM_SEED:016x}"),
+            "generated_finite_range": [-1_000_000.0, 1_000_000.0],
+            "nan_equivalence": "all NaN payloads are semantically equivalent; every non-NaN value remains bit-exact"
+        },
         "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
         "size_optimization_goal_profile": size_goal_profile,
         "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
@@ -980,18 +1015,7 @@ fn run_loop_size_goal_profile(
     const SAMPLES: usize = 101;
     const ITERATIONS_PER_SAMPLE: usize = 10_000;
 
-    let cases: [[f64; 3]; 10] = [
-        [0.5, 1.0, 0.0],
-        [-2.0, 0.125, 7.0],
-        [2.0, -0.75, -3.0],
-        [-0.0, 1.0, 5.0],
-        [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
-        [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
-        [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
-        [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
-        [0.0, -0.0, -0.0],
-        [f64::from_bits(1), 0.0, f64::from_bits(1)],
-    ];
+    let cases = source_loop_numeric_cases();
 
     let cranelift_object = artifact_dir.join("ogm62-loop-cranelift-size.o");
     let llvm_object = artifact_dir.join("ogm62-loop-llvm-size.o");
@@ -1030,7 +1054,7 @@ fn run_loop_size_goal_profile(
         for (index, native) in loaded.iter().enumerate() {
             let actual = native.invoke(arguments);
             anyhow::ensure!(
-                actual.to_bits() == expected.to_bits(),
+                js_number_equivalent(expected, actual),
                 "size-profile {} diverged from the production interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
                 candidates[index].0,
                 expected.to_bits(),
@@ -1041,7 +1065,7 @@ fn run_loop_size_goal_profile(
                 "case": case,
                 "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
                 "result_bits": format!("0x{:016x}", actual.to_bits()),
-                "matches_interpreter_bitwise": true
+                "matches_interpreter_js_number_semantics": true
             }));
         }
     }
@@ -1108,6 +1132,13 @@ fn run_loop_size_goal_profile(
         "same_verified_native_plan_for_both_candidates": true,
         "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
         "case_count": cases.len(),
+        "numeric_corpus": {
+            "edge_case_count": 15,
+            "deterministic_generated_case_count": SOURCE_LOOP_RANDOM_CASE_COUNT,
+            "generated_case_seed": format!("0x{SOURCE_LOOP_RANDOM_SEED:016x}"),
+            "generated_finite_range": [-1_000_000.0, 1_000_000.0],
+            "nan_equivalence": "all NaN payloads are semantically equivalent; every non-NaN value remains bit-exact"
+        },
         "correctness": correctness,
         "measurement": {
             "warmups": WARMUPS,
@@ -2368,6 +2399,29 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use anyhow::Context as _;
+    #[test]
+    fn source_loop_numeric_corpus_is_deterministic_and_covers_js_number_edges() {
+        let first = source_loop_numeric_cases();
+        let second = source_loop_numeric_cases();
+        assert_eq!(first.len(), 15 + SOURCE_LOOP_RANDOM_CASE_COUNT);
+        assert_eq!(first.len(), second.len());
+        for (left, right) in first.iter().zip(&second) {
+            for (left_value, right_value) in left.iter().zip(right) {
+                assert_eq!(left_value.to_bits(), right_value.to_bits());
+            }
+        }
+        assert!(first[10][0].is_infinite() && first[10][0].is_sign_positive());
+        assert!(first[11][0].is_infinite() && first[11][0].is_sign_negative());
+        assert!(first[13][0].is_nan());
+        assert!(first[14][1].is_nan());
+        assert!(
+            first[15..]
+                .iter()
+                .flatten()
+                .all(|value| { value.is_finite() && (-1_000_000.0..=1_000_000.0).contains(value) })
+        );
+    }
+
     #[test]
     fn source_loop_emits_a_guarded_application_candidate_object() -> anyhow::Result<()> {
         const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts";
