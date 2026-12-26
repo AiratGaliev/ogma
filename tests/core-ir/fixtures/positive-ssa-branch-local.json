@@ -1,0 +1,200 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn0",
+    "name": "sample",
+    "parameters": [
+      {
+        "id": "arg_left",
+        "kind": "value",
+        "semantic_type": "number",
+        "representation": "f64",
+        "name": "left",
+        "binding": "bind_left"
+      },
+      {
+        "id": "arg_right",
+        "kind": "value",
+        "semantic_type": "number",
+        "representation": "f64",
+        "name": "right",
+        "binding": "bind_right"
+      }
+    ],
+    "return": {
+      "semantic_type": "number",
+      "representation": "f64"
+    },
+    "source_files": [
+      {
+        "id": "src0",
+        "path": "benchmarks/dual-backend/sources/branch-local.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_fn",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_left",
+          "name": "left",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "number",
+          "representation": "f64"
+        },
+        {
+          "id": "bind_right",
+          "name": "right",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "number",
+          "representation": "f64"
+        },
+        {
+          "id": "bind_temporary",
+          "name": "temporary",
+          "kind": "let",
+          "mutable": true,
+          "semantic_type": "number",
+          "representation": "f64"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "effect_entry",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "effect_entry",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "store_temporary",
+            "op": "env.store",
+            "operands": [
+              "arg_left"
+            ],
+            "result": {
+              "id": "stored_temporary",
+              "kind": "value",
+              "semantic_type": "number",
+              "representation": "f64"
+            },
+            "attributes": {
+              "binding": "bind_temporary"
+            },
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "user",
+              "file": "src0",
+              "start": {
+                "line": 1,
+                "column": 36
+              },
+              "end": {
+                "line": 1,
+                "column": 58
+              },
+              "scope": "env_fn",
+              "bindings": [
+                "bind_temporary"
+              ],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "effect_entry",
+            "effect_out": "effect_after_store",
+            "exception": {
+              "kind": "propagate"
+            }
+          },
+          {
+            "id": "load_temporary",
+            "op": "env.load",
+            "operands": [],
+            "result": {
+              "id": "local_temporary",
+              "kind": "value",
+              "semantic_type": "number",
+              "representation": "f64"
+            },
+            "attributes": {
+              "binding": "bind_temporary"
+            },
+            "effects": {
+              "may_allocate": false,
+              "may_gc": false,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": false,
+              "may_reenter": false,
+              "may_mutate_shape": false
+            },
+            "source": {
+              "origin": "user",
+              "file": "src0",
+              "start": {
+                "line": 1,
+                "column": 67
+              },
+              "end": {
+                "line": 1,
+                "column": 78
+              },
+              "scope": "env_fn",
+              "bindings": [
+                "bind_temporary"
+              ],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "effect_after_store",
+            "effect_out": "effect_after_load",
+            "exception": {
+              "kind": "propagate"
+            }
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "local_temporary",
+          "source": {
+            "origin": "user",
+            "file": "src0",
+            "start": {
+              "line": 1,
+              "column": 67
+            },
+            "end": {
+              "line": 1,
+              "column": 78
+            },
+            "scope": "env_fn",
+            "bindings": [
+              "bind_temporary"
+            ],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

@@ -5383,6 +5383,9 @@ fn compile_llvm_inner(
             .build_store(slot, value)
             .with_context(|| format!("initialize LLVM stack slot for parameter {}", binding.id))?;
     }
+    if let (Some(debug_info), Some((document, _))) = (debug_info.as_mut(), debug_document) {
+        debug_info.emit_local_variable_locations(entry, function, document, &binding_slots)?;
+    }
 
     let mut phis = HashMap::<String, PhiValue>::new();
     for block in &function.blocks {

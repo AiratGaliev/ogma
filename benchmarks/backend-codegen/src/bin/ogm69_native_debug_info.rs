@@ -16,7 +16,7 @@ use core_ir_lowering::{
         write_manifest,
     },
 };
-use ogma_core_ir::{FunctionDocument, parse_and_verify};
+use ogma_core_ir::{BindingKind, FunctionDocument, parse_and_verify};
 use serde_json::{Value as JsonValue, json};
 use std::{
     env, fs,
@@ -57,7 +57,7 @@ fn parse_arguments() -> Result<(PathBuf, String)> {
 }
 
 fn load_document(root: &Path) -> Result<FunctionDocument> {
-    let path = root.join("tests/core-ir/fixtures/positive-ssa-branch.json");
+    let path = root.join("tests/core-ir/fixtures/positive-ssa-branch-local.json");
     let content = fs::read_to_string(&path)
         .with_context(|| format!("read Core IR fixture {}", path.display()))?;
     parse_and_verify(&content).map_err(|diagnostics| {
@@ -377,6 +377,73 @@ fn candidate(
         other => bail!("unknown OGM-69 backend {other}"),
     };
 
+    let cfi_dump = output_text(
+        run(
+            "readelf",
+            &[
+                "--debug-dump=frames".to_owned(),
+                code_path.display().to_string(),
+            ],
+            repository_root,
+        )?,
+        "readelf frame information",
+    )?;
+    let has_cie = cfi_dump.contains(" CIE");
+    let has_fde = cfi_dump.contains(" FDE");
+    let has_cfa_rule = cfi_dump.contains("DW_CFA_def_cfa");
+    let has_return_address_rule = cfi_dump.contains("DW_CFA_offset");
+    let cfi_frame_records = has_cie && has_fde && has_cfa_rule && has_return_address_rule;
+    if backend == "llvm" {
+        ensure!(
+            cfi_frame_records,
+            "LLVM DWARF object must contain CIE/FDE, CFA and return-address rules; frames:\n{cfi_dump}"
+        );
+    }
+    let local_variable_names = if backend == "llvm" {
+        let expected = function
+            .stack_bindings
+            .iter()
+            .filter(|binding| binding.kind == BindingKind::Let)
+            .filter_map(|native| {
+                document
+                    .function
+                    .environment
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.id == native.id)
+                    .map(|binding| binding.name.clone())
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            !expected.is_empty(),
+            "OGM-69 LLVM debug fixture must contain a native Let stack binding"
+        );
+        let info_dump = output_text(
+            run(
+                "readelf",
+                &[
+                    "--debug-dump=info".to_owned(),
+                    code_path.display().to_string(),
+                ],
+                repository_root,
+            )?,
+            "readelf DWARF info",
+        )?;
+        ensure!(
+            info_dump.contains("DW_TAG_variable") && info_dump.contains("DW_AT_location"),
+            "LLVM DWARF object is missing a located local variable: {info_dump}"
+        );
+        for name in &expected {
+            ensure!(
+                info_dump.contains(name),
+                "LLVM DWARF object is missing local variable {name}: {info_dump}"
+            );
+        }
+        expected
+    } else {
+        Vec::new()
+    };
+    let local_variable_locations = !local_variable_names.is_empty();
     let (stripped, symbols, resolved_source, symbol_address, source_address) =
         run_host_and_split_symbols(
             backend,
@@ -392,7 +459,7 @@ fn candidate(
             function_symbols: true,
             lexical_scopes: false,
             parameter_locations: true,
-            local_variable_locations: false,
+            local_variable_locations,
             inline_frames: false,
             tail_call_frames: false,
             unwind_and_exception_metadata: false,
@@ -458,7 +525,17 @@ fn candidate(
         "resolved_source": resolved_source,
         "deterministic_reemission": true,
         "parameter_locations": capabilities.parameter_locations,
+        "local_variable_locations": capabilities.local_variable_locations,
+        "local_variable_names": local_variable_names,
         "inline_frames": capabilities.inline_frames,
+        "cfi_frame_records": cfi_frame_records,
+        "cfi_components": {
+            "cie": has_cie,
+            "fde": has_fde,
+            "canonical_frame_address_rule": has_cfa_rule,
+            "return_address_rule": has_return_address_rule
+        },
+        "exception_unwind_metadata": capabilities.unwind_and_exception_metadata,
         "source_ranges": manifest.source_ranges.len(),
         "generated_ranges": manifest.generated_ranges.len(),
         "resolved_runtime_call": true,
@@ -531,4 +608,33 @@ fn main() -> Result<()> {
     fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogma_core_ir::Source;
+
+    #[test]
+    fn debug_fixture_lowers_a_source_mapped_native_let_binding() {
+        let root = repository_root().expect("repository root");
+        let document = load_document(&root).expect("verified Core IR debug fixture");
+        let function = lower(&document).expect("native-lowerable debug fixture");
+        assert!(
+            function.stack_bindings.iter().any(|binding| {
+                binding.id == "bind_temporary" && binding.kind == BindingKind::Let
+            }),
+            "debug fixture must expose the temporary Let as a native stack slot"
+        );
+        assert!(
+            function.source_map.iter().any(|entry| {
+                matches!(
+                    &entry.source,
+                    Source::User { bindings, .. }
+                        if bindings.iter().any(|binding| binding == "bind_temporary")
+                )
+            }),
+            "native local binding must retain a user source location"
+        );
+    }
 }

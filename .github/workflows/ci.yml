@@ -3447,7 +3447,7 @@ jobs:
                   "function_symbols": True,
                   "lexical_scopes": False,
                   "parameter_locations": True,
-                  "local_variable_locations": False,
+                  "local_variable_locations": True,
                   "inline_frames": False,
                   "tail_call_frames": False,
                   "unwind_and_exception_metadata": False,
@@ -3463,15 +3463,27 @@ jobs:
               assert item["resolved_runtime_call"] is True
               assert "OGM64_RUST_HOST_OK" not in item["resolved_source"]
               assert "ogma_ogm63_fn0" in item["resolved_source"]
-              assert "benchmarks/dual-backend/sources/branch.js:" in item["resolved_source"]
+              assert "benchmarks/dual-backend/sources/branch-local.js:" in item["resolved_source"]
               resolved_location = item["resolved_source"].splitlines()[-1]
               canonical_location = resolved_location.removeprefix("./")
-              assert canonical_location.startswith("benchmarks/dual-backend/sources/branch.js:")
+              assert canonical_location.startswith("benchmarks/dual-backend/sources/branch-local.js:")
               assert not canonical_location.startswith("./")
               assert "sources/benchmarks/dual-backend/sources/" not in item["resolved_source"]
               assert re.fullmatch(r"0x[0-9a-f]+", item["symbol_address"])
               assert re.fullmatch(r"0x[0-9a-f]+", item["source_address"])
               assert item["source_ranges"] >= 3
+              assert item["parameter_locations"] is expected_capabilities[backend]["parameter_locations"]
+              assert item["local_variable_locations"] is expected_capabilities[backend]["local_variable_locations"]
+              assert item["local_variable_names"] == (["temporary"] if backend == "llvm" else [])
+              assert item["inline_frames"] is False
+              assert item["exception_unwind_metadata"] is False
+              assert item["cfi_frame_records"] is (backend == "llvm")
+              assert item["cfi_components"] == {
+                  "cie": backend == "llvm",
+                  "fde": backend == "llvm",
+                  "canonical_frame_address_rule": backend == "llvm",
+                  "return_address_rule": backend == "llvm",
+              }
 
               manifest_path = Path(item["manifest"])
               assert manifest_path.is_file()
