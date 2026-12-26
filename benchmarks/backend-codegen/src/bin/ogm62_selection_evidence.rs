@@ -2415,6 +2415,18 @@ mod tests {
         assert!(first[13][0].is_nan());
         assert!(first[14][1].is_nan());
         assert!(
+            js_number_equivalent(f64::NAN, f64::from_bits(0x7ff8_0000_0000_0001)),
+            "NaN payload differences must not be treated as JavaScript Number mismatches"
+        );
+        assert!(
+            !js_number_equivalent(0.0, -0.0),
+            "signed zero remains bit-distinct under the selected Number equivalence"
+        );
+        assert!(
+            !js_number_equivalent(f64::INFINITY, f64::NEG_INFINITY),
+            "positive and negative infinity must remain distinct"
+        );
+        assert!(
             first[15..]
                 .iter()
                 .flatten()
