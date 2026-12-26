@@ -34,7 +34,7 @@ use ogma_core_ir::{
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile as FrontendSourceFile, parse_typescript};
 use ogma_interpreter::{ExecutableModule, ExecutionCompletion, ExecutionOptions};
-use ogma_runtime::{Heap, HeapConfig, Value};
+use ogma_runtime::{Heap, HeapConfig, PropertyDescriptor, Value};
 use oxc_allocator::Allocator;
 use serde_json::{Value as JsonValue, json};
 use std::{
@@ -190,6 +190,35 @@ impl LoadedNative3 {
 
 type NativeFn12 =
     unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64;
+
+type NativeFn1 = unsafe extern "C" fn(f64) -> f64;
+
+struct LoadedNative1 {
+    _library: Library,
+    entry: NativeFn1,
+}
+
+impl LoadedNative1 {
+    fn load(path: &Path, symbol: &str) -> Result<Self> {
+        let library = unsafe { Library::new(path) }
+            .with_context(|| format!("load linked unary native object {}", path.display()))?;
+        let mut symbol_name = symbol.as_bytes().to_vec();
+        symbol_name.push(0);
+        let entry = unsafe {
+            *library
+                .get::<NativeFn1>(symbol_name.as_slice())
+                .with_context(|| format!("resolve unary native function {symbol}"))?
+        };
+        Ok(Self {
+            _library: library,
+            entry,
+        })
+    }
+
+    fn invoke(&self, argument: f64) -> f64 {
+        unsafe { (self.entry)(argument) }
+    }
+}
 
 const SOURCE_FILE_ID: &str = "ogm62_simd_scalar_source";
 
@@ -549,6 +578,706 @@ fn compile_frontend_source(
     let compiled = ogma_compiler::compile(&parsed)
         .map_err(|error| anyhow!("production compiler failed to lower {source_path}: {error:?}"))?;
     Ok(compiled.functions)
+}
+
+const SEMANTIC_COVERAGE_SOURCE_PATH: &str =
+    "benchmarks/backend-codegen/sources/ogm62-semantic-coverage.ts";
+
+fn execute_portable_coverage_function(
+    module: &ExecutableModule,
+    heap: &mut Heap,
+    name: &str,
+    arguments: &[Value],
+) -> Result<ExecutionCompletion> {
+    let function_id = module
+        .functions()
+        .into_iter()
+        .find(|function| function.name == name)
+        .map(|function| function.id)
+        .with_context(|| format!("portable semantic coverage module omitted {name}"))?;
+    let report = module
+        .execute_without_host(heap, &function_id, arguments, ExecutionOptions::default())
+        .map_err(|error| anyhow!("portable interpreter failed for {name}: {error:?}"))?;
+    Ok(report.completion)
+}
+
+fn portable_coverage_number(completion: ExecutionCompletion, name: &str) -> Result<f64> {
+    match completion {
+        ExecutionCompletion::Return(value) => value
+            .as_number()
+            .with_context(|| format!("{name} returned a non-Number")),
+        ExecutionCompletion::Throw(value) => bail!("{name} unexpectedly threw: {value:?}"),
+        ExecutionCompletion::Interrupted(reason) => {
+            bail!("{name} unexpectedly interrupted: {reason:?}")
+        }
+    }
+}
+
+fn inspect_semantic_coverage_object(path: &Path, symbol: &str, backend: &str) -> Result<u64> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("read {backend} semantic coverage object {}", path.display()))?;
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "{backend} semantic coverage object is empty"
+    );
+    let file = object::File::parse(bytes.as_slice())
+        .with_context(|| format!("parse {backend} semantic coverage object"))?;
+    anyhow::ensure!(
+        file.architecture() == object::Architecture::X86_64,
+        "{backend} semantic coverage object must be x86-64"
+    );
+    anyhow::ensure!(
+        file.kind() == object::ObjectKind::Relocatable,
+        "{backend} semantic coverage output must be relocatable"
+    );
+    anyhow::ensure!(
+        file.symbols().any(|item| {
+            item.is_definition()
+                && item
+                    .name()
+                    .is_ok_and(|name| name == symbol || name == format!("_{symbol}"))
+        }),
+        "{backend} semantic coverage object omitted native symbol {symbol}"
+    );
+    Ok(bytes.len() as u64)
+}
+
+fn run_unary_native_coverage_candidate(
+    document: &FunctionDocument,
+    module: &ExecutableModule,
+    heap: &mut Heap,
+    artifact_dir: &Path,
+) -> Result<JsonValue> {
+    let function_name = document.function.name.as_str();
+    let native_function = match core_ir_lowering::lower_function_with_number_guard(document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => {
+            return Ok(json!({
+                "function": function_name,
+                "decision": "portable_fallback",
+                "native_execution": false,
+                "fallback_reason_codes": reasons.iter().map(|reason| reason.code.as_str()).collect::<Vec<_>>()
+            }));
+        }
+    };
+    anyhow::ensure!(
+        native_function.parameters.len() == 1
+            && native_function.parameters[0].value_type == core_ir_lowering::NativeType::F64
+            && native_function.return_type == core_ir_lowering::NativeType::F64
+            && native_function.captures.is_empty()
+            && native_function
+                .stack_bindings
+                .iter()
+                .all(|binding| binding.value_type == core_ir_lowering::NativeType::F64),
+        "native coverage candidate {function_name} must use a capture-free unary F64->F64 ABI"
+    );
+
+    let safe_name = function_name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let function_artifact_dir = artifact_dir.join(&safe_name);
+    fs::create_dir_all(&function_artifact_dir)?;
+    let cranelift_object = function_artifact_dir.join("cranelift.o");
+    let llvm_object = function_artifact_dir.join("llvm-o2.o");
+    let cranelift_shared = function_artifact_dir.join("libcranelift.so");
+    let llvm_shared = function_artifact_dir.join("libllvm-o2.so");
+
+    let cranelift_compile_ns =
+        compile_cranelift_with_x86_64_baseline(&native_function, &cranelift_object)?;
+    let llvm_compile_ns = compile_llvm_with_x86_64_baseline_and_passes(
+        &native_function,
+        &llvm_object,
+        Some("default<O2>"),
+    )?;
+    let cranelift_object_bytes =
+        inspect_semantic_coverage_object(&cranelift_object, &native_function.symbol, "Cranelift")?;
+    let llvm_object_bytes =
+        inspect_semantic_coverage_object(&llvm_object, &native_function.symbol, "LLVM")?;
+
+    let mut candidates = json!({
+        "cranelift": {
+            "compile_time_ns": cranelift_compile_ns,
+            "object_bytes": cranelift_object_bytes,
+            "object_path": cranelift_object.file_name().and_then(|name| name.to_str())
+        },
+        "llvm": {
+            "compile_time_ns": llvm_compile_ns,
+            "object_bytes": llvm_object_bytes,
+            "object_path": llvm_object.file_name().and_then(|name| name.to_str())
+        }
+    });
+
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let cranelift_link_ns = link_shared(&[&cranelift_object], &cranelift_shared)?;
+        let llvm_link_ns = link_shared(&[&llvm_object], &llvm_shared)?;
+        let cranelift_shared_bytes = fs::metadata(&cranelift_shared)?.len();
+        let llvm_shared_bytes = fs::metadata(&llvm_shared)?.len();
+        let cranelift_native = LoadedNative1::load(&cranelift_shared, &native_function.symbol)?;
+        let llvm_native = LoadedNative1::load(&llvm_shared, &native_function.symbol)?;
+
+        let inputs = source_loop_numeric_cases()
+            .into_iter()
+            .map(|arguments| arguments[0])
+            .collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(inputs.len());
+        for (case, argument) in inputs.iter().copied().enumerate() {
+            let expected = portable_coverage_number(
+                execute_portable_coverage_function(
+                    module,
+                    heap,
+                    function_name,
+                    &[Value::number(argument)],
+                )?,
+                function_name,
+            )?;
+            let cranelift_actual = cranelift_native.invoke(argument);
+            let llvm_actual = llvm_native.invoke(argument);
+            anyhow::ensure!(
+                js_number_equivalent(expected, cranelift_actual),
+                "Cranelift {function_name} diverged from production interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
+                expected.to_bits(),
+                cranelift_actual.to_bits()
+            );
+            anyhow::ensure!(
+                js_number_equivalent(expected, llvm_actual),
+                "LLVM {function_name} diverged from production interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
+                expected.to_bits(),
+                llvm_actual.to_bits()
+            );
+            rows.push(json!({
+                "case": case,
+                "argument_bits": format!("0x{:016x}", argument.to_bits()),
+                "interpreter_result_bits": format!("0x{:016x}", expected.to_bits()),
+                "cranelift_result_bits": format!("0x{:016x}", cranelift_actual.to_bits()),
+                "llvm_result_bits": format!("0x{:016x}", llvm_actual.to_bits()),
+                "cranelift_matches_interpreter": js_number_equivalent(expected, cranelift_actual),
+                "llvm_matches_interpreter": js_number_equivalent(expected, llvm_actual)
+            }));
+        }
+
+        candidates["cranelift"]["link_time_ns"] = json!(cranelift_link_ns);
+        candidates["cranelift"]["shared_library_bytes"] = json!(cranelift_shared_bytes);
+        candidates["cranelift"]["shared_library_path"] =
+            json!(cranelift_shared.file_name().and_then(|name| name.to_str()));
+        candidates["llvm"]["link_time_ns"] = json!(llvm_link_ns);
+        candidates["llvm"]["shared_library_bytes"] = json!(llvm_shared_bytes);
+        candidates["llvm"]["shared_library_path"] =
+            json!(llvm_shared.file_name().and_then(|name| name.to_str()));
+
+        Ok(json!({
+            "function": function_name,
+            "decision": "native",
+            "native_entry_symbol": native_function.symbol,
+            "abi": "extern C fn(f64) -> f64",
+            "core_ir_blocks": native_function.blocks.len(),
+            "core_ir_operation_count": native_function.blocks.iter().map(|block| block.instructions.len()).sum::<usize>(),
+            "same_verified_core_ir_plan_for_both_candidates": true,
+            "candidates": candidates,
+            "native_execution": {
+                "decision": "both_native_candidates_executed",
+                "case_count": rows.len(),
+                "interpreter_semantic_oracle": "production OGMB module through ogma-interpreter and Runtime Heap",
+                "numeric_corpus": {
+                    "edge_case_count": 15,
+                    "deterministic_generated_case_count": SOURCE_LOOP_RANDOM_CASE_COUNT,
+                    "generated_case_seed": format!("0x{SOURCE_LOOP_RANDOM_SEED:016x}"),
+                    "nan_equivalence": "all NaN payloads are semantically equivalent; every non-NaN value remains bit-exact"
+                },
+                "correctness": rows,
+                "cranelift_and_llvm_match_interpreter_for_all_cases": true
+            }
+        }))
+    } else {
+        Ok(json!({
+            "function": function_name,
+            "decision": "native",
+            "native_entry_symbol": native_function.symbol,
+            "abi": "extern C fn(f64) -> f64",
+            "same_verified_core_ir_plan_for_both_candidates": true,
+            "candidates": candidates,
+            "native_execution": {
+                "decision": "object_emission_verified_execution_not_performed",
+                "reason": "the OGM-62 paired shared-library execution profile is defined only for Linux x86_64; target-specific link/execute evidence is collected by the OGM-64 CI matrix"
+            }
+        }))
+    }
+}
+
+fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonValue> {
+    let documents = compile_frontend_source(
+        "ogm62-semantic-coverage",
+        SEMANTIC_COVERAGE_SOURCE_PATH,
+        include_str!("../../sources/ogm62-semantic-coverage.ts"),
+    )?;
+    anyhow::ensure!(
+        !documents.is_empty(),
+        "production frontend/compiler must emit semantic coverage documents"
+    );
+
+    let required_functions = [
+        "coverageNumericControl",
+        "coverageNumericLeaf",
+        "coverageDirectCall",
+        "coverageClosureCapture",
+        "coverageDynamicProperty",
+        "coverageArrayElement",
+        "coveragePropertyWrite",
+        "coverageThrow",
+        "coverageHostCall",
+    ];
+    for name in required_functions {
+        anyhow::ensure!(
+            documents
+                .iter()
+                .any(|document| document.function.name == name),
+            "production semantic coverage corpus omitted {name}"
+        );
+    }
+
+    let mut document_rows = Vec::with_capacity(documents.len());
+    for document in &documents {
+        let shared_decision = core_ir_lowering::lower_function_with_number_guard(document)?;
+        let candidate_decision =
+            ogma_cranelift_candidate::core_ir_lowering::lower_function_with_number_guard(document)?;
+        let operations = document
+            .function
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .map(|instruction| instruction.op.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut effects = serde_json::Map::new();
+        for flag in [
+            "may_allocate",
+            "may_gc",
+            "may_throw",
+            "may_suspend",
+            "may_call_host",
+            "may_reenter",
+            "may_mutate_shape",
+        ] {
+            let value = document
+                .function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+                .any(|instruction| match flag {
+                    "may_allocate" => instruction.effects.may_allocate,
+                    "may_gc" => instruction.effects.may_gc,
+                    "may_throw" => instruction.effects.may_throw,
+                    "may_suspend" => instruction.effects.may_suspend,
+                    "may_call_host" => instruction.effects.may_call_host,
+                    "may_reenter" => instruction.effects.may_reenter,
+                    "may_mutate_shape" => instruction.effects.may_mutate_shape,
+                    _ => false,
+                });
+            effects.insert(flag.to_owned(), JsonValue::Bool(value));
+        }
+
+        let (
+            decision,
+            shared_fallback_reason_codes,
+            candidate_fallback_reason_codes,
+            fallback_diagnostic_codes_identical,
+        ) = match (shared_decision, candidate_decision) {
+            (
+                LoweringDecision::Native {
+                    function: shared_plan,
+                },
+                ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::Native {
+                    function: candidate_plan,
+                },
+            ) => {
+                let mut shared_json = serde_json::to_value(&*shared_plan)?;
+                let mut candidate_json = serde_json::to_value(&*candidate_plan)?;
+                let shared_optimizations = shared_json
+                    .as_object_mut()
+                    .and_then(|plan| plan.remove("optimizations"))
+                    .unwrap_or(JsonValue::Null);
+                let candidate_optimizations = candidate_json
+                    .as_object_mut()
+                    .and_then(|plan| plan.remove("optimizations"))
+                    .unwrap_or(JsonValue::Null);
+                anyhow::ensure!(
+                    shared_json == candidate_json,
+                    "shared/Cranelift executable native plan mismatch for {}",
+                    document.function.name
+                );
+                let proof_sites = |records: &JsonValue| {
+                    let mut sites = records
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|record| {
+                            (
+                                record
+                                    .get("instruction_id")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                record
+                                    .get("operation")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                record
+                                    .get("source")
+                                    .map(JsonValue::to_string)
+                                    .unwrap_or_default(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    sites.sort();
+                    sites
+                };
+                anyhow::ensure!(
+                    proof_sites(&shared_optimizations) == proof_sites(&candidate_optimizations),
+                    "shared/Cranelift optimization source sites differ for {}",
+                    document.function.name
+                );
+                (
+                    "native".to_owned(),
+                    Vec::<String>::new(),
+                    Vec::<String>::new(),
+                    true,
+                )
+            }
+            (
+                LoweringDecision::PortableFallback {
+                    reasons: shared_reasons,
+                },
+                ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::PortableFallback {
+                    reasons: candidate_reasons,
+                },
+            ) => {
+                let mut shared_codes = shared_reasons
+                    .iter()
+                    .map(|reason| reason.code.clone())
+                    .collect::<Vec<_>>();
+                let mut candidate_codes = candidate_reasons
+                    .iter()
+                    .map(|reason| reason.code.clone())
+                    .collect::<Vec<_>>();
+                shared_codes.sort();
+                candidate_codes.sort();
+                let diagnostics_match = shared_codes == candidate_codes;
+                (
+                    "portable_fallback".to_owned(),
+                    shared_codes,
+                    candidate_codes,
+                    diagnostics_match,
+                )
+            }
+            (shared, candidate) => bail!(
+                "shared/Cranelift admission diverged for {}: shared={}, candidate={}",
+                document.function.name,
+                match shared {
+                    LoweringDecision::Native { .. } => "native",
+                    LoweringDecision::PortableFallback { .. } => "portable",
+                },
+                match candidate {
+                    ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::Native {
+                        ..
+                    } => "native",
+                    ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::PortableFallback {
+                        ..
+                    } => "portable",
+                }
+            ),
+        };
+
+        let source_identity = document
+            .function
+            .source_files
+            .iter()
+            .find(|source| source.path == SEMANTIC_COVERAGE_SOURCE_PATH)
+            .map(|source| {
+                json!({
+                    "path": source.path,
+                    "sha256": source.sha256
+                })
+            })
+            .unwrap_or(JsonValue::Null);
+        document_rows.push(json!({
+            "function": document.function.name,
+            "source_identity": source_identity,
+            "decision": decision,
+            "same_backend_neutral_and_cranelift_candidate_admission": true,
+            "fallback_diagnostic_codes_identical": fallback_diagnostic_codes_identical,
+            "shared_fallback_reason_codes": shared_fallback_reason_codes,
+            "candidate_fallback_reason_codes": candidate_fallback_reason_codes,
+            "core_ir_blocks": document.function.blocks.len(),
+            "core_ir_operation_count": document.function.blocks.iter().map(|block| block.instructions.len()).sum::<usize>(),
+            "core_ir_operations": operations,
+            "effects": effects
+        }));
+    }
+
+    let rows_by_name = document_rows
+        .iter()
+        .filter_map(|row| Some((row.get("function")?.as_str()?, row)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let operations_for = |name: &str| -> Result<std::collections::BTreeSet<String>> {
+        rows_by_name
+            .get(name)
+            .and_then(|row| row.get("core_ir_operations"))
+            .and_then(JsonValue::as_array)
+            .context("semantic coverage operation list missing")?
+            .iter()
+            .map(|operation| {
+                operation
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("semantic coverage operation must be a string")
+            })
+            .collect()
+    };
+    let expected_operations = [
+        (
+            "numeric_control_flow",
+            "coverageNumericControl",
+            &["js.less_than", "js.add", "js.subtract"][..],
+        ),
+        ("numeric_leaf", "coverageNumericLeaf", &["js.add"][..]),
+        ("direct_call", "coverageDirectCall", &["js.call"][..]),
+        (
+            "closure_capture",
+            "coverageClosureCapture",
+            &["closure.create", "js.call"][..],
+        ),
+        (
+            "dynamic_property_read",
+            "coverageDynamicProperty",
+            &["js.get_property"][..],
+        ),
+        (
+            "array_element_read",
+            "coverageArrayElement",
+            &["js.get_element"][..],
+        ),
+        (
+            "dynamic_property_write",
+            "coveragePropertyWrite",
+            &["js.set_property"][..],
+        ),
+        ("throw_completion", "coverageThrow", &["js.throw"][..]),
+        ("host_capability_call", "coverageHostCall", &["js.call"][..]),
+    ];
+    let mut categories = Vec::with_capacity(expected_operations.len());
+    for (category, name, required) in expected_operations {
+        let operations = operations_for(name)?;
+        for operation in required {
+            anyhow::ensure!(
+                operations.contains(*operation),
+                "{name} did not exercise {operation}: {operations:?}"
+            );
+        }
+        let row = rows_by_name
+            .get(name)
+            .context("semantic coverage function classification missing")?;
+        categories.push(json!({
+            "category": category,
+            "function": name,
+            "required_operations": required,
+            "observed_operations": operations,
+            "admission": row["decision"],
+            "shared_fallback_reason_codes": row["shared_fallback_reason_codes"],
+            "candidate_fallback_reason_codes": row["candidate_fallback_reason_codes"],
+            "fallback_diagnostic_codes_identical": row["fallback_diagnostic_codes_identical"]
+        }));
+    }
+
+    // Verify the complete compilation unit as portable OGMB, then execute
+    // supported and dynamic operations through the real production interpreter.
+    let compiled = ogma_compiler::bytecode::compile_functions(&documents).map_err(|errors| {
+        anyhow!("semantic coverage source failed portable OGMB compilation: {errors:?}")
+    })?;
+    let artifacts = compiled
+        .iter()
+        .map(|function| function.artifact.bytes.as_slice())
+        .collect::<Vec<_>>();
+    let module = ExecutableModule::load(artifacts)
+        .context("production interpreter failed to verify semantic coverage OGMB module")?;
+    let mut heap = Heap::new(HeapConfig::default())
+        .context("create production semantic coverage interpreter heap")?;
+
+    let numeric_control = portable_coverage_number(
+        execute_portable_coverage_function(
+            &module,
+            &mut heap,
+            "coverageNumericControl",
+            &[Value::number(2.0)],
+        )?,
+        "coverageNumericControl",
+    )?;
+    anyhow::ensure!(numeric_control.to_bits() == 2.0_f64.to_bits());
+
+    let numeric_leaf = portable_coverage_number(
+        execute_portable_coverage_function(
+            &module,
+            &mut heap,
+            "coverageNumericLeaf",
+            &[Value::number(5.0)],
+        )?,
+        "coverageNumericLeaf",
+    )?;
+    anyhow::ensure!(numeric_leaf.to_bits() == 6.0_f64.to_bits());
+
+    let direct_call = portable_coverage_number(
+        execute_portable_coverage_function(
+            &module,
+            &mut heap,
+            "coverageDirectCall",
+            &[Value::number(5.0)],
+        )?,
+        "coverageDirectCall",
+    )?;
+    anyhow::ensure!(direct_call.to_bits() == 6.0_f64.to_bits());
+
+    let closure_capture = portable_coverage_number(
+        execute_portable_coverage_function(
+            &module,
+            &mut heap,
+            "coverageClosureCapture",
+            &[Value::number(4.0)],
+        )?,
+        "coverageClosureCapture",
+    )?;
+    anyhow::ensure!(closure_capture.to_bits() == 7.0_f64.to_bits());
+
+    let object = heap
+        .allocate_object()
+        .context("allocate dynamic-property oracle object")?;
+    let answer_key = heap
+        .intern_property_key("answer")
+        .context("intern dynamic-property oracle key")?;
+    anyhow::ensure!(
+        heap.define_own_property(
+            object,
+            answer_key,
+            PropertyDescriptor::data(Value::number(42.0), true, true, true),
+        )?,
+        "define dynamic-property oracle value"
+    );
+    let dynamic_property = portable_coverage_number(
+        execute_portable_coverage_function(
+            &module,
+            &mut heap,
+            "coverageDynamicProperty",
+            &[object],
+        )?,
+        "coverageDynamicProperty",
+    )?;
+    anyhow::ensure!(dynamic_property.to_bits() == 42.0_f64.to_bits());
+
+    let array = heap
+        .allocate_array()
+        .context("allocate array-element oracle array")?;
+    heap.write_array_element(array, 1, Value::number(22.0))
+        .context("populate array-element oracle input")?;
+    let array_element = portable_coverage_number(
+        execute_portable_coverage_function(
+            &module,
+            &mut heap,
+            "coverageArrayElement",
+            &[array, Value::number(1.0)],
+        )?,
+        "coverageArrayElement",
+    )?;
+    anyhow::ensure!(array_element.to_bits() == 22.0_f64.to_bits());
+
+    let property_write_object = heap
+        .allocate_object()
+        .context("allocate property-write oracle object")?;
+    let _ = execute_portable_coverage_function(
+        &module,
+        &mut heap,
+        "coveragePropertyWrite",
+        &[property_write_object, Value::number(77.0)],
+    )?;
+    let property_write = heap
+        .get_property(property_write_object, answer_key)
+        .context("read dynamic property-write oracle result")?;
+    anyhow::ensure!(
+        property_write
+            .as_number()
+            .is_some_and(|value| value.to_bits() == 77.0_f64.to_bits()),
+        "portable interpreter must retain dynamic property mutation"
+    );
+
+    let throw_completion = execute_portable_coverage_function(
+        &module,
+        &mut heap,
+        "coverageThrow",
+        &[Value::number(-1.0)],
+    )?;
+    let thrown_number = match throw_completion {
+        ExecutionCompletion::Throw(value) => value
+            .as_number()
+            .context("coverageThrow must preserve the thrown Number")?,
+        ExecutionCompletion::Return(value) => {
+            bail!("coverageThrow returned instead of throwing: {value:?}")
+        }
+        ExecutionCompletion::Interrupted(reason) => {
+            bail!("coverageThrow was interrupted: {reason:?}")
+        }
+    };
+    anyhow::ensure!(thrown_number.to_bits() == (-1.0_f64).to_bits());
+
+    let mut native_candidate_execution = Vec::new();
+    for function_name in ["coverageNumericControl", "coverageNumericLeaf"] {
+        let document = documents
+            .iter()
+            .find(|document| document.function.name == function_name)
+            .with_context(|| format!("semantic coverage document omitted {function_name}"))?;
+        native_candidate_execution.push(run_unary_native_coverage_candidate(
+            document,
+            &module,
+            &mut heap,
+            artifact_dir,
+        )?);
+    }
+
+    Ok(json!({
+        "decision": "production_source_coverage_classified",
+        "source_path": SEMANTIC_COVERAGE_SOURCE_PATH,
+        "source_frontend_and_compiler_used": true,
+        "frontend_document_count": documents.len(),
+        "frontend_document_names": documents.iter().map(|document| document.function.name.as_str()).collect::<Vec<_>>(),
+        "same_core_ir_input_to_both_lowerers": true,
+        "all_documents_have_identical_admission_decision": true,
+        "fallback_diagnostic_mismatch_documents": document_rows
+            .iter()
+            .filter(|row| row["fallback_diagnostic_codes_identical"] == false)
+            .filter_map(|row| row["function"].as_str())
+            .collect::<Vec<_>>(),
+        "fallback_diagnostic_mismatch_count": document_rows
+            .iter()
+            .filter(|row| row["fallback_diagnostic_codes_identical"] == false)
+            .count(),
+        "category_coverage": categories,
+        "document_classifications": document_rows,
+        "native_candidate_execution": native_candidate_execution,
+        "portable_ogmb_compilation_and_module_verification": true,
+        "portable_interpreter_executed_cases": {
+            "numeric_control_flow": {"function":"coverageNumericControl","arguments":[2.0],"result":numeric_control,"matches_expected":true},
+            "numeric_leaf": {"function":"coverageNumericLeaf","arguments":[5.0],"result":numeric_leaf,"matches_expected":true},
+            "direct_call": {"function":"coverageDirectCall","arguments":[5.0],"result":direct_call,"matches_expected":true},
+            "closure_capture": {"function":"coverageClosureCapture","arguments":[4.0],"result":closure_capture,"matches_expected":true},
+            "dynamic_property_read": {"function":"coverageDynamicProperty","property":"answer","input":42.0,"result":dynamic_property,"matches_expected":true},
+            "array_element_read": {"function":"coverageArrayElement","index":1,"input":22.0,"result":array_element,"matches_expected":true},
+            "dynamic_property_write": {"function":"coveragePropertyWrite","written_value":77.0,"observed_value":property_write.as_number(),"matches_expected":true},
+            "throw_completion": {"function":"coverageThrow","input":-1.0,"thrown_value":thrown_number,"matches_expected":true},
+            "host_capability_call": {"function":"coverageHostCall","portable_module_verified":true,"execution":"not run without the declared EngineApi capability; covered by the separate host-boundary proof"}
+        }
+    }))
 }
 
 fn loop_interpreter_result(
@@ -2321,6 +3050,12 @@ fn main() -> Result<()> {
         serde_json::to_vec_pretty(&synthetic_core_ir_loop_profile)?,
     )?;
     let brick_breaker_aot_eligibility = assess_brick_breaker_eligibility()?;
+    let production_source_coverage = run_production_source_coverage_profile(&artifact_dir)?;
+    let source_coverage_path = artifact_dir.join("ogm62-production-source-coverage.json");
+    fs::write(
+        &source_coverage_path,
+        serde_json::to_vec_pretty(&production_source_coverage)?,
+    )?;
     let function = native_plan(&document)?;
     let (source_file_id, source_line, source_column) = debug_source_location(&function)?;
     let source_path = document
@@ -2611,6 +3346,7 @@ fn main() -> Result<()> {
             "cranelift_explicit_vector_lowering_is_separately_observed": candidate_reports[1]["machine_code"]["vector_fp_instructions_observed"]
         },
         "loop_shaped_production_source_profile": loop_shaped_source_profile,
+        "production_source_coverage": production_source_coverage,
         "synthetic_core_ir_loop_profile": synthetic_core_ir_loop_profile,
         "pinned_brick_breaker_aot_eligibility": brick_breaker_aot_eligibility,
         "debug_metadata_feasibility": {
@@ -2994,6 +3730,96 @@ mod tests {
                 .any(|reason| reason.code == "native.lexical_environment_fallback"),
             "Cranelift candidate and shared lowerer must keep store-only Dynamic/Boxed bindings portable"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn production_semantic_coverage_corpus_has_backend_parity_and_portable_oracle()
+    -> anyhow::Result<()> {
+        let artifact_dir = std::env::temp_dir().join(format!(
+            "ogm62-semantic-coverage-test-{}",
+            std::process::id()
+        ));
+        if artifact_dir.exists() {
+            fs::remove_dir_all(&artifact_dir)?;
+        }
+        fs::create_dir_all(&artifact_dir)?;
+        let report = run_production_source_coverage_profile(&artifact_dir)?;
+        assert_eq!(report["decision"], "production_source_coverage_classified");
+        assert_eq!(
+            report["portable_ogmb_compilation_and_module_verification"],
+            true
+        );
+        assert_eq!(report["same_core_ir_input_to_both_lowerers"], true);
+        assert_eq!(
+            report["all_documents_have_identical_admission_decision"],
+            true
+        );
+        assert_eq!(
+            report["fallback_diagnostic_mismatch_documents"],
+            json!([
+                "<program>",
+                "<arrow@710>",
+                "coveragePropertyWrite",
+                "coverageHostCall"
+            ]),
+            "only the reviewed synthetic-root, closure, property-write and host-call diagnostic granularity differences are accepted"
+        );
+        assert_eq!(report["fallback_diagnostic_mismatch_count"], 4);
+
+        assert_eq!(
+            report["category_coverage"].as_array().map(Vec::len),
+            Some(9)
+        );
+        for name in [
+            "numeric_control_flow",
+            "numeric_leaf",
+            "direct_call",
+            "closure_capture",
+            "dynamic_property_read",
+            "array_element_read",
+            "dynamic_property_write",
+            "throw_completion",
+        ] {
+            assert_eq!(
+                report["portable_interpreter_executed_cases"][name]["matches_expected"], true,
+                "{name}"
+            );
+        }
+        assert!(
+            report["portable_interpreter_executed_cases"]["host_capability_call"]["execution"]
+                .as_str()
+                .is_some_and(|message| message.contains("EngineApi capability"))
+        );
+        let native_candidates = report["native_candidate_execution"]
+            .as_array()
+            .context("native candidate execution report missing")?;
+        assert_eq!(native_candidates.len(), 2);
+        for candidate in native_candidates {
+            assert_eq!(candidate["decision"], "native");
+            assert_eq!(
+                candidate["same_verified_core_ir_plan_for_both_candidates"],
+                true
+            );
+            assert!(
+                candidate["candidates"]["cranelift"]["object_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+            );
+            assert!(
+                candidate["candidates"]["llvm"]["object_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+            );
+            if candidate["native_execution"]["decision"] == "both_native_candidates_executed" {
+                assert_eq!(candidate["native_execution"]["case_count"], 271);
+                assert_eq!(
+                    candidate["native_execution"]["cranelift_and_llvm_match_interpreter_for_all_cases"],
+                    true
+                );
+            }
+        }
+        fs::remove_dir_all(&artifact_dir)?;
         Ok(())
     }
 

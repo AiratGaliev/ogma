@@ -1786,6 +1786,108 @@ jobs:
           loop_profile = report["loop_shaped_production_source_profile"]
           loop_profile_artifact = json.loads((artifact_dir / "ogm62-loop-shaped-source-profile.json").read_text(encoding="utf-8"))
           assert loop_profile_artifact == loop_profile
+          source_coverage = report["production_source_coverage"]
+          source_coverage_artifact = json.loads((artifact_dir / "ogm62-production-source-coverage.json").read_text(encoding="utf-8"))
+          assert source_coverage_artifact == source_coverage
+          assert source_coverage["decision"] == "production_source_coverage_classified"
+          assert source_coverage["source_path"] == "benchmarks/backend-codegen/sources/ogm62-semantic-coverage.ts"
+          assert source_coverage["source_frontend_and_compiler_used"] is True
+          assert source_coverage["same_core_ir_input_to_both_lowerers"] is True
+          assert source_coverage["all_documents_have_identical_admission_decision"] is True
+          assert source_coverage["portable_ogmb_compilation_and_module_verification"] is True
+          coverage_categories = {item["category"]: item for item in source_coverage["category_coverage"]}
+          assert set(coverage_categories) == {
+              "numeric_control_flow",
+              "numeric_leaf",
+              "direct_call",
+              "closure_capture",
+              "dynamic_property_read",
+              "array_element_read",
+              "dynamic_property_write",
+              "throw_completion",
+              "host_capability_call",
+          }
+          coverage_docs = {item["function"]: item for item in source_coverage["document_classifications"]}
+          required_coverage_functions = {
+              "coverageNumericControl",
+              "coverageNumericLeaf",
+              "coverageDirectCall",
+              "coverageClosureCapture",
+              "coverageDynamicProperty",
+              "coverageArrayElement",
+              "coveragePropertyWrite",
+              "coverageThrow",
+              "coverageHostCall",
+          }
+          assert required_coverage_functions.issubset(coverage_docs)
+          for function_name in required_coverage_functions:
+              entry = coverage_docs[function_name]
+              assert entry["same_backend_neutral_and_cranelift_candidate_admission"] is True
+              assert entry["decision"] in {"native", "portable_fallback"}
+              assert isinstance(entry["shared_fallback_reason_codes"], list)
+              assert isinstance(entry["candidate_fallback_reason_codes"], list)
+              assert entry["fallback_diagnostic_codes_identical"] is (
+                  entry["shared_fallback_reason_codes"] == entry["candidate_fallback_reason_codes"]
+              )
+              assert entry["core_ir_blocks"] > 0
+              assert entry["core_ir_operation_count"] > 0
+              assert entry["core_ir_operations"]
+          mismatch_count = sum(
+              1 for entry in source_coverage["document_classifications"]
+              if entry["fallback_diagnostic_codes_identical"] is False
+          )
+          assert source_coverage["fallback_diagnostic_mismatch_count"] == mismatch_count
+          assert source_coverage["fallback_diagnostic_mismatch_documents"] == [
+              "<program>",
+              "<arrow@710>",
+              "coveragePropertyWrite",
+              "coverageHostCall",
+          ]
+          portable_cases = source_coverage["portable_interpreter_executed_cases"]
+          for case_name in (
+              "numeric_control_flow",
+              "numeric_leaf",
+              "direct_call",
+              "closure_capture",
+              "dynamic_property_read",
+              "array_element_read",
+              "dynamic_property_write",
+              "throw_completion",
+          ):
+              assert portable_cases[case_name]["matches_expected"] is True, case_name
+          assert portable_cases["direct_call"]["matches_expected"] is True
+          assert "EngineApi capability" in portable_cases["host_capability_call"]["execution"]
+          native_coverage = {
+              entry["function"]: entry
+              for entry in source_coverage["native_candidate_execution"]
+          }
+          assert set(native_coverage) == {"coverageNumericControl", "coverageNumericLeaf"}
+          for function_name, entry in native_coverage.items():
+              assert entry["decision"] == "native", function_name
+              assert entry["same_verified_core_ir_plan_for_both_candidates"] is True
+              candidates = entry["candidates"]
+              assert set(candidates) == {"cranelift", "llvm"}
+              for backend_name, candidate in candidates.items():
+                  assert candidate["compile_time_ns"] > 0, (function_name, backend_name)
+                  assert candidate["object_bytes"] > 0, (function_name, backend_name)
+                  object_name = candidate["object_path"]
+                  assert object_name, (function_name, backend_name)
+                  object_path = artifact_dir / function_name / object_name
+                  assert object_path.is_file() and object_path.stat().st_size == candidate["object_bytes"], object_path
+              execution = entry["native_execution"]
+              assert execution["decision"] == "both_native_candidates_executed", function_name
+              assert execution["case_count"] == expected_source_loop_cases, function_name
+              assert execution["cranelift_and_llvm_match_interpreter_for_all_cases"] is True
+              assert len(execution["correctness"]) == expected_source_loop_cases
+              for row in execution["correctness"]:
+                  assert row["cranelift_matches_interpreter"] is True
+                  assert row["llvm_matches_interpreter"] is True
+                  assert row["interpreter_result_bits"] == row["cranelift_result_bits"] == row["llvm_result_bits"]
+              for backend_name, candidate in candidates.items():
+                  assert candidate["link_time_ns"] > 0, (function_name, backend_name)
+                  assert candidate["shared_library_bytes"] > 0, (function_name, backend_name)
+                  shared_path = artifact_dir / function_name / candidate["shared_library_path"]
+                  assert shared_path.is_file() and shared_path.stat().st_size == candidate["shared_library_bytes"], shared_path
           size_profile = loop_profile["size_optimization_goal_profile"]
           size_profile_artifact = json.loads((artifact_dir / "ogm62-loop-size-goal-profile.json").read_text(encoding="utf-8"))
           assert size_profile_artifact == size_profile
