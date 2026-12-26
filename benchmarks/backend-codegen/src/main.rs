@@ -886,18 +886,26 @@ fn validate_brick_breaker_consumer_audit(report: &JsonValue) -> Result<()> {
     Ok(())
 }
 
+fn normalize_checkout_line_endings(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
 fn audit_brick_breaker_consumer() -> JsonValue {
     const SOURCE_PATH: &str =
         "benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts";
     const UPSTREAM_REPOSITORY: &str = "AiratGaliev/cge-experiments";
     const UPSTREAM_REVISION: &str = "91dfa48300f6ba3f0bc4f2a9db9b7ac298dc508c";
     const UPSTREAM_PATH: &str = "rust-brick-breaker/scripts/game.ts";
-    let source_text = include_str!("../sources/cge-experiments-brick-breaker-game.ts");
+    // Git stores the pinned blob with LF. Normalize Windows checkouts before
+    // hashing/compiling so core.autocrlf does not change the source identity.
+    let source_text = normalize_checkout_line_endings(include_str!(
+        "../sources/cge-experiments-brick-breaker-game.ts"
+    ));
     let source = match SourceFile::new(
         "ogm62-cge-brick-breaker",
         SOURCE_PATH,
         Some(UPSTREAM_REVISION.into()),
-        source_text,
+        source_text.as_str(),
     ) {
         Ok(source) => source,
         Err(error) => {
@@ -4824,12 +4832,12 @@ fn cargo_artifact_summary(target_directory: &Path, crate_names: &[&str]) -> Buil
             {
                 summary.files += 1;
                 summary.bytes += entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-                summary.matching_files.push(
-                    path.strip_prefix(&search_directory)
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string(),
-                );
+                let relative_path = path
+                    .strip_prefix(&search_directory)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                summary.matching_files.push(relative_path);
             }
         }
     }
@@ -4992,6 +5000,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checkout_line_endings_normalize_to_pinned_lf_content() {
+        let lf = "first line\nsecond line\n";
+        let crlf = "first line\r\nsecond line\r\n";
+        assert_eq!(
+            normalize_checkout_line_endings(lf),
+            normalize_checkout_line_endings(crlf)
+        );
+    }
+
     #[test]
     fn brick_breaker_consumer_audit_is_provenance_pinned_and_fail_closed() {
         let report = audit_brick_breaker_consumer();

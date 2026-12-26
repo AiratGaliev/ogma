@@ -453,6 +453,16 @@ impl NativeObjectManifest {
     }
 }
 
+fn normalize_object_symbol_name(format: object::BinaryFormat, name: &str) -> String {
+    if format == object::BinaryFormat::MachO {
+        // Mach-O stores external C symbols with a leading underscore. The
+        // artifact manifest stores the canonical ABI symbol without it.
+        name.strip_prefix('_').unwrap_or(name).to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Parses and inventories the target object file's sections, symbols and relocations.
 pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     let file = object::File::parse(bytes).context("parse target-native object file")?;
@@ -481,9 +491,12 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
                     let symbol = file
                         .symbol_by_index(index)
                         .context("relocation references a missing object symbol")?;
-                    let name = symbol
-                        .name()
-                        .context("relocation symbol name is unreadable")?;
+                    let name = normalize_object_symbol_name(
+                        file.format(),
+                        symbol
+                            .name()
+                            .context("relocation symbol name is unreadable")?,
+                    );
                     if !name.is_empty() {
                         format!("<symbol:{name}>")
                     } else {
@@ -547,10 +560,10 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
     let mut symbols = Vec::new();
     let mut required_symbols = BTreeSet::new();
     for symbol in file.symbols() {
-        let name = symbol
-            .name()
-            .context("object symbol name is unreadable")?
-            .to_owned();
+        let name = normalize_object_symbol_name(
+            file.format(),
+            symbol.name().context("object symbol name is unreadable")?,
+        );
         if name.is_empty() {
             continue;
         }
@@ -583,16 +596,45 @@ pub fn inspect_object(bytes: &[u8]) -> Result<ObjectInventory> {
             ))
     });
 
+    let architecture = file.architecture();
+    // COFF does not carry the ELF-style class field. The object parser's
+    // is_64 flag is therefore not authoritative for AMD64 COFF objects;
+    // use the machine architecture encoded in the COFF header.
+    let is_64_bit = match architecture {
+        object::Architecture::X86_64 | object::Architecture::Aarch64 => true,
+        object::Architecture::I386 => false,
+        _ => file.is_64(),
+    };
+
     Ok(ObjectInventory {
         object_format: format!("{:?}", file.format()),
-        architecture: format!("{:?}", file.architecture()),
-        is_64_bit: file.is_64(),
+        architecture: format!("{architecture:?}"),
+        is_64_bit,
         little_endian: file.is_little_endian(),
         sections,
         symbols,
         relocations,
         required_symbols: required_symbols.into_iter().collect(),
     })
+}
+
+/// Returns unresolved object symbols that are not supplied by the target's
+/// platform ABI/runtime contract.
+///
+/// MSVC-compatible COFF objects containing floating-point operations may
+/// reference `_fltused`. The Microsoft CRT provides this marker and uses it
+/// to pull in its floating-point support. Keep it visible in the manifest and
+/// let the real Rust-host link prove that the CRT resolves it; no other
+/// external symbol is implicitly accepted.
+pub fn unsupported_required_symbols(
+    target_triple: &str,
+    required_symbols: &[String],
+) -> Vec<String> {
+    required_symbols
+        .iter()
+        .filter(|symbol| !(*symbol == "_fltused" && target_triple == "x86_64-pc-windows-msvc"))
+        .cloned()
+        .collect()
 }
 
 /// Formats linker failures with the inputs needed to reproduce the failed invocation.
@@ -621,25 +663,116 @@ mod tests {
 
     static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
 
+    fn object_extension() -> &'static str {
+        if cfg!(windows) { "obj" } else { "o" }
+    }
+
+    fn shared_library_extension() -> &'static str {
+        if cfg!(windows) {
+            "dll"
+        } else if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        }
+    }
+
+    fn compile_c_object(
+        source_path: &std::path::Path,
+        object_path: &std::path::Path,
+    ) -> std::process::Output {
+        if cfg!(windows) {
+            Command::new("clang-cl")
+                .args(["/nologo", "/c"])
+                .arg(source_path)
+                .arg(format!("/Fo{}", object_path.display()))
+                .output()
+                .expect("clang-cl is required by the native object proof toolchain")
+        } else {
+            Command::new("cc")
+                .args(["-c", "-fPIC"])
+                .arg(source_path)
+                .arg("-o")
+                .arg(object_path)
+                .output()
+                .expect("C compiler is required by the native object proof toolchain")
+        }
+    }
+
+    fn compile_c_shared_library(
+        source_path: &std::path::Path,
+        library_path: &std::path::Path,
+    ) -> std::process::Output {
+        if cfg!(windows) {
+            Command::new("clang-cl")
+                .args(["/nologo", "/LD"])
+                .arg(source_path)
+                .arg("/link")
+                .arg(format!("/OUT:{}", library_path.display()))
+                .output()
+                .expect("clang-cl and the MSVC linker are required by the native object proof toolchain")
+        } else if cfg!(target_os = "macos") {
+            Command::new("cc")
+                .args(["-dynamiclib", "-fPIC"])
+                .arg(source_path)
+                .arg("-o")
+                .arg(library_path)
+                .output()
+                .expect("Apple Clang is required by the native object proof toolchain")
+        } else {
+            Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(source_path)
+                .arg("-o")
+                .arg(library_path)
+                .output()
+                .expect("C compiler and system linker are required by the native object proof toolchain")
+        }
+    }
+
+    fn link_object_requiring_resolved_symbols(
+        object_path: &std::path::Path,
+        library_path: &std::path::Path,
+    ) -> std::process::Output {
+        if cfg!(windows) {
+            Command::new("link.exe")
+                .args(["/DLL", "/NOENTRY"])
+                .arg(object_path)
+                .arg(format!("/OUT:{}", library_path.display()))
+                .output()
+                .expect("MSVC linker is required by the native object proof toolchain")
+        } else if cfg!(target_os = "macos") {
+            Command::new("cc")
+                .args(["-dynamiclib", "-Wl,-undefined,error"])
+                .arg(object_path)
+                .arg("-o")
+                .arg(library_path)
+                .output()
+                .expect("Apple linker is required by the native object proof toolchain")
+        } else {
+            Command::new("cc")
+                .args(["-shared", "-Wl,--no-undefined"])
+                .arg(object_path)
+                .arg("-o")
+                .arg(library_path)
+                .output()
+                .expect("system linker is required by the native object proof toolchain")
+        }
+    }
+
     fn compile_manifest_test_object() -> Vec<u8> {
         let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
         let stem = format!("ogm64-manifest-{}-{id}", std::process::id());
         let directory = std::env::temp_dir();
         let source_path = directory.join(format!("{stem}.c"));
-        let object_path = directory.join(format!("{stem}.o"));
+        let object_path = directory.join(format!("{stem}.{}", object_extension()));
         std::fs::write(
             &source_path,
-            "static double ogma_test_local(double left, double right) { return left + right; }\ndouble ogma_test_entry(double left, double right) { return left == right ? left : right; }\n",
+            "static double ogma_test_local(double left, double right) { return left + right; }\ndouble ogma_test_entry(double left, double right) { return ogma_test_local(left, right); }\n",
         )
         .unwrap();
 
-        let output = Command::new("cc")
-            .args(["-c", "-fPIC"])
-            .arg(&source_path)
-            .arg("-o")
-            .arg(&object_path)
-            .output()
-            .expect("C compiler is required by the native object proof toolchain");
+        let output = compile_c_object(&source_path, &object_path);
         assert!(
             output.status.success(),
             "manifest fixture compilation failed: {}",
@@ -656,22 +789,14 @@ mod tests {
         let stem = format!("ogm64-manifest-shared-{}-{id}", std::process::id());
         let directory = std::env::temp_dir();
         let source_path = directory.join(format!("{stem}.c"));
-        let library_path = directory.join(format!("{stem}.so"));
+        let library_path = directory.join(format!("{stem}.{}", shared_library_extension()));
         std::fs::write(
             &source_path,
             "double ogma_shared_entry(double left, double right) { return left + right; }\n",
         )
         .unwrap();
 
-        let output = Command::new("cc")
-            .args(["-shared", "-fPIC"])
-            .arg(&source_path)
-            .arg("-o")
-            .arg(&library_path)
-            .output()
-            .expect(
-                "C compiler and system linker are required by the native object proof toolchain",
-            );
+        let output = compile_c_shared_library(&source_path, &library_path);
         assert!(
             output.status.success(),
             "shared-library fixture compilation failed: {}",
@@ -698,7 +823,7 @@ mod tests {
             "rustc test",
             true,
             &crc32,
-            "ogma-test.o",
+            &format!("ogma-test.{}", object_extension()),
             bytes,
         )
         .unwrap();
@@ -765,6 +890,22 @@ mod tests {
     }
 
     #[test]
+    fn macho_external_c_symbols_are_normalized_but_elf_and_coff_names_are_preserved() {
+        assert_eq!(
+            normalize_object_symbol_name(object::BinaryFormat::MachO, "_ogma_entry"),
+            "ogma_entry"
+        );
+        assert_eq!(
+            normalize_object_symbol_name(object::BinaryFormat::Elf, "_ogma_entry"),
+            "_ogma_entry"
+        );
+        assert_eq!(
+            normalize_object_symbol_name(object::BinaryFormat::Coff, "_ogma_entry"),
+            "_ogma_entry"
+        );
+    }
+
+    #[test]
     fn manifest_header_rejects_runtime_abi_mismatch_before_linking() {
         let manifest = minimal_manifest();
         let mut incompatible = runtime_abi();
@@ -824,8 +965,8 @@ mod tests {
         let stem = format!("ogm64-unresolved-link-{}-{id}", std::process::id());
         let directory = std::env::temp_dir();
         let source_path = directory.join(format!("{stem}.c"));
-        let object_path = directory.join(format!("{stem}.o"));
-        let library_path = directory.join(format!("{stem}.so"));
+        let object_path = directory.join(format!("{stem}.{}", object_extension()));
+        let library_path = directory.join(format!("{stem}.{}", shared_library_extension()));
         let source = concat!(
             "extern double ogma_missing_runtime_symbol(double);\n",
             "double ogma_unresolved_entry(double value) { ",
@@ -833,31 +974,33 @@ mod tests {
         );
         std::fs::write(&source_path, source).unwrap();
 
-        let compile = Command::new("cc")
-            .args(["-c", "-fPIC"])
-            .arg(&source_path)
-            .arg("-o")
-            .arg(&object_path)
-            .output()
-            .expect("C compiler is required by the native object proof toolchain");
+        let compile = compile_c_object(&source_path, &object_path);
         assert!(
             compile.status.success(),
             "unresolved-symbol fixture compilation failed: {}",
             String::from_utf8_lossy(&compile.stderr)
         );
 
-        let link_command = format!(
-            "cc -shared -Wl,--no-undefined {} -o {}",
-            object_path.display(),
-            library_path.display()
-        );
-        let link = Command::new("cc")
-            .args(["-shared", "-Wl,--no-undefined"])
-            .arg(&object_path)
-            .arg("-o")
-            .arg(&library_path)
-            .output()
-            .expect("system linker is required by the native object proof toolchain");
+        let link_command = if cfg!(windows) {
+            format!(
+                "link.exe /DLL /NOENTRY {} /OUT:{}",
+                object_path.display(),
+                library_path.display()
+            )
+        } else if cfg!(target_os = "macos") {
+            format!(
+                "cc -dynamiclib -Wl,-undefined,error {} -o {}",
+                object_path.display(),
+                library_path.display()
+            )
+        } else {
+            format!(
+                "cc -shared -Wl,--no-undefined {} -o {}",
+                object_path.display(),
+                library_path.display()
+            )
+        };
+        let link = link_object_requiring_resolved_symbols(&object_path, &library_path);
         assert!(
             !link.status.success(),
             "linker unexpectedly accepted an unresolved Runtime symbol"
@@ -890,28 +1033,18 @@ mod tests {
 
     #[test]
     fn object_inventory_records_real_external_symbol_relocations() {
-        let nonce = format!(
-            "{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        );
-        let stem = format!("ogm64-relocation-{nonce}");
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("ogm64-relocation-{}-{id}", std::process::id());
         let directory = std::env::temp_dir();
         let source_path = directory.join(format!("{stem}.c"));
-        let object_path = directory.join(format!("{stem}.o"));
+        let object_path = directory.join(format!("{stem}.{}", object_extension()));
         std::fs::write(
             &source_path,
             "extern double ogm64_external(double);\ndouble ogm64_relocation_fixture(double value) { return ogm64_external(value); }\n",
         )
         .unwrap();
 
-        let output = Command::new("cc")
-            .args(["-c", "-fPIC"])
-            .arg(&source_path)
-            .arg("-o")
-            .arg(&object_path)
-            .output()
-            .expect("C compiler is required by the native object proof toolchain");
+        let output = compile_c_object(&source_path, &object_path);
         assert!(
             output.status.success(),
             "C relocation fixture compilation failed: {}",
@@ -960,6 +1093,14 @@ mod tests {
         assert_eq!(
             expected_target_metadata("x86_64-unknown-linux-gnu").unwrap(),
             ("X86_64", "Elf", 64)
+        );
+        assert_eq!(
+            expected_target_metadata("x86_64-pc-windows-msvc").unwrap(),
+            ("X86_64", "Coff", 64)
+        );
+        assert_eq!(
+            expected_target_metadata("x86_64-apple-darwin").unwrap(),
+            ("X86_64", "MachO", 64)
         );
         assert_eq!(
             expected_target_metadata("aarch64-unknown-linux-gnu").unwrap(),
@@ -1032,6 +1173,16 @@ mod tests {
     fn manifest_rejects_non_global_entry_points_and_unsupported_abis() {
         let bytes = compile_manifest_test_object();
         let (manifest, target) = manifest_for_test_object(&bytes);
+        let inventory = inspect_object(&bytes).unwrap();
+        assert!(
+            inventory.symbols.iter().any(|symbol| {
+                symbol.name == "ogma_test_local"
+                    && !symbol.undefined
+                    && symbol.kind == "Text"
+                    && !symbol.global
+            }),
+            "manifest test fixture must contain a non-global text definition"
+        );
 
         let mut local_entry = manifest.clone();
         local_entry.entry_point.symbol = "ogma_test_local".to_owned();
@@ -1053,6 +1204,34 @@ mod tests {
             error
                 .to_string()
                 .contains("calling convention or signature")
+        );
+    }
+
+    #[test]
+    fn required_symbols_allow_only_the_msvc_floating_point_marker() {
+        let fltused = vec!["_fltused".to_owned()];
+        assert!(unsupported_required_symbols("x86_64-pc-windows-msvc", &fltused).is_empty());
+
+        let windows_unknown = vec!["_fltused".to_owned(), "ogma_missing_host_api".to_owned()];
+        assert_eq!(
+            unsupported_required_symbols("x86_64-pc-windows-msvc", &windows_unknown),
+            vec!["ogma_missing_host_api".to_owned()]
+        );
+
+        assert_eq!(
+            unsupported_required_symbols("x86_64-unknown-linux-gnu", &fltused),
+            vec!["_fltused".to_owned()]
+        );
+        assert_eq!(
+            unsupported_required_symbols("x86_64-apple-darwin", &fltused),
+            vec!["_fltused".to_owned()]
+        );
+        assert_eq!(
+            unsupported_required_symbols(
+                "x86_64-pc-windows-msvc",
+                &["ogma_runtime_dispatch".to_owned()]
+            ),
+            vec!["ogma_runtime_dispatch".to_owned()]
         );
     }
 

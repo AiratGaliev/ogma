@@ -218,16 +218,16 @@ Rust modules and native AOT remain separate architecture milestones.
 
 The production embedding ABI now advertises **1.1.0** and the optional `FEATURE_NATIVE_ROOT_FRAMES` bit. ABI 1.0 consumers remain compatible when they do not require this feature. Existing ABI-v1 record layouts and existing function signatures are unchanged; the feature adds new symbols and new versioned records only.
 
-The native-root protocol version is independently identified as `NATIVE_ROOT_PROTOCOL_VERSION == 1`. Its C records are:
+The native-root protocol version is independently identified as `NATIVE_ROOT_PROTOCOL_VERSION == 1`. A live-slot map describes boxed SSA values; a published value may be an immediate primitive or a managed reference, and the collector traces only managed references. Its C records are:
 
 - `OgmaNativeFrameHandle`: a 40-byte opaque, generation-checked, callback-scoped frame token.
 - `OgmaNativeFrameDescriptorV1`: fixed-size/version fields, stable function ID, root-slot count and pointer/length to immutable safepoint records.
 - `OgmaNativeSafepointMapV1`: fixed-size/version fields, safepoint ID and pointer/length to sorted live slot indexes.
 - `OgmaNativeRootSlotV1`: slot index plus an opaque 40-byte callback value handle. It is not a pointer to a managed object or a Rust `Value`.
 
-`ogma_native_frame_enter` deep-copies and validates the descriptor, validates the entry map and roots against the active Runtime heap, then registers the frame. `ogma_native_frame_safepoint` validates the supplied slot set against the registered descriptor and replaces the published live roots before allowing collection. Passing `OGMA_NATIVE_SAFEPOINT_COLLECT` requests an immediate collection using that map. `ogma_native_frame_leave` requires the top frame and releases it exactly once. `ogma_native_frame_retain_root` can create a callback-scoped opaque handle for a currently published root, and `ogma_context_release_value` relinquishes a callback-local handle after it has been transferred into a native root slot. `ogma_context_create_object` creates a managed object through the same active `HostCallContext`.
+`ogma_native_frame_enter` deep-copies and validates the descriptor, validates the entry map and callback-scoped handles against the active Runtime, then registers the frame. `ogma_native_frame_safepoint` validates the supplied slot set against the registered descriptor and replaces the published live-value slots before allowing collection. A slot may carry an immediate primitive or a managed value; only the latter contributes a tracing root. Passing `OGMA_NATIVE_SAFEPOINT_COLLECT` requests an immediate collection using that map. `ogma_native_frame_leave` requires the top frame and releases it exactly once. `ogma_native_frame_retain_root` can create a callback-scoped opaque handle for any currently published boxed value in a live slot, including immediate primitives and managed references; only managed references contribute tracing roots. `ogma_context_release_value` relinquishes a callback-local handle after it has been transferred into a native slot. `ogma_context_create_object` creates a managed object through the same active `HostCallContext`.
 
-The C header contains fixed layout assertions for these new records on the supported 64-bit ABI. Native callbacks must pass the addresses of the context and frame records to the new pointer-based helpers. Descriptors are copied at registration; their source arrays need remain valid only for the call. Safepoint input arrays must remain valid for the helper call. Root slots may contain only managed references accepted by the current Runtime profile, and slot indexes must exactly equal the descriptor's live-slot map.
+The C header contains fixed layout assertions for these new records on the supported 64-bit ABI. Native callbacks must pass the addresses of the context and frame records to the new pointer-based helpers. Descriptors are copied at registration; their source arrays need remain valid only for the call. Safepoint input arrays must remain valid for the helper call. Each root-slot handle must be a valid callback-scoped value; it may denote an immediate primitive or a managed reference. Slot indexes must exactly equal the descriptor's live-slot map, and the Heap traces only values that carry managed references.
 
 Every active callback has a native-frame stack. The embedding guard unregisters frames in reverse order on callback return, transport error or Rust unwind, then releases callback-scoped value handles. Rust panic is caught at the existing C-unwind boundary; it must not unwind through a C caller. Native frames are synchronous activations and must not cross a suspension boundary.
 
@@ -412,3 +412,66 @@ initialize by guessing from the backend name. Live IDE-client acceptance,
 including VS Code, remains OGM-80; this engineering change is validated
 through contract, integration and protocol tests, not claimed as manual IDE
 acceptance.
+
+
+## Production ABI 1.5 - callback-scoped named-property reads (OGM-52)
+
+The production embedding ABI advertises **1.5.0** and the optional
+FEATURE_PROPERTY_READS bit. ABI 1.4 clients remain compatible when they do
+not require this feature. The revision adds the ogma_context_get_property
+symbol only; it does not change an existing C record layout, calling
+convention, opaque-handle representation or completion record.
+
+The helper is valid only during the active owner-thread host callback and
+requires the active Runtime and Context, a callback-scoped opaque object handle,
+an explicit UTF-8 byte pointer/length pair and writable output handle storage.
+The key is bounded to MAX_C_PROPERTY_KEY_BYTES (4096 bytes), validated as
+UTF-8, and interned by the existing Runtime. The property read is delegated to
+HostCallContext::read_property and the shared Heap, preserving the Runtime's
+ordinary own/inherited data-property and prototype-chain lookup. The helper
+returns a new callback-scoped OgmaHandle; it does not expose an object layout,
+property cell, atom index or raw managed pointer.
+
+This is not a general property-access ABI. The current M1 object model does not
+implement accessors, Proxy traps or primitive boxing, and the helper does not
+claim them. Native lowering currently selects only a verified static
+js.get_property whose receiver is independently proven as ObjectRef,
+ArrayRef or FunctionRef, whose key is a build-time UTF-8 string within the
+ABI bound, and whose canonical Core IR effects/exception continuation are
+preserved. Dynamic keys, primitive/unproven receivers, js.get_element and
+unsupported object semantics remain on the portable Runtime path. Native code
+must publish the returned handle into the exact post-operation shadow-root map
+before another GC-capable operation and release the callback-scoped handle
+when ownership is transferred to the frame/result boundary.
+
+The capability is independently negotiated through FEATURE_PROPERTY_READS;
+a consumer requiring it must not silently fall back to assuming the symbol
+exists on an ABI 1.4 Runtime.
+
+## Production ABI 1.6 - callback-scoped named-property writes (OGM-52)
+
+The production embedding ABI advertises **1.6.0** and the optional
+FEATURE_PROPERTY_WRITES bit. ABI 1.5 clients remain compatible when they do
+not require this feature. The additive revision introduces
+ogma_context_set_property without changing any existing record layout,
+calling convention or completion structure.
+
+The helper resolves both the receiver and assigned value from the active
+owner-thread callback's opaque handle registry, validates a bounded UTF-8
+static key, and delegates the write to HostCallContext::write_property and
+the shared Heap. Both callback-scoped handles remain borrowed and valid for
+the duration of the helper call. The setter never exposes raw managed
+pointers, object layouts, shape IDs or property storage to native code.
+
+Native lowering may select only a verified js.set_property with a static
+UTF-8 key, a receiver proven as ObjectRef/ArrayRef/FunctionRef, and a boxed
+assigned value/result. Its before-operation shadow-root map must retain
+both values; the result map must retain the assigned value returned by the
+Core IR operation. Dynamic keys, unproven/primitive receivers, computed
+element writes, local exception edges, suspension and object semantics not
+implemented by the current Runtime remain portable.
+
+The helper preserves the current Runtime's write behavior and error path;
+it does not claim support for accessors or Proxy traps that the object model
+does not implement. FEATURE_PROPERTY_WRITES is independently negotiated;
+consumers must require it before using the new symbol.

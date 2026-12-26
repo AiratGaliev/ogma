@@ -6,7 +6,7 @@ publish = false
 description = "M0 proof of versioned typed host-function registration and dispatch"
 
 [dependencies]
-ogma-rust-abi-proof = { path = "../rust-abi" }
+ogma-rust-abi-proof = { path = "../rust-abi", default-features = false }
 ogma-host-execution-scope-proof = { path = "../host-execution-scope" }
 
 [[bin]]

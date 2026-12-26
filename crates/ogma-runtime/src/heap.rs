@@ -509,6 +509,9 @@ struct NativeRootFrame {
     serial: u64,
     descriptor: NativeFrameDescriptor,
     active_safepoint: u32,
+    /// Full boxed values for every live SSA slot, including immediate primitives.
+    values: Vec<Option<Value>>,
+    /// GC tracing roots for the subset of live values that carry managed references.
     roots: Vec<ScopeRoot>,
     live_slots: Vec<u32>,
     metadata_bytes: usize,
@@ -709,7 +712,13 @@ impl Heap {
             native_frame_roots: self
                 .native_frames
                 .iter()
-                .map(|frame| frame.live_slots.len())
+                .map(|frame| {
+                    frame
+                        .roots
+                        .iter()
+                        .filter(|root| **root != ScopeRoot::EMPTY)
+                        .count()
+                })
                 .sum(),
         }
     }
@@ -975,34 +984,50 @@ impl Heap {
             return Err(error);
         }
         root_slots.resize(descriptor.root_slot_count as usize, ScopeRoot::EMPTY);
-        let mut active_slots = Vec::new();
+
+        let mut value_slots = Vec::new();
         if let Err(error) = reserve_vec(
             &mut self.budget,
-            &mut active_slots,
+            &mut value_slots,
             descriptor.root_slot_count as usize,
         ) {
             release_vec_capacity(&mut self.budget, &root_slots)?;
             self.budget.release(metadata_bytes)?;
             return Err(error);
         }
+        value_slots.resize(descriptor.root_slot_count as usize, None);
+
+        let mut active_slots = Vec::new();
+        if let Err(error) = reserve_vec(
+            &mut self.budget,
+            &mut active_slots,
+            descriptor.root_slot_count as usize,
+        ) {
+            release_vec_capacity(&mut self.budget, &value_slots)?;
+            release_vec_capacity(&mut self.budget, &root_slots)?;
+            self.budget.release(metadata_bytes)?;
+            return Err(error);
+        }
         if let Err(error) = reserve_vec(&mut self.budget, &mut self.native_frames, 1) {
             release_vec_capacity(&mut self.budget, &active_slots)?;
+            release_vec_capacity(&mut self.budget, &value_slots)?;
             release_vec_capacity(&mut self.budget, &root_slots)?;
             self.budget.release(metadata_bytes)?;
             return Err(error);
         }
         for (slot, value) in roots {
             active_slots.push(*slot);
-            root_slots[*slot as usize] = ScopeRoot::from_gc_ref(
-                value
-                    .gc_ref()
-                    .expect("native roots were validated before frame allocation"),
-            );
+            value_slots[*slot as usize] = Some(*value);
+            root_slots[*slot as usize] = value
+                .gc_ref()
+                .map(ScopeRoot::from_gc_ref)
+                .unwrap_or(ScopeRoot::EMPTY);
         }
         self.native_frames.push(NativeRootFrame {
             serial,
             descriptor,
             active_safepoint: entry_safepoint,
+            values: value_slots,
             roots: root_slots,
             live_slots: active_slots,
             metadata_bytes,
@@ -1033,14 +1058,15 @@ impl Heap {
             .ok_or(HeapError::InvalidNativeRootMap)?;
         self.validate_native_roots(&self.native_frames[index].descriptor, live_slots, roots)?;
         let current = &mut self.native_frames[index];
+        current.values.fill(None);
         current.roots.fill(ScopeRoot::EMPTY);
         current.live_slots.clear();
         for (slot, value) in roots {
-            current.roots[*slot as usize] = ScopeRoot::from_gc_ref(
-                value
-                    .gc_ref()
-                    .expect("native roots were validated before publication"),
-            );
+            current.values[*slot as usize] = Some(*value);
+            current.roots[*slot as usize] = value
+                .gc_ref()
+                .map(ScopeRoot::from_gc_ref)
+                .unwrap_or(ScopeRoot::EMPTY);
             current.live_slots.push(*slot);
         }
         current.active_safepoint = safepoint;
@@ -1074,10 +1100,11 @@ impl Heap {
             .ok_or(HeapError::InvalidNativeRootMap)
     }
 
-    /// Resolves one currently published native root for debugger/host inspection.
+    /// Resolves one currently published live native slot for debugger/host inspection.
     ///
-    /// The returned Value is transient; callers that retain it beyond this
-    /// operation must publish it into another active root provider.
+    /// Both immediate primitives and managed references are preserved. The returned
+    /// Value is transient; callers that retain it beyond this operation must publish
+    /// it into another active root provider.
     pub fn native_frame_root(
         &self,
         frame: NativeFrameToken,
@@ -1091,31 +1118,28 @@ impl Heap {
         if !current.live_slots.contains(&slot) {
             return Err(HeapError::InvalidNativeRootMap);
         }
-        let root = *current
+
+        let value = current
+            .values
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .ok_or(HeapError::InvalidNativeRootMap)?;
+        let published_root = *current
             .roots
             .get(slot as usize)
             .ok_or(HeapError::InvalidNativeRootMap)?;
-        if root == ScopeRoot::EMPTY {
+        let expected_root = value
+            .gc_ref()
+            .map(ScopeRoot::from_gc_ref)
+            .unwrap_or(ScopeRoot::EMPTY);
+        if published_root != expected_root {
             return Err(HeapError::InvalidNativeRootMap);
         }
-        let reference = GcRef {
-            heap_id: self.heap_id,
-            index: root.index,
-            generation: root.generation,
-        };
-        let index = self.validate_ref(reference)?;
-        let cell = self.slots[index]
-            .cell
-            .as_ref()
-            .ok_or(HeapError::StaleReference)?;
-        Ok(match &cell.kind {
-            CellKind::String(_) => Value::from_string(reference),
-            CellKind::Function(_) => Value::from_function(reference),
-            CellKind::Object(_)
-            | CellKind::Array(_)
-            | CellKind::Environment(_)
-            | CellKind::BindingCell(_) => Value::from_object(reference),
-        })
+        if let Some(reference) = value.gc_ref() {
+            self.validate_ref(reference)?;
+        }
+        Ok(value)
     }
 
     /// Leaves the most recently entered native frame and releases its root metadata.
@@ -1125,6 +1149,7 @@ impl Heap {
             .native_frames
             .pop()
             .ok_or(HeapError::InvalidNativeFrame)?;
+        release_vec_capacity(&mut self.budget, &removed.values)?;
         release_vec_capacity(&mut self.budget, &removed.roots)?;
         release_vec_capacity(&mut self.budget, &removed.live_slots)?;
         self.budget.release(removed.metadata_bytes)?;
@@ -1146,9 +1171,13 @@ impl Heap {
         {
             return Err(HeapError::InvalidNativeRootMap);
         }
+        // Core IR boxed values can be immediate primitives as well as managed
+        // references. The descriptor records exact live SSA slots; only values
+        // carrying a GC reference consume a tracing root in those slots.
         for (_, value) in roots {
-            let reference = value.gc_ref().ok_or(HeapError::ReferenceRequired)?;
-            self.validate_ref(reference)?;
+            if let Some(reference) = value.gc_ref() {
+                self.validate_ref(reference)?;
+            }
         }
         Ok(())
     }
@@ -1522,15 +1551,18 @@ impl Heap {
                     .roots
                     .get(slot as usize)
                     .ok_or(HeapError::InvalidNativeRootMap)?;
-                if root == ScopeRoot::EMPTY {
-                    return Err(HeapError::InvalidNativeRootMap);
+                // A live boxed SSA slot may hold an immediate JS primitive.
+                // Such a value is present in the precise liveness map but has
+                // no heap cell to trace; EMPTY is therefore a valid published
+                // value for that live slot, not a malformed root map.
+                if root != ScopeRoot::EMPTY {
+                    self.push_mark(GcRef {
+                        heap_id: self.heap_id,
+                        index: root.index,
+                        generation: root.generation,
+                    })?;
+                    roots_scanned = roots_scanned.saturating_add(1);
                 }
-                self.push_mark(GcRef {
-                    heap_id: self.heap_id,
-                    index: root.index,
-                    generation: root.generation,
-                })?;
-                roots_scanned = roots_scanned.saturating_add(1);
             }
         }
         for scope_index in 0..self.scopes.len() {
@@ -2461,16 +2493,11 @@ mod tests {
                 .unwrap_err(),
             HeapError::InvalidNativeRootMap
         );
-        assert_eq!(
-            heap.enter_native_frame(descriptor.clone(), 4, &[(0, Value::number(1.0))])
-                .unwrap_err(),
-            HeapError::ReferenceRequired
-        );
         let outer = heap
             .enter_native_frame(descriptor.clone(), 4, &[(0, value)])
             .unwrap();
         let inner = heap
-            .enter_native_frame(descriptor, 4, &[(0, value)])
+            .enter_native_frame(descriptor.clone(), 4, &[(0, value)])
             .unwrap();
         assert_eq!(
             heap.leave_native_frame(outer),
@@ -2479,6 +2506,68 @@ mod tests {
         assert_eq!(heap.root_snapshot().native_frames, 2);
         heap.leave_native_frame(inner).unwrap();
         heap.leave_native_frame(outer).unwrap();
+        assert_eq!(heap.collect().unwrap().reclaimed_objects, 1);
+
+        // Immediate primitives are valid live boxed values but do not create
+        // tracing roots or require a fake GC cell.
+        let immediate = heap
+            .enter_native_frame(descriptor, 4, &[(0, Value::number(1.0))])
+            .unwrap();
+        assert_eq!(heap.root_snapshot().native_frame_roots, 0);
+        let collected = heap.collect().unwrap();
+        assert_eq!(collected.marked_objects, 0);
+        let recovered = heap.native_frame_root(immediate, 0).unwrap();
+        assert_eq!(recovered.value_type(), ValueType::Number);
+        assert_eq!(recovered.as_number(), Some(1.0));
+        heap.leave_native_frame(immediate).unwrap();
+    }
+
+    #[test]
+    fn native_frame_mixed_boxed_slots_trace_only_managed_references() {
+        let mut heap = heap(32 * 1024, 8 * 1024);
+        let object = heap.allocate_object().unwrap();
+        let descriptor = NativeFrameDescriptor {
+            function_id: 0x6504,
+            root_slot_count: 2,
+            safepoints: vec![
+                NativeSafepointMap {
+                    id: 0,
+                    live_slots: vec![0, 1],
+                },
+                NativeSafepointMap {
+                    id: 1,
+                    live_slots: vec![1],
+                },
+                NativeSafepointMap {
+                    id: 2,
+                    live_slots: vec![0],
+                },
+            ],
+        };
+        let frame = heap
+            .enter_native_frame(descriptor, 0, &[(0, object), (1, Value::number(42.0))])
+            .unwrap();
+        let collected = heap.collect().unwrap();
+        assert_eq!(collected.marked_objects, 1);
+        assert!(heap.validate_value(object).is_ok());
+        let retained_number = heap.native_frame_root(frame, 1).unwrap();
+        assert_eq!(retained_number.as_number(), Some(42.0));
+
+        heap.publish_native_safepoint(frame, 1, &[(1, Value::boolean(true))])
+            .unwrap();
+        let collected = heap.collect().unwrap();
+        assert_eq!(collected.marked_objects, 0);
+        assert_eq!(collected.reclaimed_objects, 1);
+        assert!(heap.validate_value(object).is_err());
+        let retained_boolean = heap.native_frame_root(frame, 1).unwrap();
+        assert_eq!(retained_boolean.as_boolean(), Some(true));
+
+        let next_object = heap.allocate_object().unwrap();
+        heap.publish_native_safepoint(frame, 2, &[(0, next_object)])
+            .unwrap();
+        assert_eq!(heap.collect().unwrap().marked_objects, 1);
+        assert!(heap.validate_value(next_object).is_ok());
+        heap.leave_native_frame(frame).unwrap();
         assert_eq!(heap.collect().unwrap().reclaimed_objects, 1);
     }
 

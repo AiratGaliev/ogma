@@ -18,7 +18,12 @@ concurrency:
 jobs:
   fast:
     name: fast-checks
-    needs: [ogm31-dual-backend-execution-proof]
+    needs:
+      - ogm31-dual-backend-execution-proof
+      - ogm62-native-selection-evidence
+      - ogm64-native-object-link-proof
+      - ogm65-native-gc-root-proof
+      - ogm69-native-debug-info-proof
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -398,8 +403,33 @@ jobs:
         if: hashFiles('Cargo.toml') == ''
         run: echo "::notice::This ref has no root Cargo.toml; root Rust workspace checks are not applicable."
 
+      - name: Require OGM-52 backend, target and Runtime proof matrix
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid')
+        env:
+          OGM62_SELECTION_RESULT: ${{ needs.ogm62-native-selection-evidence.result }}
+          OGM64_TARGET_MATRIX_RESULT: ${{ needs.ogm64-native-object-link-proof.result }}
+          OGM65_RUNTIME_RESULT: ${{ needs.ogm65-native-gc-root-proof.result }}
+          OGM69_DEBUG_RESULT: ${{ needs.ogm69-native-debug-info-proof.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in \
+            "OGM-62:$OGM62_SELECTION_RESULT" \
+            "OGM-64:$OGM64_TARGET_MATRIX_RESULT" \
+            "OGM-65/66/67/68:$OGM65_RUNTIME_RESULT" \
+            "OGM-69:$OGM69_DEBUG_RESULT"; do
+            name="${entry%%:*}"
+            result="${entry#*:}"
+            if [[ "$result" != "success" ]]; then
+              echo "::error::$name proof gate must succeed for OGM-52 (result=$result)."
+              failed=1
+            fi
+          done
+          exit "$failed"
+
       - name: Require OGM-71 native equivalence proof
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         env:
           OGM71_PROOF_RESULT: ${{ needs.ogm31-dual-backend-execution-proof.result }}
         shell: bash
@@ -1598,7 +1628,9 @@ jobs:
 
   ogm62-native-selection-evidence:
     name: OGM-62 same-Core-IR SIMD and DWARF5 feasibility
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend-evidence')
+    needs:
+      - ogm64-native-object-link-proof
+    if: always() && github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend-evidence') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1639,6 +1671,24 @@ jobs:
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
       - name: Run backend evidence crate tests
         run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+      - name: Execute Brick Breaker native leaf through the portable EngineApi host wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_log="$RUNNER_TEMP/ogm62-brick-breaker-native-host-slice.log"
+          cargo test --manifest-path crates/ogma-cli/Cargo.toml \
+            --features cranelift-candidate --test packaging --locked -- \
+            hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime \
+            --exact --nocapture 2>&1 | tee "$evidence_log"
+          grep -Fq "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK" "$evidence_log"
+      - name: Upload Brick Breaker native host-slice evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm62-brick-breaker-native-host-slice
+          path: ${{ runner.temp }}/ogm62-brick-breaker-native-host-slice.log
+          if-no-files-found: warn
+          retention-days: 90
       - name: Run same-Core-IR SIMD and DWARF5 selection probe
         env:
           OGMA_SOURCE_REVISION: ${{ github.event.pull_request.head.sha }}
@@ -1673,6 +1723,7 @@ jobs:
           assert workload["canonical_core_ir_has_simd_types_or_ops"] is False
           assert workload["same_verified_native_plan_for_all_candidates"] is True
           assert workload["frontend_source_emitted"] is False
+          assert report["simd_comparison"]["target_cpu_baseline"] == "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled for every candidate"
           candidates = {item["name"]: item for item in report["simd_comparison"]["candidates"]}
           assert set(candidates) == {"cranelift_scalar", "cranelift_explicit_f64x2", "llvm_o2_auto_vectorizer"}
           for name, item in candidates.items():
@@ -1735,15 +1786,241 @@ jobs:
           loop_profile = report["loop_shaped_production_source_profile"]
           loop_profile_artifact = json.loads((artifact_dir / "ogm62-loop-shaped-source-profile.json").read_text(encoding="utf-8"))
           assert loop_profile_artifact == loop_profile
+          source_coverage = report["production_source_coverage"]
+          source_coverage_artifact = json.loads((artifact_dir / "ogm62-production-source-coverage.json").read_text(encoding="utf-8"))
+          assert source_coverage_artifact == source_coverage
+          assert source_coverage["decision"] == "production_source_coverage_classified"
+          assert source_coverage["source_path"] == "benchmarks/backend-codegen/sources/ogm62-semantic-coverage.ts"
+          assert source_coverage["source_frontend_and_compiler_used"] is True
+          assert source_coverage["same_core_ir_input_to_both_lowerers"] is True
+          assert source_coverage["all_documents_have_identical_admission_decision"] is True
+          assert source_coverage["portable_ogmb_compilation_and_module_verification"] is True
+          coverage_categories = {item["category"]: item for item in source_coverage["category_coverage"]}
+          assert set(coverage_categories) == {
+              "numeric_control_flow",
+              "numeric_leaf",
+              "direct_call",
+              "closure_capture",
+              "dynamic_property_read",
+              "array_element_read",
+              "dynamic_property_write",
+              "throw_completion",
+              "host_capability_call",
+          }
+          coverage_docs = {item["function"]: item for item in source_coverage["document_classifications"]}
+          required_coverage_functions = {
+              "coverageNumericControl",
+              "coverageNumericLeaf",
+              "coverageDirectCall",
+              "coverageClosureCapture",
+              "coverageDynamicProperty",
+              "coverageArrayElement",
+              "coveragePropertyWrite",
+              "coverageThrow",
+              "coverageHostCall",
+          }
+          assert required_coverage_functions.issubset(coverage_docs)
+          for function_name in required_coverage_functions:
+              entry = coverage_docs[function_name]
+              assert entry["same_backend_neutral_and_cranelift_candidate_admission"] is True
+              assert entry["decision"] in {"native", "portable_fallback"}
+              assert isinstance(entry["shared_fallback_reason_codes"], list)
+              assert isinstance(entry["candidate_fallback_reason_codes"], list)
+              assert entry["fallback_diagnostic_codes_identical"] is (
+                  entry["shared_fallback_reason_codes"] == entry["candidate_fallback_reason_codes"]
+              )
+              assert entry["core_ir_blocks"] > 0
+              assert entry["core_ir_operation_count"] > 0
+              assert entry["core_ir_operations"]
+          mismatch_count = sum(
+              1 for entry in source_coverage["document_classifications"]
+              if entry["fallback_diagnostic_codes_identical"] is False
+          )
+          assert source_coverage["fallback_diagnostic_mismatch_count"] == mismatch_count
+          assert source_coverage["fallback_diagnostic_mismatch_documents"] == [
+              "<program>",
+              "<arrow@710>",
+              "coveragePropertyWrite",
+              "coverageHostCall",
+          ]
+          portable_cases = source_coverage["portable_interpreter_executed_cases"]
+          for case_name in (
+              "numeric_control_flow",
+              "numeric_leaf",
+              "direct_call",
+              "closure_capture",
+              "dynamic_property_read",
+              "array_element_read",
+              "dynamic_property_write",
+              "throw_completion",
+          ):
+              assert portable_cases[case_name]["matches_expected"] is True, case_name
+          assert portable_cases["direct_call"]["matches_expected"] is True
+          assert "EngineApi capability" in portable_cases["host_capability_call"]["execution"]
+          expected_source_loop_cases = 15 + 256
+          native_coverage = {
+              entry["function"]: entry
+              for entry in source_coverage["native_candidate_execution"]
+          }
+          assert set(native_coverage) == {"coverageNumericControl", "coverageNumericLeaf"}
+          for function_name, entry in native_coverage.items():
+              assert entry["decision"] == "native", function_name
+              assert entry["same_verified_core_ir_plan_for_both_candidates"] is True
+              candidates = entry["candidates"]
+              assert set(candidates) == {"cranelift", "llvm"}
+              for backend_name, candidate in candidates.items():
+                  assert candidate["compile_time_ns"] > 0, (function_name, backend_name)
+                  assert candidate["object_bytes"] > 0, (function_name, backend_name)
+                  object_name = candidate["object_path"]
+                  assert object_name, (function_name, backend_name)
+                  object_path = artifact_dir / function_name / object_name
+                  assert object_path.is_file() and object_path.stat().st_size == candidate["object_bytes"], object_path
+              execution = entry["native_execution"]
+              assert execution["decision"] == "both_native_candidates_executed", function_name
+              assert execution["case_count"] == expected_source_loop_cases, function_name
+              assert execution["cranelift_and_llvm_match_interpreter_for_all_cases"] is True
+              assert len(execution["correctness"]) == expected_source_loop_cases
+              for row in execution["correctness"]:
+                  assert row["cranelift_matches_interpreter"] is True
+                  assert row["llvm_matches_interpreter"] is True
+                  assert row["interpreter_result_bits"] == row["cranelift_result_bits"] == row["llvm_result_bits"]
+              for backend_name, candidate in candidates.items():
+                  assert candidate["link_time_ns"] > 0, (function_name, backend_name)
+                  assert candidate["shared_library_bytes"] > 0, (function_name, backend_name)
+                  shared_path = artifact_dir / function_name / candidate["shared_library_path"]
+                  assert shared_path.is_file() and shared_path.stat().st_size == candidate["shared_library_bytes"], shared_path
+          size_profile = loop_profile["size_optimization_goal_profile"]
+          size_profile_artifact = json.loads((artifact_dir / "ogm62-loop-size-goal-profile.json").read_text(encoding="utf-8"))
+          assert size_profile_artifact == size_profile
+          assert size_profile["decision"] == "native_loop_size_profile_measured"
+          assert size_profile["optimization_goal"] == "size"
+          assert size_profile["same_verified_native_plan_for_both_candidates"] is True
+          assert size_profile["case_count"] == expected_source_loop_cases
+          assert len(size_profile["correctness"]) == expected_source_loop_cases * 2
+          assert all(item["matches_interpreter_js_number_semantics"] is True for item in size_profile["correctness"])
+          for corpus in (loop_profile["numeric_corpus"], size_profile["numeric_corpus"]):
+              assert corpus["edge_case_count"] == 15
+              assert corpus["deterministic_generated_case_count"] == 256
+              assert corpus["generated_case_seed"] == "0x4f474d4136320001"
+              assert corpus["generated_finite_range"] == [-1000000.0, 1000000.0]
+              assert "NaN payloads" in corpus["nan_equivalence"]
+          size_candidates = {item["name"]: item for item in size_profile["candidates"]}
+          assert set(size_candidates) == {"cranelift_speed_and_size_loop", "llvm_less_loop"}
+          for name, item in size_candidates.items():
+              assert item["compile_time_ns"] > 0 and item["link_time_ns"] > 0, name
+              assert item["object_bytes"] > 0 and item["shared_library_bytes"] > 0, name
+              timing = item["runtime_ns_per_call"]
+              assert timing["sample_count"] == 101 and timing["iterations_per_sample"] == 10000
+              assert len(timing["raw_samples_ns_per_call"]) == 101
+              assert all(value > 0 for value in timing["raw_samples_ns_per_call"])
+              assert 0 < timing["p50"] <= timing["p95"] <= timing["p99"]
+              stats = timing["sample_statistics"]
+              assert stats["sample_count"] == 101
+              ci = stats["mean_95ci_ns_per_call"]
+              assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+          assert size_profile["optimization_goal_mapping"]["cranelift"] == "opt_level=speed_and_size"
+          assert size_profile["optimization_goal_mapping"]["llvm"] == "OptimizationLevel::Less"
+          assert size_profile["target_cpu_baseline"] == "x86-64 generic / SSE2; host-specific features disabled"
+          assert size_profile["measurement"]["samples"] == 101
+          assert size_profile["measurement"]["iterations_per_sample"] == 10000
+          assert size_profile["measurement"]["order"] == "interleaved AB/BA by sample index"
           assert loop_profile["source_path"] == "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts"
           assert loop_profile["decision"] in ("portable_ogmb_interpreter", "native_loop_profile_measured")
           if loop_profile["decision"] == "portable_ogmb_interpreter":
               assert loop_profile["native_comparison"].startswith("not_run")
               assert loop_profile["fallback_reasons"]
-              assert any(reason["code"] == "native.entry_signature_fallback" for reason in loop_profile["fallback_reasons"])
+              assert any(reason["code"] == "native.lexical_environment_fallback" for reason in loop_profile["fallback_reasons"])
           else:
               assert loop_profile["loop_backedge_present"] is True
               assert loop_profile["same_verified_native_plan_for_both_candidates"] is True
+              assert loop_profile["native_entry_guard"] == "every_argument_is_number"
+              guard_contract = loop_profile["native_entry_guard_contract"]
+              assert guard_contract["kind"] == "every_argument_is_number"
+              assert "Value::as_number" in guard_contract["runtime_checks"][-1]
+              assert "original verified OGMB function body" in guard_contract["guard_miss"]
+              assert "native_f64_argument_guard_falls_back_to_the_original_ogmb_body" in guard_contract["regression_test"]
+              boundary = loop_profile["native_comparison_measurement_boundary"]
+              assert "exclude Runtime registry lookup" in boundary
+              assert "per-CFG Runtime poll callback overhead" in boundary
+              assert "separate Cranelift application-candidate proof exercises the polling ABI" in boundary
+              assert "whole-consumer gate" in boundary
+              assert len([item for item in loop_profile["correctness"] if item.get("matches_interpreter_js_number_semantics")]) == expected_source_loop_cases * 2
+
+          application_eligibility = loop_profile["application_candidate_eligibility"]
+          assert application_eligibility["decision"] == "native_aot_candidate"
+          assert application_eligibility["native_object_emitted"] is True
+          assert application_eligibility["native_object_bytes"] > 0
+          assert application_eligibility["native_object_id"]
+          assert application_eligibility["native_entry_signature"].startswith("ogma.native-f64-poll:args=3:return=f64:")
+          assert 0 < application_eligibility["max_work_units_per_poll"] <= application_eligibility["work_unit_limit_per_poll"]
+          assert application_eligibility["linked_and_executed_here"] is True
+          assert application_eligibility["native_interpreter_equivalence"] is True
+          native_execution = application_eligibility["native_execution_cases"]
+          assert len(native_execution) == expected_source_loop_cases
+          assert all(item["matches_interpreter_js_number_semantics"] is True for item in native_execution)
+          app_corpus = application_eligibility["numeric_corpus"]
+          assert app_corpus == loop_profile["numeric_corpus"]
+          assert all(item["poll_callback_calls"] >= 2 for item in native_execution)
+          assert all(item["terminal_poll_calls"] > 0 for item in native_execution)
+          assert all(
+              item["observed_maximum_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
+              for item in native_execution
+          )
+          llvm_poll_candidate = application_eligibility["llvm_polling_candidate"]
+          assert llvm_poll_candidate["decision"] == "native_aot_candidate"
+          assert llvm_poll_candidate["native_object_emitted"] is True
+          assert llvm_poll_candidate["native_object_bytes"] > 0
+          assert llvm_poll_candidate["native_object_compile_time_ns"] > 0
+          assert llvm_poll_candidate["native_object_link_time_ns"] > 0
+          assert llvm_poll_candidate["linked_and_executed_here"] is True
+          assert llvm_poll_candidate["native_interpreter_equivalence"] is True
+          assert llvm_poll_candidate["max_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
+          llvm_native_execution = llvm_poll_candidate["native_execution_cases"]
+          assert len(llvm_native_execution) == expected_source_loop_cases
+          assert all(item["matches_interpreter_js_number_semantics"] is True for item in llvm_native_execution)
+          for cranelift_case, llvm_case in zip(native_execution, llvm_native_execution):
+              assert cranelift_case["case"] == llvm_case["case"]
+              assert cranelift_case["arguments_bits"] == llvm_case["arguments_bits"]
+              assert cranelift_case["interpreter_result_bits"] == llvm_case["interpreter_result_bits"]
+              assert cranelift_case["native_result_bits"] == llvm_case["native_result_bits"]
+              assert cranelift_case["poll_callback_calls"] == llvm_case["poll_callback_calls"]
+              assert cranelift_case["terminal_poll_calls"] == llvm_case["terminal_poll_calls"]
+              assert cranelift_case["observed_maximum_work_units_per_poll"] == llvm_case["observed_maximum_work_units_per_poll"]
+          polling_ab = application_eligibility["runtime_polling_comparison"]
+          polling_ab_artifact = json.loads((artifact_dir / "ogm62-loop-runtime-polling-ab-profile.json").read_text(encoding="utf-8"))
+          assert polling_ab_artifact == polling_ab
+          assert polling_ab["same_verified_backend_neutral_core_ir_plan"] is True
+          assert polling_ab["same_guarded_f64_entry_contract"] is True
+          assert "extern C fn" in polling_ab["callback_abi"]
+          assert "after each basic block" in polling_ab["poll_boundary_policy"]
+          assert "not the full production EngineApi dispatch path" in polling_ab["runtime_callback"]
+          assert polling_ab["max_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
+          assert polling_ab["measurement"]["warmups"] == 5
+          assert polling_ab["measurement"]["samples"] == 101
+          assert polling_ab["measurement"]["iterations_per_sample"] == 10000
+          assert polling_ab["measurement"]["order"] == "interleaved AB/BA by sample index"
+          assert set(polling_ab["candidates"]) == {"cranelift", "llvm"}
+          for candidate_name, candidate in polling_ab["candidates"].items():
+              assert candidate["object_bytes"] > 0 and candidate["shared_library_bytes"] > 0, candidate_name
+              assert candidate["compile_time_ns"] > 0 and candidate["link_time_ns"] > 0, candidate_name
+              timing = candidate["runtime_ns_per_call"]
+              assert timing["sample_count"] == 101 and timing["iterations_per_sample"] == 10000
+              assert len(timing["raw_samples_ns_per_call"]) == 101
+              assert all(value > 0 for value in timing["raw_samples_ns_per_call"])
+              assert 0 < timing["p50"] <= timing["p95"] <= timing["p99"]
+              stats = timing["sample_statistics"]
+              assert stats["sample_count"] == 101
+              ci = stats["mean_95ci_ns_per_call"]
+              assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+          cancellation = application_eligibility["runtime_cancellation_equivalence"]
+          cancellation_artifact = json.loads((artifact_dir / "ogm62-loop-runtime-cancellation-equivalence.json").read_text(encoding="utf-8"))
+          assert cancellation_artifact == cancellation
+          assert cancellation["callback_status"] == 23
+          assert cancellation["propagated_status"] == {"cranelift": 23, "llvm": 23}
+          assert cancellation["callback_calls_before_return"] == {"cranelift": 1, "llvm": 1}
+          assert cancellation["work_units_before_return"] == {"cranelift": 0, "llvm": 0}
+          assert cancellation["result_slot_untouched"] == {"cranelift": True, "llvm": True}
+          assert cancellation["both_candidates_cancelled_before_first_core_ir_block"] is True
           synthetic_loop = report["synthetic_core_ir_loop_profile"]
           synthetic_loop_artifact = json.loads((artifact_dir / "ogm62-synthetic-core-ir-loop-profile.json").read_text(encoding="utf-8"))
           assert synthetic_loop_artifact == synthetic_loop
@@ -1773,8 +2050,8 @@ jobs:
           assert loop_profile["frontend_document_count"] >= 1
           assert "sumFiveMapped" in loop_profile["frontend_document_names"]
           equivalent_loop = loop_profile["loop_to_unrolled_core_ir_equivalence"]
-          assert len(equivalent_loop) == 4
-          assert all(item["matches_bitwise"] is True for item in equivalent_loop)
+          assert len(equivalent_loop) == expected_source_loop_cases
+          assert all(item["matches_js_number_semantics"] is True for item in equivalent_loop)
           if loop_profile["decision"] == "native_loop_profile_measured":
               assert loop_profile["loop_backedge_present"] is True
               assert loop_profile["same_verified_native_plan_for_both_candidates"] is True
@@ -1798,7 +2075,7 @@ jobs:
               for key in ("pre_optimization", "optimized"):
                   ir_file = artifact_dir / loop_llvm_ir[key]
                   assert ir_file.is_file() and ir_file.stat().st_size > 0, key
-              assert sum(1 for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")) == 8
+              assert sum(1 for item in loop_profile["correctness"] if item.get("matches_interpreter_js_number_semantics")) == expected_source_loop_cases * 2
           else:
               assert loop_profile["decision"] == "portable_ogmb_interpreter"
               assert loop_profile["fallback_reasons"]
@@ -1813,12 +2090,37 @@ jobs:
           assert consumer["portable_fallback_count"] == len(consumer["portable_fallback_profiles"])
           assert consumer["aot_eligible_count"] + consumer["portable_fallback_count"] == consumer["function_count"]
           assert consumer["native_consumer_execution_performed"] is False
+          assert consumer["eligibility_policy"] == "ogma-cranelift-candidate::assess_function, shared with the actual hybrid application build path"
+          preserves_source_and_effect_context = False
+          for fallback in consumer["portable_fallback_profiles"]:
+              codes = set(fallback["reason_codes"])
+              diagnostics = fallback["reasons"]
+              assert codes and diagnostics
+              assert codes.issubset({diagnostic["code"] for diagnostic in diagnostics})
+              assert all(diagnostic["message"] for diagnostic in diagnostics)
+              preserves_source_and_effect_context |= any(
+                  diagnostic.get("instruction_id")
+                  and diagnostic.get("operation")
+                  and diagnostic.get("source")
+                  and diagnostic.get("effects")
+                  for diagnostic in diagnostics
+              )
+          assert preserves_source_and_effect_context
 
           targets = report["target_matrix"]
           assert targets["initial_production_native_target_matrix"] == []
           assert targets["proof_target"] == "x86_64-unknown-linux-gnu"
-          assert "x86_64-apple-darwin" in targets["unverified_targets"]
-          assert targets["minimum_cpu_baselines"] == "not_ratified"
+          approved_targets = {item["triple"]: item for item in targets["approved_initial_native_target_scope"]}
+          assert set(approved_targets) == {
+              "x86_64-pc-windows-msvc",
+              "x86_64-unknown-linux-gnu",
+              "x86_64-apple-darwin",
+          }
+          assert all(item["status"].startswith("approved;") for item in approved_targets.values())
+          assert targets["minimum_cpu_baselines"] == "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled"
+          assert targets["target_validation"].startswith("delegated to the exact-head OGM-64 target job matrix")
+          assert "aarch64-unknown-linux-gnu" in targets["unverified_targets"]
+          assert "aarch64-apple-darwin" in targets["unverified_targets"]
           assert targets["portable_interpreter_support_is_separate"] is True
           print("OGM-62 SIMD, loop Core IR, Brick Breaker eligibility, raw samples and DWARF5 evidence validated.")
           PY
@@ -1835,7 +2137,7 @@ jobs:
 
   ogm31-dual-backend-execution-proof:
     name: OGM-31 shared Core IR portable and native execution proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-31-dual-backend-execution-proof') || startsWith(github.head_ref, 'feat/ogm-32-aot-host-calls') || startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -1931,14 +2233,14 @@ jobs:
         run: python -m unittest discover -s benchmarks/dual-backend -p "test_*.py" -v
 
       - name: Prepare OGM-71 regression snapshot and verifier tests
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         run: |
           set -euo pipefail
           python -m unittest discover -s benchmarks/ogm71 -p "test_*.py" -v
           python benchmarks/ogm71/verify.py --snapshot-only --reproduction-dir "$RUNNER_TEMP/ogm71-reproduction"
 
       - name: Build isolated production Runtime probe for OGM-31/62/63/71
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-62-select-production-native-backend') || startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         run: cargo build --manifest-path benchmarks/backend-codegen/Cargo.toml --bin ogma-production-runtime-probe --locked --release
 
       - name: Run same-Core-IR dual-backend proof
@@ -2017,7 +2319,7 @@ jobs:
           PY
 
       - name: Run OGM-63 Core IR native lowering and fallback proof
-        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         env:
           OGM63_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
@@ -2394,7 +2696,7 @@ jobs:
           PY
 
       - name: Validate OGM-71 interpreter/AOT equivalence and target evidence
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         shell: bash
         run: |
           set -euo pipefail
@@ -2410,7 +2712,7 @@ jobs:
             --output "$RUNNER_TEMP/ogm71-equivalence-report.json"
 
       - name: Upload OGM-63 native lowering evidence
-        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci'))
+        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-63-semantics-preserving-native-lowering') || startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         uses: actions/upload-artifact@v4
         with:
           name: ogm63-native-lowering-evidence
@@ -2419,7 +2721,7 @@ jobs:
           retention-days: 90
 
       - name: Upload OGM-71 equivalence and reproduction evidence
-        if: always() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci')
+        if: always() && github.event_name == 'pull_request' && (startsWith(github.head_ref, 'feat/ogm-71-interpreter-aot-equivalence-ci') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
         uses: actions/upload-artifact@v4
         with:
           name: ogm71-interpreter-aot-equivalence
@@ -2659,82 +2961,220 @@ jobs:
         run: cargo test --manifest-path "benchmarks/${{ matrix.crate }}/Cargo.toml" --all-features --locked
 
   ogm64-native-object-link-proof:
-    name: OGM-64 native object manifest and Rust-host linker proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-64-native-object-link-proof')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    name: OGM-64 native object manifest and Rust-host link proof (${{matrix.target}})
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-64-native-object-link-proof') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            artifact_suffix: linux-x64
+            target: x86_64-unknown-linux-gnu
+            object_format: Elf
+          - runner: windows-2025
+            artifact_suffix: windows-x64
+            target: x86_64-pc-windows-msvc
+            object_format: Coff
+          - runner: macos-15-intel
+            artifact_suffix: macos-x64
+            target: x86_64-apple-darwin
+            object_format: MachO
+    runs-on: ${{matrix.runner}}
+    timeout-minutes: 50
     permissions:
       contents: read
     env:
-      LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
-      CARGO_TARGET_DIR: target-ogm64
+      CARGO_TARGET_DIR: target-ogm64-${{matrix.artifact_suffix}}
+      EXPECTED_TARGET: ${{matrix.target}}
+      EXPECTED_OBJECT_FORMAT: ${{matrix.object_format}}
+      EXPECTED_SOURCE_REVISION: ${{github.event.pull_request.head.sha}}
     steps:
-      - name: Checkout tested PR head
+      - name: Checkout exact tested PR head
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{github.event.pull_request.head.sha}}
           persist-credentials: false
 
-      - name: Install LLVM 18 and target linker tools
+      - name: Prepare MSVC toolchain
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install pinned LLVM 18.1.8 on Linux x64
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz"
+          curl --fail --location --retry 3 \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz" \
+            --output "$archive"
+          echo "54ec30358afcc9fb8aa74307db3046f5187f9fb89fb37064cdde906e062ebf36  $archive" | sha256sum --check -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          prefix="$RUNNER_TEMP/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04"
+          jammy_security_sources="$RUNNER_TEMP/ogma-jammy-security.sources"
+          cat > "$jammy_security_sources" <<'EOF'
+          Types: deb
+          URIs: https://security.ubuntu.com/ubuntu
+          Suites: jammy-security
+          Components: universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo install -m 0644 "$jammy_security_sources" /etc/apt/sources.list.d/ogma-jammy-security.sources
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev clang-18 build-essential binutils
+          sudo apt-get install -y build-essential binutils libxml2-dev libtinfo5=6.3-2ubuntu0.4
+          installed_tinfo_version="$(dpkg-query -W -f='${Version}' libtinfo5)"
+          test "$installed_tinfo_version" = "6.3-2ubuntu0.4"
+          test -e /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+          test -x "$prefix/bin/llvm-config"
+          test "$("$prefix/bin/llvm-config" --version)" = "18.1.8"
+          echo "LLVM_SYS_181_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$prefix/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned LLVM 18.1.8 packages on macOS Intel
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/micromamba-osx-64.tar.bz2"
+          curl --fail --location --retry 3 \
+            "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+            --output "$archive"
+          tar -xjf "$archive" -C "$RUNNER_TEMP" bin/micromamba
+          micromamba="$RUNNER_TEMP/bin/micromamba"
+          prefix="$RUNNER_TEMP/llvm-18.1.8"
+
+          "$micromamba" create --yes --strict-channel-priority \
+            --prefix "$prefix" --channel conda-forge \
+            "llvmdev=18.1.8=default_h9399c5b_12"
+          llvm_config="$prefix/bin/llvm-config"
+          test -x "$llvm_config"
+          test "$("$llvm_config" --version)" = "18.1.8"
+          echo "LLVM_SYS_181_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$llvm_config" >> "$GITHUB_ENV"
+          # Do not export DYLD_LIBRARY_PATH globally: rustc/clippy-driver is
+          # built against its own LLVM and would load LLVM 18 instead. Embed
+          # the pinned LLVM directory as an rpath in this job's Rust outputs.
+          echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned LLVM 18 and XML dependency on Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz'
+          $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          $expected = '22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8'
+          if ($actual -ne $expected) { throw "LLVM archive SHA-256 mismatch: $actual" }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          $prefix = Get-ChildItem $env:RUNNER_TEMP -Directory |
+            Where-Object { $_.Name -like 'clang+llvm-18.1.8-x86_64-pc-windows-msvc*' } |
+            Select-Object -First 1
+          if (-not $prefix) { throw 'Extracted LLVM 18.1.8 directory was not found' }
+          $llvmConfig = Join-Path $prefix.FullName 'bin\llvm-config.exe'
+          if (-not (Test-Path $llvmConfig)) { throw 'llvm-config.exe is missing from the LLVM archive' }
+          if ((& $llvmConfig --version) -ne '18.1.8') { throw 'Wrong LLVM toolchain version' }
+
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $vcpkg = Join-Path $vcpkgRoot 'vcpkg.exe'
+          if (-not (Test-Path $vcpkg)) { throw "vcpkg.exe is required for LLVM's MSVC XML import library: $vcpkg" }
+          & $vcpkg install libxml2:x64-windows-static --disable-metrics
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg libxml2 static installation failed' }
+
+          # Git Bash places its Unix utilities ahead of the Visual Studio tools.
+          # Rust otherwise resolves Git's unrelated usr\bin\link.exe instead of
+          # the MSVC linker when this job invokes Cargo from Bash.
+          if (-not $env:VCToolsInstallDir) { throw 'MSVC VCToolsInstallDir was not configured' }
+          $msvcLinker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $msvcLinker)) { throw "MSVC linker is missing: $msvcLinker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLinker" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          "LLVM_SYS_181_PREFIX=$($prefix.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LLVM_CONFIG=$llvmConfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "OGMA_LLVM_SYSTEM_LIB_DIR=$(Join-Path $vcpkgRoot 'installed\x64-windows-static\lib')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $prefix.FullName 'bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Set up Python report validator
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Set up pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
 
-      - name: Verify the explicitly scoped host target and toolchains
+      - name: Verify exact target and pinned toolchains
         shell: bash
         run: |
           set -euo pipefail
           rustc -vV
           cargo --version
-          llvm-config-18 --version
-          clang-18 --version
-          cc --version
-          ld --version
-          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          llvm_version="$("$LLVM_CONFIG" --version)"
+          test "$llvm_version" = "18.1.8"
+          echo "LLVM_CONFIG=$LLVM_CONFIG ($llvm_version)"
+          rustc -vV | grep -Fx "host: $EXPECTED_TARGET"
+          python --version
 
       - name: Check OGM-64 proof formatting
         run: cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml -- --check
 
       - name: Run OGM-64 proof Clippy
-        run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -j 1 -- -D warnings
 
-      - name: Run OGM-64 artifact and ABI contract tests
-        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+      - name: Run OGM-64 object and ABI contract tests
+        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked -j 1
 
-      - name: Emit, validate, link and execute both native object candidates
-        run: |
-          set -euo pipefail
-          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release --locked \
-            --bin ogma-ogm64-native-object-link -- \
-            --output-dir "$RUNNER_TEMP/ogm64-native-object-link" \
-            --revision "${{ github.event.pull_request.head.sha }}"
-      - name: Validate OGM-64 report and inspect emitted relocations
+      - name: Emit, validate, link and execute both target-native candidates
         shell: bash
         run: |
           set -euo pipefail
-          python3 - "$RUNNER_TEMP/ogm64-native-object-link/ogm64-native-object-link-report.json" <<'PY'
+          actual_head="$(git rev-parse HEAD)"
+          test "$actual_head" = "$EXPECTED_SOURCE_REVISION"
+          cargo run --manifest-path benchmarks/backend-codegen/Cargo.toml --release --locked -j 1 \
+            --bin ogma-ogm64-native-object-link -- \
+            --output-dir "$RUNNER_TEMP/ogm64-native-object-link" \
+            --revision "$EXPECTED_SOURCE_REVISION"
+
+      - name: Validate target-native objects, manifests and real Runtime host execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/ogm64-native-object-link/ogm64-native-object-link-report.json" <<'PY'
           import json
-          import re
+          import os
           import sys
           from pathlib import Path
 
-          report_path = Path(sys.argv[1])
-          report = json.loads(report_path.read_text(encoding="utf-8"))
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          expected_target = os.environ["EXPECTED_TARGET"]
+          expected_format = os.environ["EXPECTED_OBJECT_FORMAT"]
+          expected_source_revision = os.environ["EXPECTED_SOURCE_REVISION"]
+          baseline = "x86-64; SSE2 architectural baseline; host AVX extensions disabled"
+          allowed_external_symbols = {
+              "x86_64-pc-windows-msvc": {"_fltused"},
+              "x86_64-unknown-linux-gnu": set(),
+              "x86_64-apple-darwin": set(),
+          }
+          assert expected_target in allowed_external_symbols
           assert report["task"] == "OGM-64"
           assert report["result"] == "passed"
           assert report["production_backend_selected"] is False
-          assert report["target"] == "x86_64-unknown-linux-gnu"
+          assert report["target"] == expected_target
+          assert report["source_revision"] == expected_source_revision
+          assert report["target_cpu_baseline"] == baseline
           assert report["proof_scope"] == "host-native target only; no product target-support claim"
           assert report["runtime_host"] == "ogma-embedding Engine -> Runtime -> Context"
           candidates = {item["backend"]: item for item in report["native_candidates"]}
           assert set(candidates) == {"cranelift", "llvm"}
           for backend, item in candidates.items():
-              assert item["target"] == report["target"]
+              assert item["target"] == expected_target
               assert item["object_size_bytes"] > 0
               assert item["sections"] > 0
               assert item["symbols"] > 0
@@ -2742,7 +3182,14 @@ jobs:
               assert item["deterministic_reemission"] is True
               assert item["calling_convention"] == "C"
               assert item["signature"] == "extern C fn(f64, f64) -> f64"
-              assert item["required_host_runtime_symbols"] == []
+              required_symbols = set(item["required_host_runtime_symbols"])
+              assert required_symbols <= allowed_external_symbols[expected_target], (
+                  backend,
+                  expected_target,
+                  sorted(required_symbols),
+              )
+              if expected_target != "x86_64-pc-windows-msvc":
+                  assert not required_symbols
               assert item["link_and_execution"] == "passed"
               assert "OGM64_RUST_HOST_OK" in item["host_stdout"]
               assert Path(item["object_file"]).is_file()
@@ -2752,7 +3199,10 @@ jobs:
               assert manifest["format"] == "ogma.native-object"
               assert manifest["version"] == "1.0.0"
               assert manifest["backend"] == backend
-              assert manifest["target"]["triple"] == report["target"]
+              assert manifest["target"]["triple"] == expected_target
+              assert manifest["target"]["object_format"] == expected_format
+              assert manifest["target"]["cpu_features"] == baseline
+              assert manifest["build"]["source_revision"] == expected_source_revision
               assert manifest["runtime_abi"]["major"] == report["runtime_abi"]["major"]
               link = manifest["link"]
               assert link["execution_status"].startswith("passed;")
@@ -2761,8 +3211,14 @@ jobs:
               assert "version unavailable" not in link["cc_toolchain_version"]
               assert "version unavailable" not in link["system_linker_version"]
               assert link["arguments"]
-          print("Validated OGM-64 Cranelift/LLVM object inventories, relocation tables, versioned manifests, Runtime ABI checks, toolchain evidence and direct Rust-host execution.")
+          print(f"Validated Cranelift and LLVM on {expected_target}: COFF/ELF/Mach-O object inventory, relocations, deterministic sidecars, Runtime ABI and native host execution.")
           PY
+
+      - name: Inspect ELF objects and linked host dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
           for object in "$RUNNER_TEMP"/ogm64-native-object-link/*/ogma-native.o; do
             readelf -h "$object"
             readelf -r "$object"
@@ -2776,19 +3232,74 @@ jobs:
             fi
           done
 
-      - name: Upload OGM-64 object, manifest, host and report evidence
+      - name: Inspect Mach-O objects and linked host dependencies
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for object in "$RUNNER_TEMP"/ogm64-native-object-link/*/ogma-native.o; do
+            otool -hv -rv "$object"
+            nm -g "$object"
+          done
+          for host in "$RUNNER_TEMP"/ogm64-native-object-link/*/ogma-ogm64-native-host-*; do
+            otool -L "$host" | tee "${host}.dynamic-dependencies.txt"
+            if grep -Eiq 'libLLVM|libclang|libcranelift' "${host}.dynamic-dependencies.txt"; then
+              echo "Code-generation libraries must not be dynamic dependencies of the linked Ogma host: $host" >&2
+              exit 1
+            fi
+          done
+
+      - name: Inspect COFF objects and linked host dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ogm64-native-object-link'
+          Get-ChildItem $root -Recurse -Filter 'ogma-native.obj' | ForEach-Object {
+            dumpbin /headers $_.FullName
+            dumpbin /relocations $_.FullName
+            dumpbin /symbols $_.FullName
+          }
+          Get-ChildItem $root -Recurse -Filter 'ogma-ogm64-native-host-*' | ForEach-Object {
+            $nativeHost = $_
+            $dumpbinOutput = @(dumpbin /dependents $nativeHost.FullName)
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /dependents failed for $($nativeHost.FullName)"
+            }
+            $dumpbinOutput | Out-File -FilePath "$($nativeHost.FullName).dynamic-dependencies.txt"
+            # Parse only PE import names. The raw dumpbin header contains the
+            # executable path (including the backend directory name), which
+            # must never be mistaken for a loaded code-generation DLL.
+            $dependencyNames = @(
+              $dumpbinOutput |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -match '^[A-Za-z0-9_.+-]+\.dll$' }
+            )
+            if ($dependencyNames.Count -eq 0) {
+              throw "dumpbin did not report PE import names for $($nativeHost.FullName)"
+            }
+            $dependencyNames |
+              Out-File -FilePath "$($nativeHost.FullName).dynamic-dependency-names.txt"
+            $codegenDependencies = @(
+              $dependencyNames |
+                Where-Object { $_ -match '(?i)^(?:lib)?(?:llvm|clang|cranelift)[A-Za-z0-9_.+-]*\.dll$' }
+            )
+            if ($codegenDependencies.Count -gt 0) {
+              throw "Code-generation DLL dependencies found in $($nativeHost.FullName): $($codegenDependencies -join ', ')"
+            }
+          }
+
+      - name: Upload target-native object, manifest, host and report evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ogm64-native-object-rust-host-link
-          path: ${{ runner.temp }}/ogm64-native-object-link/
+          name: ogma-ogm64-native-object-link-${{matrix.artifact_suffix}}
+          path: ${{runner.temp}}/ogm64-native-object-link/
           if-no-files-found: warn
           retention-days: 90
-
-
   ogm69-native-debug-info-proof:
     name: OGM-69 native DWARF, source mapping and post-mortem symbol proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-69-native-debug-info')
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-69-native-debug-info') || startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -2936,7 +3447,7 @@ jobs:
                   "function_symbols": True,
                   "lexical_scopes": False,
                   "parameter_locations": True,
-                  "local_variable_locations": False,
+                  "local_variable_locations": True,
                   "inline_frames": False,
                   "tail_call_frames": False,
                   "unwind_and_exception_metadata": False,
@@ -2952,15 +3463,27 @@ jobs:
               assert item["resolved_runtime_call"] is True
               assert "OGM64_RUST_HOST_OK" not in item["resolved_source"]
               assert "ogma_ogm63_fn0" in item["resolved_source"]
-              assert "benchmarks/dual-backend/sources/branch.js:" in item["resolved_source"]
+              assert "benchmarks/dual-backend/sources/branch-local.js:" in item["resolved_source"]
               resolved_location = item["resolved_source"].splitlines()[-1]
               canonical_location = resolved_location.removeprefix("./")
-              assert canonical_location.startswith("benchmarks/dual-backend/sources/branch.js:")
+              assert canonical_location.startswith("benchmarks/dual-backend/sources/branch-local.js:")
               assert not canonical_location.startswith("./")
               assert "sources/benchmarks/dual-backend/sources/" not in item["resolved_source"]
               assert re.fullmatch(r"0x[0-9a-f]+", item["symbol_address"])
               assert re.fullmatch(r"0x[0-9a-f]+", item["source_address"])
-              assert item["source_ranges"] >= 3
+              assert item["source_ranges"] >= (2 if backend == "cranelift" else 3)
+              assert item["parameter_locations"] is expected_capabilities[backend]["parameter_locations"]
+              assert item["local_variable_locations"] is expected_capabilities[backend]["local_variable_locations"]
+              assert item["local_variable_names"] == (["temporary"] if backend == "llvm" else [])
+              assert item["inline_frames"] is False
+              assert item["exception_unwind_metadata"] is False
+              assert item["cfi_frame_records"] is (backend == "llvm")
+              assert item["cfi_components"] == {
+                  "cie": backend == "llvm",
+                  "fde": backend == "llvm",
+                  "canonical_frame_address_rule": backend == "llvm",
+                  "return_address_rule": backend == "llvm",
+              }
 
               manifest_path = Path(item["manifest"])
               assert manifest_path.is_file()
@@ -3022,7 +3545,7 @@ jobs:
                   ["readelf", "--debug-dump=decodedline", str(symbols)],
                   check=True, text=True, capture_output=True
               ).stdout
-              assert "branch.js" in decoded
+              assert "branch-local.js" in decoded
 
               # Verify only the candidate's own DWARF object. The linked host
               # also contains unrelated Rust standard-library compilation units.
@@ -3048,7 +3571,7 @@ jobs:
                   check=True, text=True, capture_output=True
               ).stdout
               assert "ogma_ogm63_fn0" in resolved
-              assert "benchmarks/dual-backend/sources/branch.js:" in resolved
+              assert "benchmarks/dual-backend/sources/branch-local.js:" in resolved
               assert "sources/benchmarks/dual-backend/sources/" not in resolved
 
               if backend == "llvm":
@@ -3081,7 +3604,7 @@ jobs:
 
   ogm65-native-gc-root-proof:
     name: OGM-65/66/67/68 hybrid, native GC and execution-budget proof
-    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions') || startsWith(github.head_ref, 'feat/ogm-67-enforce-execution-budgets-and-cancellation-polls') || startsWith(github.head_ref, 'feat/ogm-68-hybrid-artifact-selection'))
+    if: github.event_name == 'pull_request' && github.base_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid') || startsWith(github.head_ref, 'feat/ogm-65-native-gc-roots') || startsWith(github.head_ref, 'feat/ogm-66-native-interpreter-transitions') || startsWith(github.head_ref, 'feat/ogm-67-enforce-execution-budgets-and-cancellation-polls') || startsWith(github.head_ref, 'feat/ogm-68-hybrid-artifact-selection'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -3129,7 +3652,7 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Compile the OGM-70 public C ABI 1.4 header as C11 and C++
+      - name: Compile the OGM-70 public C ABI 1.6 header as C11 and C++
         shell: bash
         run: |
           set -euo pipefail
@@ -3175,7 +3698,14 @@ jobs:
         run: cargo clippy --manifest-path benchmarks/backend-codegen/Cargo.toml --all-targets --all-features --locked -- -D warnings
 
       - name: Run OGM-65/66/67 backend proof and ABI tests
-        run: cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+        run: |
+          set -euo pipefail
+          if cargo tree --manifest-path benchmarks/backend-codegen/Cargo.toml -e features -i ogma-rust-abi-proof --locked |
+            grep -Fq 'feature "c-abi-exports"'; then
+            echo "::error::backend-codegen must embed the mock ABI as Rust-only; production ogma-embedding owns the C ABI exports"
+            exit 1
+          fi
+          cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
 
       - name: Emit, validate, link and execute both native GC/interpreter/execution-budget candidates
         run: |
@@ -3201,10 +3731,13 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
-          assert report["runtime_abi"] == {"major": 1, "minor": 3, "patch": 0}
+          assert report["runtime_abi"] == {"major": 1, "minor": 6, "patch": 0}
           assert report["native_execution_poll_feature"] is True
-          assert report["ogm66_transition_proof_scope"].startswith("bounded generated Cranelift/LLVM entry")
-          assert "general Core IR js.call/host.call lowering remains fail-closed" in report["ogm66_transition_proof_scope"]
+          assert report["ogm66_transition_proof_scope"].startswith("one synchronous explicit-receiver Core IR js.call")
+          assert report["ogm66_property_read_proof_scope"].startswith("one static named js.get_property")
+          assert report["ogm52_property_write_proof_scope"].startswith("one static named js.set_property")
+          assert "both native input roots remain live across forced GC" in report["ogm52_property_write_proof_scope"]
+          assert "all other js.call forms, js.construct and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
           assert report["proof_scope"].startswith("generated host-native OGM-65/66/67/68 objects linked into the real Engine")
           assert report["ogm68_hybrid_proof_scope"].startswith("per-function manifest selection")
           candidates = {item["backend"]: item for item in report["native_candidates"]}
@@ -3218,7 +3751,7 @@ jobs:
               manifest = json.loads(manifest_bytes)
               assert json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode() == manifest_bytes
               assert manifest["format"] == "ogma.hybrid-artifacts"
-              assert manifest["version"] == "1.0.0"
+              assert manifest["version"] == "1.2.0"
               assert manifest["profile_mode"] == "hybrid_candidate"
               assert manifest["backend_candidate"] == backend
               assert manifest["target"]["triple"] == report["target"]
@@ -3229,6 +3762,7 @@ jobs:
               assert manifest["target"]["support_status"] == "host-proof-only"
               assert manifest["runtime_abi"]["major"] == report["runtime_abi"]["major"]
               assert manifest["runtime_abi"]["minimum_minor"] == report["runtime_abi"]["minor"]
+              assert manifest["runtime_abi"]["feature_bits"] & (1 << 10)
               assert manifest["build"]["production_backend_selected"] is False
               assert len(manifest["build"]["compiler_revision"]) in (40, 64)
               assert all(character in "0123456789abcdefABCDEF" for character in manifest["build"]["compiler_revision"])
@@ -3237,19 +3771,52 @@ jobs:
               assert manifest["build"]["backend_candidate"] == backend
               assert manifest["build"]["native_root_protocol_version"] == report["native_root_protocol_version"]
               assert len(manifest["functions"]) == item["ogm68_hybrid_manifest_function_count"]
+              assert item["ogm68_hybrid_manifest_function_count"] == 15
+              assert manifest["runtime_abi"]["feature_bits"] & (1 << 9)
               functions = {function["function_name"]: function for function in manifest["functions"]}
               native_functions = [
                   function for function in manifest["functions"]
                   if function["primary_path"]["kind"] == "native_aot"
               ]
-              assert len(native_functions) == 1
-              native = native_functions[0]
-              assert native["primary_path"]["object_id"] == "ogm65-native-gc"
+              assert len(native_functions) == 3
+              native_by_object = {
+                  function["primary_path"]["object_id"]: function
+                  for function in native_functions
+              }
+              native = native_by_object["ogm65-native-gc"]
               assert native["primary_path"]["symbol"] == "ogma_ogm65_gc_probe"
               assert native["fallback_policy"] == "portable_on_guard_failure"
               assert native["selection_reason"] == "override.force_native_candidate_diagnostic_only"
               assert native["source_uri"]
               assert len(native["source_sha256"]) == 64
+              property_read = native_by_object["ogm66-native-property-read"]
+              assert property_read["function_name"] == "native_gc_static_property_read"
+              assert property_read["primary_path"]["symbol"] == "ogma_ogm65_property_probe"
+              assert property_read["portable_fallback_artifact_id"] in {
+                  artifact["id"] for artifact in manifest["portable_artifacts"]
+              }
+              assert property_read["fallback_policy"] == "portable_on_guard_failure"
+              assert property_read["selection_reason"] == "override.force_native_candidate_diagnostic_only"
+              assert property_read["source_uri"].endswith("ogm65-native-gc-property-read.json")
+              assert len(property_read["source_sha256"]) == 64
+              property_write = native_by_object["ogm52-native-property-write"]
+              assert property_write["function_name"] == "native_gc_static_property_write"
+              assert property_write["primary_path"]["symbol"] == "ogma_ogm65_property_write_probe"
+              assert property_write["portable_fallback_artifact_id"] in {
+                  artifact["id"] for artifact in manifest["portable_artifacts"]
+              }
+              assert property_write["fallback_policy"] == "portable_on_guard_failure"
+              assert property_write["selection_reason"] == "override.force_native_candidate_diagnostic_only"
+              assert property_write["source_uri"].endswith("ogm65-native-gc-property-write.json")
+              assert len(property_write["source_sha256"]) == 64
+              property_write_artifact = {
+                  artifact["id"]: artifact for artifact in manifest["portable_artifacts"]
+              }[property_write["portable_fallback_artifact_id"]]
+              assert property_write_artifact["function_name"] == property_write["function_name"]
+              property_artifact = {
+                  artifact["id"]: artifact for artifact in manifest["portable_artifacts"]
+              }[property_read["portable_fallback_artifact_id"]]
+              assert property_artifact["function_name"] == property_read["function_name"]
               dynamic = functions["dynamicFallback"]
               assert dynamic["primary_path"]["kind"] == "portable_interpreter"
               assert dynamic["primary_path"]["artifact_id"] == dynamic["portable_fallback_artifact_id"]
@@ -3268,13 +3835,62 @@ jobs:
                   assert len(artifact_bytes) == artifact["size_bytes"]
                   assert hashlib.sha256(artifact_bytes).hexdigest() == artifact["sha256"]
               objects = {obj["id"]: obj for obj in manifest["native_objects"]}
-              assert set(objects) == {"ogm65-native-gc", "ogm66-native-transition"}
+              assert set(objects) == {
+                  "ogm65-native-gc",
+                  "ogm66-native-property-read",
+                  "ogm52-native-property-write",
+                  "ogm66-native-transition",
+              }
               for native_object in manifest["native_objects"]:
                   object_path = manifest_path.parent / native_object["relative_path"]
                   assert object_path.is_file()
                   object_bytes = object_path.read_bytes()
                   assert len(object_bytes) == native_object["size_bytes"]
                   assert hashlib.sha256(object_bytes).hexdigest() == native_object["sha256"]
+              property_read_report = item["ogm66_property_read"]
+              assert property_read_report["static_key"] == "score"
+              assert property_read_report["receiver_kind"] == "object"
+              assert property_read_report["metadata_bytes"] == 152
+              assert property_read_report["root_slot_count"] == 2
+              assert property_read_report["entry_root_count"] == 1
+              assert property_read_report["live_root_slots"] == [0]
+              assert property_read_report["result_root_slots"] == [1]
+              property_maps = property_read_report["safepoints"]
+              assert property_maps["entry"]["live_slots"] == [0]
+              assert property_maps["before_operation"]["live_slots"] == [0]
+              assert property_maps["after_operation"]["live_slots"] == [1]
+              assert property_maps["function_return"]["live_slots"] == [1]
+              assert property_maps["cleanup"]["live_slots"] == []
+              assert property_read_report["deterministic_reemission"] is True
+              assert property_read_report["runtime_execution"] == "passed"
+              assert "ogma_context_get_property" in property_read_report["required_runtime_symbols"]
+              assert "ogma_context_release_value" in property_read_report["required_runtime_symbols"]
+              assert "OGM66_NATIVE_PROPERTY_READ_OK" in item["host_stdout"]
+              assert "portable=42 native=42" in item["host_stdout"]
+              assert "invalid_utf8_rejected=true" in item["host_stdout"]
+              assert "oversized_key_rejected=true" in item["host_stdout"]
+              assert "primitive_receiver_rejected=true" in item["host_stdout"]
+              assert "receiver_handle_released_before_post_read_safepoint=true" in item["host_stdout"]
+              property_write_report = item["ogm52_property_write"]
+              assert property_write_report["static_key"] == "score"
+              assert property_write_report["assigned_value"] == "assigned"
+              assert property_write_report["receiver_kind"] == "object"
+              assert property_write_report["metadata_bytes"] == 152
+              assert property_write_report["root_slot_count"] == 3
+              assert property_write_report["entry_root_count"] == 2
+              assert property_write_report["entry_live_slots"] == [0, 1]
+              assert property_write_report["before_operation_live_slots"] == [0, 1]
+              assert property_write_report["after_operation_live_slots"] == [2]
+              assert property_write_report["return_live_slots"] == [2]
+              assert property_write_report["cleanup_live_slots"] == []
+              assert property_write_report["deterministic_reemission"] is True
+              assert property_write_report["runtime_execution"] == "passed"
+              assert "ogma_context_set_property" in property_write_report["required_runtime_symbols"]
+              assert "ogma_context_release_value" in property_write_report["required_runtime_symbols"]
+              assert "OGM52_NATIVE_PROPERTY_WRITE_OK" in item["host_stdout"]
+              assert "assigned_value_rooted_across_forced_gc=true" in item["host_stdout"]
+              assert "result_is_assigned_value=true" in item["host_stdout"]
+              assert "stale_value_rejected=true" in item["host_stdout"]
               transition_entries = manifest["native_module_entries"]
               assert len(transition_entries) == 1
               transition = transition_entries[0]
@@ -3393,18 +4009,38 @@ jobs:
               assert item["ogm66_transition_object_symbols"] > 0
               assert item["ogm66_transition_object_relocations"] >= 4
               assert item["ogm66_transition_deterministic_reemission"] is True
-              assert item["ogm66_transition_metadata_bytes"] == 60
-              assert item["ogm66_transition_function_id"] == 0x6601
-              assert item["ogm66_transition_live_root_slots"] == [0, 1, 2]
+              assert item["ogm66_transition_metadata_bytes"] == 232
+              assert item["ogm66_transition_function_id"] > 0
+              assert item["ogm66_transition_operation_id"] == "invoke_dynamic"
+              assert item["ogm66_transition_callee"] == "callee"
+              assert item["ogm66_transition_this_value"] == "receiver"
+              assert item["ogm66_transition_arguments"] == ["numeric", "extra"]
+              assert item["ogm66_transition_result"] == "call_result"
+              assert item["ogm66_transition_root_slot_count"] == 5
+              assert item["ogm66_transition_entry_root_count"] == 4
+              assert item["ogm66_transition_result_slot"] not in item["ogm66_transition_live_root_slots"]
+              assert item["ogm66_transition_live_root_slots"] == [1, 2, 3, 4]
+              assert item["ogm66_transition_result_root_slots"] == [0]
+              assert len(item["ogm66_transition_safepoints"]) == 5
+              transition_maps = item["ogm66_transition_safepoints"]
+              assert transition_maps[0]["live_slots"] == item["ogm66_transition_live_root_slots"]
+              assert transition_maps[1]["live_slots"] == item["ogm66_transition_live_root_slots"]
+              assert transition_maps[2]["live_slots"] == item["ogm66_transition_result_root_slots"]
+              assert transition_maps[3]["live_slots"] == item["ogm66_transition_result_root_slots"]
+              assert transition_maps[4]["live_slots"] == []
               assert set(item["ogm66_transition_required_runtime_symbols"]) == {
                   "ogma_native_frame_enter",
                   "ogma_native_frame_leave",
                   "ogma_native_frame_safepoint",
                   "ogma_ogm66_context_call_adapter",
+                  "ogma_ogm66_publish_completion_root",
               }
+              assert item["ogm66_transition_post_call_collection"] is True
               assert item["ogm66_transition_runtime_execution"] == "passed"
               assert "OGM66_NATIVE_INTERPRETER_OK" in item["host_stdout"]
               assert "return=56" in item["host_stdout"]
+              assert "immediate=42" in item["host_stdout"]
+              assert "managed=81" in item["host_stdout"]
               assert "throw=73" in item["host_stdout"]
               assert "cancellation=cancelled" in item["host_stdout"]
               assert item["ogm67_execution_object_size_bytes"] > 0

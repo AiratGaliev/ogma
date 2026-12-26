@@ -754,11 +754,13 @@ dependencies = [
  "crc32fast",
  "gimli",
  "inkwell",
+ "libc",
  "libloading",
  "llvm-sys",
  "object",
  "ogma-compiler",
  "ogma-core-ir",
+ "ogma-cranelift-candidate",
  "ogma-embedding",
  "ogma-frontend",
  "ogma-gc-comparison-proof",
@@ -809,6 +811,22 @@ dependencies = [
 name = "ogma-core-ir"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ogma-cranelift-candidate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-native",
+ "cranelift-object",
+ "ogma-core-ir",
+ "ogma-runtime",
  "serde",
  "serde_json",
 ]

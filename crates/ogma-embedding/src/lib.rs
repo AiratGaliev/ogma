@@ -90,7 +90,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 4;
+pub const ABI_MINOR: u16 = 6;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -112,6 +112,10 @@ pub const FEATURE_EXECUTION_CALLS: u64 = 1 << 6;
 pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
 /// Feature bit for safe-point debugger polls in debug/development builds.
 pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
+/// Feature bit for callback-scoped static named-property reads from native code.
+pub const FEATURE_PROPERTY_READS: u64 = 1 << 9;
+/// Feature bit for callback-scoped static named-property writes from native code.
+pub const FEATURE_PROPERTY_WRITES: u64 = 1 << 10;
 
 /// Maximum arity accepted by the first production native F64 profile.
 pub const MAX_NATIVE_F64_ARGUMENTS: usize = 16;
@@ -127,6 +131,8 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_NATIVE_ROOT_FRAMES
     | FEATURE_EXECUTION_CALLS
     | FEATURE_NATIVE_EXECUTION_POLLS
+    | FEATURE_PROPERTY_READS
+    | FEATURE_PROPERTY_WRITES
     | if cfg!(any(debug_assertions, feature = "debugger")) {
         FEATURE_NATIVE_DEBUGGER_POLLS
     } else {
@@ -137,6 +143,8 @@ const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
 const MAX_HOST_ARGUMENTS: usize = 4096;
 const MAX_C_CALLBACK_HANDLES: usize = 4096;
+/// Maximum UTF-8 byte length of one static property key passed through the native ABI.
+pub const MAX_C_PROPERTY_KEY_BYTES: usize = 4096;
 const KNOWN_EFFECTS: u32 = EFFECT_MAY_ALLOCATE
     | EFFECT_MAY_GC
     | EFFECT_MAY_THROW
@@ -2072,6 +2080,20 @@ impl Context<'_> {
             .register_native_f64_function(descriptor, callback)
     }
 
+    /// Registers a generated F64 native entry that polls the shared Runtime from inside code.
+    pub fn register_native_f64_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.host_functions
+            .register_native_f64_polling_function(descriptor, callback)
+    }
+
     /// Registers an asynchronous Rust host function that returns a Promise.
     pub fn register_async_host_function<F>(
         &self,
@@ -3064,7 +3086,7 @@ pub struct OgmaNativeSafepointMapV1 {
     pub live_slots: *const u32,
 }
 
-/// One managed value published into a native shadow-root slot.
+/// One boxed live JavaScript value published into a native shadow-root slot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OgmaNativeRootSlotV1 {
@@ -3072,7 +3094,7 @@ pub struct OgmaNativeRootSlotV1 {
     pub slot: u32,
     /// Reserved; must be zero.
     pub reserved: u32,
-    /// Opaque callback-scoped managed value handle.
+    /// Opaque callback-scoped JavaScript value handle; only managed references are traced by the Heap.
     pub value: OgmaHandle,
 }
 
@@ -3557,12 +3579,10 @@ unsafe fn collect_native_root_values(
         let value = runtime
             .resolve_temp_handle(host_context, context, entry.value)
             .map_err(|_| OgmaStatus::STALE_HANDLE)?;
-        if !matches!(
-            value.value_type(),
-            ValueType::String | ValueType::Object | ValueType::Function
-        ) {
-            return Err(OgmaStatus::TYPE_MISMATCH);
-        }
+        // The root map describes live boxed SSA values, not a promise that
+        // every value is a GC cell. The shared Heap traces only Values whose
+        // tagged representation carries a managed reference; immediate
+        // Number/Boolean/null/undefined values remain valid live slots too.
         values.push((entry.slot, value));
     }
     Ok(values)
@@ -4035,7 +4055,7 @@ pub unsafe extern "C" fn ogma_context_release_value(
     }
 }
 
-/// Creates a callback-scoped handle for one managed value in an active native frame.
+/// Creates a callback-scoped handle for one boxed value in an active native frame slot.
 ///
 /// This helper lets inspection tools verify that published roots remain
 /// resolvable while native execution is paused or after a forced collection.
@@ -4155,8 +4175,9 @@ pub unsafe extern "C" fn ogma_context_get_this_value(
 /// OGMA_STATUS_OK and must not be interpreted as an ABI transport failure.
 ///
 /// Returned/throw values are callback-scoped handles. Native callers must
-/// publish retained managed values into their active native shadow-root frame
-/// before another allocation, collection or reentrant call.
+/// publish each retained live boxed value into its active native shadow-root
+/// frame before another allocation, collection or reentrant call; the Heap
+/// traces it only when the value carries a managed reference.
 ///
 /// # Safety
 /// runtime/context identify the active callback. arguments is readable for
@@ -4276,6 +4297,145 @@ pub unsafe extern "C" fn ogma_context_create_object(
             .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         // SAFETY: caller supplied writable output storage.
         unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+fn native_property_read_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::NotObject | HeapError::InvalidObjectKind => OgmaStatus::TYPE_MISMATCH,
+        other => native_heap_status(other),
+    }
+}
+
+fn native_property_write_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::NotObject | HeapError::InvalidObjectKind => OgmaStatus::TYPE_MISMATCH,
+        other => native_heap_status(other),
+    }
+}
+
+/// Reads a named JavaScript property through the active Runtime.
+///
+/// The key is UTF-8 text with an explicit byte length. The Runtime performs
+/// ordinary property-key interning and prototype-chain lookup; native code
+/// never reads managed object layouts directly. Accessor/Proxy/primitive
+/// boxing support remains exactly that of the active Runtime object model.
+///
+/// # Safety
+/// runtime and context identify the active owner-thread callback. object must
+/// point to a readable callback-scoped handle, key_utf8 must point to key_len
+/// readable bytes (or may be null only when key_len is zero), and out_value
+/// must point to writable, properly aligned storage for one OgmaHandle. Keys
+/// longer than MAX_C_PROPERTY_KEY_BYTES are rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_get_property(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    object: *const OgmaHandle,
+    key_utf8: *const u8,
+    key_len: usize,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null()
+        || object.is_null()
+        || out_value.is_null()
+        || key_len > MAX_C_PROPERTY_KEY_BYTES
+        || (key_len != 0 && key_utf8.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and object handle records.
+        let context = unsafe { *context };
+        let object_handle = unsafe { *object };
+        let key_bytes: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees the key buffer is readable for key_len bytes.
+            unsafe { std::slice::from_raw_parts(key_utf8, key_len) }
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: supplied by the active callback and checked against the active Context.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let object = runtime
+            .resolve_temp_handle(host_context, context, object_handle)
+            .map_err(host_error_to_status)?;
+        let value = host_context
+            .read_property(object, key)
+            .map_err(native_property_read_status)?;
+        let handle = runtime
+            .create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller provided writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Writes a named JavaScript property through the active Runtime.
+///
+/// The helper uses the same property descriptor, prototype and mutation
+/// semantics as the portable interpreter. The receiver and assigned value
+/// remain callback-scoped opaque handles; native code never accesses object
+/// layouts or property storage directly. The value handle is borrowed and is
+/// not consumed by this operation.
+///
+/// # Safety
+/// runtime/context identify the active owner-thread callback. object and
+/// value point to readable callback-scoped handles. key_utf8 points to
+/// key_len readable bytes (or may be null only when key_len is zero). Keys
+/// longer than MAX_C_PROPERTY_KEY_BYTES are rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_set_property(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    object: *const OgmaHandle,
+    value: *const OgmaHandle,
+    key_utf8: *const u8,
+    key_len: usize,
+) -> OgmaStatus {
+    if context.is_null()
+        || object.is_null()
+        || value.is_null()
+        || key_len > MAX_C_PROPERTY_KEY_BYTES
+        || (key_len != 0 && key_utf8.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and callback-scoped handle records.
+        let context = unsafe { *context };
+        let object_handle = unsafe { *object };
+        let value_handle = unsafe { *value };
+        let key_bytes: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees the key buffer is readable for key_len bytes.
+            unsafe { std::slice::from_raw_parts(key_utf8, key_len) }
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: supplied by the active callback and checked against the active Context.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let object = runtime
+            .resolve_temp_handle(host_context, context, object_handle)
+            .map_err(host_error_to_status)?;
+        let value = runtime
+            .resolve_temp_handle(host_context, context, value_handle)
+            .map_err(host_error_to_status)?;
+        host_context
+            .write_property(object, key, value)
+            .map_err(native_property_write_status)?;
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -4604,7 +4764,7 @@ pub(crate) struct QueuedPromiseReaction {
     accounting: ogma_runtime::ExternalMemoryCharge,
 }
 
-/// Static descriptor for one application-linked, pure Number/F64 native function.
+/// Static descriptor for one application-linked scalar Number/F64 native function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeF64FunctionDescriptor {
     /// Stable Core IR function identity used by the VM call dispatcher.
@@ -4613,7 +4773,8 @@ pub struct NativeF64FunctionDescriptor {
     pub function_name: String,
     /// Exact number of Number arguments required by the native entry.
     pub argument_count: usize,
-    /// Deterministic Core IR work units charged to the shared Runtime on completion.
+    /// Maximum logical work units between Runtime polls for the polling ABI; total
+    /// compiler-accounted work for the legacy one-shot ABI.
     pub work_units: u64,
 }
 
@@ -4635,12 +4796,174 @@ impl NativeF64FunctionDescriptor {
     }
 }
 
+/// Status returned by a generated polling-aware native F64 entry.
+pub const NATIVE_F64_ENTRY_RETURNED: u32 = 0;
+/// The shared instruction/fuel budget interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_FUEL_EXHAUSTED: u32 = 1;
+/// The shared cancellation token interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_CANCELLED: u32 = 2;
+/// The shared deadline interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_DEADLINE_EXCEEDED: u32 = 3;
+/// The generated entry violated the polling contract or the poll callback failed.
+pub const NATIVE_F64_ENTRY_POLL_FAILED: u32 = 4;
+
+/// C-compatible callback type passed to a polling-aware generated native F64 entry.
+pub type NativeF64PollCallback = unsafe extern "C" fn(*mut c_void, u64, u32) -> u32;
+
 type NativeF64Callback = dyn Fn(&[f64]) -> f64 + 'static;
+type NativeF64PollingCallback = dyn Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+    + 'static;
+
+#[derive(Clone)]
+enum RegisteredNativeF64Callback {
+    /// Legacy one-shot entry; its fixed work bound is charged when it returns.
+    Complete(Rc<NativeF64Callback>),
+    /// Entry that calls the supplied poll callback from inside generated code.
+    Polling(Rc<NativeF64PollingCallback>),
+}
 
 #[derive(Clone)]
 struct RegisteredNativeF64Function {
     descriptor: NativeF64FunctionDescriptor,
-    callback: Rc<NativeF64Callback>,
+    callback: RegisteredNativeF64Callback,
+}
+
+/// Synchronous, callback-scoped access to the active native F64 execution budget.
+///
+/// The value is created by the embedding Runtime immediately before calling a
+/// registered polling-aware native entry. Its opaque pointer is valid only until
+/// that entry returns, on the current owner thread. Generated code must not retain
+/// it, transfer it to another thread, or call the poll callback after returning.
+pub struct NativeF64ExecutionContext {
+    host_context: *mut c_void,
+    native_frame: NativeFrameToken,
+    maximum_work_units: u64,
+    entry_poll_seen: bool,
+    final_poll_seen: bool,
+    last_poll_status: u32,
+    _thread_affinity: PhantomData<Rc<()>>,
+}
+
+impl NativeF64ExecutionContext {
+    fn new(
+        context: &mut HostCallContext<'_>,
+        native_frame: NativeFrameToken,
+        maximum_work_units: u64,
+    ) -> Self {
+        Self {
+            host_context: (context as *mut HostCallContext<'_>).cast(),
+            native_frame,
+            maximum_work_units,
+            entry_poll_seen: false,
+            final_poll_seen: false,
+            last_poll_status: NATIVE_F64_ENTRY_POLL_FAILED,
+            _thread_affinity: PhantomData,
+        }
+    }
+
+    /// Returns the poll callback that generated code must call at function entry,
+    /// after each bounded CFG block/edge, and before a normal return.
+    #[must_use]
+    pub const fn poll_callback() -> NativeF64PollCallback {
+        native_f64_poll_callback
+    }
+
+    /// Returns this callback-scoped context as opaque C user data.
+    ///
+    /// # Safety
+    ///
+    /// The pointer may be passed only to the poll callback returned by
+    /// [`Self::poll_callback`] and only during the synchronous native entry that
+    /// received it. It must not be stored or used after that entry returns.
+    #[must_use]
+    pub unsafe fn as_opaque_ptr(&mut self) -> *mut c_void {
+        (self as *mut Self).cast()
+    }
+
+    /// Validates the native entry's terminal status and converts it to a Runtime
+    /// completion. A normal return is accepted only after an entry poll and a final
+    /// `will_continue = 0` poll; an interruption is accepted only when it matches
+    /// the exact interruption returned by the most recent poll.
+    pub fn finish_entry(&self, status: u32, value: f64) -> Result<HostCallCompletion, HostError> {
+        if !self.entry_poll_seen || self.host_context.is_null() {
+            return Err(HostError::CallbackFailed);
+        }
+        match status {
+            NATIVE_F64_ENTRY_RETURNED
+                if self.final_poll_seen && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED =>
+            {
+                Ok(HostCallCompletion::Normal(Value::number(value)))
+            }
+            NATIVE_F64_ENTRY_FUEL_EXHAUSTED
+            | NATIVE_F64_ENTRY_CANCELLED
+            | NATIVE_F64_ENTRY_DEADLINE_EXCEEDED
+                if self.last_poll_status == status && !self.final_poll_seen =>
+            {
+                let interruption = match status {
+                    NATIVE_F64_ENTRY_FUEL_EXHAUSTED => ExecutionInterruption::FuelExhausted,
+                    NATIVE_F64_ENTRY_CANCELLED => ExecutionInterruption::Cancelled,
+                    NATIVE_F64_ENTRY_DEADLINE_EXCEEDED => ExecutionInterruption::DeadlineExceeded,
+                    _ => unreachable!("status was checked above"),
+                };
+                Ok(HostCallCompletion::Interrupted(interruption))
+            }
+            _ => Err(HostError::CallbackFailed),
+        }
+    }
+
+    fn poll(&mut self, completed_work_units: u64, will_continue: u32) -> u32 {
+        if self.host_context.is_null() || will_continue > 1 || self.final_poll_seen {
+            return NATIVE_F64_ENTRY_POLL_FAILED;
+        }
+        if !self.entry_poll_seen {
+            if completed_work_units != 0 || will_continue != 1 {
+                return NATIVE_F64_ENTRY_POLL_FAILED;
+            }
+            self.entry_poll_seen = true;
+        } else if completed_work_units == 0 || completed_work_units > self.maximum_work_units {
+            return NATIVE_F64_ENTRY_POLL_FAILED;
+        }
+
+        // SAFETY: the Runtime callback owns this HostCallContext for the complete
+        // synchronous native entry; the opaque pointer cannot outlive that call.
+        let context = unsafe { &mut *self.host_context.cast::<HostCallContext<'_>>() };
+        if context
+            .publish_native_safepoint(self.native_frame, 0, &[])
+            .is_err()
+        {
+            self.last_poll_status = NATIVE_F64_ENTRY_POLL_FAILED;
+            return self.last_poll_status;
+        }
+        let interruption = context.poll_native_execution(completed_work_units, will_continue != 0);
+        self.last_poll_status = match interruption {
+            Ok(None) => NATIVE_F64_ENTRY_RETURNED,
+            Ok(Some(ExecutionInterruption::FuelExhausted)) => NATIVE_F64_ENTRY_FUEL_EXHAUSTED,
+            Ok(Some(ExecutionInterruption::Cancelled)) => NATIVE_F64_ENTRY_CANCELLED,
+            Ok(Some(ExecutionInterruption::DeadlineExceeded)) => NATIVE_F64_ENTRY_DEADLINE_EXCEEDED,
+            Err(_) => NATIVE_F64_ENTRY_POLL_FAILED,
+        };
+        if will_continue == 0 && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED {
+            self.final_poll_seen = true;
+        }
+        self.last_poll_status
+    }
+}
+
+unsafe extern "C" fn native_f64_poll_callback(
+    user_data: *mut c_void,
+    completed_work_units: u64,
+    will_continue: u32,
+) -> u32 {
+    if user_data.is_null() {
+        return NATIVE_F64_ENTRY_POLL_FAILED;
+    }
+    // SAFETY: the generated entry receives this exact stack-scoped context through
+    // NativeF64ExecutionContext::as_opaque_ptr and calls the function synchronously.
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (&mut *user_data.cast::<NativeF64ExecutionContext>())
+            .poll(completed_work_units, will_continue)
+    }))
+    .unwrap_or(NATIVE_F64_ENTRY_POLL_FAILED)
 }
 
 /// Registry lookups are snapshotted and all table borrows are released before
@@ -4944,7 +5267,54 @@ impl HostFunctionRegistry {
             descriptor.function_id.clone(),
             RegisteredNativeF64Function {
                 descriptor,
-                callback: Rc::new(callback),
+                callback: RegisteredNativeF64Callback::Complete(Rc::new(callback)),
+            },
+        );
+        state.table_version = state.table_version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Registers a native F64 entry that polls the shared Runtime from generated code.
+    ///
+    /// The descriptor work bound is the maximum work units between any two native
+    /// polls, not the total number of operations in the function. Generated code
+    /// must invoke [`NativeF64ExecutionContext::poll_callback`] with `(0, 1)` at
+    /// entry, a non-zero bounded work count at every CFG edge, and `(work, 0)` at
+    /// normal return. Runtime-backed values are not permitted in this scalar profile.
+    pub fn register_native_f64_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.ensure_owner_thread()?;
+        if descriptor.function_id.is_empty()
+            || descriptor.function_id.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_name.is_empty()
+            || descriptor.function_name.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_id.as_bytes().contains(&0)
+            || descriptor.function_name.as_bytes().contains(&0)
+            || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
+            || descriptor.work_units == 0
+            || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+        {
+            return Err(HostRegistrationError::InvalidDescriptor);
+        }
+        let mut state = self.inner.state.borrow_mut();
+        if state
+            .native_f64_by_function
+            .contains_key(&descriptor.function_id)
+        {
+            return Err(HostRegistrationError::DuplicateFunctionId);
+        }
+        state.native_f64_by_function.insert(
+            descriptor.function_id.clone(),
+            RegisteredNativeF64Function {
+                descriptor,
+                callback: RegisteredNativeF64Callback::Polling(Rc::new(callback)),
             },
         );
         state.table_version = state.table_version.saturating_add(1);
@@ -5396,17 +5766,30 @@ impl Host for HostFunctionRegistry {
                 }
             };
 
-        let invocation = catch_unwind(AssertUnwindSafe(|| (entry.callback)(&numeric_arguments)));
+        let invocation = catch_unwind(AssertUnwindSafe(|| match &entry.callback {
+            RegisteredNativeF64Callback::Complete(callback) => {
+                let value = callback(&numeric_arguments);
+                context
+                    .poll_native_execution(entry.descriptor.work_units, false)
+                    .map(|interruption| {
+                        interruption.map_or(
+                            HostCallCompletion::Normal(Value::number(value)),
+                            HostCallCompletion::Interrupted,
+                        )
+                    })
+                    .map_err(|_| HostError::CallbackFailed)
+            }
+            RegisteredNativeF64Callback::Polling(callback) => {
+                let mut native_context = NativeF64ExecutionContext::new(
+                    context,
+                    native_frame,
+                    entry.descriptor.work_units,
+                );
+                callback(&mut native_context, &numeric_arguments)
+            }
+        }));
         let poll = match invocation {
-            Ok(value) => context
-                .poll_native_execution(entry.descriptor.work_units, false)
-                .map(|interruption| {
-                    interruption.map_or(
-                        HostCallCompletion::Normal(Value::number(value)),
-                        HostCallCompletion::Interrupted,
-                    )
-                })
-                .map_err(|_| HostError::CallbackFailed),
+            Ok(result) => result,
             Err(_) => Err(HostError::Panicked),
         };
         let pop_result = context.pop_native_execution_frame(execution_frame);
@@ -6875,7 +7258,36 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 4);
+        assert_eq!(OgmaAbiVersion::current().minor, 6);
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_PROPERTY_READS,
+            0,
+            "ABI 1.5 must advertise callback-scoped named-property reads"
+        );
+        assert_eq!(
+            negotiate_abi(1, 6, FEATURE_PROPERTY_WRITES),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS | FEATURE_PROPERTY_WRITES),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.5 callers may opt into capabilities advertised by ABI 1.6"
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.5 property reads remain compatible"
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current()),
+            "minor-1.4 consumers may opt into a feature advertised by ABI 1.5"
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, 0),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.4 consumers that do not require the new feature remain compatible"
+        );
         let debugger_poll_enabled = cfg!(any(debug_assertions, feature = "debugger"));
         assert_eq!(
             OgmaAbiVersion::current().features & FEATURE_NATIVE_DEBUGGER_POLLS != 0,
@@ -7590,13 +8002,13 @@ mod tests {
         if this_status != OgmaStatus::OK {
             return this_status;
         }
-        // Primitive Number arguments remain in callback-scoped handles and
-        // are not GC-managed roots. Only the Function and receiver occupy slots.
-        let live_entry = [0_u32, 1_u32];
+        // The live map includes all three boxed inputs. The Number handle is a
+        // valid live slot even though the Heap does not trace it as a GC reference.
+        let live_entry = [0_u32, 1_u32, 2_u32];
         let safepoints = [OgmaNativeSafepointMapV1 {
             struct_size: std::mem::size_of::<OgmaNativeSafepointMapV1>() as u32,
             safepoint_id: 0,
-            live_slot_count: 2,
+            live_slot_count: 3,
             reserved: 0,
             live_slots: live_entry.as_ptr(),
         }];
@@ -7604,7 +8016,7 @@ mod tests {
             struct_size: std::mem::size_of::<OgmaNativeFrameDescriptorV1>() as u32,
             protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
             function_id: 0x6601,
-            root_slot_count: 2,
+            root_slot_count: 3,
             safepoint_count: 1,
             safepoints: safepoints.as_ptr(),
         };
@@ -7618,6 +8030,11 @@ mod tests {
                 slot: 1,
                 reserved: 0,
                 value: this_value,
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 2,
+                reserved: 0,
+                value: arguments[1],
             },
         ];
         let mut frame = OgmaNativeFrameHandle::default();
@@ -7637,8 +8054,8 @@ mod tests {
             return enter;
         }
 
-        // Force a real Runtime collection while both the callee and receiver
-        // are live only through callback handles and the published native map.
+        // Force a real Runtime collection while the callee, receiver and
+        // immediate Number handle are all present in the published live-value map.
         // SAFETY: frame and roots belong to this active callback.
         let collected = unsafe {
             ogma_native_frame_safepoint(
@@ -7655,7 +8072,7 @@ mod tests {
             return collected;
         }
 
-        // Exercise the ABI 1.3 budget poll against this live two-slot root map.
+        // Exercise the ABI 1.3 budget poll against this live three-slot value map.
         // An oversized chunk must fail before charging; a bounded poll must
         // publish the exact same roots and report a defined interruption code.
         let mut rejected_interruption = u32::MAX;
@@ -7756,7 +8173,8 @@ mod tests {
 
         let mut nested = OgmaExecutionCompletionV1::default();
         let call_status = if collected == OgmaStatus::OK {
-            // SAFETY: callee and receiver are rooted in the active native frame.
+            // SAFETY: callee and receiver references are rooted in the active frame;
+            // the immediate argument remains present in the exact boxed-value map.
             unsafe {
                 ogma_context_call(
                     runtime,
@@ -8306,7 +8724,7 @@ mod tests {
                     safepoints: vec![NativeDebugSafepoint {
                         safepoint_id: 0,
                         native_offset: 16,
-                        expected_live_slots: vec![0, 1],
+                        expected_live_slots: vec![0, 1, 2],
                     }],
                     bindings: vec![
                         NativeDebugBinding {
