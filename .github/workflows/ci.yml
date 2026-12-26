@@ -3545,7 +3545,7 @@ jobs:
                   ["readelf", "--debug-dump=decodedline", str(symbols)],
                   check=True, text=True, capture_output=True
               ).stdout
-              assert "branch.js" in decoded
+              assert "branch-local.js" in decoded
 
               # Verify only the candidate's own DWARF object. The linked host
               # also contains unrelated Rust standard-library compilation units.
@@ -3571,7 +3571,7 @@ jobs:
                   check=True, text=True, capture_output=True
               ).stdout
               assert "ogma_ogm63_fn0" in resolved
-              assert "benchmarks/dual-backend/sources/branch.js:" in resolved
+              assert "benchmarks/dual-backend/sources/branch-local.js:" in resolved
               assert "sources/benchmarks/dual-backend/sources/" not in resolved
 
               if backend == "llvm":
