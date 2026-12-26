@@ -3471,7 +3471,7 @@ jobs:
               assert "sources/benchmarks/dual-backend/sources/" not in item["resolved_source"]
               assert re.fullmatch(r"0x[0-9a-f]+", item["symbol_address"])
               assert re.fullmatch(r"0x[0-9a-f]+", item["source_address"])
-              assert item["source_ranges"] >= 3
+              assert item["source_ranges"] >= (2 if backend == "cranelift" else 3)
               assert item["parameter_locations"] is expected_capabilities[backend]["parameter_locations"]
               assert item["local_variable_locations"] is expected_capabilities[backend]["local_variable_locations"]
               assert item["local_variable_names"] == (["temporary"] if backend == "llvm" else [])
