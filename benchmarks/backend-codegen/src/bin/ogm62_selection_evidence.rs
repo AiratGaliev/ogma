@@ -14,7 +14,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use core_ir_lowering::{
     LoweringDecision, NativeFunction,
     compile_cranelift_f64x2_selection_kernel_with_x86_64_baseline,
-    compile_cranelift_with_x86_64_baseline, compile_llvm_with_x86_64_baseline_and_passes,
+    compile_cranelift_with_x86_64_baseline, compile_cranelift_with_x86_64_baseline_size,
+    compile_llvm_with_x86_64_baseline_and_passes, compile_llvm_with_x86_64_baseline_size,
     lower_function,
 };
 use gimli::{
@@ -641,11 +642,17 @@ fn source_loop_application_eligibility(
             let shared_path = output_directory.join(format!("{}.so", object.object_id));
             let link_time_ns = link_shared(&[&object_path], &shared_path)?;
             let native = LoadedPolledNative3::load(&shared_path, &object.symbol)?;
-            let cases: [[f64; 3]; 4] = [
+            let cases: [[f64; 3]; 10] = [
                 [0.5, 1.0, 0.0],
                 [-2.0, 0.125, 7.0],
                 [2.0, -0.75, -3.0],
                 [-0.0, 1.0, 5.0],
+                [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
+                [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
+                [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
+                [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
+                [0.0, -0.0, -0.0],
+                [f64::from_bits(1), 0.0, f64::from_bits(1)],
             ];
             let mut native_execution_cases = Vec::with_capacity(cases.len());
             for (case, arguments) in cases.iter().enumerate() {
@@ -745,6 +752,12 @@ fn run_loop_shaped_profile(
         [-2.0, 0.125, 7.0],
         [2.0, -0.75, -3.0],
         [-0.0, 1.0, 5.0],
+        [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
+        [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
+        [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
+        [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
+        [0.0, -0.0, -0.0],
+        [f64::from_bits(1), 0.0, f64::from_bits(1)],
     ];
     let mut unrolled_equivalence = Vec::new();
     for (case, arguments) in cases.iter().enumerate() {
@@ -920,6 +933,7 @@ fn run_loop_shaped_profile(
             "exact_interpreter_equivalence": true
         }));
     }
+    let size_goal_profile = run_loop_size_goal_profile(artifact_dir, &function, &documents)?;
     Ok(json!({
         "decision": "native_loop_profile_measured",
         "source_path": SOURCE_PATH,
@@ -948,10 +962,161 @@ fn run_loop_shaped_profile(
         },
         "native_comparison_measurement_boundary": "Cranelift/LLVM A/B timings call the already-specialized unpolled native entry with F64 arguments. They exclude Runtime registry lookup, argument-count/work-budget/Value::as_number guards, per-CFG Runtime poll callback overhead and portable fallback dispatch costs. The separate Cranelift application-candidate proof exercises the polling ABI, but these A/B timings do not; complete dispatch/poll costs remain in the whole-consumer gate.",
         "loop_to_unrolled_core_ir_equivalence": unrolled_equivalence,
+        "size_optimization_goal_profile": size_goal_profile,
         "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
         "correctness": correctness,
         "candidates": candidate_reports,
         "simd_interpretation": "This source loop has a reduction recurrence. LLVM auto-vectorization and Cranelift scalar behavior are measured without asserting that the recurrence may be reassociated under ECMAScript Number semantics. The separate independent-value SIMD micro-kernel evaluates backend-private explicit vectors."
+    }))
+}
+
+fn run_loop_size_goal_profile(
+    artifact_dir: &Path,
+    function: &NativeFunction,
+    documents: &[FunctionDocument],
+) -> Result<JsonValue> {
+    const SOURCE_PATH: &str = "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts";
+    const WARMUPS: usize = 5;
+    const SAMPLES: usize = 101;
+    const ITERATIONS_PER_SAMPLE: usize = 10_000;
+
+    let cases: [[f64; 3]; 10] = [
+        [0.5, 1.0, 0.0],
+        [-2.0, 0.125, 7.0],
+        [2.0, -0.75, -3.0],
+        [-0.0, 1.0, 5.0],
+        [f64::MIN_POSITIVE, f64::from_bits(1), -0.0],
+        [f64::MAX / 32.0, f64::MAX / 64.0, f64::MAX / 2.0],
+        [9_007_199_254_740_992.0, 1.0, -9_007_199_254_740_992.0],
+        [-f64::MAX / 64.0, f64::MAX / 128.0, f64::MIN_POSITIVE],
+        [0.0, -0.0, -0.0],
+        [f64::from_bits(1), 0.0, f64::from_bits(1)],
+    ];
+
+    let cranelift_object = artifact_dir.join("ogm62-loop-cranelift-size.o");
+    let llvm_object = artifact_dir.join("ogm62-loop-llvm-size.o");
+    let cranelift_shared = artifact_dir.join("libogm62-loop-cranelift-size.so");
+    let llvm_shared = artifact_dir.join("libogm62-loop-llvm-size.so");
+    let cranelift_compile_ns =
+        compile_cranelift_with_x86_64_baseline_size(function, &cranelift_object)?;
+    let llvm_compile_ns = compile_llvm_with_x86_64_baseline_size(function, &llvm_object)?;
+    let cranelift_link_ns = link_shared(&[&cranelift_object], &cranelift_shared)?;
+    let llvm_link_ns = link_shared(&[&llvm_object], &llvm_shared)?;
+
+    let candidates = [
+        (
+            "cranelift_speed_and_size_loop",
+            &cranelift_object,
+            &cranelift_shared,
+            cranelift_compile_ns,
+            cranelift_link_ns,
+        ),
+        (
+            "llvm_less_loop",
+            &llvm_object,
+            &llvm_shared,
+            llvm_compile_ns,
+            llvm_link_ns,
+        ),
+    ];
+    let loaded = [
+        LoadedNative3::load(&cranelift_shared, &function.symbol)?,
+        LoadedNative3::load(&llvm_shared, &function.symbol)?,
+    ];
+
+    let mut correctness = Vec::with_capacity(cases.len() * candidates.len());
+    for (case, arguments) in cases.iter().enumerate() {
+        let expected = loop_interpreter_result(documents, "sumFiveMapped", arguments)?;
+        for (index, native) in loaded.iter().enumerate() {
+            let actual = native.invoke(arguments);
+            anyhow::ensure!(
+                actual.to_bits() == expected.to_bits(),
+                "size-profile {} diverged from the production interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
+                candidates[index].0,
+                expected.to_bits(),
+                actual.to_bits()
+            );
+            correctness.push(json!({
+                "candidate": candidates[index].0,
+                "case": case,
+                "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
+                "result_bits": format!("0x{:016x}", actual.to_bits()),
+                "matches_interpreter_bitwise": true
+            }));
+        }
+    }
+
+    for native in &loaded {
+        for _ in 0..WARMUPS {
+            black_box(native.invoke(&cases[0]));
+        }
+    }
+    let mut timings = [Vec::with_capacity(SAMPLES), Vec::with_capacity(SAMPLES)];
+    for sample in 0..SAMPLES {
+        for offset in 0..2 {
+            let index = (sample + offset) % 2;
+            let arguments = &cases[sample % cases.len()];
+            timings[index].push(benchmark_loop_variant(
+                &loaded[index],
+                arguments,
+                ITERATIONS_PER_SAMPLE,
+            ));
+        }
+    }
+
+    let mut candidate_reports = Vec::with_capacity(candidates.len());
+    for index in 0..candidates.len() {
+        let assembly = disassemble(candidates[index].1)?;
+        candidate_reports.push(json!({
+            "name": candidates[index].0,
+            "compile_time_ns": candidates[index].3,
+            "link_time_ns": candidates[index].4,
+            "object_bytes": fs::metadata(candidates[index].1)?.len(),
+            "shared_library_bytes": fs::metadata(candidates[index].2)?.len(),
+            "runtime_ns_per_call": {
+                "p50": percentile(&timings[index], 0.50)?,
+                "p95": percentile(&timings[index], 0.95)?,
+                "p99": percentile(&timings[index], 0.99)?,
+                "sample_count": SAMPLES,
+                "iterations_per_sample": ITERATIONS_PER_SAMPLE,
+                "raw_samples_ns_per_call": timings[index],
+                "sample_statistics": sample_statistics(&timings[index])?
+            },
+            "machine_code": {
+                "vector_fp_instructions_observed": has_vector_fp_instructions(&assembly),
+                "vector_fp_width_bits_observed": vector_fp_width_bits(&assembly),
+                "vector_fp_instruction_lines": vector_fp_instruction_lines(&assembly),
+                "scalar_fp_instructions_observed": has_scalar_fp_instructions(&assembly),
+                "stack_memory_reference_count": stack_memory_reference_count(&assembly),
+                "stack_memory_reference_scope": "includes ABI stack arguments and frame references; not classified as compiler spills without target-specific register-allocation metadata",
+                "disassembly": assembly
+            },
+            "exact_interpreter_equivalence": true
+        }));
+    }
+
+    Ok(json!({
+        "decision": "native_loop_size_profile_measured",
+        "optimization_goal": "size",
+        "source_path": SOURCE_PATH,
+        "function": "sumFiveMapped",
+        "target_cpu_baseline": "x86-64 generic / SSE2; host-specific features disabled",
+        "optimization_goal_mapping": {
+            "cranelift": "opt_level=speed_and_size",
+            "llvm": "OptimizationLevel::Less"
+        },
+        "same_verified_native_plan_for_both_candidates": true,
+        "interpreter_semantic_oracle": "production OGMB/interpreter/Runtime Heap",
+        "case_count": cases.len(),
+        "correctness": correctness,
+        "measurement": {
+            "warmups": WARMUPS,
+            "samples": SAMPLES,
+            "iterations_per_sample": ITERATIONS_PER_SAMPLE,
+            "order": "interleaved AB/BA by sample index",
+            "measurement_boundary": "unpolled native F64 entries; excludes Runtime registry lookup, entry guards, Runtime polling and portable fallback dispatch"
+        },
+        "candidates": candidate_reports
     }))
 }
 
@@ -1836,6 +2001,15 @@ fn main() -> Result<()> {
         &loop_profile_path,
         serde_json::to_vec_pretty(&loop_shaped_source_profile)?,
     )?;
+    let size_profile_path = artifact_dir.join("ogm62-loop-size-goal-profile.json");
+    fs::write(
+        &size_profile_path,
+        serde_json::to_vec_pretty(
+            loop_shaped_source_profile
+                .get("size_optimization_goal_profile")
+                .context("source loop size optimization profile missing")?,
+        )?,
+    )?;
     let synthetic_core_ir_loop_profile = run_synthetic_core_ir_loop_profile(&artifact_dir)?;
     let synthetic_loop_profile_path =
         artifact_dir.join("ogm62-synthetic-core-ir-loop-profile.json");
@@ -2297,6 +2471,61 @@ mod tests {
                 && shared_plan.stack_bindings.len() == 5,
             "guarded source-loop plan must preserve the three guarded F64 parameters and five proven lexical stack slots"
         );
+
+        // Exercise both size-oriented backend settings on this exact production-derived plan.
+        // The Linux OGM-62 runner additionally links, executes and times these objects.
+        let size_profile_directory = std::env::temp_dir().join(format!(
+            "ogm62-size-profile-compiler-unit-test-{}",
+            std::process::id()
+        ));
+        if size_profile_directory.exists() {
+            fs::remove_dir_all(&size_profile_directory)?;
+        }
+        fs::create_dir_all(&size_profile_directory)?;
+        let cranelift_size_object = size_profile_directory.join("source-loop-cranelift-size.o");
+        let llvm_size_object = size_profile_directory.join("source-loop-llvm-size.o");
+        let cranelift_size_compile_ns =
+            core_ir_lowering::compile_cranelift_with_x86_64_baseline_size(
+                &shared_plan,
+                &cranelift_size_object,
+            )?;
+        let llvm_size_compile_ns = core_ir_lowering::compile_llvm_with_x86_64_baseline_size(
+            &shared_plan,
+            &llvm_size_object,
+        )?;
+        anyhow::ensure!(
+            cranelift_size_compile_ns > 0 && llvm_size_compile_ns > 0,
+            "both size-oriented compiler profiles must report non-zero compile time"
+        );
+        for (backend, path) in [
+            ("Cranelift", &cranelift_size_object),
+            ("LLVM", &llvm_size_object),
+        ] {
+            let bytes = fs::read(path)
+                .with_context(|| format!("{backend} size-oriented object must be readable"))?;
+            anyhow::ensure!(!bytes.is_empty(), "{backend} size-oriented object is empty");
+            let emitted = object::File::parse(bytes.as_slice())
+                .with_context(|| format!("{backend} size-oriented object must parse"))?;
+            anyhow::ensure!(
+                emitted.architecture() == object::Architecture::X86_64,
+                "{backend} size-oriented profile must target x86-64"
+            );
+            anyhow::ensure!(
+                emitted.kind() == object::ObjectKind::Relocatable,
+                "{backend} size-oriented output must remain a relocatable object"
+            );
+            anyhow::ensure!(
+                emitted.symbols().any(|symbol| {
+                    symbol.is_definition()
+                        && symbol.name().is_ok_and(|name| {
+                            name == shared_plan.symbol || name == format!("_{}", shared_plan.symbol)
+                        })
+                }),
+                "{backend} size-oriented object must define the shared Core IR function symbol"
+            );
+        }
+        fs::remove_dir_all(&size_profile_directory)?;
+
         let mut forged_guard = (*shared_plan).clone();
         forged_guard.entry_guard = None;
         forged_guard.entry_contract =

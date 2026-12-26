@@ -1786,6 +1786,35 @@ jobs:
           loop_profile = report["loop_shaped_production_source_profile"]
           loop_profile_artifact = json.loads((artifact_dir / "ogm62-loop-shaped-source-profile.json").read_text(encoding="utf-8"))
           assert loop_profile_artifact == loop_profile
+          size_profile = loop_profile["size_optimization_goal_profile"]
+          size_profile_artifact = json.loads((artifact_dir / "ogm62-loop-size-goal-profile.json").read_text(encoding="utf-8"))
+          assert size_profile_artifact == size_profile
+          assert size_profile["decision"] == "native_loop_size_profile_measured"
+          assert size_profile["optimization_goal"] == "size"
+          assert size_profile["same_verified_native_plan_for_both_candidates"] is True
+          assert size_profile["case_count"] == 10
+          assert len(size_profile["correctness"]) == 20
+          assert all(item["matches_interpreter_bitwise"] is True for item in size_profile["correctness"])
+          size_candidates = {item["name"]: item for item in size_profile["candidates"]}
+          assert set(size_candidates) == {"cranelift_speed_and_size_loop", "llvm_less_loop"}
+          for name, item in size_candidates.items():
+              assert item["compile_time_ns"] > 0 and item["link_time_ns"] > 0, name
+              assert item["object_bytes"] > 0 and item["shared_library_bytes"] > 0, name
+              timing = item["runtime_ns_per_call"]
+              assert timing["sample_count"] == 101 and timing["iterations_per_sample"] == 10000
+              assert len(timing["raw_samples_ns_per_call"]) == 101
+              assert all(value > 0 for value in timing["raw_samples_ns_per_call"])
+              assert 0 < timing["p50"] <= timing["p95"] <= timing["p99"]
+              stats = timing["sample_statistics"]
+              assert stats["sample_count"] == 101
+              ci = stats["mean_95ci_ns_per_call"]
+              assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+          assert size_profile["optimization_goal_mapping"]["cranelift"] == "opt_level=speed_and_size"
+          assert size_profile["optimization_goal_mapping"]["llvm"] == "OptimizationLevel::Less"
+          assert size_profile["target_cpu_baseline"] == "x86-64 generic / SSE2; host-specific features disabled"
+          assert size_profile["measurement"]["samples"] == 101
+          assert size_profile["measurement"]["iterations_per_sample"] == 10000
+          assert size_profile["measurement"]["order"] == "interleaved AB/BA by sample index"
           assert loop_profile["source_path"] == "benchmarks/backend-codegen/sources/ogm62-independent-loop.ts"
           assert loop_profile["decision"] in ("portable_ogmb_interpreter", "native_loop_profile_measured")
           if loop_profile["decision"] == "portable_ogmb_interpreter":
@@ -1806,7 +1835,7 @@ jobs:
               assert "per-CFG Runtime poll callback overhead" in boundary
               assert "separate Cranelift application-candidate proof exercises the polling ABI" in boundary
               assert "whole-consumer gate" in boundary
-              assert len([item for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")]) == 8
+              assert len([item for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")]) == 20
 
           application_eligibility = loop_profile["application_candidate_eligibility"]
           assert application_eligibility["decision"] == "native_aot_candidate"
@@ -1818,7 +1847,7 @@ jobs:
           assert application_eligibility["linked_and_executed_here"] is True
           assert application_eligibility["native_interpreter_equivalence"] is True
           native_execution = application_eligibility["native_execution_cases"]
-          assert len(native_execution) == 4
+          assert len(native_execution) == 10
           assert all(item["matches_interpreter_exactly"] is True for item in native_execution)
           assert all(item["poll_callback_calls"] >= 2 for item in native_execution)
           assert all(item["terminal_poll_calls"] > 0 for item in native_execution)
@@ -1855,7 +1884,7 @@ jobs:
           assert loop_profile["frontend_document_count"] >= 1
           assert "sumFiveMapped" in loop_profile["frontend_document_names"]
           equivalent_loop = loop_profile["loop_to_unrolled_core_ir_equivalence"]
-          assert len(equivalent_loop) == 4
+          assert len(equivalent_loop) == 10
           assert all(item["matches_bitwise"] is True for item in equivalent_loop)
           if loop_profile["decision"] == "native_loop_profile_measured":
               assert loop_profile["loop_backedge_present"] is True
@@ -1880,7 +1909,7 @@ jobs:
               for key in ("pre_optimization", "optimized"):
                   ir_file = artifact_dir / loop_llvm_ir[key]
                   assert ir_file.is_file() and ir_file.stat().st_size > 0, key
-              assert sum(1 for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")) == 8
+              assert sum(1 for item in loop_profile["correctness"] if item.get("matches_interpreter_exactly")) == 20
           else:
               assert loop_profile["decision"] == "portable_ogmb_interpreter"
               assert loop_profile["fallback_reasons"]

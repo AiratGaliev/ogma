@@ -4324,7 +4324,7 @@ fn verify_native_edge(
 
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_cranelift_inner(function, path, false, None).map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, None, "speed").map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile a Cranelift PIC object for the generic x86-64 CPU baseline.
@@ -4332,7 +4332,18 @@ pub fn compile_cranelift_with_x86_64_baseline(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<u64> {
-    compile_cranelift_inner(function, path, false, Some("x86-64")).map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, Some("x86-64"), "speed")
+        .map(|(elapsed, _, _)| elapsed)
+}
+
+/// Compile a Cranelift PIC object for the generic x86-64 baseline using its
+/// size-oriented optimization profile (speed_and_size).
+pub fn compile_cranelift_with_x86_64_baseline_size(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_inner(function, path, false, Some("x86-64"), "speed_and_size")
+        .map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
@@ -4340,7 +4351,7 @@ pub fn compile_cranelift_with_source_locations(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
-    compile_cranelift_inner(function, path, true, None)
+    compile_cranelift_inner(function, path, true, None, "speed")
 }
 
 fn compile_cranelift_inner(
@@ -4348,6 +4359,7 @@ fn compile_cranelift_inner(
     path: &Path,
     collect_source_locations: bool,
     target_cpu: Option<&str>,
+    optimization_level: &str,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -4355,7 +4367,7 @@ fn compile_cranelift_inner(
     }
     let started = Instant::now();
     let mut flag_builder = settings::builder();
-    flag_builder.set("opt_level", "speed")?;
+    flag_builder.set("opt_level", optimization_level)?;
     flag_builder.set("is_pic", "true")?;
     let flags = settings::Flags::new(flag_builder);
     let isa_builder = if target_cpu.is_some() {
@@ -5053,6 +5065,7 @@ pub fn compile_llvm_with_debug(
         None,
         Some((document, repository_root)),
         None,
+        OptimizationLevel::Default,
     )
 }
 
@@ -5061,12 +5074,42 @@ pub fn compile_llvm_with_passes(
     path: &Path,
     pass_pipeline: Option<&str>,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, pass_pipeline, None, None)
+    compile_llvm_inner(
+        function,
+        path,
+        pass_pipeline,
+        None,
+        None,
+        OptimizationLevel::Default,
+    )
 }
 
 /// Compile an LLVM PIC object for the generic x86-64 CPU baseline.
 pub fn compile_llvm_with_x86_64_baseline(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_llvm_inner(function, path, None, None, Some(("x86-64", "")))
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Default,
+    )
+}
+
+/// Compile an LLVM PIC object for the generic x86-64 baseline with the size
+/// optimization level used by the OGM-30 comparison.
+pub fn compile_llvm_with_x86_64_baseline_size(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Less,
+    )
 }
 
 /// Compile an LLVM PIC object with the generic x86-64/SSE2 baseline and a
@@ -5076,7 +5119,14 @@ pub fn compile_llvm_with_x86_64_baseline_and_passes(
     path: &Path,
     pass_pipeline: Option<&str>,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, pass_pipeline, None, Some(("x86-64", "")))
+    compile_llvm_inner(
+        function,
+        path,
+        pass_pipeline,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Default,
+    )
 }
 
 fn compile_llvm_inner(
@@ -5085,6 +5135,7 @@ fn compile_llvm_inner(
     pass_pipeline: Option<&str>,
     debug_document: Option<(&FunctionDocument, &Path)>,
     target_cpu_profile: Option<(&str, &str)>,
+    optimization_level: OptimizationLevel,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -5118,7 +5169,7 @@ fn compile_llvm_inner(
             &triple,
             &cpu,
             &features,
-            OptimizationLevel::Default,
+            optimization_level,
             RelocMode::PIC,
             CodeModel::Default,
         )
