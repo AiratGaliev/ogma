@@ -15,8 +15,8 @@ use core_ir_lowering::{
     LoweringDecision, NativeFunction,
     compile_cranelift_f64x2_selection_kernel_with_x86_64_baseline,
     compile_cranelift_with_x86_64_baseline, compile_cranelift_with_x86_64_baseline_size,
-    compile_llvm_with_x86_64_baseline_and_passes, compile_llvm_with_x86_64_baseline_size,
-    lower_function,
+    compile_llvm_polling, compile_llvm_with_x86_64_baseline_and_passes,
+    compile_llvm_with_x86_64_baseline_size, lower_function,
 };
 use gimli::{
     Encoding, Format, LineEncoding, LittleEndian,
@@ -58,6 +58,23 @@ struct NativePollObservation {
     calls: u32,
     maximum_work_units: u32,
     terminal_polls: u32,
+}
+
+unsafe extern "C" fn cancel_native_poll(
+    user_data: *mut c_void,
+    work_units: u64,
+    will_continue: u32,
+) -> i32 {
+    if let Some(observation) = unsafe { user_data.cast::<NativePollObservation>().as_mut() } {
+        observation.calls = observation.calls.saturating_add(1);
+        if let Ok(work_units) = u32::try_from(work_units) {
+            observation.maximum_work_units = observation.maximum_work_units.max(work_units);
+        }
+        if will_continue == 0 {
+            observation.terminal_polls = observation.terminal_polls.saturating_add(1);
+        }
+    }
+    23
 }
 
 unsafe extern "C" fn continue_native_poll(
@@ -105,19 +122,29 @@ impl LoadedPolledNative3 {
         })
     }
 
-    fn invoke(&self, arguments: &[f64; 3]) -> Result<(f64, NativePollObservation)> {
+    fn invoke_with_callback(
+        &self,
+        arguments: &[f64; 3],
+        callback: NativePollCallback,
+    ) -> (i32, f64, NativePollObservation) {
         let mut observation = NativePollObservation::default();
         let mut result = f64::NAN;
         let status = unsafe {
             (self.entry)(
                 (&mut observation as *mut NativePollObservation).cast(),
-                continue_native_poll,
+                callback,
                 &mut result,
                 arguments[0],
                 arguments[1],
                 arguments[2],
             )
         };
+        (status, result, observation)
+    }
+
+    fn invoke(&self, arguments: &[f64; 3]) -> Result<(f64, NativePollObservation)> {
+        let (status, result, observation) =
+            self.invoke_with_callback(arguments, continue_native_poll);
         anyhow::ensure!(
             status == 0,
             "native source-loop entry returned poll status {status}"
@@ -579,6 +606,21 @@ fn benchmark_loop_variant(native: &LoadedNative3, arguments: &[f64; 3], iteratio
     started.elapsed().as_nanos() as f64 / iterations as f64
 }
 
+fn benchmark_polled_loop_variant(
+    native: &LoadedPolledNative3,
+    arguments: &[f64; 3],
+    iterations: usize,
+) -> Result<f64> {
+    let started = Instant::now();
+    let mut checksum = 0.0_f64;
+    for _ in 0..iterations {
+        let (value, _) = native.invoke(arguments)?;
+        checksum = black_box(checksum + black_box(value));
+    }
+    black_box(checksum);
+    Ok(started.elapsed().as_nanos() as f64 / iterations as f64)
+}
+
 const SOURCE_LOOP_RANDOM_CASE_COUNT: usize = 256;
 const SOURCE_LOOP_RANDOM_SEED: u64 = 0x4f47_4d41_3632_0001;
 
@@ -681,12 +723,29 @@ fn source_loop_application_eligibility(
                     .starts_with("ogma.native-f64-poll:args=3:return=f64:"),
                 "guarded source-loop object has an unexpected Runtime-polled ABI signature"
             );
+            let llvm_shared_plan = match core_ir_lowering::lower_function_with_number_guard(
+                document,
+            )? {
+                LoweringDecision::Native { function } => *function,
+                LoweringDecision::PortableFallback { reasons } => {
+                    bail!(
+                        "LLVM source-loop poll candidate failed shared Core IR admission: {reasons:#?}"
+                    );
+                }
+            };
+            anyhow::ensure!(
+                llvm_shared_plan.symbol == object.symbol
+                    && llvm_shared_plan.parameters.len() == 3
+                    && llvm_shared_plan.return_type == core_ir_lowering::NativeType::F64,
+                "Cranelift and LLVM polling candidates must use the same guarded native symbol and F64 ABI"
+            );
 
             let shared_path = output_directory.join(format!("{}.so", object.object_id));
             let link_time_ns = link_shared(&[&object_path], &shared_path)?;
             let native = LoadedPolledNative3::load(&shared_path, &object.symbol)?;
             let cases = source_loop_numeric_cases();
             let mut native_execution_cases = Vec::with_capacity(cases.len());
+            let mut cranelift_poll_observations = Vec::with_capacity(cases.len());
             for (case, arguments) in cases.iter().enumerate() {
                 let expected = loop_interpreter_result(documents, "sumFiveMapped", arguments)?;
                 let (actual, observation) = native.invoke(arguments)?;
@@ -701,6 +760,7 @@ fn source_loop_application_eligibility(
                     "Runtime observed {} work units per poll, admission proof declared {work_units}",
                     observation.maximum_work_units
                 );
+                cranelift_poll_observations.push(observation);
                 native_execution_cases.push(json!({
                     "case": case,
                     "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
@@ -712,6 +772,183 @@ fn source_loop_application_eligibility(
                     "matches_interpreter_js_number_semantics": true
                 }));
             }
+            const POLL_WARMUPS: usize = 5;
+            const POLL_SAMPLES: usize = 101;
+            const POLL_ITERATIONS_PER_SAMPLE: usize = 10_000;
+            let llvm_object_path = output_directory.join("source-loop-llvm-polling.o");
+            let llvm_shared_path = output_directory.join("source-loop-llvm-polling.so");
+            let llvm_compile_time_ns =
+                compile_llvm_polling(&llvm_shared_plan, &llvm_object_path, work_units)?;
+            let llvm_object_bytes = fs::metadata(&llvm_object_path)?.len();
+            anyhow::ensure!(
+                llvm_object_bytes > 0 && llvm_compile_time_ns > 0,
+                "LLVM Runtime-polled object must be non-empty and report a positive compile time"
+            );
+            let llvm_link_time_ns = link_shared(&[&llvm_object_path], &llvm_shared_path)?;
+            let llvm_shared_bytes = fs::metadata(&llvm_shared_path)?.len();
+            let llvm_native = LoadedPolledNative3::load(&llvm_shared_path, &object.symbol)?;
+
+            let mut llvm_native_execution_cases = Vec::with_capacity(cases.len());
+            for (case, arguments) in cases.iter().enumerate() {
+                let expected = loop_interpreter_result(documents, "sumFiveMapped", arguments)?;
+                let (actual, observation) = llvm_native.invoke(arguments)?;
+                let cranelift_observation = cranelift_poll_observations[case];
+                anyhow::ensure!(
+                    js_number_equivalent(expected, actual),
+                    "Runtime-polled LLVM source loop diverged from OGMB interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
+                    expected.to_bits(),
+                    actual.to_bits()
+                );
+                anyhow::ensure!(
+                    observation.maximum_work_units == work_units,
+                    "LLVM Runtime observed {} work units per poll, admission proof declared {work_units}",
+                    observation.maximum_work_units
+                );
+                anyhow::ensure!(
+                    observation.calls == cranelift_observation.calls
+                        && observation.terminal_polls == cranelift_observation.terminal_polls,
+                    "LLVM and Cranelift did not poll at equivalent source-loop boundaries on case {case}: LLVM calls/terminal={}/{}, Cranelift={}/{}",
+                    observation.calls,
+                    observation.terminal_polls,
+                    cranelift_observation.calls,
+                    cranelift_observation.terminal_polls
+                );
+                llvm_native_execution_cases.push(json!({
+                    "case": case,
+                    "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
+                    "interpreter_result_bits": format!("0x{:016x}", expected.to_bits()),
+                    "native_result_bits": format!("0x{:016x}", actual.to_bits()),
+                    "poll_callback_calls": observation.calls,
+                    "terminal_poll_calls": observation.terminal_polls,
+                    "observed_maximum_work_units_per_poll": observation.maximum_work_units,
+                    "matches_interpreter_js_number_semantics": true
+                }));
+            }
+
+            // A non-zero Runtime response must be returned unchanged by both native
+            // implementations, and cancellation at entry must prevent the first block.
+            let (cranelift_cancel_status, cranelift_cancel_result, cranelift_cancel_observation) =
+                native.invoke_with_callback(&cases[0], cancel_native_poll);
+            let (llvm_cancel_status, llvm_cancel_result, llvm_cancel_observation) =
+                llvm_native.invoke_with_callback(&cases[0], cancel_native_poll);
+            anyhow::ensure!(
+                cranelift_cancel_status == 23 && llvm_cancel_status == 23,
+                "Cranelift/LLVM must propagate the Runtime cancellation status unchanged (23): got {cranelift_cancel_status}/{llvm_cancel_status}"
+            );
+            anyhow::ensure!(
+                cranelift_cancel_observation.calls == 1 && llvm_cancel_observation.calls == 1,
+                "entry cancellation must stop both candidates before the first Core IR block"
+            );
+            anyhow::ensure!(
+                cranelift_cancel_observation.maximum_work_units == 0
+                    && llvm_cancel_observation.maximum_work_units == 0,
+                "entry cancellation must occur before any Core IR work units are consumed"
+            );
+            anyhow::ensure!(
+                cranelift_cancel_result.is_nan() && llvm_cancel_result.is_nan(),
+                "entry cancellation must not write the native result slot"
+            );
+            let cancellation = json!({
+                "callback_status": 23,
+                "propagated_status": {
+                    "cranelift": cranelift_cancel_status,
+                    "llvm": llvm_cancel_status
+                },
+                "callback_calls_before_return": {
+                    "cranelift": cranelift_cancel_observation.calls,
+                    "llvm": llvm_cancel_observation.calls
+                },
+                "work_units_before_return": {
+                    "cranelift": cranelift_cancel_observation.maximum_work_units,
+                    "llvm": llvm_cancel_observation.maximum_work_units
+                },
+                "result_slot_untouched": {
+                    "cranelift": cranelift_cancel_result.is_nan(),
+                    "llvm": llvm_cancel_result.is_nan()
+                },
+                "both_candidates_cancelled_before_first_core_ir_block": true
+            });
+
+            // Use one callback harness and identical inputs for both compilers. This
+            // isolates the cost of the generated polling entry paths on this workload.
+            for warmup in 0..POLL_WARMUPS {
+                let arguments = &cases[warmup % cases.len()];
+                black_box(benchmark_polled_loop_variant(&native, arguments, 1)?);
+                black_box(benchmark_polled_loop_variant(&llvm_native, arguments, 1)?);
+            }
+            let mut cranelift_poll_timings = Vec::with_capacity(POLL_SAMPLES);
+            let mut llvm_poll_timings = Vec::with_capacity(POLL_SAMPLES);
+            for sample in 0..POLL_SAMPLES {
+                let arguments = &cases[sample % cases.len()];
+                for offset in 0..2 {
+                    if (sample + offset) % 2 == 0 {
+                        cranelift_poll_timings.push(benchmark_polled_loop_variant(
+                            &native,
+                            arguments,
+                            POLL_ITERATIONS_PER_SAMPLE,
+                        )?);
+                    } else {
+                        llvm_poll_timings.push(benchmark_polled_loop_variant(
+                            &llvm_native,
+                            arguments,
+                            POLL_ITERATIONS_PER_SAMPLE,
+                        )?);
+                    }
+                }
+            }
+            anyhow::ensure!(
+                cranelift_poll_timings.len() == POLL_SAMPLES
+                    && llvm_poll_timings.len() == POLL_SAMPLES,
+                "Runtime poll A/B must collect exactly {POLL_SAMPLES} samples per backend"
+            );
+            let runtime_polling_comparison = json!({
+                "same_verified_backend_neutral_core_ir_plan": true,
+                "same_guarded_f64_entry_contract": true,
+                "callback_abi": "extern C fn(user_data: *mut c_void, completed_work_units: u64, will_continue: u32) -> i32; entry ABI=(user_data, callback, result_slot, f64, f64, f64) -> i32",
+                "poll_boundary_policy": "one entry poll before Core IR instructions and one poll after each basic block before its terminator; terminal blocks use will_continue=0; non-zero callback status is returned unchanged",
+                "runtime_callback": "identical continue_native_poll host callback harness for both objects; not the full production EngineApi dispatch path",
+                "max_work_units_per_poll": work_units,
+                "measurement": {
+                    "warmups": POLL_WARMUPS,
+                    "samples": POLL_SAMPLES,
+                    "iterations_per_sample": POLL_ITERATIONS_PER_SAMPLE,
+                    "order": "interleaved AB/BA by sample index",
+                    "measurement_scope": "generated native entry plus identical callback trampoline and observation bookkeeping"
+                },
+                "candidates": {
+                    "cranelift": {
+                        "object_bytes": object.object_size_bytes,
+                        "shared_library_bytes": fs::metadata(&shared_path)?.len(),
+                        "compile_time_ns": object.compile_time_ns,
+                        "link_time_ns": link_time_ns,
+                        "runtime_ns_per_call": {
+                            "p50": percentile(&cranelift_poll_timings, 0.50)?,
+                            "p95": percentile(&cranelift_poll_timings, 0.95)?,
+                            "p99": percentile(&cranelift_poll_timings, 0.99)?,
+                            "sample_count": POLL_SAMPLES,
+                            "iterations_per_sample": POLL_ITERATIONS_PER_SAMPLE,
+                            "raw_samples_ns_per_call": cranelift_poll_timings,
+                            "sample_statistics": sample_statistics(&cranelift_poll_timings)?
+                        }
+                    },
+                    "llvm": {
+                        "object_bytes": llvm_object_bytes,
+                        "shared_library_bytes": llvm_shared_bytes,
+                        "compile_time_ns": llvm_compile_time_ns,
+                        "link_time_ns": llvm_link_time_ns,
+                        "runtime_ns_per_call": {
+                            "p50": percentile(&llvm_poll_timings, 0.50)?,
+                            "p95": percentile(&llvm_poll_timings, 0.95)?,
+                            "p99": percentile(&llvm_poll_timings, 0.99)?,
+                            "sample_count": POLL_SAMPLES,
+                            "iterations_per_sample": POLL_ITERATIONS_PER_SAMPLE,
+                            "raw_samples_ns_per_call": llvm_poll_timings,
+                            "sample_statistics": sample_statistics(&llvm_poll_timings)?
+                        }
+                    }
+                }
+            });
+            drop(llvm_native);
             drop(native);
             fs::remove_dir_all(&output_directory)?;
 
@@ -728,6 +965,19 @@ fn source_loop_application_eligibility(
                 "linked_and_executed_here": true,
                 "native_interpreter_equivalence": true,
                 "native_execution_cases": native_execution_cases,
+                "llvm_polling_candidate": {
+                    "decision": "native_aot_candidate",
+                    "native_object_emitted": true,
+                    "native_object_bytes": llvm_object_bytes,
+                    "native_object_compile_time_ns": llvm_compile_time_ns,
+                    "native_object_link_time_ns": llvm_link_time_ns,
+                    "max_work_units_per_poll": work_units,
+                    "linked_and_executed_here": true,
+                    "native_interpreter_equivalence": true,
+                    "native_execution_cases": llvm_native_execution_cases
+                },
+                "runtime_polling_comparison": runtime_polling_comparison,
+                "runtime_cancellation_equivalence": cancellation,
                 "numeric_corpus": {
                     "edge_case_count": 15,
                     "deterministic_generated_case_count": SOURCE_LOOP_RANDOM_CASE_COUNT,
@@ -2041,6 +2291,28 @@ fn main() -> Result<()> {
                 .context("source loop size optimization profile missing")?,
         )?,
     )?;
+    let runtime_polling_profile_path =
+        artifact_dir.join("ogm62-loop-runtime-polling-ab-profile.json");
+    fs::write(
+        &runtime_polling_profile_path,
+        serde_json::to_vec_pretty(
+            loop_shaped_source_profile
+                .get("application_candidate_eligibility")
+                .and_then(|profile| profile.get("runtime_polling_comparison"))
+                .context("source loop Runtime polling A/B profile missing")?,
+        )?,
+    )?;
+    let runtime_cancellation_path =
+        artifact_dir.join("ogm62-loop-runtime-cancellation-equivalence.json");
+    fs::write(
+        &runtime_cancellation_path,
+        serde_json::to_vec_pretty(
+            loop_shaped_source_profile
+                .get("application_candidate_eligibility")
+                .and_then(|profile| profile.get("runtime_cancellation_equivalence"))
+                .context("source loop Runtime cancellation equivalence missing")?,
+        )?,
+    )?;
     let synthetic_core_ir_loop_profile = run_synthetic_core_ir_loop_profile(&artifact_dir)?;
     let synthetic_loop_profile_path =
         artifact_dir.join("ogm62-synthetic-core-ir-loop-profile.json");
@@ -2590,6 +2862,34 @@ mod tests {
                 "{backend} size-oriented object must define the shared Core IR function symbol"
             );
         }
+        let llvm_zero_budget_object = size_profile_directory.join("source-loop-llvm-zero-budget.o");
+        anyhow::ensure!(
+            compile_llvm_polling(&shared_plan, &llvm_zero_budget_object, 0).is_err()
+                && !llvm_zero_budget_object.exists(),
+            "LLVM Runtime-polled emitter must reject a zero work budget before emitting an object"
+        );
+        let llvm_polling_object = size_profile_directory.join("source-loop-llvm-polling.o");
+        let llvm_polling_compile_ns =
+            compile_llvm_polling(&shared_plan, &llvm_polling_object, work_units)?;
+        anyhow::ensure!(
+            llvm_polling_compile_ns > 0,
+            "LLVM Runtime-polled source-loop object must report non-zero compile time"
+        );
+        let llvm_polling_bytes = fs::read(&llvm_polling_object)
+            .context("LLVM Runtime-polled object must be readable")?;
+        let llvm_polling_file = object::File::parse(llvm_polling_bytes.as_slice())
+            .context("LLVM Runtime-polled object must parse")?;
+        anyhow::ensure!(
+            llvm_polling_file.architecture() == object::Architecture::X86_64
+                && llvm_polling_file.kind() == object::ObjectKind::Relocatable
+                && llvm_polling_file.symbols().any(|symbol| {
+                    symbol.is_definition()
+                        && symbol.name().is_ok_and(|name| {
+                            name == shared_plan.symbol || name == format!("_{}", shared_plan.symbol)
+                        })
+                }),
+            "LLVM Runtime-polled source-loop object must define the shared x86-64 relocatable native symbol"
+        );
         fs::remove_dir_all(&size_profile_directory)?;
 
         let mut forged_guard = (*shared_plan).clone();

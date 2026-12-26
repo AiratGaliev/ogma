@@ -1864,6 +1864,61 @@ jobs:
               item["observed_maximum_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
               for item in native_execution
           )
+          llvm_poll_candidate = application_eligibility["llvm_polling_candidate"]
+          assert llvm_poll_candidate["decision"] == "native_aot_candidate"
+          assert llvm_poll_candidate["native_object_emitted"] is True
+          assert llvm_poll_candidate["native_object_bytes"] > 0
+          assert llvm_poll_candidate["native_object_compile_time_ns"] > 0
+          assert llvm_poll_candidate["native_object_link_time_ns"] > 0
+          assert llvm_poll_candidate["linked_and_executed_here"] is True
+          assert llvm_poll_candidate["native_interpreter_equivalence"] is True
+          assert llvm_poll_candidate["max_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
+          llvm_native_execution = llvm_poll_candidate["native_execution_cases"]
+          assert len(llvm_native_execution) == expected_source_loop_cases
+          assert all(item["matches_interpreter_js_number_semantics"] is True for item in llvm_native_execution)
+          for cranelift_case, llvm_case in zip(native_execution, llvm_native_execution):
+              assert cranelift_case["case"] == llvm_case["case"]
+              assert cranelift_case["arguments_bits"] == llvm_case["arguments_bits"]
+              assert cranelift_case["interpreter_result_bits"] == llvm_case["interpreter_result_bits"]
+              assert cranelift_case["native_result_bits"] == llvm_case["native_result_bits"]
+              assert cranelift_case["poll_callback_calls"] == llvm_case["poll_callback_calls"]
+              assert cranelift_case["terminal_poll_calls"] == llvm_case["terminal_poll_calls"]
+              assert cranelift_case["observed_maximum_work_units_per_poll"] == llvm_case["observed_maximum_work_units_per_poll"]
+          polling_ab = application_eligibility["runtime_polling_comparison"]
+          polling_ab_artifact = json.loads((artifact_dir / "ogm62-loop-runtime-polling-ab-profile.json").read_text(encoding="utf-8"))
+          assert polling_ab_artifact == polling_ab
+          assert polling_ab["same_verified_backend_neutral_core_ir_plan"] is True
+          assert polling_ab["same_guarded_f64_entry_contract"] is True
+          assert "extern C fn" in polling_ab["callback_abi"]
+          assert "after each basic block" in polling_ab["poll_boundary_policy"]
+          assert "not the full production EngineApi dispatch path" in polling_ab["runtime_callback"]
+          assert polling_ab["max_work_units_per_poll"] == application_eligibility["max_work_units_per_poll"]
+          assert polling_ab["measurement"]["warmups"] == 5
+          assert polling_ab["measurement"]["samples"] == 101
+          assert polling_ab["measurement"]["iterations_per_sample"] == 10000
+          assert polling_ab["measurement"]["order"] == "interleaved AB/BA by sample index"
+          assert set(polling_ab["candidates"]) == {"cranelift", "llvm"}
+          for candidate_name, candidate in polling_ab["candidates"].items():
+              assert candidate["object_bytes"] > 0 and candidate["shared_library_bytes"] > 0, candidate_name
+              assert candidate["compile_time_ns"] > 0 and candidate["link_time_ns"] > 0, candidate_name
+              timing = candidate["runtime_ns_per_call"]
+              assert timing["sample_count"] == 101 and timing["iterations_per_sample"] == 10000
+              assert len(timing["raw_samples_ns_per_call"]) == 101
+              assert all(value > 0 for value in timing["raw_samples_ns_per_call"])
+              assert 0 < timing["p50"] <= timing["p95"] <= timing["p99"]
+              stats = timing["sample_statistics"]
+              assert stats["sample_count"] == 101
+              ci = stats["mean_95ci_ns_per_call"]
+              assert ci["lower"] <= stats["mean_ns_per_call"] <= ci["upper"]
+          cancellation = application_eligibility["runtime_cancellation_equivalence"]
+          cancellation_artifact = json.loads((artifact_dir / "ogm62-loop-runtime-cancellation-equivalence.json").read_text(encoding="utf-8"))
+          assert cancellation_artifact == cancellation
+          assert cancellation["callback_status"] == 23
+          assert cancellation["propagated_status"] == {"cranelift": 23, "llvm": 23}
+          assert cancellation["callback_calls_before_return"] == {"cranelift": 1, "llvm": 1}
+          assert cancellation["work_units_before_return"] == {"cranelift": 0, "llvm": 0}
+          assert cancellation["result_slot_untouched"] == {"cranelift": True, "llvm": True}
+          assert cancellation["both_candidates_cancelled_before_first_core_ir_block"] is True
           synthetic_loop = report["synthetic_core_ir_loop_profile"]
           synthetic_loop_artifact = json.loads((artifact_dir / "ogm62-synthetic-core-ir-loop-profile.json").read_text(encoding="utf-8"))
           assert synthetic_loop_artifact == synthetic_loop

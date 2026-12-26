@@ -5066,6 +5066,7 @@ pub fn compile_llvm_with_debug(
         Some((document, repository_root)),
         None,
         OptimizationLevel::Default,
+        None,
     )
 }
 
@@ -5081,6 +5082,7 @@ pub fn compile_llvm_with_passes(
         None,
         None,
         OptimizationLevel::Default,
+        None,
     )
 }
 
@@ -5093,6 +5095,7 @@ pub fn compile_llvm_with_x86_64_baseline(function: &NativeFunction, path: &Path)
         None,
         Some(("x86-64", "")),
         OptimizationLevel::Default,
+        None,
     )
 }
 
@@ -5109,6 +5112,7 @@ pub fn compile_llvm_with_x86_64_baseline_size(
         None,
         Some(("x86-64", "")),
         OptimizationLevel::Less,
+        None,
     )
 }
 
@@ -5126,7 +5130,86 @@ pub fn compile_llvm_with_x86_64_baseline_and_passes(
         None,
         Some(("x86-64", "")),
         OptimizationLevel::Default,
+        None,
     )
+}
+
+/// Compile an LLVM Runtime-polled F64 entry using the same callback ABI and
+/// poll boundaries as the experimental Cranelift application candidate.
+pub fn compile_llvm_polling(
+    function: &NativeFunction,
+    path: &Path,
+    max_work_units_per_poll: u32,
+) -> Result<u64> {
+    ensure!(
+        max_work_units_per_poll > 0,
+        "LLVM polling entry requires a non-zero bounded-work limit"
+    );
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Default,
+        Some(max_work_units_per_poll),
+    )
+}
+
+fn emit_llvm_runtime_poll<'ctx>(
+    builder: &inkwell::builder::Builder<'ctx>,
+    context: &'ctx Context,
+    runtime_context: inkwell::values::PointerValue<'ctx>,
+    poll_callback: inkwell::values::PointerValue<'ctx>,
+    completed_work_units: u32,
+    will_continue: bool,
+    label: &str,
+) -> Result<()> {
+    let pointer_type = context.ptr_type(inkwell::AddressSpace::default());
+    let i32_type = context.i32_type();
+    let callback_type = i32_type.fn_type(
+        &[
+            pointer_type.into(),
+            context.i64_type().into(),
+            i32_type.into(),
+        ],
+        false,
+    );
+    let call = builder.build_indirect_call(
+        callback_type,
+        poll_callback,
+        &[
+            runtime_context.into(),
+            context
+                .i64_type()
+                .const_int(u64::from(completed_work_units), false)
+                .into(),
+            i32_type.const_int(u64::from(will_continue), false).into(),
+        ],
+        &format!("{label}_runtime_poll"),
+    )?;
+    let status = call
+        .try_as_basic_value()
+        .basic()
+        .context("LLVM Runtime poll callback returned no status")?
+        .into_int_value();
+    let succeeded = builder.build_int_compare(
+        IntPredicate::EQ,
+        status,
+        i32_type.const_zero(),
+        &format!("{label}_poll_succeeded"),
+    )?;
+    let parent = builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .context("LLVM Runtime poll has no containing native function")?;
+    let resume = context.append_basic_block(parent, &format!("{label}_poll_resume"));
+    let interrupted = context.append_basic_block(parent, &format!("{label}_poll_interrupted"));
+    builder.build_conditional_branch(succeeded, resume, interrupted)?;
+    builder.position_at_end(interrupted);
+    builder.build_return(Some(&status))?;
+    builder.position_at_end(resume);
+    Ok(())
 }
 
 fn compile_llvm_inner(
@@ -5136,6 +5219,7 @@ fn compile_llvm_inner(
     debug_document: Option<(&FunctionDocument, &Path)>,
     target_cpu_profile: Option<(&str, &str)>,
     optimization_level: OptimizationLevel,
+    polling_work_limit: Option<u32>,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -5179,16 +5263,58 @@ fn compile_llvm_inner(
     let module = context.create_module("ogma_ogm63");
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
-    let parameter_types = function
-        .parameters
-        .iter()
-        .map(|parameter| parameter.value_type.llvm(&context).into())
-        .collect::<Vec<inkwell::types::BasicMetadataTypeEnum>>();
-    let function_type = function
-        .return_type
-        .llvm(&context)
-        .fn_type(&parameter_types, false);
+    let pointer_type = context.ptr_type(inkwell::AddressSpace::default());
+    let polling_entry = polling_work_limit.is_some();
+    if polling_entry {
+        ensure!(
+            function.return_type == NativeType::F64,
+            "LLVM Runtime-polled ABI currently requires an F64 result"
+        );
+    }
+    let mut parameter_types: Vec<inkwell::types::BasicMetadataTypeEnum> =
+        Vec::with_capacity(function.parameters.len() + if polling_entry { 3 } else { 0 });
+    if polling_entry {
+        let poll_parameters: [inkwell::types::BasicMetadataTypeEnum; 3] = [
+            pointer_type.into(),
+            pointer_type.into(),
+            pointer_type.into(),
+        ];
+        parameter_types.extend(poll_parameters);
+    }
+    parameter_types.extend(function.parameters.iter().map(|parameter| {
+        inkwell::types::BasicMetadataTypeEnum::from(parameter.value_type.llvm(&context))
+    }));
+    let return_type: inkwell::types::BasicTypeEnum = if polling_entry {
+        context.i32_type().into()
+    } else {
+        function.return_type.llvm(&context)
+    };
+    let function_type = return_type.fn_type(&parameter_types, false);
     let native_function = module.add_function(&function.symbol, function_type, None);
+    let (runtime_context, poll_callback, result_pointer) = if polling_entry {
+        (
+            Some(
+                native_function
+                    .get_nth_param(0)
+                    .context("LLVM Runtime context parameter missing")?
+                    .into_pointer_value(),
+            ),
+            Some(
+                native_function
+                    .get_nth_param(1)
+                    .context("LLVM Runtime poll callback parameter missing")?
+                    .into_pointer_value(),
+            ),
+            Some(
+                native_function
+                    .get_nth_param(2)
+                    .context("LLVM native result slot parameter missing")?
+                    .into_pointer_value(),
+            ),
+        )
+    } else {
+        (None, None, None)
+    };
 
     let mut llvm_blocks = HashMap::new();
     for block in &function.blocks {
@@ -5213,8 +5339,9 @@ fn compile_llvm_inner(
         .transpose()?;
     let mut values = HashMap::<String, BasicValueEnum>::new();
     for (index, parameter) in function.parameters.iter().enumerate() {
+        let abi_index = index + if polling_entry { 3 } else { 0 };
         let value = native_function
-            .get_nth_param(index as u32)
+            .get_nth_param(abi_index as u32)
             .context("LLVM native function parameter missing")?;
         values.insert(parameter.id.clone(), value);
     }
@@ -5274,6 +5401,19 @@ fn compile_llvm_inner(
     for block in &function.blocks {
         let current = *llvm_blocks.get(&block.id).context("LLVM block missing")?;
         builder.position_at_end(current);
+        if block.id == function.entry_block
+            && let (Some(runtime_context), Some(poll_callback)) = (runtime_context, poll_callback)
+        {
+            emit_llvm_runtime_poll(
+                &builder,
+                &context,
+                runtime_context,
+                poll_callback,
+                0,
+                true,
+                "entry",
+            )?;
+        }
         for instruction in &block.instructions {
             if let Some(debug_info) = debug_info.as_mut() {
                 let source = function
@@ -5459,6 +5599,30 @@ fn compile_llvm_inner(
                 .with_context(|| format!("LLVM source map missing terminator {terminator_id}"))?;
             debug_info.set_location(&builder, &source.source)?;
         }
+
+        if let Some(max_work_units) = polling_work_limit {
+            let completed_work = u32::try_from(block.instructions.len())
+                .context("LLVM native block work count exceeds u32")?
+                .checked_add(1)
+                .context("LLVM native block work count overflow")?;
+            ensure!(
+                completed_work <= max_work_units,
+                "LLVM native block requires {completed_work} work units between polls; maximum is {max_work_units}"
+            );
+            let will_continue = matches!(
+                &block.terminator,
+                NativeTerminator::Jump { .. } | NativeTerminator::Branch { .. }
+            );
+            emit_llvm_runtime_poll(
+                &builder,
+                &context,
+                runtime_context.context("LLVM Runtime context missing for poll")?,
+                poll_callback.context("LLVM Runtime callback missing for poll")?,
+                completed_work,
+                will_continue,
+                &format!("{}_exit", block.id),
+            )?;
+        }
         match &block.terminator {
             NativeTerminator::Jump {
                 target, arguments, ..
@@ -5513,7 +5677,13 @@ fn compile_llvm_inner(
                     .get(value)
                     .copied()
                     .context("LLVM return value missing")?;
-                builder.build_return(Some(&value))?;
+                if polling_entry {
+                    let output = result_pointer.context("LLVM native result slot missing")?;
+                    builder.build_store(output, value)?;
+                    builder.build_return(Some(&context.i32_type().const_zero()))?;
+                } else {
+                    builder.build_return(Some(&value))?;
+                }
             }
             NativeTerminator::Unreachable { .. } => {
                 builder.build_unreachable()?;
