@@ -1857,6 +1857,7 @@ jobs:
               assert portable_cases[case_name]["matches_expected"] is True, case_name
           assert portable_cases["direct_call"]["matches_expected"] is True
           assert "EngineApi capability" in portable_cases["host_capability_call"]["execution"]
+          expected_source_loop_cases = 15 + 256
           native_coverage = {
               entry["function"]: entry
               for entry in source_coverage["native_candidate_execution"]
@@ -1894,7 +1895,6 @@ jobs:
           assert size_profile["decision"] == "native_loop_size_profile_measured"
           assert size_profile["optimization_goal"] == "size"
           assert size_profile["same_verified_native_plan_for_both_candidates"] is True
-          expected_source_loop_cases = 15 + 256
           assert size_profile["case_count"] == expected_source_loop_cases
           assert len(size_profile["correctness"]) == expected_source_loop_cases * 2
           assert all(item["matches_interpreter_js_number_semantics"] is True for item in size_profile["correctness"])
