@@ -1,1 +1,1 @@
-function sample(left, right) { let temporary = left; return temporary === right ? left : right; }
+function sample(left, right) { let temporary = right; return temporary; }
