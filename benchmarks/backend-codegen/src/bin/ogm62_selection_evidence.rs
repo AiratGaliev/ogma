@@ -570,8 +570,11 @@ fn compile_frontend_source(
     source_path: &str,
     source_text: &str,
 ) -> Result<Vec<FunctionDocument>> {
+    // Make production frontend identity and source byte offsets independent of
+    // Git's core.autocrlf setting on Windows versus LF checkouts on Linux/macOS.
+    let normalized_source = source_text.replace("\r\n", "\n").replace('\r', "\n");
     let allocator = Allocator::default();
-    let source = FrontendSourceFile::new(source_id, source_path, None, source_text)
+    let source = FrontendSourceFile::new(source_id, source_path, None, normalized_source.as_str())
         .with_context(|| format!("construct production source {source_path}"))?;
     let parsed = parse_typescript(&allocator, &source, ParseRequestOptions::default(), false)
         .map_err(|error| anyhow!("production frontend failed to parse {source_path}: {error:?}"))?;
@@ -3729,6 +3732,28 @@ mod tests {
                 .iter()
                 .any(|reason| reason.code == "native.lexical_environment_fallback"),
             "Cranelift candidate and shared lowerer must keep store-only Dynamic/Boxed bindings portable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn production_frontend_normalizes_crlf_and_lf_to_identical_core_ir() -> anyhow::Result<()> {
+        let source = include_str!("../../sources/ogm62-semantic-coverage.ts");
+        let crlf = source.replace('\n', "\r\n");
+        let lf_documents = compile_frontend_source(
+            "ogm62-semantic-coverage",
+            SEMANTIC_COVERAGE_SOURCE_PATH,
+            source,
+        )?;
+        let crlf_documents = compile_frontend_source(
+            "ogm62-semantic-coverage",
+            SEMANTIC_COVERAGE_SOURCE_PATH,
+            &crlf,
+        )?;
+        assert_eq!(
+            serde_json::to_value(lf_documents)?,
+            serde_json::to_value(crlf_documents)?,
+            "frontend source identity and Core IR source offsets must not depend on checkout line endings"
         );
         Ok(())
     }
