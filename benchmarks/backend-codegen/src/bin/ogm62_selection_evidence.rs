@@ -3739,11 +3739,12 @@ mod tests {
     #[test]
     fn production_frontend_normalizes_crlf_and_lf_to_identical_core_ir() -> anyhow::Result<()> {
         let source = include_str!("../../sources/ogm62-semantic-coverage.ts");
-        let crlf = source.replace('\n', "\r\n");
+        let lf_source = source.replace("\r\n", "\n").replace('\r', "\n");
+        let crlf = lf_source.replace('\n', "\r\n");
         let lf_documents = compile_frontend_source(
             "ogm62-semantic-coverage",
             SEMANTIC_COVERAGE_SOURCE_PATH,
-            source,
+            &lf_source,
         )?;
         let crlf_documents = compile_frontend_source(
             "ogm62-semantic-coverage",

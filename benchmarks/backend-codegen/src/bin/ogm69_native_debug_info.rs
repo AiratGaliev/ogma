@@ -228,7 +228,7 @@ fn run_host_and_split_symbols(
     );
     // The ELF symbol address may point at an unannotated machine prologue.
     // Resolve an address in the middle of this verified function body instead.
-    // This fixture's Core IR spans all refer to branch.js line 1.
+    // This fixture's Core IR spans all refer to branch-local.js line 1.
     let source_address = address
         .checked_add(u64::from(function_size / 2))
         .context("native source lookup address overflow")?;
@@ -247,7 +247,7 @@ fn run_host_and_split_symbols(
         "addr2line",
     )?;
     ensure!(
-        resolved.contains("ogma_ogm63_fn0") && resolved.contains("branch.js:"),
+        resolved.contains("ogma_ogm63_fn0") && resolved.contains("branch-local.js:"),
         "native crash/stack address did not resolve through the stripped executable's debuglink: {resolved}"
     );
 
