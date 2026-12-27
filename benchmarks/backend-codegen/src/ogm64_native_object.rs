@@ -666,10 +666,16 @@ pub fn rustc_cargo_path(path: &Path, target_triple: &str) -> PathBuf {
 pub fn rustc_link_arg_path(path: &Path, target_triple: &str) -> String {
     let normalized_path = rustc_cargo_path(path, target_triple);
     let path = normalized_path.to_string_lossy();
-    if target_triple.ends_with("-windows-msvc") {
-        path.replace('\\', "/")
-    } else {
+    if !target_triple.ends_with("-windows-msvc") {
+        return path.into_owned();
+    }
+
+    // A leading //server/share can be parsed by link.exe as an option.
+    // Keep UNC paths in native form while using forward slashes for drive paths.
+    if path.starts_with(r"\\") || path.starts_with("//") {
         path.into_owned()
+    } else {
+        path.replace('\\', "/")
     }
 }
 
@@ -1002,6 +1008,21 @@ mod tests {
         assert_eq!(
             rustc_link_arg_path(path, "x86_64-pc-windows-msvc"),
             "D:/ogm64-proof/cranelift/ogma-native.obj"
+        );
+    }
+
+    #[test]
+    fn msvc_link_argument_preserves_unc_paths() {
+        let path = Path::new(r"\\build-host\ogma\cranelift\ogma-native.obj");
+        assert_eq!(
+            rustc_link_arg_path(path, "x86_64-pc-windows-msvc"),
+            r"\\build-host\ogma\cranelift\ogma-native.obj"
+        );
+
+        let verbatim = Path::new(r"\\?\UNC\build-host\ogma\cranelift\ogma-native.obj");
+        assert_eq!(
+            rustc_link_arg_path(verbatim, "x86_64-pc-windows-msvc"),
+            r"\\build-host\ogma\cranelift\ogma-native.obj"
         );
     }
 

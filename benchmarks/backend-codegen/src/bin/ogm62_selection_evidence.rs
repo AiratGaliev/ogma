@@ -2846,6 +2846,15 @@ fn vector_fp_instruction_lines(assembly: &str) -> Vec<String> {
         .collect()
 }
 
+fn target_cpu_metadata() -> JsonValue {
+    json!({
+        "minimum_target_cpu": "x86-64 generic / SSE2",
+        "cranelift_target_detection": "fixed x86-64 architecture baseline via cranelift_codegen::isa::lookup(HOST); host CPUID extensions are not enabled",
+        "llvm_target_detection": "fixed x86-64 CPU with an empty feature string; host CPU name and feature autodetection are not used",
+        "host_cpu_features_used_for_codegen": false
+    })
+}
+
 fn host_cpu_details() -> Result<JsonValue> {
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").context("read Linux host CPU metadata")?;
     let model = cpuinfo
@@ -2871,13 +2880,12 @@ fn host_cpu_details() -> Result<JsonValue> {
             })
         })
         .context("Linux /proc/cpuinfo has no CPU flags")?;
-    Ok(json!({
-        "model": model,
-        "flags": flags,
-        "source": "/proc/cpuinfo",
-        "cranelift_target_detection": "cranelift_native host autodetection",
-        "llvm_target_detection": "LLVM TargetMachine host CPU name and feature set"
-    }))
+    let mut metadata = target_cpu_metadata();
+    metadata["model"] = json!(model);
+    metadata["flags"] = json!(flags);
+    metadata["source"] = json!("/proc/cpuinfo");
+    metadata["host_cpu_metadata_is_provenance_only"] = json!(true);
+    Ok(metadata)
 }
 
 fn percentile(samples: &[f64], percentile: f64) -> Result<f64> {
@@ -3409,6 +3417,26 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_report_uses_the_fixed_generic_x86_64_baseline() {
+        let metadata = target_cpu_metadata();
+        assert_eq!(metadata["minimum_target_cpu"], "x86-64 generic / SSE2");
+        assert_eq!(metadata["host_cpu_features_used_for_codegen"], false);
+        assert!(
+            metadata["cranelift_target_detection"]
+                .as_str()
+                .is_some_and(|value| value.contains("isa::lookup(HOST)"))
+        );
+        assert!(
+            metadata["llvm_target_detection"]
+                .as_str()
+                .is_some_and(|value| value.contains("empty feature string"))
+        );
+        let serialized = metadata.to_string();
+        assert!(!serialized.contains("cranelift_native"));
+        assert!(!serialized.contains("host CPU name and feature set"));
+    }
     use anyhow::Context as _;
     #[test]
     fn source_loop_numeric_corpus_is_deterministic_and_covers_js_number_edges() {
