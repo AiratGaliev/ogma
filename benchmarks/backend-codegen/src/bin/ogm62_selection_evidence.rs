@@ -888,7 +888,8 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
             decision,
             shared_fallback_reason_codes,
             candidate_fallback_reason_codes,
-            fallback_diagnostic_codes_identical,
+            fallback_diagnostic_multisets_identical,
+            fallback_diagnostic_code_sets_identical,
         ) = match (shared_decision, candidate_decision) {
             (
                 LoweringDecision::Native {
@@ -950,6 +951,7 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
                     Vec::<String>::new(),
                     Vec::<String>::new(),
                     true,
+                    true,
                 )
             }
             (
@@ -970,12 +972,22 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
                     .collect::<Vec<_>>();
                 shared_codes.sort();
                 candidate_codes.sort();
-                let diagnostics_match = shared_codes == candidate_codes;
+                let diagnostic_multisets_match = shared_codes == candidate_codes;
+                let shared_code_set = shared_codes
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let candidate_code_set = candidate_codes
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let diagnostic_code_sets_match = shared_code_set == candidate_code_set;
                 (
                     "portable_fallback".to_owned(),
                     shared_codes,
                     candidate_codes,
-                    diagnostics_match,
+                    diagnostic_multisets_match,
+                    diagnostic_code_sets_match,
                 )
             }
             (shared, candidate) => bail!(
@@ -1013,7 +1025,9 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
             "source_identity": source_identity,
             "decision": decision,
             "same_backend_neutral_and_cranelift_candidate_admission": true,
-            "fallback_diagnostic_codes_identical": fallback_diagnostic_codes_identical,
+            "fallback_diagnostic_codes_identical": fallback_diagnostic_multisets_identical,
+            "fallback_diagnostic_multisets_identical": fallback_diagnostic_multisets_identical,
+            "fallback_diagnostic_code_sets_identical": fallback_diagnostic_code_sets_identical,
             "shared_fallback_reason_codes": shared_fallback_reason_codes,
             "candidate_fallback_reason_codes": candidate_fallback_reason_codes,
             "core_ir_blocks": document.function.blocks.len(),
@@ -1093,7 +1107,9 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
             "admission": row["decision"],
             "shared_fallback_reason_codes": row["shared_fallback_reason_codes"],
             "candidate_fallback_reason_codes": row["candidate_fallback_reason_codes"],
-            "fallback_diagnostic_codes_identical": row["fallback_diagnostic_codes_identical"]
+            "fallback_diagnostic_codes_identical": row["fallback_diagnostic_codes_identical"],
+            "fallback_diagnostic_multisets_identical": row["fallback_diagnostic_multisets_identical"],
+            "fallback_diagnostic_code_sets_identical": row["fallback_diagnostic_code_sets_identical"]
         }));
     }
 
@@ -1263,8 +1279,23 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
             .collect::<Vec<_>>(),
         "fallback_diagnostic_mismatch_count": document_rows
             .iter()
-            .filter(|row| row["fallback_diagnostic_codes_identical"] == false)
+            .filter(|row| row["fallback_diagnostic_multisets_identical"] == false)
             .count(),
+        "fallback_diagnostic_multiset_mismatch_documents": document_rows
+            .iter()
+            .filter(|row| row["fallback_diagnostic_multisets_identical"] == false)
+            .filter_map(|row| row["function"].as_str())
+            .collect::<Vec<_>>(),
+        "fallback_diagnostic_code_set_mismatch_documents": document_rows
+            .iter()
+            .filter(|row| row["fallback_diagnostic_code_sets_identical"] == false)
+            .filter_map(|row| row["function"].as_str())
+            .collect::<Vec<_>>(),
+        "fallback_diagnostic_code_set_mismatch_count": document_rows
+            .iter()
+            .filter(|row| row["fallback_diagnostic_code_sets_identical"] == false)
+            .count(),
+        "fallback_diagnostic_comparison_policy": "Admission parity is a hard gate. Exact reason-code multisets are reported separately from unique reason-code sets so repeated instruction-level diagnostics are not confused with distinct fallback policy differences.",
         "category_coverage": categories,
         "document_classifications": document_rows,
         "native_candidate_execution": native_candidate_execution,
@@ -3307,6 +3338,23 @@ fn main() -> Result<()> {
         );
     }
     let host_cpu = host_cpu_details()?;
+    let ogm64_target_matrix_result =
+        std::env::var("OGM64_TARGET_MATRIX_RESULT").unwrap_or_else(|_| "not_available".to_owned());
+    let ogm64_candidate_matrix_validated = ogm64_target_matrix_result == "success";
+    let candidate_validation_status = if ogm64_candidate_matrix_validated {
+        "candidate object/link/execute validated on the exact PR head; production support remains unclaimed under NO_GO"
+    } else {
+        "approved target; exact-head OGM-64 candidate validation pending or failed"
+    };
+    let validated_candidate_targets = if ogm64_candidate_matrix_validated {
+        vec![
+            "x86_64-pc-windows-msvc",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+        ]
+    } else {
+        Vec::new()
+    };
     let report = json!({
         "schema": "ogma.native-backend-selection-evidence",
         "version": 1,
@@ -3316,6 +3364,54 @@ fn main() -> Result<()> {
         "decision": "NO_GO",
         "production_backend_selected": false,
         "production_codegen_dependency_added": false,
+        "no_go_reasons": [
+            {
+                "gate": "representative_consumer_native_execution",
+                "status": "not_met",
+                "evidence": "The pinned Brick Breaker module contains 16 functions; the current general OGM-63 lowerer admits 0/16 to the native candidate. A separately extracted numeric leaf host-slice is not the complete EngineApi game lifecycle.",
+                "required_evidence": "At least one representative consumer function must execute through the actual EngineApi, Engine, Runtime and host lifecycle with a verified native dispatch, while unsupported game functions retain OGMB fallback."
+            },
+            {
+                "gate": "whole_consumer_cost_model",
+                "status": "not_measured",
+                "evidence": "Current measurements cover paired numeric kernels, a guarded source-loop native entry and bounded host slices; they do not measure whole-consumer cold start, p50/p95/p99, peak compiler/runtime memory, heap/GC, helper/boxing costs or deployed package size.",
+                "required_evidence": "Run the same pinned consumer and inputs through the full interpreter and hybrid application profiles and report build, link, startup, runtime, memory, GC, boundary and package costs with raw samples."
+            },
+            {
+                "gate": "production_relevant_memory_simd",
+                "status": "not_met",
+                "evidence": "The explicit Cranelift F64X2 experiment is a register-only kernel without TypedArray memory, alias/type/bounds guards or runtime fallback. LLVM auto-vectorization is measured separately; it does not establish a guarded production memory vectorization path.",
+                "required_evidence": "Use identical scalar Core IR representing a supported memory workload; prove numerical semantics, alias/type/bounds guards, scalar tails, fallback and machine instructions on the declared target baseline."
+            },
+            {
+                "gate": "general_tier_transition_and_debugger_lifecycle",
+                "status": "partial",
+                "evidence": "The current native js.call, callback, GC-root, budget and DWARF proofs are bounded profiles. They do not establish general closures, host.call, construct, local exception handlers, optimized-frame reconstruction or source-level stepping in a supported IDE.",
+                "required_evidence": "Complete the owning OGM-66/67/69/70/71 acceptance contracts and exercise mixed execution, debugger pause/step/locals, GC while paused, cancellation, detach and teardown."
+            },
+            {
+                "gate": "production_target_support",
+                "status": "not_selected",
+                "evidence": "Candidate COFF/ELF/Mach-O object/link/execute proof passed for the approved x64 validation scope on this exact PR head, but the backend decision remains NO_GO and the production-native target matrix is therefore intentionally empty. AArch64 has no candidate execution proof and no physical low-/mid-range ARM64 run exists.",
+                "required_evidence": "Select a production backend only after all correctness and consumer gates pass; validate any additional claimed architecture and physical low-end ARM64 before declaring it supported."
+            },
+            {
+                "gate": "fallback_diagnostic_policy_parity",
+                "status": "partial",
+                "evidence": "Both lowerers agree on native-versus-portable admission for every production-source coverage document. After aligning the property-write reason code, one unique reason-code-set difference remains for the synthetic <program> root; repeated instruction-level diagnostic counts are reported separately.",
+                "required_evidence": "Reconcile the remaining program-root return-signature diagnostic or document its backend-specific semantics with a focused regression and explicit reviewer acknowledgement."
+            },
+            {
+                "gate": "toolchain_and_dependency_maintenance",
+                "status": "partial",
+                "evidence": "Exact Rust, Cranelift and LLVM versions plus package footprint and runtime dependency isolation are recorded; this is not a complete transitive license/MSRV/legal and production toolchain maintenance review.",
+                "required_evidence": "Complete and review the transitive dependency license, MSRV, vulnerability and toolchain maintenance matrix before a production backend GO."
+            }
+        ],
+        "next_review_point": {
+            "trigger": "Re-evaluate the backend decision only after a pinned exact-head run demonstrates a representative consumer native dispatch and whole-consumer cost model, memory-SIMD evidence where the supported compatibility profile allows it, complete owning-task transitions/debugger/equivalence acceptance, and a ratified target matrix.",
+            "required_policy": "If neither candidate passes all hard correctness and product gates, retain NO_GO; do not add a production codegen crate or backend dependency."
+        },
         "workload": {
             "kind": "direct canonical Core IR synthetic scalar fixture",
             "function": function.name,
@@ -3373,20 +3469,27 @@ fn main() -> Result<()> {
         },
         "target_matrix": {
             "initial_production_native_target_matrix": [],
-            "decision": "The initial product target scope is approved; production support remains unclaimed until exact-target link/execute evidence and one backend selection are accepted.",
+            "decision": "NO_GO keeps the production support matrix empty. The approved x64 candidate-validation scope is recorded separately and does not imply production support.",
             "proof_target": "x86_64-unknown-linux-gnu",
             "verified_candidates": ["cranelift", "llvm"],
+            "ogm64_target_matrix_ci_result": ogm64_target_matrix_result,
+            "ogm64_target_matrix_passed_on_exact_head": ogm64_candidate_matrix_validated,
+            "validated_candidate_targets": validated_candidate_targets,
             "approved_initial_native_target_scope": [
-                {"triple": "x86_64-pc-windows-msvc", "object_format": "Coff", "status": "approved; validation pending", "cpu_baseline": "x86-64; SSE2"},
-                {"triple": "x86_64-unknown-linux-gnu", "object_format": "Elf", "status": "approved; Linux host proof exists, generic-baseline rerun pending", "cpu_baseline": "x86-64; SSE2"},
-                {"triple": "x86_64-apple-darwin", "object_format": "MachO", "status": "approved; validation pending", "cpu_baseline": "x86-64; SSE2"}
+                {"triple": "x86_64-pc-windows-msvc", "object_format": "Coff", "status": candidate_validation_status, "cpu_baseline": "x86-64; SSE2"},
+                {"triple": "x86_64-unknown-linux-gnu", "object_format": "Elf", "status": candidate_validation_status, "cpu_baseline": "x86-64; SSE2"},
+                {"triple": "x86_64-apple-darwin", "object_format": "MachO", "status": candidate_validation_status, "cpu_baseline": "x86-64; SSE2"}
             ],
             "unverified_targets": [
                 "aarch64-unknown-linux-gnu",
                 "aarch64-apple-darwin"
             ],
             "minimum_cpu_baselines": "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled",
-            "target_validation": "delegated to the exact-head OGM-64 target job matrix in this workflow run; this report does not itself authorize production support",
+            "target_validation": if ogm64_candidate_matrix_validated {
+                "The exact-head OGM-64 CI matrix completed successfully for Windows MSVC, Linux GNU and Intel macOS. This validates bounded candidate object/link/execute feasibility only; the production target matrix remains empty while the backend decision is NO_GO."
+            } else {
+                "The exact-head OGM-64 CI matrix did not report success; candidate target validation is pending or failed. The production target matrix remains empty."
+            },
             "physical_low_mid_range_arm64": "deferred; Native AOT remains unsupported until physical-device validation",
             "low_mid_range_arm64": "conditional / not measured on physical hardware",
             "portable_interpreter_support_is_separate": true
@@ -3811,15 +3914,27 @@ mod tests {
         );
         assert_eq!(
             report["fallback_diagnostic_mismatch_documents"],
-            json!([
-                "<program>",
-                "<arrow@710>",
-                "coveragePropertyWrite",
-                "coverageHostCall"
-            ]),
-            "only the reviewed synthetic-root, closure, property-write and host-call diagnostic granularity differences are accepted"
+            json!(["<program>", "<arrow@710>", "coverageHostCall"]),
+            "multiset differences must remain visible rather than being hidden by set comparison"
         );
-        assert_eq!(report["fallback_diagnostic_mismatch_count"], 4);
+        assert_eq!(report["fallback_diagnostic_mismatch_count"], 3);
+        assert_eq!(
+            report["fallback_diagnostic_code_set_mismatch_documents"],
+            json!(["<program>"]),
+            "the remaining unique reason-code difference is the candidate's stricter program return-signature diagnostic"
+        );
+        assert_eq!(report["fallback_diagnostic_code_set_mismatch_count"], 1);
+        let property_write = report["category_coverage"]
+            .as_array()
+            .and_then(|categories| {
+                categories
+                    .iter()
+                    .find(|row| row["category"] == "dynamic_property_write")
+            });
+        assert_eq!(
+            property_write.map(|row| row["fallback_diagnostic_code_sets_identical"].clone()),
+            Some(json!(true))
+        );
 
         assert_eq!(
             report["category_coverage"].as_array().map(Vec::len),

@@ -1638,6 +1638,7 @@ jobs:
     env:
       LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
       CARGO_TARGET_DIR: target-ogm62
+      OGM64_TARGET_MATRIX_RESULT: ${{ needs.ogm64-native-object-link-proof.result }}
     steps:
       - name: Checkout exact tested PR head
         uses: actions/checkout@v4
@@ -1704,6 +1705,7 @@ jobs:
           set -euo pipefail
           python3 - "$RUNNER_TEMP/ogm62-selection-evidence.json" "$EXPECTED_HEAD_SHA" "$RUNNER_TEMP/ogm62-selection-artifacts" <<'PY'
           import json
+          import os
           import pathlib
           import sys
           report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -1716,6 +1718,31 @@ jobs:
           assert report["decision"] == "NO_GO"
           assert report["production_backend_selected"] is False
           assert report["production_codegen_dependency_added"] is False
+          no_go_reasons = {item["gate"]: item for item in report["no_go_reasons"]}
+          assert {
+              "representative_consumer_native_execution",
+              "whole_consumer_cost_model",
+              "production_relevant_memory_simd",
+              "general_tier_transition_and_debugger_lifecycle",
+              "production_target_support",
+              "fallback_diagnostic_policy_parity",
+              "toolchain_and_dependency_maintenance",
+          } == set(no_go_reasons)
+          assert report["next_review_point"]["trigger"]
+          assert "retain NO_GO" in report["next_review_point"]["required_policy"]
+          assert os.environ["OGM64_TARGET_MATRIX_RESULT"] == "success"
+          target_matrix = report["target_matrix"]
+          assert target_matrix["ogm64_target_matrix_ci_result"] == "success"
+          assert target_matrix["ogm64_target_matrix_passed_on_exact_head"] is True
+          assert target_matrix["initial_production_native_target_matrix"] == []
+          assert set(target_matrix["validated_candidate_targets"]) == {
+              "x86_64-pc-windows-msvc",
+              "x86_64-unknown-linux-gnu",
+              "x86_64-apple-darwin",
+          }
+          for target in target_matrix["approved_initial_native_target_scope"]:
+              assert "candidate object/link/execute validated on the exact PR head" in target["status"]
+              assert "production support remains unclaimed" in target["status"]
           workload = report["workload"]
           assert workload["kind"] == "direct canonical Core IR synthetic scalar fixture"
           assert workload["core_ir_operations"] == 15
@@ -1826,9 +1853,11 @@ jobs:
               assert entry["decision"] in {"native", "portable_fallback"}
               assert isinstance(entry["shared_fallback_reason_codes"], list)
               assert isinstance(entry["candidate_fallback_reason_codes"], list)
-              assert entry["fallback_diagnostic_codes_identical"] is (
-                  entry["shared_fallback_reason_codes"] == entry["candidate_fallback_reason_codes"]
-              )
+              shared_reasons = entry["shared_fallback_reason_codes"]
+              candidate_reasons = entry["candidate_fallback_reason_codes"]
+              assert entry["fallback_diagnostic_codes_identical"] is (shared_reasons == candidate_reasons)
+              assert entry["fallback_diagnostic_multisets_identical"] is (shared_reasons == candidate_reasons)
+              assert entry["fallback_diagnostic_code_sets_identical"] is (set(shared_reasons) == set(candidate_reasons))
               assert entry["core_ir_blocks"] > 0
               assert entry["core_ir_operation_count"] > 0
               assert entry["core_ir_operations"]
@@ -1840,9 +1869,21 @@ jobs:
           assert source_coverage["fallback_diagnostic_mismatch_documents"] == [
               "<program>",
               "<arrow@710>",
-              "coveragePropertyWrite",
               "coverageHostCall",
           ]
+          multiset_mismatch_documents = [
+              entry["function"] for entry in source_coverage["document_classifications"]
+              if entry["fallback_diagnostic_multisets_identical"] is False
+          ]
+          assert multiset_mismatch_documents == ["<program>", "<arrow@710>", "coverageHostCall"]
+          code_set_mismatch_documents = [
+              entry["function"] for entry in source_coverage["document_classifications"]
+              if entry["fallback_diagnostic_code_sets_identical"] is False
+          ]
+          assert source_coverage["fallback_diagnostic_code_set_mismatch_documents"] == ["<program>"]
+          assert code_set_mismatch_documents == ["<program>"]
+          assert source_coverage["fallback_diagnostic_code_set_mismatch_count"] == 1
+          assert coverage_categories["dynamic_property_write"]["fallback_diagnostic_code_sets_identical"] is True
           portable_cases = source_coverage["portable_interpreter_executed_cases"]
           for case_name in (
               "numeric_control_flow",

@@ -1749,9 +1749,13 @@ fn lower_function_internal(
                 "native.element_shape_guard_fallback",
                 "Computed element reads require a verified element-kind/bounds/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
             )),
-            "js.set_property" | "js.set_element" => Some((
+            "js.set_property" => Some((
+                "native.property_write_guard_fallback",
+                "Only a static named write to a proven ObjectRef/ArrayRef/FunctionRef receiver with a boxed value can use the shared Runtime helper; unproven receivers and unsupported object semantics remain portable.",
+            )),
+            "js.set_element" => Some((
                 "native.dynamic_property_write_fallback",
-                "Property writes require descriptor/prototype semantics, mutation tracking and a generic Runtime helper path; retain the operation on portable OGMB.",
+                "Computed element writes require a verified element-kind/bounds/prototype guard, mutation tracking and a generic Runtime miss path; retain the operation on portable OGMB.",
             )),
             "js.add" if !numeric_arithmetic_has_proven_f64_operands(instruction, &facts) => Some((
                 "native.dynamic_add_fallback",
