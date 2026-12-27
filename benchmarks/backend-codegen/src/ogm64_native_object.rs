@@ -6,7 +6,10 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// Stable identifier for the native object sidecar manifest.
 pub const NATIVE_OBJECT_FORMAT: &str = "ogma.native-object";
@@ -637,6 +640,39 @@ pub fn unsupported_required_symbols(
         .collect()
 }
 
+/// Removes Windows verbatim path prefixes before passing paths through Cargo/rustc.
+///
+/// Cargo accepts ordinary drive and UNC paths, while the extended `\\?\`
+/// prefix can interact poorly with MSVC linker argument handling.
+pub fn rustc_cargo_path(path: &Path, target_triple: &str) -> PathBuf {
+    let path = path.to_string_lossy();
+    if !target_triple.ends_with("-windows-msvc") {
+        return PathBuf::from(path.as_ref());
+    }
+
+    if let Some(unc_path) = path.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc_path}"))
+    } else if let Some(drive_path) = path.strip_prefix(r"\\?\") {
+        PathBuf::from(drive_path)
+    } else {
+        PathBuf::from(path.as_ref())
+    }
+}
+
+/// Formats an object path for `rustc -C link-arg` on the requested target.
+///
+/// MSVC accepts forward slashes in object paths. Use them in linker arguments
+/// so the complete object path survives rustc's Windows linker argument handling.
+pub fn rustc_link_arg_path(path: &Path, target_triple: &str) -> String {
+    let normalized_path = rustc_cargo_path(path, target_triple);
+    let path = normalized_path.to_string_lossy();
+    if target_triple.ends_with("-windows-msvc") {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
+}
+
 /// Formats linker failures with the inputs needed to reproduce the failed invocation.
 pub fn format_link_failure(
     backend: &str,
@@ -940,6 +976,42 @@ mod tests {
         let error = inspect_object(b"OGMB\x01\x00\x00\x00not-an-object")
             .expect_err("portable bytecode must not parse as a native object");
         assert!(error.to_string().contains("parse target-native object"));
+    }
+
+    #[test]
+    fn msvc_cargo_path_strips_drive_verbatim_prefix() {
+        let path = Path::new(r"\\?\D:\ogm64-proof\cranelift\ogma-native.obj");
+        assert_eq!(
+            rustc_cargo_path(path, "x86_64-pc-windows-msvc"),
+            PathBuf::from(r"D:\ogm64-proof\cranelift\ogma-native.obj")
+        );
+    }
+
+    #[test]
+    fn msvc_cargo_path_converts_verbatim_unc_prefix() {
+        let path = Path::new(r"\\?\UNC\build-host\ogma\ogma-native.obj");
+        assert_eq!(
+            rustc_cargo_path(path, "x86_64-pc-windows-msvc"),
+            PathBuf::from(r"\\build-host\ogma\ogma-native.obj")
+        );
+    }
+
+    #[test]
+    fn msvc_link_argument_normalizes_windows_object_paths() {
+        let path = Path::new(r"D:\ogm64-proof\cranelift\ogma-native.obj");
+        assert_eq!(
+            rustc_link_arg_path(path, "x86_64-pc-windows-msvc"),
+            "D:/ogm64-proof/cranelift/ogma-native.obj"
+        );
+    }
+
+    #[test]
+    fn non_msvc_link_argument_preserves_native_object_paths() {
+        let path = Path::new("/tmp/ogm64-proof/cranelift/ogma-native.o");
+        assert_eq!(
+            rustc_link_arg_path(path, "x86_64-unknown-linux-gnu"),
+            "/tmp/ogm64-proof/cranelift/ogma-native.o"
+        );
     }
 
     #[test]

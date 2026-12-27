@@ -14,8 +14,8 @@ mod ogm64_native_object;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use core_ir_lowering::{LoweringDecision, lower_function};
 use ogm64_native_object::{
-    LinkRecord, NativeObjectManifest, RuntimeAbiVersion, format_link_failure,
-    unsupported_required_symbols,
+    LinkRecord, NativeObjectManifest, RuntimeAbiVersion, format_link_failure, rustc_cargo_path,
+    rustc_link_arg_path, unsupported_required_symbols,
 };
 use ogma_core_ir::{FunctionDocument, parse_and_verify};
 use serde_json::{Value as JsonValue, json};
@@ -26,10 +26,11 @@ use std::{
 };
 
 fn repository_root() -> Result<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .context("resolve repository root")
+        .context("resolve repository root")?;
+    Ok(rustc_cargo_path(&root, &target_lexicon::HOST.to_string()))
 }
 
 fn parse_arguments() -> Result<(PathBuf, String)> {
@@ -193,7 +194,10 @@ fn compile_and_run_rust_host(
         "--locked".to_owned(),
         "--".to_owned(),
         "-C".to_owned(),
-        format!("link-arg={}", object_path.display()),
+        format!(
+            "link-arg={}",
+            rustc_link_arg_path(object_path, target_triple)
+        ),
     ];
     let output = Command::new(&cargo)
         .args(&arguments)
