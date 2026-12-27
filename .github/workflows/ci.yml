@@ -1682,6 +1682,38 @@ jobs:
             hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime \
             --exact --nocapture 2>&1 | tee "$evidence_log"
           grep -Fq "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK" "$evidence_log"
+          python3 - "$evidence_log" "$GITHUB_ENV" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          evidence = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          match = re.search(
+              r"OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK\s+"
+              r"native_leaf=(\S+)\s+host_module=(\S+)\s+"
+              r"host_calls=(\d+)\s+native_functions=(\d+)\s+"
+              r"native_dispatches=(\d+)\s+portable_wrapper=(true|false)\s+"
+              r"boundary_guards=(true|false)",
+              evidence,
+          )
+          assert match, "native Brick Breaker host-slice marker is incomplete"
+          keys = (
+              "NATIVE_LEAF", "HOST_MODULE", "HOST_CALLS", "NATIVE_FUNCTIONS",
+              "NATIVE_DISPATCHES", "PORTABLE_WRAPPER", "BOUNDARY_GUARDS",
+          )
+          values = dict(zip(keys, match.groups(), strict=True))
+          assert values["NATIVE_LEAF"] == "brickBreakerPaddleRawVelocity"
+          assert values["HOST_MODULE"] == "ogma:brick-breaker-engine"
+          assert int(values["HOST_CALLS"]) == 9
+          assert int(values["NATIVE_FUNCTIONS"]) >= 1
+          assert int(values["NATIVE_DISPATCHES"]) >= 10
+          assert values["PORTABLE_WRAPPER"] == "true"
+          assert values["BOUNDARY_GUARDS"] == "true"
+          with pathlib.Path(sys.argv[2]).open("a", encoding="utf-8") as env:
+              env.write("OGM62_BRICK_BREAKER_HOST_SLICE_RESULT=success\n")
+              for key, value in values.items():
+                  env.write(f"OGM62_BRICK_BREAKER_HOST_SLICE_{key}={value}\n")
+          PY
       - name: Upload Brick Breaker native host-slice evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -1728,6 +1760,23 @@ jobs:
               "fallback_diagnostic_policy_parity",
               "toolchain_and_dependency_maintenance",
           } == set(no_go_reasons)
+          native_leaf_host_slice = report["native_leaf_host_slice"]
+          assert native_leaf_host_slice["result"] == "success"
+          assert native_leaf_host_slice["status"] == "executed"
+          assert native_leaf_host_slice["execution_performed"] is True
+          assert native_leaf_host_slice["native_leaf"] == "brickBreakerPaddleRawVelocity"
+          assert native_leaf_host_slice["host_module"] == "ogma:brick-breaker-engine"
+          assert native_leaf_host_slice["host_calls"] == 9
+          assert native_leaf_host_slice["native_functions"] >= 1
+          assert native_leaf_host_slice["native_dispatches"] >= 10
+          assert native_leaf_host_slice["portable_wrapper"] is True
+          assert native_leaf_host_slice["boundary_guards"] is True
+          pinned_consumer = report["pinned_brick_breaker_aot_eligibility"]
+          assert pinned_consumer["function_count"] == 16
+          assert pinned_consumer["aot_eligible_count"] == 0
+          assert pinned_consumer["native_consumer_execution_performed"] is False
+          assert no_go_reasons["representative_consumer_native_execution"]["status"] == "partial"
+          assert "not the complete EngineApi/Engine game lifecycle" in no_go_reasons["representative_consumer_native_execution"]["evidence"]
           assert report["next_review_point"]["trigger"]
           assert "retain NO_GO" in report["next_review_point"]["required_policy"]
           assert os.environ["OGM64_TARGET_MATRIX_RESULT"] == "success"
@@ -2157,9 +2206,22 @@ jobs:
               "x86_64-unknown-linux-gnu",
               "x86_64-apple-darwin",
           }
-          assert all(item["status"].startswith("approved;") for item in approved_targets.values())
+          assert all(
+              "candidate object/link/execute validated on the exact PR head" in item["status"]
+              and "production support remains unclaimed" in item["status"]
+              for item in approved_targets.values()
+          )
           assert targets["minimum_cpu_baselines"] == "x86-64 generic / SSE2; host-specific AVX/AVX2 extensions disabled"
-          assert targets["target_validation"].startswith("delegated to the exact-head OGM-64 target job matrix")
+          assert "exact-head OGM-64 CI matrix completed successfully" in targets["target_validation"]
+          assert all(
+              triple in targets["target_validation"]
+              for triple in (
+                  "Windows MSVC",
+                  "Linux GNU",
+                  "Intel macOS",
+              )
+          )
+          assert "production target matrix remains empty" in targets["target_validation"]
           assert "aarch64-unknown-linux-gnu" in targets["unverified_targets"]
           assert "aarch64-apple-darwin" in targets["unverified_targets"]
           assert targets["portable_interpreter_support_is_separate"] is True

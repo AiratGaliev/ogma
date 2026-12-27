@@ -672,12 +672,31 @@ fn operand_fact<'a>(
 fn result_fact(
     instruction: &ogma_core_ir::Instruction,
     facts: &HashMap<String, ValueFact>,
+    binding_types: &HashMap<String, NativeType>,
 ) -> Option<ValueFact> {
     let result = instruction.result.as_ref()?;
     if let Some(constant) = constant_from_instruction(instruction) {
         return Some(constant);
     }
     match instruction.op.as_str() {
+        // Lexical reads use a native stack slot only after binding analysis proves
+        // the slot itself is F64; a transient operand fact is not sufficient.
+        "env.load" if instruction.operands.is_empty() => {
+            let binding = instruction.attributes.get("binding")?.as_str()?;
+            (binding_types.get(binding) == Some(&NativeType::F64)).then_some(ValueFact {
+                value_type: NativeType::F64,
+                constant: None,
+            })
+        }
+        // A numeric RHS cannot specialize a Dynamic/Boxed lexical cell. Preserve
+        // its Runtime representation unless the binding already has an F64 proof.
+        "env.store" if instruction.operands.len() == 1 => {
+            let binding = instruction.attributes.get("binding")?.as_str()?;
+            let input = operand_fact(instruction, 0, facts)?;
+            (binding_types.get(binding) == Some(&NativeType::F64)
+                && input.value_type == NativeType::F64)
+                .then_some(input)
+        }
         "js.strict_equal"
             if instruction.operands.len() == 2
                 && NativeType::from_declaration(result.semantic_type, result.representation)
@@ -731,8 +750,10 @@ fn result_fact(
         }
         "js.subtract" | "js.multiply"
             if instruction.operands.len() == 2
-                && NativeType::from_declaration(result.semantic_type, result.representation)
-                    == Some(NativeType::F64) =>
+                && (NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::F64)
+                    || (result.semantic_type == SemanticType::Dynamic
+                        && result.representation == Representation::Boxed)) =>
         {
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
@@ -746,8 +767,10 @@ fn result_fact(
         }
         "js.less_than" | "js.greater_than"
             if instruction.operands.len() == 2
-                && NativeType::from_declaration(result.semantic_type, result.representation)
-                    == Some(NativeType::I1) =>
+                && (NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::I1)
+                    || (result.semantic_type == SemanticType::Dynamic
+                        && result.representation == Representation::Boxed)) =>
         {
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
@@ -872,13 +895,13 @@ fn result_fact(
         }
         "js.copy" if instruction.operands.len() == 1 => {
             let input = operand_fact(instruction, 0, facts)?;
-            if NativeType::from_declaration(result.semantic_type, result.representation)
-                == Some(input.value_type)
-            {
-                Some(input)
-            } else {
-                None
-            }
+            let preserves_declared_type =
+                NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(input.value_type);
+            let preserves_guarded_number = input.value_type == NativeType::F64
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed;
+            (preserves_declared_type || preserves_guarded_number).then_some(input)
         }
         _ => None,
     }
@@ -1399,41 +1422,8 @@ fn analyse_value_facts(
         }
         for block in &function.blocks {
             for instruction in &block.instructions {
-                // A numeric store operand does not specialize a dynamic/boxed lexical
-                // binding. Only the declaration (or a typed ABI parameter) may select
-                // the F64 stack-slot representation; otherwise retain Runtime semantics.
-                if instruction.op == "env.load"
-                    && let Some(binding) = instruction_binding(instruction)
-                    && binding_types.get(binding) == Some(&NativeType::F64)
-                    && let Some(result) = instruction.result.as_ref()
-                {
-                    let fact = ValueFact {
-                        value_type: NativeType::F64,
-                        constant: None,
-                    };
-                    if facts.get(&result.id).copied() != Some(fact) {
-                        facts.insert(result.id.clone(), fact);
-                        changed = true;
-                    }
-                }
-                if instruction.op == "env.store"
-                    && instruction.operands.len() == 1
-                    && let Some(result) = instruction.result.as_ref()
-                    && facts
-                        .get(&instruction.operands[0])
-                        .is_some_and(|fact| fact.value_type == NativeType::F64)
-                {
-                    let fact = ValueFact {
-                        value_type: NativeType::F64,
-                        constant: None,
-                    };
-                    if facts.get(&result.id).copied() != Some(fact) {
-                        facts.insert(result.id.clone(), fact);
-                        changed = true;
-                    }
-                }
                 if let Some(result) = instruction.result.as_ref()
-                    && let Some(fact) = result_fact(instruction, &facts)
+                    && let Some(fact) = result_fact(instruction, &facts, &binding_types)
                     && facts.get(&result.id).copied() != Some(fact)
                 {
                     facts.insert(result.id.clone(), fact);
@@ -2154,10 +2144,12 @@ fn lower_function_internal(
                     "Relational comparison is specialized only for proven Number/F64 operands; dynamic coercion remains on the portable Runtime path.",
                 ))
             }
-            "js.strict_equal" if result_fact(instruction, &facts).is_none() => Some((
-                "native.dynamic_equality_fallback",
-                "Strict equality requires two matching proven scalar representations in this native profile.",
-            )),
+            "js.strict_equal" if result_fact(instruction, &facts, &binding_types).is_none() => {
+                Some((
+                    "native.dynamic_equality_fallback",
+                    "Strict equality requires two matching proven scalar representations in this native profile.",
+                ))
+            }
             "js.constant" | "js.copy"
                 if instruction
                     .result
@@ -2170,7 +2162,9 @@ fn lower_function_internal(
                 ))
             }
             "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
-            "js.object_create" if result_fact(instruction, &facts).is_some() => None,
+            "js.object_create" if result_fact(instruction, &facts, &binding_types).is_some() => {
+                None
+            }
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
             _ => Some((
@@ -5765,6 +5759,23 @@ mod tests {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let raw = fs::read_to_string(manifest.join("../../").join(path)).unwrap();
         ogma_core_ir::parse_and_verify(&raw).unwrap()
+    }
+
+    #[test]
+    fn dynamic_boxed_lexical_store_does_not_infer_f64_from_store_operand() {
+        let document =
+            load_fixture("tests/core-ir/fixtures/positive-dynamic-environment-store.json");
+        let (facts, binding_types) = analyse_value_facts(&document, false);
+
+        assert_eq!(
+            facts.get("number_value").map(|fact| fact.value_type),
+            Some(NativeType::F64)
+        );
+        assert!(!binding_types.contains_key("binding_value"));
+        assert!(
+            !facts.contains_key("stored_value"),
+            "a numeric store operand is not a proof that a Dynamic/Boxed lexical binding is F64"
+        );
     }
 
     fn folded_constant_document(operation: &str) -> FunctionDocument {
