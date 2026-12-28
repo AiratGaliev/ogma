@@ -58,6 +58,10 @@ pub enum NativeType {
 
 impl NativeType {
     fn from_declaration(semantic: SemanticType, representation: Representation) -> Option<Self> {
+        // The application candidate's GC-reference ABI is intentionally narrower
+        // than the backend-neutral opaque boxed-value ABI: only ObjectRef handles
+        // are currently proven here. Undefined/Boxed and other boxed primitives
+        // stay on portable OGMB rather than being reinterpreted as object handles.
         match (semantic, representation) {
             (SemanticType::Number, Representation::F64) => Some(Self::F64),
             (SemanticType::Boolean, Representation::I1) => Some(Self::I1),
@@ -858,6 +862,11 @@ fn is_uncaptured_mutable_local(document: &FunctionDocument, binding_id: &str) ->
     matches.next().is_none()
         && binding.mutable
         && matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+        && !document
+            .function
+            .captures
+            .iter()
+            .any(|capture| capture.binding == binding_id)
         && (binding.kind != BindingKind::Parameter
             || document
                 .function
@@ -1308,23 +1317,6 @@ fn analyse_value_facts(
         }
         for block in &function.blocks {
             for instruction in &block.instructions {
-                // Dynamic/Boxed Let bindings are seeded only from a dominating
-                // initializer after all entry arguments have passed the Runtime F64 guard.
-                // Subsequent loads/stores must still prove F64 independently.
-                if instruction.op == "env.load"
-                    && let Some(binding) = instruction_binding(instruction)
-                    && binding_types.get(binding) == Some(&NativeType::F64)
-                    && let Some(result) = instruction.result.as_ref()
-                {
-                    let fact = ValueFact {
-                        value_type: NativeType::F64,
-                        constant: None,
-                    };
-                    if facts.get(&result.id).copied() != Some(fact) {
-                        facts.insert(result.id.clone(), fact);
-                        changed = true;
-                    }
-                }
                 if let Some(result) = instruction.result.as_ref()
                     && let Some(fact) = result_fact(instruction, &facts, &binding_types)
                     && facts.get(&result.id).copied() != Some(fact)

@@ -1037,6 +1037,78 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
         }));
     }
 
+    // The synthetic top-level program wrapper returns Undefined/Boxed. The
+    // backend-neutral lowerer models every Boxed representation as an opaque
+    // managed-value handle, while the Cranelift application candidate currently
+    // restricts GcRef declarations to ObjectRef. This is an intentional,
+    // fail-closed candidate limitation, not a production-function admission split.
+    let program_document = documents
+        .iter()
+        .find(|document| document.function.name == "<program>")
+        .context("semantic coverage corpus omitted the synthetic <program> wrapper")?;
+    let program_return_signature = program_document
+        .function
+        .return_signature
+        .as_ref()
+        .context("synthetic <program> wrapper omitted its return signature")?;
+    anyhow::ensure!(
+        program_return_signature.semantic_type == SemanticType::Undefined
+            && program_return_signature.representation == Representation::Boxed,
+        "the documented backend-specific return exception only applies to Undefined/Boxed"
+    );
+    let program_row = document_rows
+        .iter()
+        .find(|row| row["function"] == "<program>")
+        .context("synthetic <program> classification missing")?;
+    let shared_program_codes = program_row["shared_fallback_reason_codes"]
+        .as_array()
+        .context("shared <program> fallback reasons missing")?
+        .iter()
+        .map(|code| {
+            code.as_str()
+                .map(str::to_owned)
+                .context("fallback code must be a string")
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let candidate_program_codes = program_row["candidate_fallback_reason_codes"]
+        .as_array()
+        .context("candidate <program> fallback reasons missing")?
+        .iter()
+        .map(|code| {
+            code.as_str()
+                .map(str::to_owned)
+                .context("fallback code must be a string")
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let shared_only = shared_program_codes
+        .difference(&candidate_program_codes)
+        .cloned()
+        .collect::<Vec<_>>();
+    let candidate_only = candidate_program_codes
+        .difference(&shared_program_codes)
+        .cloned()
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        shared_only.is_empty()
+            && candidate_only == vec!["native.return_signature_fallback".to_owned()],
+        "unexpected synthetic <program> backend-specific reason difference: shared_only={shared_only:?}, candidate_only={candidate_only:?}"
+    );
+    let backend_specific_diagnostic_exceptions = vec![json!({
+        "document": "<program>",
+        "return_signature": {
+            "semantic_type": "Undefined",
+            "representation": "Boxed"
+        },
+        "reason_code": "native.return_signature_fallback",
+        "classification": "intentional_conservative_candidate_fallback",
+        "shared_backend_semantics": "The backend-neutral shared lowerer represents Representation::Boxed as an opaque managed-value GcRef handle and may pass the boxed Undefined value through its generic handle ABI.",
+        "candidate_backend_semantics": "The production Cranelift application candidate currently admits GcRef declarations only for ObjectRef; Undefined/Boxed is not an object handle and remains on portable OGMB.",
+        "shared_reason_present": false,
+        "candidate_reason_present": true,
+        "admission_decision_identical": true,
+        "reviewer_acknowledgement": "pending"
+    })];
+
     let rows_by_name = document_rows
         .iter()
         .filter_map(|row| Some((row.get("function")?.as_str()?, row)))
@@ -1295,7 +1367,8 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
             .iter()
             .filter(|row| row["fallback_diagnostic_code_sets_identical"] == false)
             .count(),
-        "fallback_diagnostic_comparison_policy": "Admission parity is a hard gate. Exact reason-code multisets are reported separately from unique reason-code sets so repeated instruction-level diagnostics are not confused with distinct fallback policy differences.",
+        "fallback_diagnostic_comparison_policy": "Native-versus-portable admission parity is a hard gate. Exact reason-code multisets are reported separately from unique reason-code sets. The sole unique-set exception is the synthetic <program> Undefined/Boxed return: the shared backend-neutral ABI carries generic opaque boxed handles, while the Cranelift application candidate intentionally restricts GcRef declarations to ObjectRef; the candidate therefore remains portable for that wrapper. This backend-specific exception requires explicit reviewer acknowledgement.",
+        "backend_specific_diagnostic_exceptions": backend_specific_diagnostic_exceptions,
         "category_coverage": categories,
         "document_classifications": document_rows,
         "native_candidate_execution": native_candidate_execution,
@@ -3460,8 +3533,8 @@ fn main() -> Result<()> {
             {
                 "gate": "fallback_diagnostic_policy_parity",
                 "status": "partial",
-                "evidence": "Both lowerers agree on native-versus-portable admission for every production-source coverage document. After aligning the property-write reason code, one unique reason-code-set difference remains for the synthetic <program> root; repeated instruction-level diagnostic counts are reported separately.",
-                "required_evidence": "Reconcile the remaining program-root return-signature diagnostic or document its backend-specific semantics with a focused regression and explicit reviewer acknowledgement."
+                "evidence": "All production function documents retain identical native-versus-portable admission. The only unique reason-code difference is the synthetic <program> Undefined/Boxed return: the backend-neutral shared ABI can carry opaque boxed managed values, while the Cranelift application candidate deliberately limits GcRef declarations to ObjectRef and keeps Undefined/Boxed portable. A focused regression and structured backend_specific_diagnostic_exceptions record lock this conservative distinction; explicit reviewer acknowledgement remains pending. Repeated diagnostic multiplicity differences remain visible separately.",
+                "required_evidence": "Obtain explicit reviewer acknowledgement of the documented <program> Undefined/Boxed ABI distinction; do not broaden the Cranelift candidate to generic boxed values without a verified tagged-value/GC-root ABI."
             },
             {
                 "gate": "toolchain_and_dependency_maintenance",
@@ -3984,9 +4057,35 @@ mod tests {
         assert_eq!(
             report["fallback_diagnostic_code_set_mismatch_documents"],
             json!(["<program>"]),
-            "the remaining unique reason-code difference is the candidate's stricter program return-signature diagnostic"
+            "the unique-set exception is documented as a narrower Undefined/Boxed candidate ABI restriction"
         );
         assert_eq!(report["fallback_diagnostic_code_set_mismatch_count"], 1);
+        let backend_exceptions = report["backend_specific_diagnostic_exceptions"]
+            .as_array()
+            .context("backend-specific fallback exception record missing")?;
+        assert_eq!(backend_exceptions.len(), 1);
+        let program_exception = &backend_exceptions[0];
+        assert_eq!(program_exception["document"], "<program>");
+        assert_eq!(
+            program_exception["return_signature"]["semantic_type"],
+            "Undefined"
+        );
+        assert_eq!(
+            program_exception["return_signature"]["representation"],
+            "Boxed"
+        );
+        assert_eq!(
+            program_exception["reason_code"],
+            "native.return_signature_fallback"
+        );
+        assert_eq!(
+            program_exception["classification"],
+            "intentional_conservative_candidate_fallback"
+        );
+        assert_eq!(program_exception["shared_reason_present"], false);
+        assert_eq!(program_exception["candidate_reason_present"], true);
+        assert_eq!(program_exception["admission_decision_identical"], true);
+        assert_eq!(program_exception["reviewer_acknowledgement"], "pending");
         let property_write = report["category_coverage"]
             .as_array()
             .and_then(|categories| {
@@ -4052,6 +4151,53 @@ mod tests {
             }
         }
         fs::remove_dir_all(&artifact_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cranelift_candidate_keeps_undefined_boxed_program_return_portable() -> anyhow::Result<()> {
+        let documents = compile_frontend_source(
+            "ogm62-semantic-coverage",
+            SEMANTIC_COVERAGE_SOURCE_PATH,
+            include_str!("../../sources/ogm62-semantic-coverage.ts"),
+        )?;
+        let program = documents
+            .iter()
+            .find(|document| document.function.name == "<program>")
+            .context("semantic coverage corpus omitted <program>")?;
+        let signature = program
+            .function
+            .return_signature
+            .as_ref()
+            .context("<program> return signature missing")?;
+        assert_eq!(signature.semantic_type, SemanticType::Undefined);
+        assert_eq!(signature.representation, Representation::Boxed);
+
+        let LoweringDecision::PortableFallback {
+            reasons: shared_reasons,
+        } = core_ir_lowering::lower_function_with_number_guard(program)?
+        else {
+            anyhow::bail!("shared <program> wrapper must remain portable");
+        };
+        let ogma_cranelift_candidate::core_ir_lowering::LoweringDecision::PortableFallback {
+            reasons: candidate_reasons,
+        } = ogma_cranelift_candidate::core_ir_lowering::lower_function_with_number_guard(program)?
+        else {
+            anyhow::bail!("Cranelift <program> wrapper must remain portable");
+        };
+
+        assert!(
+            !shared_reasons
+                .iter()
+                .any(|reason| reason.code == "native.return_signature_fallback"),
+            "shared generic boxed-handle ABI accepts an opaque Undefined/Boxed return"
+        );
+        assert!(
+            candidate_reasons
+                .iter()
+                .any(|reason| reason.code == "native.return_signature_fallback"),
+            "the application candidate must not reinterpret Undefined/Boxed as ObjectRef"
+        );
         Ok(())
     }
 

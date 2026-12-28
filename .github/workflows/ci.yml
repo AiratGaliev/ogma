@@ -1777,6 +1777,7 @@ jobs:
           assert pinned_consumer["native_consumer_execution_performed"] is False
           assert no_go_reasons["representative_consumer_native_execution"]["status"] == "partial"
           assert "not the complete EngineApi/Engine game lifecycle" in no_go_reasons["representative_consumer_native_execution"]["evidence"]
+          assert no_go_reasons["fallback_diagnostic_policy_parity"]["status"] == "partial"
           assert report["next_review_point"]["trigger"]
           assert "retain NO_GO" in report["next_review_point"]["required_policy"]
           assert os.environ["OGM64_TARGET_MATRIX_RESULT"] == "success"
@@ -1932,6 +1933,26 @@ jobs:
           assert source_coverage["fallback_diagnostic_code_set_mismatch_documents"] == ["<program>"]
           assert code_set_mismatch_documents == ["<program>"]
           assert source_coverage["fallback_diagnostic_code_set_mismatch_count"] == 1
+          backend_exceptions = source_coverage["backend_specific_diagnostic_exceptions"]
+          assert len(backend_exceptions) == 1
+          program_exception = backend_exceptions[0]
+          assert program_exception["document"] == "<program>"
+          assert program_exception["return_signature"] == {
+              "semantic_type": "Undefined",
+              "representation": "Boxed",
+          }
+          assert program_exception["reason_code"] == "native.return_signature_fallback"
+          assert program_exception["classification"] == "intentional_conservative_candidate_fallback"
+          assert program_exception["shared_reason_present"] is False
+          assert program_exception["candidate_reason_present"] is True
+          assert program_exception["admission_decision_identical"] is True
+          assert program_exception["reviewer_acknowledgement"] == "pending"
+          assert "opaque managed-value GcRef handle" in program_exception["shared_backend_semantics"]
+          assert "generic handle ABI" in program_exception["shared_backend_semantics"]
+          assert "ObjectRef" in program_exception["candidate_backend_semantics"]
+          parity_gate = no_go_reasons["fallback_diagnostic_policy_parity"]
+          assert parity_gate["status"] == "partial"
+          assert "explicit reviewer acknowledgement remains pending" in parity_gate["evidence"]
           assert coverage_categories["dynamic_property_write"]["fallback_diagnostic_code_sets_identical"] is True
           portable_cases = source_coverage["portable_interpreter_executed_cases"]
           for case_name in (
