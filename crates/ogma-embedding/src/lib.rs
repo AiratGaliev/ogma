@@ -8086,6 +8086,7 @@ mod tests {
     struct CNativeReentrantCapture {
         completion: Option<OgmaExecutionCompletionV1>,
         debug_poll: bool,
+        cancellation: Option<CancellationToken>,
     }
 
     unsafe extern "C-unwind" fn c_host_constructor(
@@ -8155,13 +8156,26 @@ mod tests {
         arguments: *const OgmaHandle,
         arguments_len: usize,
         out_completion: *mut OgmaCompletion,
-        _user_data: *mut c_void,
+        user_data: *mut c_void,
     ) -> OgmaStatus {
         if arguments.is_null() || out_completion.is_null() || arguments_len != 2 {
             return OgmaStatus::INVALID_ARGUMENT;
         }
         // SAFETY: the registry supplies a callback-scoped slice with two entries.
         let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
+        let mut capture = if user_data.is_null() {
+            None
+        } else {
+            // SAFETY: this test callback is registered with a live mutable capture
+            // owned by the synchronous caller for the duration of this callback.
+            Some(unsafe { &mut *user_data.cast::<CNativeReentrantCapture>() })
+        };
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.completion = None;
+            if let Some(cancellation) = &capture.cancellation {
+                cancellation.cancel();
+            }
+        }
         // The callback-scoped constructor and argument roots must remain valid
         // when collection occurs before the nested construction operation.
         // SAFETY: these are the active callback's Runtime and Context handles.
@@ -8184,6 +8198,9 @@ mod tests {
         if status != OgmaStatus::OK {
             return status;
         }
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.completion = Some(nested);
+        }
         let completion = match nested.kind {
             EXECUTION_COMPLETION_RETURN => OgmaCompletion {
                 kind: COMPLETION_NORMAL,
@@ -8195,7 +8212,21 @@ mod tests {
                 reserved: 0,
                 value: nested.value,
             },
-            EXECUTION_COMPLETION_INTERRUPTED => return OgmaStatus::CALLBACK_ERROR,
+            EXECUTION_COMPLETION_INTERRUPTED => {
+                let Some(_capture) = capture else {
+                    return OgmaStatus::REENTRANCY_LIMIT;
+                };
+                // OgmaCompletion intentionally carries only Normal/Throw. Keep
+                // the richer nested interruption record in the native caller's
+                // capture and return a callback-scoped placeholder, allowing the
+                // shared Runtime state to surface cancellation/deadline/fuel when
+                // execution resumes after this host callback.
+                OgmaCompletion {
+                    kind: COMPLETION_NORMAL,
+                    reserved: 0,
+                    value: arguments[1],
+                }
+            }
             _ => return OgmaStatus::INVALID_COMPLETION,
         };
         // SAFETY: the VM supplies writable host-completion storage.
@@ -9024,6 +9055,119 @@ mod tests {
                 .release_object(prototype)
                 .expect("release constructor prototype root");
         }
+    }
+
+    #[test]
+    fn native_to_interpreter_construct_preserves_interrupted_completion_and_unwinds_roots() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+
+        context
+            .load_module(compile_source(
+                "function makeConstructor() { return function(value) { this.value = value; }; }",
+            ))
+            .expect("constructor module verifies");
+        let maker = context
+            .functions()
+            .expect("constructor functions")
+            .into_iter()
+            .find(|function| function.name == "makeConstructor")
+            .expect("constructor maker")
+            .id;
+        let constructor_value = match context
+            .execute(&maker, &[], ExecutionRequest::default())
+            .expect("constructor maker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => value,
+            completion => panic!("expected constructor closure, got {completion:?}"),
+        };
+        let constructor = context
+            .persist_function(constructor_value)
+            .expect("persist constructor closure");
+
+        context
+            .load_module(compile_source(
+                "function invokeNativeConstructor(target, value) { return globalThis.nativeConstruct(target, value); }",
+            ))
+            .expect("native constructor caller verifies");
+        let caller = context
+            .functions()
+            .expect("caller functions")
+            .into_iter()
+            .find(|function| function.name == "invokeNativeConstructor")
+            .expect("caller entry")
+            .id;
+
+        let cancellation = CancellationToken::new();
+        let mut capture = CNativeReentrantCapture {
+            cancellation: Some(cancellation.clone()),
+            ..CNativeReentrantCapture::default()
+        };
+        let mut descriptor = c_host_descriptor(
+            b"ogma.native.construct-interrupted",
+            0x6613,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_construct,
+            std::ptr::addr_of_mut!(capture).cast::<c_void>(),
+        );
+        descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: the callback is static and capture remains alive through execute().
+        let slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("register interrupted constructor bridge")
+        };
+        let bridge = context
+            .create_host_function(slot)
+            .expect("create interrupted constructor bridge");
+        let bridge_value = context.resolve(bridge).expect("resolve constructor bridge");
+        let global = context.global_this().expect("globalThis");
+        context
+            .define_own_data_property(global, "nativeConstruct", bridge_value)
+            .expect("install constructor bridge");
+
+        let report = context
+            .execute(
+                &caller,
+                &[
+                    context
+                        .resolve_function(constructor)
+                        .expect("resolve persistent constructor"),
+                    Value::number(5.0),
+                ],
+                ExecutionRequest {
+                    cancellation: Some(cancellation.clone()),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("nested constructor interruption remains an execution completion");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        let nested = capture
+            .completion
+            .expect("C bridge records nested constructor completion");
+        assert_eq!(nested.kind, EXECUTION_COMPLETION_INTERRUPTED);
+        assert_eq!(nested.interruption, EXECUTION_INTERRUPTION_CANCELLED);
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert!(context.native_frame_snapshots().is_empty());
+
+        context
+            .unregister_host_function(slot)
+            .expect("unregister interrupted constructor bridge");
+        context
+            .release(bridge)
+            .expect("release interrupted constructor bridge root");
+        context
+            .release_function(constructor)
+            .expect("release constructor root");
     }
 
     #[test]
