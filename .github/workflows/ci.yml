@@ -1947,8 +1947,8 @@ jobs:
           assert program_exception["candidate_reason_present"] is True
           assert program_exception["admission_decision_identical"] is True
           assert program_exception["reviewer_acknowledgement"] == "pending"
-          assert "opaque managed-value GcRef handle" in program_exception["shared_backend_semantics"]
-          assert "generic handle ABI" in program_exception["shared_backend_semantics"]
+          assert "abstract NativeType::GcRef" in program_exception["shared_backend_semantics"]
+          assert "not proof of a concrete production ABI" in program_exception["shared_backend_semantics"]
           assert "ObjectRef" in program_exception["candidate_backend_semantics"]
           parity_gate = no_go_reasons["fallback_diagnostic_policy_parity"]
           assert parity_gate["status"] == "partial"

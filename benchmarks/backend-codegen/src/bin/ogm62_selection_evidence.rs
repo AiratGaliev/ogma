@@ -1038,10 +1038,10 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
     }
 
     // The synthetic top-level program wrapper returns Undefined/Boxed. The
-    // backend-neutral lowerer models every Boxed representation as an opaque
-    // managed-value handle, while the Cranelift application candidate currently
-    // restricts GcRef declarations to ObjectRef. This is an intentional,
-    // fail-closed candidate limitation, not a production-function admission split.
+    // backend-neutral lowerer classifies every Boxed declaration as abstract
+    // NativeType::GcRef, while the Cranelift application candidate currently
+    // recognizes only ObjectRef declarations as GcRef. The shared classification
+    // is not proof of a concrete production tagged-value ABI for Undefined.
     let program_document = documents
         .iter()
         .find(|document| document.function.name == "<program>")
@@ -1101,8 +1101,8 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
         },
         "reason_code": "native.return_signature_fallback",
         "classification": "intentional_conservative_candidate_fallback",
-        "shared_backend_semantics": "The backend-neutral shared lowerer represents Representation::Boxed as an opaque managed-value GcRef handle and may pass the boxed Undefined value through its generic handle ABI.",
-        "candidate_backend_semantics": "The production Cranelift application candidate currently admits GcRef declarations only for ObjectRef; Undefined/Boxed is not an object handle and remains on portable OGMB.",
+        "shared_backend_semantics": "The backend-neutral lowerer classifies Representation::Boxed as abstract NativeType::GcRef; this abstract classification does not prove a concrete production ABI for an Undefined payload.",
+        "candidate_backend_semantics": "The production Cranelift application candidate recognizes only ObjectRef declarations as GcRef; Undefined/Boxed is outside that native entry contract and remains on portable OGMB.",
         "shared_reason_present": false,
         "candidate_reason_present": true,
         "admission_decision_identical": true,
@@ -3533,7 +3533,7 @@ fn main() -> Result<()> {
             {
                 "gate": "fallback_diagnostic_policy_parity",
                 "status": "partial",
-                "evidence": "All production function documents retain identical native-versus-portable admission. The only unique reason-code difference is the synthetic <program> Undefined/Boxed return: the backend-neutral shared ABI can carry opaque boxed managed values, while the Cranelift application candidate deliberately limits GcRef declarations to ObjectRef and keeps Undefined/Boxed portable. A focused regression and structured backend_specific_diagnostic_exceptions record lock this conservative distinction; explicit reviewer acknowledgement remains pending. Repeated diagnostic multiplicity differences remain visible separately.",
+                "evidence": "All production function documents retain identical native-versus-portable admission. The only unique reason-code difference is the synthetic <program> Undefined/Boxed return: the backend-neutral lowerer classifies Boxed as abstract NativeType::GcRef, while the Cranelift application candidate recognizes only ObjectRef as GcRef. The abstract shared classification is not proof of a concrete production ABI for Undefined; both complete wrappers remain portable. A focused regression and structured backend_specific_diagnostic_exceptions record lock this conservative distinction; explicit reviewer acknowledgement remains pending. Repeated diagnostic multiplicity differences remain visible separately.",
                 "required_evidence": "Obtain explicit reviewer acknowledgement of the documented <program> Undefined/Boxed ABI distinction; do not broaden the Cranelift candidate to generic boxed values without a verified tagged-value/GC-root ABI."
             },
             {
@@ -4190,7 +4190,7 @@ mod tests {
             !shared_reasons
                 .iter()
                 .any(|reason| reason.code == "native.return_signature_fallback"),
-            "shared generic boxed-handle ABI accepts an opaque Undefined/Boxed return"
+            "the shared backend-neutral planner classifies Boxed as abstract GcRef without asserting a concrete Undefined runtime ABI"
         );
         assert!(
             candidate_reasons
