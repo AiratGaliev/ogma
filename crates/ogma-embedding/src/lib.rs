@@ -90,7 +90,7 @@ use ogma_runtime::{
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 6;
+pub const ABI_MINOR: u16 = 7;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -116,6 +116,8 @@ pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
 pub const FEATURE_PROPERTY_READS: u64 = 1 << 9;
 /// Feature bit for callback-scoped static named-property writes from native code.
 pub const FEATURE_PROPERTY_WRITES: u64 = 1 << 10;
+/// Feature bit for reentrant native-to-interpreter JavaScript constructor calls.
+pub const FEATURE_EXECUTION_CONSTRUCTS: u64 = 1 << 11;
 
 /// Maximum arity accepted by the first production native F64 profile.
 pub const MAX_NATIVE_F64_ARGUMENTS: usize = 16;
@@ -133,6 +135,7 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_NATIVE_EXECUTION_POLLS
     | FEATURE_PROPERTY_READS
     | FEATURE_PROPERTY_WRITES
+    | FEATURE_EXECUTION_CONSTRUCTS
     | if cfg!(any(debug_assertions, feature = "debugger")) {
         FEATURE_NATIVE_DEBUGGER_POLLS
     } else {
@@ -4271,6 +4274,107 @@ pub unsafe extern "C" fn ogma_context_call(
     }
 }
 
+/// Constructs a JavaScript Function during an active C host callback.
+///
+/// This is additive ABI 1.7. The constructor must be an ordinary or registered
+/// host Function (arrow functions are rejected). Its prototype is used for the
+/// new instance, the constructor executes with that instance as this, and an
+/// object/function return overrides the instance while a primitive return does
+/// not. Return, Throw and Interrupted remain separate completion kinds.
+///
+/// Callee, arguments, and the completion value are callback-scoped handles.
+/// Native callers must keep arguments in their exact live shadow-root map across
+/// this call and publish any returned managed handle before another allocating
+/// operation or collection.
+///
+/// # Safety
+/// runtime/context identify the active callback. arguments is readable for
+/// arguments_len handles (or null when the length is zero), and out_completion
+/// is writable and aligned for one OgmaExecutionCompletionV1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_construct(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    constructor: OgmaHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if out_completion.is_null()
+        || arguments_len > MAX_C_CALLBACK_HANDLES
+        || (arguments_len != 0 && arguments.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: supplied by the active host callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let constructor = runtime
+            .resolve_temp_handle(host_context, context, constructor)
+            .map_err(host_error_to_status)?;
+        if constructor.value_type() != ValueType::Function {
+            return Err(OgmaStatus::TYPE_MISMATCH);
+        }
+        let handles: &[OgmaHandle] = if arguments_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees this pointer is readable for the length.
+            unsafe { std::slice::from_raw_parts(arguments, arguments_len) }
+        };
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(arguments_len)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        for handle in handles {
+            values.push(
+                runtime
+                    .resolve_temp_handle(host_context, context, *handle)
+                    .map_err(host_error_to_status)?,
+            );
+        }
+
+        let completion = host_context
+            .construct_function(constructor, &values)
+            .map_err(interpreter_error_to_status)?;
+        let mut result = OgmaExecutionCompletionV1 {
+            struct_size: std::mem::size_of::<OgmaExecutionCompletionV1>() as u32,
+            ..OgmaExecutionCompletionV1::default()
+        };
+        match completion {
+            ExecutionCompletion::Return(value) => {
+                result.kind = EXECUTION_COMPLETION_RETURN;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            ExecutionCompletion::Throw(value) => {
+                result.kind = EXECUTION_COMPLETION_THROW;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            ExecutionCompletion::Interrupted(reason) => {
+                result.kind = EXECUTION_COMPLETION_INTERRUPTED;
+                result.interruption = match reason {
+                    ExecutionInterruption::FuelExhausted => EXECUTION_INTERRUPTION_FUEL_EXHAUSTED,
+                    ExecutionInterruption::Cancelled => EXECUTION_INTERRUPTION_CANCELLED,
+                    ExecutionInterruption::DeadlineExceeded => {
+                        EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED
+                    }
+                };
+            }
+        }
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_completion.write(result) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
 /// Creates a managed JavaScript Object during an active C host callback.
 ///
 /// # Safety
@@ -7258,7 +7362,21 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 6);
+        assert_eq!(OgmaAbiVersion::current().minor, 7);
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_EXECUTION_CONSTRUCTS,
+            0,
+            "ABI 1.7 must advertise reentrant constructor calls"
+        );
+        assert_eq!(
+            negotiate_abi(1, 7, FEATURE_EXECUTION_CONSTRUCTS),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 6, 0),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.6 callers that do not require the 1.7 constructor capability remain compatible"
+        );
         assert_ne!(
             OgmaAbiVersion::current().features & FEATURE_PROPERTY_READS,
             0,
@@ -7970,6 +8088,93 @@ mod tests {
         debug_poll: bool,
     }
 
+    unsafe extern "C-unwind" fn c_native_reentrant_construct(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments.is_null() || out_completion.is_null() || arguments_len != 2 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: the registry supplies a callback-scoped slice with two entries.
+        let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
+        // The callback-scoped constructor and argument roots must remain valid
+        // when collection occurs before the nested construction operation.
+        // SAFETY: these are the active callback's Runtime and Context handles.
+        let collect = unsafe { ogma_context_collect_unrooted(runtime, context) };
+        if collect != OgmaStatus::OK {
+            return collect;
+        }
+        let mut nested = OgmaExecutionCompletionV1::default();
+        // SAFETY: callback-scoped handles stay live until this callback returns.
+        let status = unsafe {
+            ogma_context_construct(
+                runtime,
+                context,
+                arguments[0],
+                std::ptr::addr_of!(arguments[1]),
+                1,
+                &mut nested,
+            )
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let completion = match nested.kind {
+            EXECUTION_COMPLETION_RETURN => OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: nested.value,
+            },
+            EXECUTION_COMPLETION_THROW => OgmaCompletion {
+                kind: COMPLETION_THROW,
+                reserved: 0,
+                value: nested.value,
+            },
+            EXECUTION_COMPLETION_INTERRUPTED => return OgmaStatus::CALLBACK_ERROR,
+            _ => return OgmaStatus::INVALID_COMPLETION,
+        };
+        // SAFETY: the VM supplies writable host-completion storage.
+        unsafe { out_completion.write(completion) };
+        OgmaStatus::OK
+    }
+
+    unsafe extern "C-unwind" fn c_force_collect(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        _arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments_len != 0 || out_completion.is_null() {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: supplied by the active host callback.
+        let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut this_value = OgmaHandle::default();
+        // SAFETY: callback receives the active receiver, which is a valid rooted value.
+        let status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        // SAFETY: the VM supplies writable host-completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: this_value,
+            });
+        }
+        OgmaStatus::OK
+    }
+
     unsafe extern "C-unwind" fn c_native_reentrant_call(
         runtime: *const OgmaRuntime,
         context: OgmaContextHandle,
@@ -8441,6 +8646,272 @@ mod tests {
             .expect("callback frame stack")
             .pop();
         assert_eq!(require_top_native_frame(&runtime, outer), Ok(()));
+    }
+
+    #[test]
+    fn native_to_interpreter_construct_preserves_prototype_closure_roots_and_completion() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+
+        context
+            .load_module(compile_source(
+                r#"
+                    function makeValueConstructor(delta) {
+                        function ValueConstructor(value) {
+                            globalThis.forceCollect();
+                            this.value = value + delta;
+                        }
+                        return ValueConstructor;
+                    }
+                    function makeObjectConstructor(delta) {
+                        return function(value) {
+                            globalThis.forceCollect();
+                            return { value: value + delta, overridden: true };
+                        };
+                    }
+                    function makePrimitiveConstructor(delta) {
+                        function PrimitiveConstructor(value) {
+                            globalThis.forceCollect();
+                            this.value = value + delta;
+                            return 99;
+                        }
+                        return PrimitiveConstructor;
+                    }
+                    function makeThrowingConstructor(delta) {
+                        return function(value) {
+                            globalThis.forceCollect();
+                            throw value + delta;
+                        };
+                    }
+                "#,
+            ))
+            .expect("constructor owner module verifies");
+        let owner_functions = context.functions().expect("constructor owner functions");
+        let maker_ids = [
+            "makeValueConstructor",
+            "makeObjectConstructor",
+            "makePrimitiveConstructor",
+            "makeThrowingConstructor",
+        ]
+        .map(|name| {
+            owner_functions
+                .iter()
+                .find(|function| function.name == name)
+                .unwrap_or_else(|| panic!("missing constructor maker {name}"))
+                .id
+                .clone()
+        });
+
+        let mut constructors = Vec::new();
+        for maker in maker_ids {
+            let value = match context
+                .execute(&maker, &[Value::number(7.0)], ExecutionRequest::default())
+                .expect("constructor maker executes")
+                .completion
+            {
+                ExecutionCompletion::Return(value) => value,
+                completion => panic!("expected constructor maker return, got {completion:?}"),
+            };
+            constructors.push(
+                context
+                    .persist_function(value)
+                    .expect("persist constructor closure"),
+            );
+        }
+
+        // Function objects own their prototype property. Keep the prototype
+        // externally rooted only while installing the edge; after that the
+        // constructor's FunctionData must retain it across the forced GC below.
+        let mut prototype_roots = Vec::new();
+        for (constructor_index, kind) in [(0, 77.0), (2, 88.0)] {
+            let prototype = context
+                .create_object()
+                .expect("allocate constructor prototype");
+            let prototype_root = context
+                .persist_object(prototype)
+                .expect("root constructor prototype while installing it");
+            context
+                .define_own_data_property(prototype, "kind", Value::number(kind))
+                .expect("define inherited constructor prototype property");
+            let constructor = context
+                .resolve_function(constructors[constructor_index])
+                .expect("resolve constructor for prototype installation");
+            context
+                .define_own_data_property(constructor, "prototype", prototype)
+                .expect("install constructor prototype property");
+            prototype_roots.push(prototype_root);
+        }
+
+        context
+            .load_module(compile_source(
+                "function invokeNativeConstructor(target, value) { return globalThis.nativeConstruct(target, value); }",
+            ))
+            .expect("caller module verifies independently from constructor closures");
+        let caller = context
+            .functions()
+            .expect("caller functions")
+            .into_iter()
+            .find(|function| function.name == "invokeNativeConstructor")
+            .expect("native constructor caller entry")
+            .id;
+
+        let mut construct_descriptor = c_host_descriptor(
+            b"ogma.native.construct",
+            0x6610,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_construct,
+            std::ptr::null_mut(),
+        );
+        construct_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: the C callback has static lifetime and null user data.
+        let construct_slot = unsafe {
+            context
+                .register_c_host_function(&construct_descriptor)
+                .expect("register reentrant constructor bridge")
+        };
+        let construct_bridge = context
+            .create_host_function(construct_slot)
+            .expect("create reentrant constructor bridge");
+        let construct_value = context
+            .resolve(construct_bridge)
+            .expect("resolve constructor bridge");
+        let global = context.global_this().expect("globalThis");
+        context
+            .define_own_data_property(global, "nativeConstruct", construct_value)
+            .expect("install native constructor bridge");
+
+        let mut collect_descriptor = c_host_descriptor(
+            b"ogma.forceCollect",
+            0x6611,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_force_collect,
+            std::ptr::null_mut(),
+        );
+        collect_descriptor.effects = EFFECT_MAY_GC;
+        // SAFETY: the C callback has static lifetime and null user data.
+        let collect_slot = unsafe {
+            context
+                .register_c_host_function(&collect_descriptor)
+                .expect("register forced collection callback")
+        };
+        let collect_bridge = context
+            .create_host_function(collect_slot)
+            .expect("create forced collection callback");
+        let collect_value = context
+            .resolve(collect_bridge)
+            .expect("resolve GC callback");
+        context
+            .define_own_data_property(global, "forceCollect", collect_value)
+            .expect("install forced collection callback");
+
+        let invoke = |context: &mut Context<'_>, constructor: PersistentFunctionHandle| {
+            let constructor = context
+                .resolve_function(constructor)
+                .expect("resolve persistent constructor");
+            context.execute(
+                &caller,
+                &[constructor, Value::number(5.0)],
+                ExecutionRequest::default(),
+            )
+        };
+
+        let value_instance = invoke(&mut context, constructors[0])
+            .expect("ordinary closure constructor survives GC inside its body");
+        let ExecutionCompletion::Return(value_instance) = value_instance.completion else {
+            panic!("expected constructor instance");
+        };
+        assert_eq!(
+            context
+                .get_property(value_instance, "value")
+                .expect("instance value")
+                .as_number(),
+            Some(12.0)
+        );
+        assert_eq!(
+            context
+                .get_property(value_instance, "kind")
+                .expect("constructor prototype property survives collection and is inherited")
+                .as_number(),
+            Some(77.0)
+        );
+
+        let object_override = invoke(&mut context, constructors[1])
+            .expect("object return override executes through native constructor bridge");
+        let ExecutionCompletion::Return(object_override) = object_override.completion else {
+            panic!("expected object return override");
+        };
+        assert_eq!(
+            context
+                .get_property(object_override, "value")
+                .expect("override object value")
+                .as_number(),
+            Some(12.0)
+        );
+        assert_eq!(
+            context
+                .get_property(object_override, "overridden")
+                .expect("override marker")
+                .as_boolean(),
+            Some(true)
+        );
+
+        let primitive_override = invoke(&mut context, constructors[2])
+            .expect("primitive constructor return falls back to the allocated instance");
+        let ExecutionCompletion::Return(primitive_override) = primitive_override.completion else {
+            panic!("expected allocated instance after primitive return");
+        };
+        assert_eq!(
+            context
+                .get_property(primitive_override, "value")
+                .expect("instance field")
+                .as_number(),
+            Some(12.0)
+        );
+        assert_eq!(
+            context
+                .get_property(primitive_override, "kind")
+                .expect("primitive-return instance inherits its constructor prototype")
+                .as_number(),
+            Some(88.0)
+        );
+
+        let thrown = invoke(&mut context, constructors[3])
+            .expect("constructor Throw remains a JavaScript completion");
+        assert!(matches!(
+            thrown.completion,
+            ExecutionCompletion::Throw(value) if value.as_number() == Some(12.0)
+        ));
+
+        context
+            .unregister_host_function(collect_slot)
+            .expect("unregister force-collection callback");
+        context
+            .release(collect_bridge)
+            .expect("release force-collection callback root");
+        context
+            .unregister_host_function(construct_slot)
+            .expect("unregister native constructor callback");
+        context
+            .release(construct_bridge)
+            .expect("release native constructor callback root");
+        for constructor in constructors {
+            context
+                .release_function(constructor)
+                .expect("release constructor root");
+        }
+        for prototype in prototype_roots {
+            context
+                .release_object(prototype)
+                .expect("release constructor prototype root");
+        }
     }
 
     #[test]

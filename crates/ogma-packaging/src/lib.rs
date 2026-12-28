@@ -2169,7 +2169,7 @@ mod native_provider_plan_tests {
                 "version": "1.0.0",
                 "abiMajor": 1,
                 "minimumAbiMinor": 3,
-                "maximumAbiMinor": 6,
+                "maximumAbiMinor": 7,
                 "supportedTargets": ["{TARGET}"],
                 "provides": ["native.crypto.digest"],
                 "requires": [],

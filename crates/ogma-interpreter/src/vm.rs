@@ -1075,6 +1075,69 @@ impl HostCallContext<'_> {
         )
     }
 
+    /// Constructs a JavaScript Function value in the active module and Runtime.
+    ///
+    /// This is the reentrant counterpart of the ordinary VM Construct operation.
+    /// It preserves constructor-owned module/closure state, uses the constructor's
+    /// prototype property, passes the new instance as this, applies the ECMAScript
+    /// object-return override rule, and shares fuel, cancellation, deadline and depth.
+    ///
+    /// Arrow functions are rejected because they are not constructable. The newly
+    /// allocated instance is held in a callback-local GC root until the nested
+    /// execution has completed, including error and unwind paths.
+    pub fn construct_function(
+        &mut self,
+        constructor: Value,
+        arguments: &[Value],
+    ) -> Result<ExecutionCompletion, InterpreterError> {
+        if !self.heap.is_constructable_function(constructor)? {
+            return Err(InterpreterError::Runtime(HeapError::NotCallable));
+        }
+
+        let prototype_key = self.heap.intern_property_key("prototype")?;
+        let prototype = self.heap.get_property(constructor, prototype_key)?;
+        let prototype = matches!(
+            prototype.value_type(),
+            ValueType::Object | ValueType::Function
+        )
+        .then_some(prototype);
+
+        let instance = self.heap.allocate_object()?;
+        let instance_root = self.retain_value(instance)?;
+        let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !self.heap.set_prototype_of(instance, prototype)? {
+                return Err(InterpreterError::Runtime(HeapError::PrototypeCycle));
+            }
+            self.call_function(constructor, instance, arguments)
+        }));
+        let cleanup = self.release_root(instance_root);
+
+        match execution {
+            Ok(Ok(ExecutionCompletion::Return(value))) => {
+                cleanup?;
+                if matches!(value.value_type(), ValueType::Object | ValueType::Function) {
+                    Ok(ExecutionCompletion::Return(value))
+                } else {
+                    Ok(ExecutionCompletion::Return(instance))
+                }
+            }
+            Ok(Ok(
+                completion @ (ExecutionCompletion::Throw(_) | ExecutionCompletion::Interrupted(_)),
+            )) => {
+                cleanup?;
+                Ok(completion)
+            }
+            Ok(Err(error)) => {
+                cleanup?;
+                Err(error)
+            }
+            Err(payload) => {
+                let _ = cleanup;
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
     /// Invokes a JavaScript Function value in the active module and Runtime.
     ///
     /// This is the reentrant counterpart of the ordinary VM Call operation.
@@ -2999,7 +3062,13 @@ impl ExecutableModule {
             }
             CallKind::Construct => {
                 let constructor = read_value(frame, sources[0])?;
+                if !heap.is_constructable_function(constructor)? {
+                    return Err(InterpreterError::Runtime(HeapError::NotCallable));
+                }
                 let new_target = read_value(frame, sources[1])?;
+                if !heap.is_constructable_function(new_target)? {
+                    return Err(InterpreterError::Runtime(HeapError::NotCallable));
+                }
                 let arguments = sources[2..]
                     .iter()
                     .map(|register| read_value(frame, *register))

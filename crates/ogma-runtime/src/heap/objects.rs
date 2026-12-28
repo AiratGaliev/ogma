@@ -1809,6 +1809,25 @@ impl Heap {
         result
     }
 
+    /// Returns whether a JavaScript Function supports the ECMAScript constructor operation.
+    ///
+    /// Ordinary and registered host functions are constructable; arrow functions
+    /// are not. Native/interpreter transition APIs use this check before creating
+    /// an instance so they cannot bypass the VM FunctionKind contract.
+    pub fn is_constructable_function(&self, function: Value) -> Result<bool, HeapError> {
+        let index = self.function_index(function)?;
+        match &self.slots[index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Function(data) => Ok(data.kind == FunctionKind::Ordinary
+                && (data.id.is_some() || data.host_function.is_some())),
+            _ => Err(HeapError::NotCallable),
+        }
+    }
+
     /// Returns the backend-owned function-table identity stored in a closure.
     ///
     /// The interpreter uses this identity to select canonical function metadata
@@ -4586,6 +4605,7 @@ mod tests {
             heap.function_id(unbound),
             Err(HeapError::NotCallable)
         ));
+        assert!(!heap.is_constructable_function(unbound).unwrap());
 
         let definition = FunctionDefinition {
             id: FunctionId(33),
@@ -4625,6 +4645,7 @@ mod tests {
             .create_closure(&definition, outer, lexical_this)
             .unwrap();
         heap.scope_root(roots, arrow).unwrap();
+        assert!(!heap.is_constructable_function(arrow).unwrap());
         let activation = heap
             .enter_function_call(
                 arrow,
@@ -4665,6 +4686,7 @@ mod tests {
             .create_closure(&definition, outer, unused_lexical_this)
             .unwrap();
         heap.scope_root(roots, function).unwrap();
+        assert!(heap.is_constructable_function(function).unwrap());
 
         let report = heap.collect().unwrap();
         assert!(report.reclaimed_objects >= 1);

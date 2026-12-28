@@ -475,3 +475,41 @@ The helper preserves the current Runtime's write behavior and error path;
 it does not claim support for accessors or Proxy traps that the object model
 does not implement. FEATURE_PROPERTY_WRITES is independently negotiated;
 consumers must require it before using the new symbol.
+
+
+## Production ABI 1.7 - native-to-interpreter constructor calls (OGM-66)
+
+The embedding ABI advertises 1.7.0 and the optional
+FEATURE_EXECUTION_CONSTRUCTS bit. Existing ABI-v1 records are unchanged.
+ABI 1.6 consumers remain compatible when they do not require this capability.
+
+ogma_context_construct is valid only during an active C host callback. It
+accepts a callback-scoped Function handle and a bounded argument array, and
+returns OgmaExecutionCompletionV1 with the same Return, Throw and Interrupted
+tags as ogma_context_call. A Throw is a JavaScript completion with
+OGMA_STATUS_OK, not a transport error. Interruption preserves the shared
+fuel/cancellation/deadline reason.
+
+Construction uses the Runtime FunctionKind and binding metadata. Bound Ordinary
+JavaScript functions and registered host functions are constructable in the
+current Runtime model; Arrow and unbound Function values are rejected. This
+entrypoint uses the constructor itself as newTarget and does not expose a
+distinct Reflect.construct newTarget argument. The Runtime reads the
+constructor prototype property, creates the instance, roots it for the
+entire nested call, binds it as this, and applies the object/function return
+override rule. A primitive return leaves the allocated instance as the
+completion value. The root is released on normal, Throw, Interrupted, error
+and unwind paths. The nested execution shares the active module registry,
+Heap, host registry, instruction fuel, cancellation/deadline, call-depth and
+stack limits.
+
+Native callers must keep the constructor and arguments in their exact live
+shadow-root map across the call and publish any returned managed value before
+another allocation or collection. The new feature is optional; the original
+call API and all ABI 1.0-1.6 feature bits retain their existing meanings.
+
+This adds an executable Runtime/embedding transition; it does not claim that
+Core IR js.construct is lowered to native machine code. The bounded
+OGM66R03 generated-object proof still lowers js.call only. js.construct
+remains portable fallback until the Core IR lowering and emitted root maps are
+verified on each target backend.

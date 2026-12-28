@@ -422,3 +422,42 @@ unimplemented according to the current Runtime object model. This is a
 bounded host proof on x86_64-unknown-linux-gnu; it does not select a
 production backend, approve a product target matrix or claim broad consumer
 AOT eligibility. OGM-62 remains NO-GO.
+
+
+## OGM-66 ABI 1.7 - native-to-interpreter constructor transitions
+
+ABI 1.7 adds the optional FEATURE_EXECUTION_CONSTRUCTS capability and
+ogma_context_construct. It complements ogma_context_call rather than changing
+its call semantics. A native callback can now request construction of an
+bound ordinary JavaScript Function in the same Runtime/module registry,
+passing a bounded argument slice and receiving the same Return/Throw/Interrupted
+completion record.
+
+HostCallContext::construct_function implements the constructor operation
+through the existing call_function dispatch path. It validates FunctionKind,
+reads the constructor prototype property, allocates the instance, publishes
+a callback-local GC root for that instance, invokes the constructor with the
+instance as this, and applies the object/function-return override rule.
+Primitive returns preserve the allocated instance; Throw and Interrupted pass
+through unchanged. The temporary instance root is released after the nested
+completion has been obtained, including error and Rust-unwind paths. Arrow and
+unbound Function values are rejected as non-constructable by the same Heap
+predicate used by VM Construct dispatch. The ABI entrypoint uses the constructor
+itself as newTarget; it does not expose a distinct Reflect.construct
+newTarget parameter.
+
+The embedding regression exercises an interpreter-to-native C callback that
+calls ogma_context_construct for a closure owned by a separately loaded
+module. It collects before re-entry and again from inside the constructor,
+then verifies the instance receiver, object-return override, primitive-return
+fallback and Throw propagation. Runtime Heap tests separately assert that
+Bound Ordinary functions are constructable; Arrow and unbound Function values
+are not. ABI negotiation advertises this as minor 1.7; 1.6 callers remain compatible when
+they do not require the new capability.
+
+This is a Runtime/embedding transition API, not a new production AOT
+lowering claim. The current generated OGM66R03 object proof lowers a narrow
+js.call profile only; js.construct, arbitrary host.call and local
+exception-handler routing remain portable fallback until their own Core IR
+lowering, root-map and cross-target link evidence is added. The public
+constructor API does not make unsupported source operations native by itself.
