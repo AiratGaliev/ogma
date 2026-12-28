@@ -1102,6 +1102,7 @@ fn run_production_source_coverage_profile(artifact_dir: &Path) -> Result<JsonVal
         "reason_code": "native.return_signature_fallback",
         "classification": "intentional_conservative_candidate_fallback",
         "shared_backend_semantics": "The backend-neutral lowerer classifies Representation::Boxed as abstract NativeType::GcRef; this abstract classification does not prove a concrete production ABI for an Undefined payload.",
+        "concrete_production_abi_proven": false,
         "candidate_backend_semantics": "The production Cranelift application candidate recognizes only ObjectRef declarations as GcRef; Undefined/Boxed is outside that native entry contract and remains on portable OGMB.",
         "shared_reason_present": false,
         "candidate_reason_present": true,
@@ -4086,6 +4087,13 @@ mod tests {
         assert_eq!(program_exception["candidate_reason_present"], true);
         assert_eq!(program_exception["admission_decision_identical"], true);
         assert_eq!(program_exception["reviewer_acknowledgement"], "pending");
+        assert_eq!(program_exception["concrete_production_abi_proven"], false);
+        assert!(
+            program_exception["shared_backend_semantics"]
+                .as_str()
+                .is_some_and(|semantics| semantics.contains("abstract NativeType::GcRef")),
+            "the evidence must identify the shared abstract GC-ref classification"
+        );
         let property_write = report["category_coverage"]
             .as_array()
             .and_then(|categories| {
