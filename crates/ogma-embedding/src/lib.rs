@@ -8088,6 +8088,67 @@ mod tests {
         debug_poll: bool,
     }
 
+    unsafe extern "C-unwind" fn c_host_constructor(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments.is_null() || out_completion.is_null() || arguments_len != 1 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: the dispatcher supplies one readable callback-scoped handle.
+        let argument = unsafe { *arguments };
+        // Collect from inside the registered host constructor. Its receiver and
+        // argument must remain rooted for the entire host callback.
+        // SAFETY: supplied by the active host callback.
+        let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut this_value = OgmaHandle::default();
+        // SAFETY: the host callback's constructor receiver is callback-scoped.
+        let status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let context_handle = context;
+        let property_key = b"hostValue";
+        // SAFETY: this_value and argument are live callback-scoped handles;
+        // context_handle and property_key remain readable for the call.
+        let status = unsafe {
+            ogma_context_set_property(
+                runtime,
+                std::ptr::addr_of!(context_handle),
+                std::ptr::addr_of!(this_value),
+                std::ptr::addr_of!(argument),
+                property_key.as_ptr(),
+                property_key.len(),
+            )
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut primitive = OgmaHandle::default();
+        // SAFETY: the active callback owns its Runtime/Context and output slot.
+        let status = unsafe { ogma_context_create_number(runtime, context, 99.0, &mut primitive) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        // Returning a primitive must not replace the constructor instance.
+        // SAFETY: the VM supplies writable completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: primitive,
+            });
+        }
+        OgmaStatus::OK
+    }
+
     unsafe extern "C-unwind" fn c_native_reentrant_construct(
         runtime: *const OgmaRuntime,
         context: OgmaContextHandle,
@@ -8785,6 +8846,34 @@ mod tests {
             .define_own_data_property(global, "nativeConstruct", construct_value)
             .expect("install native constructor bridge");
 
+        let mut host_constructor_descriptor = c_host_descriptor(
+            b"ogma.native.hostConstructor",
+            0x6612,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_host_constructor,
+            std::ptr::null_mut(),
+        );
+        host_constructor_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW;
+        // SAFETY: the registered callback has static lifetime and null user data.
+        let host_constructor_slot = unsafe {
+            context
+                .register_c_host_function(&host_constructor_descriptor)
+                .expect("register constructable native host function")
+        };
+        let host_constructor_bridge = context
+            .create_host_function(host_constructor_slot)
+            .expect("create host constructor function");
+        let host_constructor_value = context
+            .resolve(host_constructor_bridge)
+            .expect("resolve host constructor function");
+        let host_constructor_root = context
+            .persist_function(host_constructor_value)
+            .expect("persist host constructor function");
+
         let mut collect_descriptor = c_host_descriptor(
             b"ogma.forceCollect",
             0x6611,
@@ -8889,6 +8978,29 @@ mod tests {
             thrown.completion,
             ExecutionCompletion::Throw(value) if value.as_number() == Some(12.0)
         ));
+
+        let host_constructed = invoke(&mut context, host_constructor_root)
+            .expect("registered C host Function is constructable through the same ABI");
+        let ExecutionCompletion::Return(host_constructed) = host_constructed.completion else {
+            panic!("expected host constructor instance");
+        };
+        assert_eq!(
+            context
+                .get_property(host_constructed, "hostValue")
+                .expect("C host constructor writes through the shared Runtime property API")
+                .as_number(),
+            Some(5.0)
+        );
+
+        context
+            .unregister_host_function(host_constructor_slot)
+            .expect("unregister native host constructor");
+        context
+            .release(host_constructor_bridge)
+            .expect("release native host constructor bridge root");
+        context
+            .release_function(host_constructor_root)
+            .expect("release persistent native host constructor root");
 
         context
             .unregister_host_function(collect_slot)

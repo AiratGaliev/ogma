@@ -3776,7 +3776,7 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Compile the OGM-70 public C ABI 1.6 header as C11 and C++
+      - name: Compile the OGM-70 public C ABI 1.7 header as C11 and C++
         shell: bash
         run: |
           set -euo pipefail
@@ -3855,7 +3855,7 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
-          assert report["runtime_abi"] == {"major": 1, "minor": 6, "patch": 0}
+          assert report["runtime_abi"] == {"major": 1, "minor": 7, "patch": 0}
           assert report["native_execution_poll_feature"] is True
           assert report["ogm66_transition_proof_scope"].startswith("one synchronous explicit-receiver Core IR js.call")
           assert report["ogm66_property_read_proof_scope"].startswith("one static named js.get_property")
