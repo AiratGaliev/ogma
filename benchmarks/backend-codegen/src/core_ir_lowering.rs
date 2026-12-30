@@ -913,6 +913,14 @@ fn native_return_type(
 ) -> Option<NativeType> {
     let function = &document.function;
     let signature = function.return_signature.as_ref()?;
+    if signature.semantic_type == SemanticType::Undefined
+        && signature.representation == Representation::Boxed
+    {
+        // Undefined is an immediate ECMAScript value, not a managed GC reference.
+        // Representation::Boxed alone is only an abstract carrier classification;
+        // it cannot establish the concrete native GcRef return ABI.
+        return None;
+    }
     if signature.semantic_type == SemanticType::Dynamic
         && signature.representation == Representation::Boxed
     {
@@ -1952,7 +1960,23 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 /// checks every argument with `Value::as_number` before native dispatch and
 /// falls back to the original OGMB function on any guard miss.
 pub fn lower_function_with_number_guard(document: &FunctionDocument) -> Result<LoweringDecision> {
-    lower_function_internal(document, true)
+    match lower_function_internal(document, true)? {
+        native @ LoweringDecision::Native { .. } => Ok(native),
+        guarded_fallback @ LoweringDecision::PortableFallback { .. } => {
+            // When both the guarded application profile and the backend-neutral
+            // profile reject a function, report the canonical backend-neutral
+            // reasons. The Number guard changes admission only when it enables a
+            // native plan; it must not duplicate or replace portable diagnostics.
+            // If the generic profile would be native but the Number-only guard
+            // rejects the entry, preserve the guarded fallback instead.
+            match lower_function_internal(document, false)? {
+                unguarded_fallback @ LoweringDecision::PortableFallback { .. } => {
+                    Ok(unguarded_fallback)
+                }
+                LoweringDecision::Native { .. } => Ok(guarded_fallback),
+            }
+        }
+    }
 }
 
 fn lower_function_internal(
@@ -5778,6 +5802,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn number_guarded_portable_fallback_reuses_backend_neutral_diagnostics() {
+        let document =
+            load_fixture("tests/core-ir/fixtures/positive-dynamic-environment-store.json");
+        let generic = lower_function(&document).expect("generic lowering succeeds");
+        let guarded =
+            lower_function_with_number_guard(&document).expect("Number-guarded lowering succeeds");
+        let codes = |decision: LoweringDecision| match decision {
+            LoweringDecision::PortableFallback { reasons } => reasons
+                .into_iter()
+                .map(|reason| reason.code)
+                .collect::<Vec<_>>(),
+            LoweringDecision::Native { .. } => {
+                panic!("dynamic lexical store must remain on portable OGMB")
+            }
+        };
+
+        assert_eq!(
+            codes(guarded),
+            codes(generic),
+            "a guarded profile must not add duplicate or profile-specific diagnostics when both lowerers reject the same function"
+        );
+    }
     fn folded_constant_document(operation: &str) -> FunctionDocument {
         assert!(matches!(
             operation,

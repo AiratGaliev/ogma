@@ -801,6 +801,12 @@ fn native_return_type(
 ) -> Option<NativeType> {
     let function = &document.function;
     let signature = function.return_signature.as_ref()?;
+    if signature.semantic_type == SemanticType::Undefined
+        && signature.representation == Representation::Boxed
+    {
+        // Undefined is immediate; Boxed alone does not prove a managed GcRef ABI.
+        return None;
+    }
     if signature.semantic_type == SemanticType::Dynamic
         && signature.representation == Representation::Boxed
     {
@@ -1646,7 +1652,21 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
 /// Dynamic/boxed parameters are specialized only because the host dispatcher
 /// rejects non-Number arguments and returns them to portable OGMB execution.
 pub fn lower_function_with_number_guard(document: &FunctionDocument) -> Result<LoweringDecision> {
-    lower_function_internal(document, true)
+    match lower_function_internal(document, true)? {
+        native @ LoweringDecision::Native { .. } => Ok(native),
+        guarded_fallback @ LoweringDecision::PortableFallback { .. } => {
+            // Keep the Cranelift candidate diagnostics aligned with the shared
+            // backend-neutral lowerer whenever both profiles reject the function.
+            // If generic lowering admits a native plan but the Number-only entry
+            // guard rejects it, keep the guard-specific portable decision.
+            match lower_function_internal(document, false)? {
+                unguarded_fallback @ LoweringDecision::PortableFallback { .. } => {
+                    Ok(unguarded_fallback)
+                }
+                LoweringDecision::Native { .. } => Ok(guarded_fallback),
+            }
+        }
+    }
 }
 
 fn lower_function_internal(

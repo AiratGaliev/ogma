@@ -1757,8 +1757,8 @@ jobs:
               "production_relevant_memory_simd",
               "general_tier_transition_and_debugger_lifecycle",
               "production_target_support",
-              "fallback_diagnostic_policy_parity",
               "toolchain_and_dependency_maintenance",
+              "fallback_diagnostic_policy_parity",
           } == set(no_go_reasons)
           native_leaf_host_slice = report["native_leaf_host_slice"]
           assert native_leaf_host_slice["result"] == "success"
@@ -1777,7 +1777,6 @@ jobs:
           assert pinned_consumer["native_consumer_execution_performed"] is False
           assert no_go_reasons["representative_consumer_native_execution"]["status"] == "partial"
           assert "not the complete EngineApi/Engine game lifecycle" in no_go_reasons["representative_consumer_native_execution"]["evidence"]
-          assert no_go_reasons["fallback_diagnostic_policy_parity"]["status"] == "partial"
           assert report["next_review_point"]["trigger"]
           assert "retain NO_GO" in report["next_review_point"]["required_policy"]
           assert os.environ["OGM64_TARGET_MATRIX_RESULT"] == "success"
@@ -1908,52 +1907,57 @@ jobs:
               assert entry["fallback_diagnostic_codes_identical"] is (shared_reasons == candidate_reasons)
               assert entry["fallback_diagnostic_multisets_identical"] is (shared_reasons == candidate_reasons)
               assert entry["fallback_diagnostic_code_sets_identical"] is (set(shared_reasons) == set(candidate_reasons))
+              assert entry["fallback_diagnostic_common_reason_codes_identical"] is True
+              candidate_only = entry["candidate_profile_only_fallback_reason_codes"]
+              shared_only = entry["shared_profile_only_fallback_reason_codes"]
+              if entry["fallback_diagnostic_multisets_identical"]:
+                  assert candidate_only == [] and shared_only == [], function_name
+              else:
+                  assert entry["decision"] == "portable_fallback", function_name
+                  assert shared_only == [], function_name
+                  assert candidate_only == ["native.entry_signature_fallback"], function_name
               assert entry["core_ir_blocks"] > 0
               assert entry["core_ir_operation_count"] > 0
               assert entry["core_ir_operations"]
-          mismatch_count = sum(
-              1 for entry in source_coverage["document_classifications"]
-              if entry["fallback_diagnostic_codes_identical"] is False
-          )
-          assert source_coverage["fallback_diagnostic_mismatch_count"] == mismatch_count
-          assert source_coverage["fallback_diagnostic_mismatch_documents"] == [
-              "<program>",
-              "<arrow@710>",
-              "coverageHostCall",
-          ]
-          multiset_mismatch_documents = [
-              entry["function"] for entry in source_coverage["document_classifications"]
+          document_rows = source_coverage["document_classifications"]
+          mismatch_documents = [
+              entry["function"]
+              for entry in document_rows
               if entry["fallback_diagnostic_multisets_identical"] is False
           ]
-          assert multiset_mismatch_documents == ["<program>", "<arrow@710>", "coverageHostCall"]
-          code_set_mismatch_documents = [
-              entry["function"] for entry in source_coverage["document_classifications"]
-              if entry["fallback_diagnostic_code_sets_identical"] is False
-          ]
-          assert source_coverage["fallback_diagnostic_code_set_mismatch_documents"] == ["<program>"]
-          assert code_set_mismatch_documents == ["<program>"]
-          assert source_coverage["fallback_diagnostic_code_set_mismatch_count"] == 1
+          assert source_coverage["fallback_diagnostic_mismatch_documents"] == mismatch_documents
+          assert source_coverage["fallback_diagnostic_mismatch_count"] == len(mismatch_documents)
+          assert source_coverage["fallback_diagnostic_multiset_mismatch_documents"] == mismatch_documents
+          assert source_coverage["fallback_diagnostic_code_set_mismatch_documents"] == mismatch_documents
+          assert source_coverage["fallback_diagnostic_code_set_mismatch_count"] == len(mismatch_documents)
+          for entry in document_rows:
+              assert entry["fallback_diagnostic_common_reason_codes_identical"] is True
+              candidate_only = entry["candidate_profile_only_fallback_reason_codes"]
+              shared_only = entry["shared_profile_only_fallback_reason_codes"]
+              if entry["fallback_diagnostic_multisets_identical"]:
+                  assert candidate_only == [] and shared_only == [], entry["function"]
+              else:
+                  assert entry["decision"] == "portable_fallback", entry["function"]
+                  assert shared_only == [], entry["function"]
+                  assert candidate_only == ["native.entry_signature_fallback"], entry["function"]
           backend_exceptions = source_coverage["backend_specific_diagnostic_exceptions"]
-          assert len(backend_exceptions) == 1
-          program_exception = backend_exceptions[0]
-          assert program_exception["document"] == "<program>"
-          assert program_exception["return_signature"] == {
-              "semantic_type": "Undefined",
-              "representation": "Boxed",
-          }
-          assert program_exception["reason_code"] == "native.return_signature_fallback"
-          assert program_exception["classification"] == "intentional_conservative_candidate_fallback"
-          assert program_exception["shared_reason_present"] is False
-          assert program_exception["candidate_reason_present"] is True
-          assert program_exception["admission_decision_identical"] is True
-          assert program_exception["reviewer_acknowledgement"] == "pending"
-          assert program_exception["concrete_production_abi_proven"] is False
-          assert "abstract NativeType::GcRef" in program_exception["shared_backend_semantics"]
-          assert "ObjectRef" in program_exception["candidate_backend_semantics"]
-          parity_gate = no_go_reasons["fallback_diagnostic_policy_parity"]
-          assert parity_gate["status"] == "partial"
-          assert "explicit reviewer acknowledgement remains pending" in parity_gate["evidence"]
-          assert coverage_categories["dynamic_property_write"]["fallback_diagnostic_code_sets_identical"] is True
+          assert [item["document"] for item in backend_exceptions] == mismatch_documents
+          assert len(backend_exceptions) == len(mismatch_documents)
+          for item in backend_exceptions:
+              assert item["classification"] == "intentional_candidate_entry_abi_fallback"
+              assert item["shared_only_reason_codes"] == []
+              assert item["candidate_only_reason_codes"] == ["native.entry_signature_fallback"]
+              assert item["candidate_only_reason_multiplicity"] == 1
+              assert item["common_fallback_reasons_identical"] is True
+              assert item["admission_decision_identical"] is True
+          diagnostic_gate = next(
+              item for item in report["no_go_reasons"]
+              if item["gate"] == "fallback_diagnostic_policy_parity"
+          )
+          assert diagnostic_gate["status"] == "partial"
+          assert "only native.entry_signature_fallback" in diagnostic_gate["evidence"]
+          assert "ObjectRef" in diagnostic_gate["evidence"]
+          assert coverage_docs["coveragePropertyWrite"]["fallback_diagnostic_common_reason_codes_identical"] is True
           portable_cases = source_coverage["portable_interpreter_executed_cases"]
           for case_name in (
               "numeric_control_flow",
