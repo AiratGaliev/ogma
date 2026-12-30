@@ -2640,7 +2640,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // OGM-66 owns a separate function-ID namespace as well.
     let transition_module_id = context
         .load_module_with_id(compile_module(
-            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); }",
+            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { let current = 0; while (current < limit) { current = current + 1; } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); }",
         ))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
@@ -2681,6 +2681,13 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .iter()
         .find(|function| function.name == "runOgm66CancelBridge")
         .ok_or_else(|| anyhow::anyhow!("missing runOgm66CancelBridge function"))?
+        .id
+        .clone();
+
+    let run_transition_fuel = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66FuelBridge")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66FuelBridge function"))?
         .id
         .clone();
 
@@ -2872,6 +2879,45 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         context.native_frame_snapshots().is_empty(),
         "generated native cancellation path leaked native frame snapshots"
     );
+    let fuel_transition_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_fuel,
+            &[native_bridge_value, Value::number(1_000_000.0)],
+            ExecutionRequest {
+                instruction_budget: Some(64),
+                ..ExecutionRequest::default()
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-67 nested interpreter fuel probe: {error:?}"))?;
+    ensure!(
+        matches!(
+            fuel_transition_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+        ),
+        "generated OGM-66 native call boundary did not preserve nested interpreter fuel exhaustion: {:?}",
+        fuel_transition_report.completion
+    );
+    ensure!(
+        fuel_transition_report.instructions_executed == 64
+            && fuel_transition_report.fuel_remaining == 0,
+        "nested mixed-tier execution must consume the shared budget exactly without overshoot: executed={}, remaining={}",
+        fuel_transition_report.instructions_executed,
+        fuel_transition_report.fuel_remaining
+    );
+    let fuel_transition_roots = context.root_snapshot();
+    ensure!(
+        fuel_transition_roots.native_frames == 0
+            && fuel_transition_roots.native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "nested fuel exhaustion leaked generated native frames or GC roots: {fuel_transition_roots:?}"
+    );
+    println!(
+        "OGM67_MIXED_NATIVE_INTERPRETER_FUEL_OK backend={backend} budget=64 executed={} remaining={} overshoot=0 native_frames_after=0",
+        fuel_transition_report.instructions_executed,
+        fuel_transition_report.fuel_remaining
+    );
+
     context
         .collect()
         .map_err(|error| anyhow::anyhow!("collect after OGM-66 cancellation cleanup: {error:?}"))?;
