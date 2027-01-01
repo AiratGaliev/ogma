@@ -22,6 +22,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "cranelift-candidate")]
+fn pinned_brick_breaker_lifecycle_marker(native_dispatches: u64) -> String {
+    format!(
+        "OGM62_PINNED_BRICK_BREAKER_NATIVE_HOST_LIFECYCLE_OK game=BrickBreakerGame phases=initialize,ready_update,playing_update,shutdown host_calls=11 native_leaf=brickBreakerPaddleRawVelocity native_dispatches={native_dispatches}"
+    )
+}
+
+#[cfg(feature = "cranelift-candidate")]
+#[test]
+fn pinned_brick_breaker_lifecycle_marker_reports_native_dispatch_count() {
+    let marker = pinned_brick_breaker_lifecycle_marker(17);
+    assert!(marker.contains("game=BrickBreakerGame"));
+    assert!(marker.contains("phases=initialize,ready_update,playing_update,shutdown"));
+    assert!(marker.contains("host_calls=11"));
+    assert!(marker.ends_with("native_dispatches=17"));
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -1697,8 +1714,8 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         "nine wrapper cases plus GameLifecycle.initialize and two update calls must dispatch through the EngineApi host ABI"
     );
     println!(
-        "OGM62_PINNED_BRICK_BREAKER_NATIVE_HOST_LIFECYCLE_OK game=BrickBreakerGame phases=initialize,ready_update,playing_update,shutdown host_calls=11 native_leaf=brickBreakerPaddleRawVelocity native_dispatches={native_dispatches}",
-        native_dispatches
+        "{}",
+        pinned_brick_breaker_lifecycle_marker(native_dispatches)
     );
     println!(
         "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK native_leaf=brickBreakerPaddleRawVelocity host_module=ogma:brick-breaker-engine host_calls=11 native_functions={} native_dispatches={} portable_wrapper=true boundary_guards=true",
