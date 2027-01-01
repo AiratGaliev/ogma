@@ -20,10 +20,10 @@ use ogma_embedding::{
     ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS,
     FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES, HostCallCompletion, HostFunctionDescriptor,
     LoadedModuleId, MAX_C_PROPERTY_KEY_BYTES, NATIVE_ROOT_PROTOCOL_VERSION,
-    NATIVE_SAFEPOINT_COLLECT, OgmaCompletion, OgmaContextHandle, OgmaExecutionCompletionV1,
-    OgmaHandle, OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
-    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call,
+    NATIVE_SAFEPOINT_COLLECT, NativeF64FunctionDescriptor, OgmaCompletion, OgmaContextHandle,
+    OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1,
+    OgmaNativeFrameHandle, OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus,
+    SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call,
     ogma_context_collect_unrooted, ogma_context_create_number, ogma_context_create_object,
     ogma_context_get_number, ogma_context_get_property, ogma_context_release_value,
     ogma_context_set_property, ogma_native_frame_enter, ogma_native_frame_retain_root,
@@ -33,7 +33,7 @@ use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_hybrid_artifacts::{
     FallbackPolicy, PrimaryExecutionPath, ProfileMode, sha256_hex, validate_manifest_path,
 };
-use ogma_interpreter::{CancellationToken, ExecutableModule, HostError, NoHost};
+use ogma_interpreter::{CancellationToken, HostError};
 use ogma_runtime::ValueType;
 use oxc_allocator::Allocator;
 use std::{
@@ -42,7 +42,10 @@ use std::{
     mem::size_of,
     path::Path,
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -2728,7 +2731,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // OGM-66 owns a separate function-ID namespace as well.
     let transition_module_id = context
         .load_module_with_id(compile_module(
-            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { let current = 0; while (current < limit) { current = current + 1; } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); }",
+            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { let current = 0; while (current < limit) { current = current + rustReentryLeaf(0); } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); } function rustReentryLeaf(value) { return value + 2; } function rustReentryFactory() { return rustReentryLeaf; }",
         ))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
@@ -2779,40 +2782,102 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .id
         .clone();
 
-    let rust_reentry_module = ExecutableModule::load(compile_module(
-        "function rustReentryLeaf(value) { return value + 2; }",
-    ))
-    .map_err(|error| anyhow::anyhow!("load nested Rust-to-JS re-entry module: {error:?}"))?;
-    let rust_reentry_function_id = rust_reentry_module
-        .functions()
-        .into_iter()
+    let rust_reentry_function_id = transition_functions
+        .iter()
         .find(|function| function.name == "rustReentryLeaf")
-        .context("nested Rust-to-JS re-entry function is missing")?
-        .id;
+        .context("nested native Rust re-entry function is missing")?
+        .id
+        .clone();
+    // NativeF64FunctionDescriptor currently keys the VM fast path by Core IR
+    // function ID. Reject any collision with an already loaded module rather
+    // than allowing the proof callback to intercept an unrelated function.
+    for (module_name, module_id) in [
+        ("native fallback", native_fallback_module_id),
+        ("dynamic fallback", dynamic_module_id),
+        ("JS dispatch", js_dispatch_module_id),
+        ("portable property", property_portable_module),
+    ] {
+        let existing_functions = context.functions_in_module(module_id).map_err(|error| {
+            anyhow::anyhow!("enumerate {module_name} function identities: {error:?}")
+        })?;
+        ensure!(
+            existing_functions
+                .iter()
+                .all(|function| function.id != rust_reentry_function_id),
+            "reentrant native function ID {:?} collides with a function in the {module_name} module",
+            rust_reentry_function_id
+        );
+    }
+    let rust_reentry_factory_id = transition_functions
+        .iter()
+        .find(|function| function.name == "rustReentryFactory")
+        .context("nested Rust re-entry factory is missing")?
+        .id
+        .clone();
+    let reentry_factory_report = context
+        .execute_in_module(
+            transition_module_id,
+            &rust_reentry_factory_id,
+            &[],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("create OGM-66 reentrant function value: {error:?}"))?;
+    let rust_reentry_function = match reentry_factory_report.completion {
+        ExecutionCompletion::Return(value) if value.value_type() == ValueType::Function => value,
+        completion => {
+            anyhow::bail!("OGM-66 reentry factory did not return a Function: {completion:?}")
+        }
+    };
+    let rust_reentry_handle = context
+        .persist(rust_reentry_function)
+        .map_err(|error| anyhow::anyhow!("root reentrant native Function: {error:?}"))?;
+    let rust_reentry_value = context
+        .resolve(rust_reentry_handle)
+        .map_err(|error| anyhow::anyhow!("resolve reentrant native Function: {error:?}"))?;
+
+    let reentry_native_dispatches = Arc::new(AtomicU64::new(0));
+    let reentry_dispatch_counter = Arc::clone(&reentry_native_dispatches);
+    context
+        .register_native_f64_function(
+            NativeF64FunctionDescriptor::new(rust_reentry_function_id, "rustReentryLeaf", 1, 1),
+            move |arguments| {
+                reentry_dispatch_counter.fetch_add(1, Ordering::Relaxed);
+                arguments[0] + 2.0
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("register OGM-66 reentrant native F64 leaf: {error:?}"))?;
 
     let inner_slot = context
         .register_host_function(
-            HostFunctionDescriptor::new(0x6603, "native.rust.inner-service"),
+            HostFunctionDescriptor::new(0x6603, "native.rust.inner-service")
+                .with_effects(EFFECT_MAY_REENTER),
             move |call, _arguments| {
-                let mut no_host = NoHost;
-                match call
-                    .execute_nested(
-                        &rust_reentry_module,
-                        &rust_reentry_function_id,
-                        &[Value::number(1.0)],
-                        &mut no_host,
-                    )
-                    .map_err(|_| HostError::Panicked)?
-                {
-                    ExecutionCompletion::Return(value) => Ok(HostCallCompletion::Normal(value)),
-                    ExecutionCompletion::Throw(value) => Ok(HostCallCompletion::Throw(value)),
-                    ExecutionCompletion::Interrupted(reason) => {
-                        Ok(HostCallCompletion::Interrupted(reason))
+                let root = call
+                    .retain_value(rust_reentry_value)
+                    .map_err(HostError::Runtime)?;
+                let callee = call.resolve_root(root).map_err(HostError::Runtime)?;
+                let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    call.call_function(callee, Value::undefined(), &[Value::number(1.0)])
+                }));
+                let cleanup = call.release_root(root);
+                let completion = match execution {
+                    Ok(result) => result.map_err(|_| HostError::CallbackFailed)?,
+                    Err(payload) => {
+                        let _ = cleanup;
+                        std::panic::resume_unwind(payload)
                     }
-                }
+                };
+                cleanup.map_err(HostError::Runtime)?;
+                Ok(match completion {
+                    ExecutionCompletion::Return(value) => HostCallCompletion::Normal(value),
+                    ExecutionCompletion::Throw(value) => HostCallCompletion::Throw(value),
+                    ExecutionCompletion::Interrupted(reason) => {
+                        HostCallCompletion::Interrupted(reason)
+                    }
+                })
             },
         )
-        .map_err(|error| anyhow::anyhow!("register nested Rust service: {error:?}"))?;
+        .map_err(|error| anyhow::anyhow!("register nested reentrant Rust service: {error:?}"))?;
     let inner_bridge = context
         .create_host_function(inner_slot)
         .map_err(|error| anyhow::anyhow!("create nested Rust service Function: {error:?}"))?;
@@ -2883,6 +2948,11 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         ),
         "generated native transition did not preserve closure, receiver, argument or nested Rust callback: {:?}",
         transition_report.completion
+    );
+    let native_reentry_dispatches_after_main = reentry_native_dispatches.load(Ordering::Relaxed);
+    ensure!(
+        native_reentry_dispatches_after_main == 1,
+        "Rust host re-entry must return through the shared native F64 dispatcher exactly once; observed={native_reentry_dispatches_after_main}"
     );
     let after_transition = context.heap_stats();
     ensure!(
@@ -3002,6 +3072,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         context.native_frame_snapshots().is_empty(),
         "generated native cancellation path leaked native frame snapshots"
     );
+    let native_reentry_calls_before_fuel = reentry_native_dispatches.load(Ordering::Relaxed);
     let fuel_transition_report = context
         .execute_in_module(
             transition_module_id,
@@ -3030,6 +3101,13 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         fuel_transition_report.instructions_executed,
         fuel_transition_report.fuel_remaining
     );
+    let nested_native_dispatches = reentry_native_dispatches
+        .load(Ordering::Relaxed)
+        .saturating_sub(native_reentry_calls_before_fuel);
+    ensure!(
+        nested_native_dispatches > 0,
+        "mixed native/interpreter fuel probe did not cross back into the native F64 dispatcher"
+    );
     let fuel_transition_roots = context.root_snapshot();
     ensure!(
         fuel_transition_roots.native_frames == 0
@@ -3038,7 +3116,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "nested fuel exhaustion leaked generated native frames or GC roots: {fuel_transition_roots:?}"
     );
     println!(
-        "OGM67_MIXED_NATIVE_INTERPRETER_FUEL_OK backend={backend} budget=64 executed={} remaining={} overshoot=0 native_frames_after=0",
+        "OGM67_MIXED_NATIVE_INTERPRETER_FUEL_OK backend={backend} budget=64 executed={} remaining={} overshoot=0 native_frames_after=0 nested_native_dispatches={nested_native_dispatches}",
         fuel_transition_report.instructions_executed, fuel_transition_report.fuel_remaining
     );
 
@@ -3059,6 +3137,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .unregister_host_function(inner_slot)
         .map_err(|error| anyhow::anyhow!("unregister nested Rust service: {error:?}"))?;
     context
+        .release(rust_reentry_handle)
+        .map_err(|error| anyhow::anyhow!("release reentrant native Function root: {error:?}"))?;
+    context
         .release(cancel_bridge)
         .map_err(|error| anyhow::anyhow!("release nested cancellation service: {error:?}"))?;
     context
@@ -3066,7 +3147,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("unregister nested cancellation service: {error:?}"))?;
 
     println!(
-        "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 immediate=42 managed=81 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1",
+        "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 immediate=42 managed=81 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1 native_reentrant_dispatches={native_reentry_dispatches_after_main}",
         after_transition.collections - before_transition.collections
     );
 

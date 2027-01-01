@@ -4171,10 +4171,11 @@ jobs:
               assert "managed=81" in item["host_stdout"]
               assert "throw=73" in item["host_stdout"]
               assert "cancellation=cancelled" in item["host_stdout"]
+              assert "native_reentrant_dispatches=1" in item["host_stdout"]
               mixed_fuel = re.search(
                   r"OGM67_MIXED_NATIVE_INTERPRETER_FUEL_OK backend=(cranelift|llvm) "
                   r"budget=(\d+) executed=(\d+) remaining=(\d+) "
-                  r"overshoot=(\d+) native_frames_after=(\d+)",
+                  r"overshoot=(\d+) native_frames_after=(\d+) nested_native_dispatches=(\d+)",
                   item["host_stdout"],
               )
               assert mixed_fuel, "missing nested mixed native/interpreter fuel evidence"
@@ -4183,6 +4184,7 @@ jobs:
               assert int(mixed_fuel.group(4)) == 0
               assert int(mixed_fuel.group(5)) == 0
               assert int(mixed_fuel.group(6)) == 0
+              assert int(mixed_fuel.group(7)) > 0
               assert item["ogm67_execution_object_size_bytes"] > 0
               assert item["ogm67_execution_object_sections"] > 0
               assert item["ogm67_execution_object_symbols"] > 0
