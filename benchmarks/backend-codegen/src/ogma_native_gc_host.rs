@@ -2729,10 +2729,13 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     ensure!(size_of::<OgmaExecutionCompletionV1>() == 56);
 
     // OGM-66 owns a separate function-ID namespace as well.
+    let transition_source = "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { let current = 0; while (current < limit) { current = current + globalThis.rustReentryLeaf(0); } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); } function rustReentryFactory() { globalThis.rustReentryLeaf = function(value) { return value + 2; }; return globalThis.rustReentryLeaf; }";
+    let rust_reentry_function_offset = transition_source
+        .find("function(value) { return value + 2; }")
+        .context("nested native Rust re-entry leaf source span is missing")?;
+    let rust_reentry_function_name = format!("<function@{rust_reentry_function_offset}>");
     let transition_module_id = context
-        .load_module_with_id(compile_module(
-            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { let current = 0; while (current < limit) { current = current + rustReentryLeaf(0); } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); } function rustReentryLeaf(value) { return value + 2; } function rustReentryFactory() { return rustReentryLeaf; }",
-        ))
+        .load_module_with_id(compile_module(transition_source))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
         .functions_in_module(transition_module_id)
@@ -2784,8 +2787,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
 
     let rust_reentry_function_id = transition_functions
         .iter()
-        .find(|function| function.name == "rustReentryLeaf")
-        .context("nested native Rust re-entry function is missing")?
+        .find(|function| function.name == rust_reentry_function_name)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "nested native Rust re-entry function is missing at {rust_reentry_function_name}"
+            )
+        })?
         .id
         .clone();
     // NativeF64FunctionDescriptor currently keys the VM fast path by Core IR

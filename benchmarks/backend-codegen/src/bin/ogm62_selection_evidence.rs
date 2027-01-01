@@ -2590,7 +2590,7 @@ fn assess_brick_breaker_eligibility() -> Result<JsonValue> {
         "portable_fallback_count": portable_fallback.len(),
         "portable_fallback_profiles": portable_fallback,
         "native_consumer_execution_performed": false,
-        "native_consumer_execution_limitation": "This is the pinned-source selection/eligibility inventory only. The separate native_leaf_host_slice field records the exact-head result, when the extracted source-derived numeric leaf is run through the portable EngineApi host wrapper; that bounded slice does not establish the complete Brick Breaker EngineApi/Engine lifecycle or whole-consumer native cost model owned by OGM-64/65/66."
+        "native_consumer_execution_limitation": "This eligibility inventory is calculated against the unchanged pinned Brick Breaker source: all 16 original functions remain portable. The separate native_leaf_host_slice field records a derived hybrid application variant that runs the full BrickBreakerGame lifecycle using a deterministic mock EngineApi, with one extracted updatePaddle arithmetic leaf dispatched natively. It does not establish production EngineApi integration, broad whole-game equivalence or whole-consumer costs."
     }))
 }
 
@@ -3475,6 +3475,23 @@ fn main() -> Result<()> {
         std::env::var("OGM62_BRICK_BREAKER_HOST_SLICE_BOUNDARY_GUARDS")
             .ok()
             .and_then(|value| value.parse::<bool>().ok());
+    let brick_breaker_lifecycle_result = std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_RESULT")
+        .unwrap_or_else(|_| "not_run".to_owned());
+    let brick_breaker_lifecycle_executed = brick_breaker_lifecycle_result == "success";
+    let brick_breaker_lifecycle_game = std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_GAME").ok();
+    let brick_breaker_lifecycle_phases = std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_PHASES").ok();
+    let brick_breaker_lifecycle_host_calls =
+        std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_HOST_CALLS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+    let brick_breaker_lifecycle_native_leaf =
+        std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_NATIVE_LEAF").ok();
+    let brick_breaker_lifecycle_native_dispatches =
+        std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_NATIVE_DISPATCHES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+    let brick_breaker_lifecycle_engine_adapter =
+        std::env::var("OGM62_BRICK_BREAKER_LIFECYCLE_ENGINE_ADAPTER").ok();
     let representative_consumer_native_execution_status = if brick_breaker_host_slice_executed {
         "partial"
     } else {
@@ -3482,7 +3499,7 @@ fn main() -> Result<()> {
     };
     let representative_consumer_native_execution_evidence = if brick_breaker_host_slice_executed {
         format!(
-            "The pinned Brick Breaker module contains 16 functions and remains 0/16 AOT eligible. A separate extracted source-derived numeric leaf `{}` was executed in the relocated hybrid bundle through `{}` ({} EngineApi host calls, {} native dispatches, portable wrapper={}, boundary guards={}). This is bounded leaf evidence, not the complete EngineApi/Engine game lifecycle or a whole-consumer cost model.",
+            "The pinned Brick Breaker source contains 16 original functions and remains 0/16 directly AOT eligible. A deterministic derived application variant executed `{}` through the relocated hybrid bundle using `{}` ({} EngineApi host calls, {} native dispatches, portable wrapper={}, boundary guards={}); it also completed the `{}` lifecycle phases `{}` with {} host calls and {} native dispatches using `{}`. This validates the game lifecycle flow with a deterministic mock EngineApi and one extracted native arithmetic leaf, but not the production Engine implementation, broad gameplay equivalence, device performance or whole-consumer cost model.",
             brick_breaker_host_slice_native_leaf
                 .as_deref()
                 .unwrap_or("unknown"),
@@ -3493,6 +3510,15 @@ fn main() -> Result<()> {
             brick_breaker_host_slice_native_dispatches.unwrap_or_default(),
             brick_breaker_host_slice_portable_wrapper.unwrap_or(false),
             brick_breaker_host_slice_boundary_guards.unwrap_or(false),
+            brick_breaker_lifecycle_game.as_deref().unwrap_or("unknown"),
+            brick_breaker_lifecycle_phases
+                .as_deref()
+                .unwrap_or("unknown"),
+            brick_breaker_lifecycle_host_calls.unwrap_or_default(),
+            brick_breaker_lifecycle_native_dispatches.unwrap_or_default(),
+            brick_breaker_lifecycle_engine_adapter
+                .as_deref()
+                .unwrap_or("unknown"),
         )
     } else {
         "The pinned Brick Breaker module contains 16 functions; the current general OGM-63 lowerer admits 0/16 to the native candidate. A separately extracted numeric leaf host-slice has not been proven on this exact head.".to_owned()
@@ -3508,7 +3534,17 @@ fn main() -> Result<()> {
         "native_dispatches": brick_breaker_host_slice_native_dispatches,
         "portable_wrapper": brick_breaker_host_slice_portable_wrapper,
         "boundary_guards": brick_breaker_host_slice_boundary_guards,
-        "scope": "source-derived extracted numeric leaf through the relocated hybrid app and portable EngineApi host wrapper; not the complete pinned Brick Breaker game lifecycle"
+        "game_lifecycle": {
+            "result": brick_breaker_lifecycle_result,
+            "status": if brick_breaker_lifecycle_executed { "executed" } else { "not_run" },
+            "game": brick_breaker_lifecycle_game,
+            "phases": brick_breaker_lifecycle_phases,
+            "host_calls": brick_breaker_lifecycle_host_calls,
+            "native_leaf": brick_breaker_lifecycle_native_leaf,
+            "native_dispatches": brick_breaker_lifecycle_native_dispatches,
+            "engine_adapter": brick_breaker_lifecycle_engine_adapter
+        },
+        "scope": "a deterministic source-derived application variant runs the full BrickBreakerGame initialize/ready-update/playing-update/shutdown lifecycle through a mock EngineApi adapter; one extracted updatePaddle numeric leaf is native while the original 16-function source inventory remains portable, and this does not validate the production Engine implementation or whole-consumer costs"
     });
     let candidate_validation_status = if ogm64_candidate_matrix_validated {
         "candidate object/link/execute validated on the exact PR head; production support remains unclaimed under NO_GO"
@@ -3538,7 +3574,7 @@ fn main() -> Result<()> {
                 "gate": "representative_consumer_native_execution",
                 "status": representative_consumer_native_execution_status,
                 "evidence": representative_consumer_native_execution_evidence,
-                "required_evidence": "At least one representative consumer function must execute through the actual EngineApi, Engine, Runtime and host lifecycle with a verified native dispatch, while unsupported game functions retain OGMB fallback."
+                "required_evidence": "Validate the derived full-game lifecycle against the production Engine implementation (not only the deterministic mock EngineApi adapter), compare representative gameplay outputs and side effects against the full interpreter baseline, and measure the complete consumer build/link/startup/runtime/memory/package costs while unsupported functions retain OGMB fallback."
             },
             {
                 "gate": "whole_consumer_cost_model",

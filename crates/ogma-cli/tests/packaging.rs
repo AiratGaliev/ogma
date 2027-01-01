@@ -3,6 +3,8 @@
 #[cfg(feature = "cranelift-candidate")]
 use ogma_compiler::{compile, compile_to_bytecode};
 #[cfg(feature = "cranelift-candidate")]
+use ogma_core_ir::Source;
+#[cfg(feature = "cranelift-candidate")]
 use ogma_cranelift_candidate::{NativeFunctionEligibility, assess_function};
 #[cfg(feature = "cranelift-candidate")]
 use ogma_frontend::{ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse_typescript};
@@ -1155,6 +1157,180 @@ fn bundled_host_library_rejects_runtime_abi_incompatibility() {
 
 #[cfg(feature = "cranelift-candidate")]
 #[test]
+fn pinned_cge_brick_breaker_game_parses_and_compiles_with_the_production_frontend() {
+    let allocator = Allocator::default();
+    let source_text = include_str!(
+        "../../../benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts"
+    );
+    let source = SourceFile::new(
+        "ogm100-pinned-brick-breaker",
+        "memory:///ogm100-pinned-brick-breaker.ts",
+        None,
+        source_text,
+    )
+    .expect("pinned Brick Breaker source file");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Module,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("pinned Brick Breaker must parse without changing the baseline source");
+    let module =
+        compile(&parsed).expect("pinned Brick Breaker must produce verified canonical Core IR");
+    assert_eq!(
+        module.functions.len(),
+        16,
+        "the pinned game must preserve its complete verified function inventory"
+    );
+    let update_paddle = module
+        .functions
+        .iter()
+        .find(|document| {
+            let mut first_line = u32::MAX;
+            let mut last_line = 0_u32;
+            for instruction in document
+                .function
+                .blocks
+                .iter()
+                .flat_map(|block| block.instructions.iter())
+            {
+                if let Source::User { start, end, .. } = &instruction.source {
+                    first_line = first_line.min(start.line);
+                    last_line = last_line.max(end.line);
+                }
+            }
+            first_line == 279 && last_line == 294
+        })
+        .expect("source provenance must identify the real updatePaddle method at lines 279-294");
+    let update_paddle_decision =
+        assess_function(update_paddle).expect("classify the real pinned updatePaddle method");
+    let update_paddle_fallback = match update_paddle_decision {
+        NativeFunctionEligibility::Native { .. } => Vec::new(),
+        NativeFunctionEligibility::PortableFallback { reasons } => reasons,
+    };
+    assert!(
+        !update_paddle_fallback.is_empty(),
+        "EngineApi calls and mutable class state must remain portable in this bounded native subset"
+    );
+
+    let velocity_expression = "let velocity = direction * 8.0;";
+    assert_eq!(
+        source_text.matches(velocity_expression).count(),
+        1,
+        "pinned method arithmetic transform must be unambiguous"
+    );
+    let mut transformed_source =
+        String::from("import { setLinearVelocity } from \"ogma:brick-breaker-engine\";\n");
+    transformed_source.push_str(&source_text.replacen(
+        velocity_expression,
+        "let velocity = brickBreakerPaddleRawVelocity(direction);",
+        1,
+    ));
+    transformed_source.push('\n');
+    transformed_source.push_str(include_str!(
+        "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
+    ));
+    transformed_source.push('\n');
+    transformed_source.push_str(include_str!(
+        "../../../benchmarks/backend-codegen/sources/ogm100-brick-breaker-game-lifecycle-host.js"
+    ));
+    let transformed = SourceFile::new(
+        "ogm100-pinned-brick-breaker-native-leaf",
+        "memory:///ogm100-pinned-brick-breaker-native-leaf.ts",
+        None,
+        transformed_source.as_str(),
+    )
+    .expect("valid deterministic Brick Breaker native-leaf source");
+    let transformed_parsed = parse_typescript(
+        &allocator,
+        &transformed,
+        ParseRequestOptions {
+            goal: ParseGoal::Module,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("derived whole-game source parses");
+    let transformed_module = compile(&transformed_parsed)
+        .expect("derived whole game compiles through the production Core IR compiler");
+    let native_leaf = transformed_module
+        .functions
+        .iter()
+        .find(|document| document.function.name == "brickBreakerPaddleRawVelocity")
+        .expect("extracted numeric leaf must be present in the derived whole-game Core IR");
+    let native_leaf_decision =
+        assess_function(native_leaf).expect("classify the original game-derived native leaf");
+    assert!(
+        matches!(
+            native_leaf_decision,
+            NativeFunctionEligibility::Native { .. }
+        ),
+        "the exact arithmetic leaf extracted from pinned updatePaddle must be admitted to native AOT: {native_leaf_decision:?}"
+    );
+    println!(
+        "OGM62_PINNED_BRICK_BREAKER_LIFECYCLE_COMPILED source_revision=404916d5416077528920d9dbbf5a4769f5c8a502 functions={} update_paddle={} update_paddle_fallback_reasons={} extracted_leaf={} extracted_leaf_native=true",
+        module.functions.len(),
+        update_paddle.function.id,
+        update_paddle_fallback.len(),
+        native_leaf.function.id
+    );
+    println!(
+        "OGM62_PINNED_BRICK_BREAKER_COMPILED functions={}",
+        module.functions.len()
+    );
+}
+#[cfg(feature = "cranelift-candidate")]
+#[test]
+fn ogm66_global_reentry_leaf_and_factory_have_no_lexical_captures() {
+    let allocator = Allocator::default();
+    let source_text = "function rustReentryFactory() { globalThis.rustReentryLeaf = function(value) { return value + 2; }; return globalThis.rustReentryLeaf; }";
+    let source = SourceFile::new(
+        "ogm66-global-reentry",
+        "memory:///ogm66-global-reentry.js",
+        None,
+        source_text,
+    )
+    .expect("valid OGM-66 re-entry source");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Module,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("OGM-66 global re-entry source parses");
+    let module = compile(&parsed).expect("OGM-66 global re-entry source compiles to Core IR");
+    let leaf_offset = source_text
+        .find("function(value) { return value + 2; }")
+        .expect("anonymous re-entry function source offset");
+    let leaf_name = format!("<function@{leaf_offset}>");
+    let leaf = module
+        .functions
+        .iter()
+        .find(|document| document.function.name == leaf_name)
+        .unwrap_or_else(|| panic!("missing OGM-66 anonymous re-entry function {leaf_name}"));
+    let factory = module
+        .functions
+        .iter()
+        .find(|document| document.function.name == "rustReentryFactory")
+        .expect("missing OGM-66 re-entry factory");
+    for function in [leaf, factory] {
+        assert!(
+            function.function.captures.is_empty(),
+            "OGM-66 entry function {} must not require lexical captures: {:?}",
+            function.function.name,
+            function.function.captures
+        );
+    }
+}
+#[cfg(feature = "cranelift-candidate")]
+#[test]
 fn brick_breaker_paddle_raw_velocity_leaf_is_admitted_by_the_application_candidate() {
     let allocator = Allocator::default();
     let source_text = include_str!(
@@ -1253,8 +1429,22 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         .join("tests/fixtures/application-host/Cargo.toml")
         .canonicalize()
         .expect("resolve Brick Breaker test application host Cargo.toml");
-    let source_text = format!(
-        "{}\n{}\n{}\n\
+    let pinned_game_source = include_str!(
+        "../../../benchmarks/backend-codegen/sources/cge-experiments-brick-breaker-game.ts"
+    );
+    let velocity_expression = "let velocity = direction * 8.0;";
+    assert_eq!(
+        pinned_game_source.matches(velocity_expression).count(),
+        1,
+        "the pinned updatePaddle transform must have one exact source anchor"
+    );
+    let native_candidate_game_source = pinned_game_source.replacen(
+        velocity_expression,
+        "let velocity = brickBreakerPaddleRawVelocity(direction);",
+        1,
+    );
+    let mut source_text = format!(
+        "{}\n{}\n{}\n{}\n\
          let result = ogm63_native_dispatch(ogm63_source_branch);\n\
          if (result !== 11.0) throw 'hybrid execution mismatch';\n\
          if (brickBreakerUpdatePaddle(42, -1, 0) !== -8.0) throw 'left paddle velocity mismatch';\n\
@@ -1272,8 +1462,12 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         include_str!(
             "../../../benchmarks/backend-codegen/sources/ogm62-brick-breaker-paddle-raw-velocity.ts"
         ),
-        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js")
+        include_str!("../../../benchmarks/backend-codegen/sources/ogm63-source-branch.js"),
+        native_candidate_game_source,
     );
+    source_text.push_str(include_str!(
+        "../../../benchmarks/backend-codegen/sources/ogm100-brick-breaker-game-lifecycle-host.js"
+    ));
     fs::write(&source, source_text).expect("write hybrid entry source");
     fs::write(
         &runtime_profile_report,
@@ -1491,19 +1685,23 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     });
     let native_dispatches = native_dispatches.unwrap_or_default();
     assert!(
-        native_dispatches >= 10,
-        "the VM must invoke the original native branch and nine consumer-leaf calls from the portable EngineApi wrapper; stdout: {stdout}"
+        native_dispatches >= 11,
+        "the VM must invoke the original native branch, nine wrapper leaf calls and the full BrickBreakerGame.updatePaddle native leaf; stdout: {stdout}"
     );
     let host_summary = stdout
         .lines()
         .find(|line| line.starts_with("OGMA_BRICK_BREAKER_PHYSICS_CALLS="))
         .expect("the custom Rust host must report EngineApi physics callback observations");
     assert_eq!(
-        host_summary, "OGMA_BRICK_BREAKER_PHYSICS_CALLS=9,ENTITY_ID=42,VX=-8,VY=0",
-        "the complete wrapper slice must dispatch all paddle velocity changes through the host ABI"
+        host_summary, "OGMA_BRICK_BREAKER_PHYSICS_CALLS=11,ENTITY_ID=42,VX=-8,VY=0",
+        "nine wrapper cases plus GameLifecycle.initialize and two update calls must dispatch through the EngineApi host ABI"
     );
     println!(
-        "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK native_leaf=brickBreakerPaddleRawVelocity host_module=ogma:brick-breaker-engine host_calls=9 native_functions={} native_dispatches={} portable_wrapper=true boundary_guards=true",
+        "OGM62_PINNED_BRICK_BREAKER_NATIVE_HOST_LIFECYCLE_OK game=BrickBreakerGame phases=initialize,ready_update,playing_update,shutdown host_calls=11 native_leaf=brickBreakerPaddleRawVelocity native_dispatches={native_dispatches}",
+        native_dispatches
+    );
+    println!(
+        "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK native_leaf=brickBreakerPaddleRawVelocity host_module=ogma:brick-breaker-engine host_calls=11 native_functions={} native_dispatches={} portable_wrapper=true boundary_guards=true",
         summary["native_functions"], native_dispatches
     );
 }

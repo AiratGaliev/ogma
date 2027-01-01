@@ -1682,6 +1682,7 @@ jobs:
             hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime \
             --exact --nocapture 2>&1 | tee "$evidence_log"
           grep -Fq "OGM62_BRICK_BREAKER_NATIVE_HOST_SLICE_OK" "$evidence_log"
+          grep -Fq "OGM62_PINNED_BRICK_BREAKER_NATIVE_HOST_LIFECYCLE_OK" "$evidence_log"
           python3 - "$evidence_log" "$GITHUB_ENV" <<'PY'
           import pathlib
           import re
@@ -1704,15 +1705,32 @@ jobs:
           values = dict(zip(keys, match.groups(), strict=True))
           assert values["NATIVE_LEAF"] == "brickBreakerPaddleRawVelocity"
           assert values["HOST_MODULE"] == "ogma:brick-breaker-engine"
-          assert int(values["HOST_CALLS"]) == 9
+          assert int(values["HOST_CALLS"]) == 11
           assert int(values["NATIVE_FUNCTIONS"]) >= 1
-          assert int(values["NATIVE_DISPATCHES"]) >= 10
+          assert int(values["NATIVE_DISPATCHES"]) >= 11
           assert values["PORTABLE_WRAPPER"] == "true"
           assert values["BOUNDARY_GUARDS"] == "true"
+          lifecycle = re.search(
+              r"OGM62_PINNED_BRICK_BREAKER_NATIVE_HOST_LIFECYCLE_OK "
+              r"game=BrickBreakerGame phases=initialize,ready_update,playing_update,shutdown "
+              r"host_calls=(\d+) native_leaf=(\S+) native_dispatches=(\d+)",
+              evidence,
+          )
+          assert lifecycle, "missing full BrickBreakerGame lifecycle proof marker"
+          assert int(lifecycle.group(1)) == 11
+          assert lifecycle.group(2) == "brickBreakerPaddleRawVelocity"
+          assert int(lifecycle.group(3)) >= 11
           with pathlib.Path(sys.argv[2]).open("a", encoding="utf-8") as env:
               env.write("OGM62_BRICK_BREAKER_HOST_SLICE_RESULT=success\n")
               for key, value in values.items():
                   env.write(f"OGM62_BRICK_BREAKER_HOST_SLICE_{key}={value}\n")
+              env.write("OGM62_BRICK_BREAKER_LIFECYCLE_RESULT=success\n")
+              env.write("OGM62_BRICK_BREAKER_LIFECYCLE_GAME=BrickBreakerGame\n")
+              env.write("OGM62_BRICK_BREAKER_LIFECYCLE_PHASES=initialize,ready_update,playing_update,shutdown\n")
+              env.write(f"OGM62_BRICK_BREAKER_LIFECYCLE_HOST_CALLS={lifecycle.group(1)}\n")
+              env.write(f"OGM62_BRICK_BREAKER_LIFECYCLE_NATIVE_LEAF={lifecycle.group(2)}\n")
+              env.write(f"OGM62_BRICK_BREAKER_LIFECYCLE_NATIVE_DISPATCHES={lifecycle.group(3)}\n")
+              env.write("OGM62_BRICK_BREAKER_LIFECYCLE_ENGINE_ADAPTER=deterministic_mock\n")
           PY
       - name: Upload Brick Breaker native host-slice evidence
         if: always()
@@ -1766,17 +1784,28 @@ jobs:
           assert native_leaf_host_slice["execution_performed"] is True
           assert native_leaf_host_slice["native_leaf"] == "brickBreakerPaddleRawVelocity"
           assert native_leaf_host_slice["host_module"] == "ogma:brick-breaker-engine"
-          assert native_leaf_host_slice["host_calls"] == 9
+          assert native_leaf_host_slice["host_calls"] == 11
           assert native_leaf_host_slice["native_functions"] >= 1
-          assert native_leaf_host_slice["native_dispatches"] >= 10
+          assert native_leaf_host_slice["native_dispatches"] >= 11
           assert native_leaf_host_slice["portable_wrapper"] is True
           assert native_leaf_host_slice["boundary_guards"] is True
+          game_lifecycle = native_leaf_host_slice["game_lifecycle"]
+          assert game_lifecycle["result"] == "success"
+          assert game_lifecycle["status"] == "executed"
+          assert game_lifecycle["game"] == "BrickBreakerGame"
+          assert game_lifecycle["phases"] == "initialize,ready_update,playing_update,shutdown"
+          assert game_lifecycle["host_calls"] == 11
+          assert game_lifecycle["native_leaf"] == "brickBreakerPaddleRawVelocity"
+          assert game_lifecycle["native_dispatches"] >= 11
+          assert game_lifecycle["engine_adapter"] == "deterministic_mock"
           pinned_consumer = report["pinned_brick_breaker_aot_eligibility"]
           assert pinned_consumer["function_count"] == 16
           assert pinned_consumer["aot_eligible_count"] == 0
           assert pinned_consumer["native_consumer_execution_performed"] is False
+          assert "deterministic mock EngineApi" in pinned_consumer["native_consumer_execution_limitation"]
           assert no_go_reasons["representative_consumer_native_execution"]["status"] == "partial"
-          assert "not the complete EngineApi/Engine game lifecycle" in no_go_reasons["representative_consumer_native_execution"]["evidence"]
+          assert "deterministic mock EngineApi" in no_go_reasons["representative_consumer_native_execution"]["evidence"]
+          assert "not the production Engine implementation" in no_go_reasons["representative_consumer_native_execution"]["evidence"]
           assert report["next_review_point"]["trigger"]
           assert "retain NO_GO" in report["next_review_point"]["required_policy"]
           assert os.environ["OGM64_TARGET_MATRIX_RESULT"] == "success"
@@ -3834,6 +3863,9 @@ jobs:
             exit 1
           fi
           cargo test --manifest-path benchmarks/backend-codegen/Cargo.toml --all-features --locked
+
+      - name: Verify OGM-66 reentrant native leaf identity and capture-free factory
+        run: cargo test --manifest-path crates/ogma-cli/Cargo.toml --features cranelift-candidate --locked --test packaging ogm66_global_reentry_leaf_and_factory_have_no_lexical_captures -- --exact
 
       - name: Emit, validate, link and execute both native GC/interpreter/execution-budget candidates
         run: |
