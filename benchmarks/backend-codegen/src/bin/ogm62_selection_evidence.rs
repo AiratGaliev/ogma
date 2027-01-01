@@ -3561,7 +3561,7 @@ fn main() -> Result<()> {
             {
                 "gate": "fallback_diagnostic_policy_parity",
                 "status": "partial",
-                "evidence": "Shared and Cranelift candidate admission decisions match across the pinned production-source corpus. Common fallback reason multisets match exactly. The Cranelift application candidate adds only native.entry_signature_fallback where its intentionally narrower entry ABI rejects FunctionRef or other generic Boxed arguments that the backend-neutral abstract model can represent; these candidate-only differences are enumerated per function in backend_specific_diagnostic_exceptions and remain portable. No generic Boxed value is promoted to a concrete GcRef ABI.",
+                "evidence": "Shared and Cranelift candidate admission decisions match across the pinned production-source corpus. Common fallback reason multisets match exactly. The Cranelift application candidate adds only native.entry_signature_fallback where its intentionally narrower entry ABI accepts guarded Number/F64 values and explicit ObjectRef GC handles, while generic FunctionRef or other Boxed arguments that the backend-neutral abstract model can represent remain portable; these candidate-only differences are enumerated per function in backend_specific_diagnostic_exceptions and never change admission. No generic Boxed value is promoted to a concrete GcRef ABI.",
                 "required_evidence": "Retain the structured per-function candidate-only entry ABI explanations and revalidate them whenever the candidate entry ABI or Core IR representation contract changes; do not widen native admission without a concrete tagged-value/GC-root ABI."
             },
             {
