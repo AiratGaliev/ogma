@@ -20,19 +20,18 @@ use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
     EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
     EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
-    ExecutionCompletion, ExecutionInterruption, ExecutionRequest,
-    FEATURE_EXECUTION_CONSTRUCTS, FEATURE_NATIVE_EXECUTION_POLLS, FEATURE_PROPERTY_READS,
-    FEATURE_PROPERTY_WRITES, HostCallCompletion, HostFunctionDescriptor,
-    LoadedModuleId, MAX_C_PROPERTY_KEY_BYTES, NATIVE_ROOT_PROTOCOL_VERSION,
-    NATIVE_SAFEPOINT_COLLECT, NativeF64FunctionDescriptor, OgmaCompletion, OgmaContextHandle,
-    OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1,
-    OgmaNativeFrameHandle, OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus,
-    SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call,
-    ogma_context_construct,
-    ogma_context_collect_unrooted, ogma_context_create_number, ogma_context_create_object,
-    ogma_context_get_number, ogma_context_get_property, ogma_context_release_value,
-    ogma_context_set_property, ogma_native_frame_enter, ogma_native_frame_retain_root,
-    ogma_native_frame_safepoint,
+    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_EXECUTION_CONSTRUCTS,
+    FEATURE_NATIVE_EXECUTION_POLLS, FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES,
+    HostCallCompletion, HostFunctionDescriptor, LoadedModuleId, MAX_C_PROPERTY_KEY_BYTES,
+    NATIVE_ROOT_PROTOCOL_VERSION, NATIVE_SAFEPOINT_COLLECT, NativeF64FunctionDescriptor,
+    OgmaCompletion, OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle,
+    OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
+    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
+    SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call,
+    ogma_context_collect_unrooted, ogma_context_construct, ogma_context_create_number,
+    ogma_context_create_object, ogma_context_get_number, ogma_context_get_property,
+    ogma_context_release_value, ogma_context_set_property, ogma_native_frame_enter,
+    ogma_native_frame_retain_root, ogma_native_frame_safepoint,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_hybrid_artifacts::{
@@ -57,7 +56,8 @@ use std::{
 
 const OGM65_NATIVE_GC_ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
 
-const OGM66_TRANSITION_SOURCE: &str = include_str!("../sources/ogm66-native-transition-consumer.js");
+const OGM66_TRANSITION_SOURCE: &str =
+    include_str!("../sources/ogm66-native-transition-consumer.js");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1917,7 +1917,12 @@ fn validate_native_transition_metadata(
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("metadata u64"))
     };
     ensure!(
-        &bytes[..8] == if plan.is_construct { b"OGM66C01" } else { b"OGM66R03" }
+        &bytes[..8]
+            == if plan.is_construct {
+                b"OGM66C01"
+            } else {
+                b"OGM66R03"
+            }
     );
     ensure!(read_u32(8) == 232 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
     ensure!(read_u64(16) == plan.function_id);
@@ -3221,17 +3226,15 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let construct_state_ptr = (&*construct_state as *const NativeTransitionCallbackState)
         .cast_mut()
         .cast::<c_void>();
-    let mut native_construct_descriptor = host_descriptor(
-        0x6605,
-        b"native.aot.construct-bridge",
-        construct_state_ptr,
-    );
+    let mut native_construct_descriptor =
+        host_descriptor(0x6605, b"native.aot.construct-bridge", construct_state_ptr);
     native_construct_descriptor.effects |= EFFECT_MAY_REENTER;
     native_construct_descriptor.generic_callback = Some(native_transition_callback);
     // SAFETY: the boxed construction plan remains alive through all callback calls.
     let native_construct_slot =
-        unsafe { context.register_c_host_function(&native_construct_descriptor) }
-            .map_err(|error| anyhow::anyhow!("register generated native construct bridge: {error:?}"))?;
+        unsafe { context.register_c_host_function(&native_construct_descriptor) }.map_err(
+            |error| anyhow::anyhow!("register generated native construct bridge: {error:?}"),
+        )?;
     let native_construct_bridge = context
         .create_host_function(native_construct_slot)
         .map_err(|error| anyhow::anyhow!("create generated native construct bridge: {error:?}"))?;
@@ -3284,7 +3287,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             &[native_construct_bridge_value],
             ExecutionRequest::default(),
         )
-        .map_err(|error| anyhow::anyhow!("execute OGM-66 native standard construction: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 native standard construction: {error:?}")
+        })?;
     ensure!(
         matches!(construct_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(74.0)),
         "native standard construction did not preserve constructor this, arguments or prototype lookup: {:?}",
@@ -3309,7 +3314,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             &[native_construct_bridge_value],
             ExecutionRequest::default(),
         )
-        .map_err(|error| anyhow::anyhow!("execute OGM-66 primitive constructor return: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 primitive constructor return: {error:?}")
+        })?;
     ensure!(
         matches!(construct_primitive_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(31.0)),
         "primitive constructor return incorrectly replaced the allocated this object: {:?}",
@@ -3337,7 +3344,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             &[native_construct_bridge_value],
             ExecutionRequest::default(),
         )
-        .map_err(|error| anyhow::anyhow!("execute OGM-66 constructor Throw completion: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 constructor Throw completion: {error:?}")
+        })?;
     ensure!(
         matches!(construct_throw_report.completion, ExecutionCompletion::Throw(value) if value.as_number() == Some(97.0)),
         "constructor Throw was not propagated through the native callback boundary: {:?}",
@@ -3351,7 +3360,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             &[native_construct_bridge_value],
             ExecutionRequest::default(),
         )
-        .map_err(|error| anyhow::anyhow!("execute OGM-66 non-constructable function guard: {error:?}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 non-constructable function guard: {error:?}")
+        })?;
     let non_constructor_error = match construct_non_constructor_report.completion {
         ExecutionCompletion::Throw(value) => value,
         completion => anyhow::bail!(
@@ -3361,7 +3372,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let non_constructor_message = String::from_utf16(
         &context
             .read_string_utf16(non_constructor_error)
-            .map_err(|error| anyhow::anyhow!("read non-Function constructor TypeError: {error:?}"))?,
+            .map_err(|error| {
+                anyhow::anyhow!("read non-Function constructor TypeError: {error:?}")
+            })?,
     )
     .context("non-Function constructor TypeError contains a valid JavaScript string")?;
     ensure!(

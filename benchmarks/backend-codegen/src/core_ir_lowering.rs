@@ -59,9 +59,7 @@ use std::{
 pub mod native_gc_liveness;
 #[path = "ogm69_native_debug_info.rs"]
 pub mod ogm69_native_debug_info;
-use native_gc_liveness::{
-    NativeGcFramePlan, NativeGcSafepointKind, analyze_native_gc_liveness,
-};
+use native_gc_liveness::{NativeGcFramePlan, NativeGcSafepointKind, analyze_native_gc_liveness};
 
 /// Physical type emitted by this deliberately narrow first native profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -598,14 +596,20 @@ pub fn native_polling_safepoint_plan(
         function.id
     );
     ensure!(
-        safepoint_ids.len() == function.gc_frame.safepoints.iter().filter(|map| {
-            matches!(
-                map.kind,
-                NativeGcSafepointKind::FunctionEntry
-                    | NativeGcSafepointKind::ControlFlowEdge
-                    | NativeGcSafepointKind::FunctionReturn
-            )
-        }).count(),
+        safepoint_ids.len()
+            == function
+                .gc_frame
+                .safepoints
+                .iter()
+                .filter(|map| {
+                    matches!(
+                        map.kind,
+                        NativeGcSafepointKind::FunctionEntry
+                            | NativeGcSafepointKind::ControlFlowEdge
+                            | NativeGcSafepointKind::FunctionReturn
+                    )
+                })
+                .count(),
         "native function {} has unconsumed OGM-65 polling maps",
         function.id
     );
@@ -5472,7 +5476,9 @@ pub fn compile_llvm_polling(
         "LLVM polling entry requires a non-zero bounded-work limit"
     );
     ensure!(
-        safepoints.safepoint_ids.contains(&safepoints.entry_safepoint_id),
+        safepoints
+            .safepoint_ids
+            .contains(&safepoints.entry_safepoint_id),
         "LLVM polling entry map is absent from the OGM-65 safepoint set"
     );
     compile_llvm_inner(
@@ -5486,15 +5492,19 @@ pub fn compile_llvm_polling(
     )
 }
 
-fn emit_llvm_runtime_poll<'ctx>(
-    builder: &inkwell::builder::Builder<'ctx>,
-    context: &'ctx Context,
+struct LlvmRuntimePoll<'ctx> {
     runtime_context: inkwell::values::PointerValue<'ctx>,
     poll_callback: inkwell::values::PointerValue<'ctx>,
     safepoint_id: u32,
     completed_work_units: u32,
     will_continue: bool,
-    label: &str,
+    label: String,
+}
+
+fn emit_llvm_runtime_poll<'ctx>(
+    builder: &inkwell::builder::Builder<'ctx>,
+    context: &'ctx Context,
+    poll: LlvmRuntimePoll<'ctx>,
 ) -> Result<()> {
     let pointer_type = context.ptr_type(inkwell::AddressSpace::default());
     let i32_type = context.i32_type();
@@ -5509,17 +5519,21 @@ fn emit_llvm_runtime_poll<'ctx>(
     );
     let call = builder.build_indirect_call(
         callback_type,
-        poll_callback,
+        poll.poll_callback,
         &[
-            runtime_context.into(),
-            i32_type.const_int(u64::from(safepoint_id), false).into(),
+            poll.runtime_context.into(),
+            i32_type
+                .const_int(u64::from(poll.safepoint_id), false)
+                .into(),
             context
                 .i64_type()
-                .const_int(u64::from(completed_work_units), false)
+                .const_int(u64::from(poll.completed_work_units), false)
                 .into(),
-            i32_type.const_int(u64::from(will_continue), false).into(),
+            i32_type
+                .const_int(u64::from(poll.will_continue), false)
+                .into(),
         ],
-        &format!("{label}_runtime_poll"),
+        &format!("{}_runtime_poll", poll.label),
     )?;
     let status = call
         .try_as_basic_value()
@@ -5530,14 +5544,15 @@ fn emit_llvm_runtime_poll<'ctx>(
         IntPredicate::EQ,
         status,
         i32_type.const_zero(),
-        &format!("{label}_poll_succeeded"),
+        &format!("{}_poll_succeeded", poll.label),
     )?;
     let parent = builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .context("LLVM Runtime poll has no containing native function")?;
-    let resume = context.append_basic_block(parent, &format!("{label}_poll_resume"));
-    let interrupted = context.append_basic_block(parent, &format!("{label}_poll_interrupted"));
+    let resume = context.append_basic_block(parent, &format!("{}_poll_resume", poll.label));
+    let interrupted =
+        context.append_basic_block(parent, &format!("{}_poll_interrupted", poll.label));
     builder.build_conditional_branch(succeeded, resume, interrupted)?;
     builder.position_at_end(interrupted);
     builder.build_return(Some(&status))?;
@@ -5748,12 +5763,14 @@ fn compile_llvm_inner(
             emit_llvm_runtime_poll(
                 &builder,
                 &context,
-                runtime_context,
-                poll_callback,
-                entry_safepoint_id,
-                0,
-                true,
-                "entry",
+                LlvmRuntimePoll {
+                    runtime_context,
+                    poll_callback,
+                    safepoint_id: entry_safepoint_id,
+                    completed_work_units: 0,
+                    will_continue: true,
+                    label: "entry".to_owned(),
+                },
             )?;
         }
         for instruction in &block.instructions {
@@ -5974,12 +5991,16 @@ fn compile_llvm_inner(
                     emit_llvm_runtime_poll(
                         &builder,
                         &context,
-                        runtime_context.context("LLVM Runtime context missing for poll")?,
-                        poll_callback.context("LLVM Runtime callback missing for poll")?,
-                        safepoint_id,
-                        completed_work,
-                        true,
-                        &format!("{}_edge", block.id),
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id,
+                            completed_work_units: completed_work,
+                            will_continue: true,
+                            label: format!("{}_edge", block.id),
+                        },
                     )?;
                 }
                 let predecessor = builder
@@ -6034,25 +6055,37 @@ fn compile_llvm_inner(
                     let parent = current
                         .get_parent()
                         .context("LLVM branch has no containing function")?;
-                    let then_edge = context.append_basic_block(parent, &format!("{}_then_poll_edge", block.id));
-                    let else_edge = context.append_basic_block(parent, &format!("{}_else_poll_edge", block.id));
+                    let then_edge =
+                        context.append_basic_block(parent, &format!("{}_then_poll_edge", block.id));
+                    let else_edge =
+                        context.append_basic_block(parent, &format!("{}_else_poll_edge", block.id));
                     builder.build_conditional_branch(condition, then_edge, else_edge)?;
 
                     builder.position_at_end(then_edge);
                     emit_llvm_runtime_poll(
                         &builder,
                         &context,
-                        runtime_context.context("LLVM Runtime context missing for poll")?,
-                        poll_callback.context("LLVM Runtime callback missing for poll")?,
-                        edge_ids[0],
-                        completed_work,
-                        true,
-                        &format!("{}_then", block.id),
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id: edge_ids[0],
+                            completed_work_units: completed_work,
+                            will_continue: true,
+                            label: format!("{}_then", block.id),
+                        },
                     )?;
                     let then_predecessor = builder
                         .get_insert_block()
                         .context("LLVM then-edge predecessor missing after Runtime poll")?;
-                    add_llvm_phi_inputs(then_plan, then_arguments, then_predecessor, &values, &phis)?;
+                    add_llvm_phi_inputs(
+                        then_plan,
+                        then_arguments,
+                        then_predecessor,
+                        &values,
+                        &phis,
+                    )?;
                     builder.build_unconditional_branch(
                         *llvm_blocks
                             .get(then_target)
@@ -6063,17 +6096,27 @@ fn compile_llvm_inner(
                     emit_llvm_runtime_poll(
                         &builder,
                         &context,
-                        runtime_context.context("LLVM Runtime context missing for poll")?,
-                        poll_callback.context("LLVM Runtime callback missing for poll")?,
-                        edge_ids[1],
-                        completed_work,
-                        true,
-                        &format!("{}_else", block.id),
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id: edge_ids[1],
+                            completed_work_units: completed_work,
+                            will_continue: true,
+                            label: format!("{}_else", block.id),
+                        },
                     )?;
                     let else_predecessor = builder
                         .get_insert_block()
                         .context("LLVM else-edge predecessor missing after Runtime poll")?;
-                    add_llvm_phi_inputs(else_plan, else_arguments, else_predecessor, &values, &phis)?;
+                    add_llvm_phi_inputs(
+                        else_plan,
+                        else_arguments,
+                        else_predecessor,
+                        &values,
+                        &phis,
+                    )?;
                     builder.build_unconditional_branch(
                         *llvm_blocks
                             .get(else_target)
@@ -6114,12 +6157,16 @@ fn compile_llvm_inner(
                     emit_llvm_runtime_poll(
                         &builder,
                         &context,
-                        runtime_context.context("LLVM Runtime context missing for poll")?,
-                        poll_callback.context("LLVM Runtime callback missing for poll")?,
-                        safepoint_id,
-                        completed_work,
-                        false,
-                        &format!("{}_return", block.id),
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id,
+                            completed_work_units: completed_work,
+                            will_continue: false,
+                            label: format!("{}_return", block.id),
+                        },
                     )?;
                     let output = result_pointer.context("LLVM native result slot missing")?;
                     builder.build_store(output, value)?;

@@ -50,14 +50,8 @@ use std::{
 type NativeFn3 = unsafe extern "C" fn(f64, f64, f64) -> f64;
 
 type NativePollCallback = unsafe extern "C" fn(*mut c_void, u32, u64, u32) -> i32;
-type NativePolledFn3 = unsafe extern "C" fn(
-    *mut c_void,
-    NativePollCallback,
-    *mut f64,
-    f64,
-    f64,
-    f64,
-) -> i32;
+type NativePolledFn3 =
+    unsafe extern "C" fn(*mut c_void, NativePollCallback, *mut f64, f64, f64, f64) -> i32;
 
 #[derive(Clone, Debug, Default)]
 struct NativePollObservation {
