@@ -248,6 +248,13 @@ pub enum NativeOperation {
         /// JavaScript arguments in source evaluation order.
         arguments: Vec<String>,
     },
+    /// JavaScript construction delegated to the shared Runtime construct ABI.
+    JsConstruct {
+        /// Constructor Function handle (also the standard newTarget).
+        constructor: String,
+        /// Constructor arguments in source evaluation order.
+        arguments: Vec<String>,
+    },
 }
 
 /// One native SSA instruction preserving the Core IR instruction identity.
@@ -878,7 +885,7 @@ fn result_fact(
                 constant: None,
             })
         }
-        "js.call"
+        "js.call" | "js.construct"
             if instruction.operands.len() >= 2
                 && result.semantic_type == SemanticType::Dynamic
                 && result.representation == Representation::Boxed
@@ -1889,6 +1896,63 @@ fn is_supported_named_property_write(
     named_property_write_receiver_kind(function, instruction).is_some()
 }
 
+fn is_supported_reentrant_construct_profile(
+    document: &FunctionDocument,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    let function = &document.function;
+    if instruction.op != "js.construct"
+        || !function.captures.is_empty()
+        || function.blocks.len() != 1
+        || function.parameters.is_empty()
+        || function.parameters.len() > MAX_NATIVE_JS_CALL_ARGUMENTS + 1
+        || function.parameters.iter().any(|parameter| {
+            parameter.semantic_type != SemanticType::Dynamic
+                || parameter.representation != Representation::Boxed
+        })
+        || function.return_signature.as_ref().is_none_or(|signature| {
+            signature.semantic_type != SemanticType::Dynamic
+                || signature.representation != Representation::Boxed
+        })
+        || instruction.operands.len() != function.parameters.len() + 1
+        || instruction.operands.first() != instruction.operands.get(1)
+        || instruction.operands.first()
+            != function.parameters.first().map(|parameter| &parameter.id)
+        || instruction.operands[2..]
+            .iter()
+            .zip(&function.parameters[1..])
+            .any(|(operand, parameter)| operand != &parameter.id)
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return false;
+    }
+
+    let block = &function.blocks[0];
+    block.exception_parameter.is_none()
+        && block.instructions.len() == 1
+        && block.instructions[0].id == instruction.id
+        && block
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter, BlockParameter::Effect(_)))
+        && matches!(
+            &block.terminator,
+            Terminator::Return { value: Some(value), .. }
+                if instruction.result.as_ref().is_some_and(|result| result.id == *value)
+        )
+}
+
 fn is_supported_reentrant_call_profile(
     document: &FunctionDocument,
     instruction: &ogma_core_ir::Instruction,
@@ -2093,10 +2157,13 @@ fn lower_function_internal(
                 "native.call_boundary_fallback",
                 "Only a single synchronous, explicit-receiver call with callback-scoped opaque handles can use this Runtime ABI profile; all other calls retain portable semantics.",
             )),
-            "js.construct" => Some((
-                "native.call_boundary_fallback",
-                "Construction requires the shared Runtime newTarget convention and completion propagation; retain it on portable OGMB.",
-            )),
+            "js.construct" if !is_supported_reentrant_construct_profile(document, instruction) => {
+                Some((
+                    "native.construct_boundary_fallback",
+                    "Only standard synchronous construction with an identical constructor/newTarget, explicit rooted arguments and propagated completion is admitted; all other construct forms retain portable semantics.",
+                ))
+            }
+            "js.construct" => None,
             "js.call" => None,
             "host.call" => Some((
                 "native.host_call_fallback",
@@ -2634,6 +2701,19 @@ fn lower_function_internal(
                         arguments: instruction.operands[2..].to_vec(),
                     });
                 }
+                "js.construct"
+                    if is_supported_reentrant_construct_profile(document, instruction)
+                        && operand_facts.len() >= 2
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    operation = Some(NativeOperation::JsConstruct {
+                        constructor: instruction.operands[0].clone(),
+                        arguments: instruction.operands[2..].to_vec(),
+                    });
+                }
                 "js.copy"
                     if operand_facts.len() == 1
                         && operand_facts[0].value_type == result_fact.value_type =>
@@ -2677,6 +2757,7 @@ fn lower_function_internal(
                             | "js.get_property"
                             | "js.set_property"
                             | "js.call"
+                            | "js.construct"
                             | "env.load"
                             | "env.store"
                     ) =>
@@ -2714,6 +2795,13 @@ fn lower_function_internal(
                 && operand_facts
                     .iter()
                     .all(|fact| fact.value_type == NativeType::GcRef);
+            let native_runtime_js_construct = instruction.op == "js.construct"
+                && matches!(&operation, NativeOperation::JsConstruct { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() >= 2
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
             let native_gc_reference_copy = instruction.op == "js.copy"
                 && instruction.effects.may_gc
                 && !instruction.effects.may_allocate
@@ -2735,6 +2823,7 @@ fn lower_function_internal(
                 || native_runtime_property_read
                 || native_runtime_property_write
                 || native_runtime_js_call
+                || native_runtime_js_construct
             {
                 // Runtime helpers preserve allocation, GC, callback and completion effects.
                 Vec::new()
@@ -3061,6 +3150,16 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
             let mut operands = Vec::with_capacity(arguments.len() + 2);
             operands.push(callee.as_str());
             operands.push(this_value.as_str());
+            operands.extend(arguments.iter().map(String::as_str));
+            operands
+        }
+        NativeOperation::JsConstruct {
+            constructor,
+            arguments,
+        } => {
+            let mut operands = Vec::with_capacity(arguments.len() + 2);
+            operands.push(constructor.as_str());
+            operands.push(constructor.as_str());
             operands.extend(arguments.iter().map(String::as_str));
             operands
         }
@@ -3845,6 +3944,34 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::JsConstruct {
+                    constructor,
+                    arguments,
+                } => {
+                    if instruction.core_ir_operation != "js.construct"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands.len() != arguments.len() + 2
+                        || instruction.operands.first() != Some(constructor)
+                        || instruction.operands.get(1) != Some(constructor)
+                        || instruction.operands[2..] != arguments[..]
+                        || definitions.get(constructor) != Some(&NativeType::GcRef)
+                        || arguments
+                            .iter()
+                            .any(|argument| definitions.get(argument) != Some(&NativeType::GcRef))
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime JS construct {} has an invalid constructor/newTarget ABI or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
             }
             if instruction.effects.is_effectful() {
                 let expected_effect = current_effect.ok_or_else(|| {
@@ -3912,6 +4039,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     | ("js.get_property", NativeOperation::GetProperty { .. })
                     | ("js.set_property", NativeOperation::SetProperty { .. })
                     | ("js.call", NativeOperation::JsCall { .. })
+                    | ("js.construct", NativeOperation::JsConstruct { .. })
             );
             let expected_elided_effects = if runtime_effects_preserved {
                 Vec::new()
@@ -4004,7 +4132,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             }
             if matches!(&instruction.operation, NativeOperation::JsCall { .. })
                 && runtime_effects_preserved
-                && (instruction.operands.len() < 3
+                && (instruction.operands.len() < 2
                     || instruction.result_type != NativeType::GcRef
                     || !instruction.effects.may_allocate
                     || !instruction.effects.may_gc
@@ -4019,6 +4147,27 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
             {
                 bail!(
                     "native verifier: Runtime JS call {} lost its explicit-receiver completion/GC helper contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::JsConstruct { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() < 2
+                    || instruction.operands[0] != instruction.operands[1]
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime JS construct {} lost its standard newTarget completion/GC helper contract",
                     instruction.id
                 );
             }
@@ -4673,6 +4822,12 @@ fn compile_cranelift_inner(
                     NativeOperation::JsCall { .. } => {
                         bail!(
                             "Runtime JavaScript call {} requires the native-root-aware call-boundary linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::JsConstruct { .. } => {
+                        bail!(
+                            "Runtime JavaScript construction {} requires the native-root-aware construct-boundary linker",
                             instruction.id
                         )
                     }
@@ -5607,6 +5762,12 @@ fn compile_llvm_inner(
                         instruction.id
                     )
                 }
+                NativeOperation::JsConstruct { .. } => {
+                    bail!(
+                        "Runtime JavaScript construction {} requires the native-root-aware construct-boundary linker",
+                        instruction.id
+                    )
+                }
             };
             values.insert(instruction.result.clone(), value);
         }
@@ -5778,6 +5939,90 @@ fn add_llvm_phi_inputs(
 mod tests {
     use super::*;
     use ogma_core_ir::{EffectDefinition, Effects};
+
+    #[test]
+    fn compiler_construct_shape_uses_standard_same_constructor_new_target() {
+        let allocator = oxc_allocator::Allocator::default();
+        let source = ogma_frontend::SourceFile::new(
+            "ogm66-construct-probe",
+            "memory:///ogm66-construct-probe.js",
+            None,
+            "function construct(C, value) { return new C(value); }",
+        )
+        .expect("valid construct source");
+        let parsed = ogma_frontend::parse(
+            &allocator,
+            &source,
+            ogma_frontend::ParseRequestOptions::default(),
+        )
+        .expect("parse construct source");
+        let compiled = ogma_compiler::compile(&parsed).expect("compile construct source");
+        let construct = compiled
+            .functions
+            .iter()
+            .flat_map(|function| &function.function.blocks)
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| instruction.op == "js.construct")
+            .expect("compiler emits canonical js.construct");
+        assert_eq!(construct.operands.len(), 3);
+        assert_eq!(construct.operands[0], construct.operands[1]);
+        assert!(matches!(
+            construct.exception,
+            Some(ExceptionFlow::Propagate)
+        ));
+        let source_function = compiled
+            .functions
+            .iter()
+            .find(|function| function.function.name == "construct")
+            .expect("compiler retains the source-level constructor function");
+        assert!(
+            matches!(
+                lower_function(source_function).expect("source function remains valid"),
+                LoweringDecision::PortableFallback { .. }
+            ),
+            "source-level env.store/env.load operations must not be elided when admitting js.construct"
+        );
+    }
+
+    #[test]
+    fn standard_reentrant_construct_lowers_with_one_constructor_root_and_portable_new_target_miss()
+    {
+        let document =
+            load_fixture("benchmarks/backend-codegen/fixtures/ogm66-native-js-construct.json");
+        let LoweringDecision::Native { function } =
+            lower_function(&document).expect("lower standard new profile")
+        else {
+            panic!("standard same-constructor new profile should use the Runtime construct ABI");
+        };
+        let function = *function;
+        assert_eq!(function.parameters.len(), 3);
+        assert_eq!(function.gc_frame.root_slot_count, 4);
+        assert_eq!(function.return_type, NativeType::GcRef);
+        assert_eq!(
+            function.blocks[0].instructions[0].operation,
+            NativeOperation::JsConstruct {
+                constructor: "constructor".to_owned(),
+                arguments: vec!["numeric".to_owned(), "extra".to_owned()],
+            }
+        );
+        let entry = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FunctionEntry)
+            .expect("constructor entry map");
+        assert_eq!(entry.live_values, vec!["constructor", "extra", "numeric"]);
+
+        let mut custom_new_target = document.clone();
+        let construct = &mut custom_new_target.function.blocks[0].instructions[0];
+        construct.operands[1] = "numeric".to_owned();
+        let decision = lower_function(&custom_new_target)
+            .expect("unsupported custom newTarget remains a valid portable function");
+        assert!(
+            matches!(decision, LoweringDecision::PortableFallback { .. }),
+            "different constructor/newTarget must retain portable Runtime semantics"
+        );
+    }
 
     fn load_fixture(path: &str) -> FunctionDocument {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));

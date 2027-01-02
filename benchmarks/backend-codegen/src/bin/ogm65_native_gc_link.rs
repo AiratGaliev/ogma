@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 //! OGM-65 native shadow-root object and linked Runtime integration proof.
 
@@ -62,6 +62,23 @@ fn lower_native_reentrant_call_fixture() -> Result<NativeFunction> {
         LoweringDecision::PortableFallback { reasons } => {
             anyhow::bail!(
                 "OGM-66 Core IR js.call fixture did not enter the native lowering pipeline: {reasons:?}"
+            )
+        }
+    }
+}
+
+fn lower_native_reentrant_construct_fixture() -> Result<NativeFunction> {
+    let document = parse_and_verify(include_str!(
+        "../../fixtures/ogm66-native-js-construct.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-66 native JS-construct Core IR fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-66 Core IR js.construct fixture did not enter the native lowering pipeline: {reasons:?}"
             )
         }
     }
@@ -665,6 +682,21 @@ fn reentrant_call_object_inventory(path: &Path) -> Result<(usize, usize, usize, 
     )
 }
 
+fn reentrant_construct_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
+    object_inventory_with_symbols(
+        path,
+        BTreeSet::from([
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_safepoint".to_owned(),
+            "ogma_ogm66_context_construct_adapter".to_owned(),
+            native_gc_codegen::REENTRANT_CALL_PUBLISH_SYMBOL.to_owned(),
+        ]),
+        native_gc_codegen::REENTRANT_CONSTRUCT_ENTRY_SYMBOL,
+        native_gc_codegen::REENTRANT_CONSTRUCT_METADATA_SYMBOL,
+    )
+}
+
 fn execution_object_inventory(path: &Path) -> Result<(usize, usize, usize, Vec<String>)> {
     let inventory = object_inventory_with_symbols(
         path,
@@ -696,6 +728,7 @@ struct NativeCandidateObjects<'a> {
     property_read: &'a Path,
     property_write: &'a Path,
     transition: &'a Path,
+    construct: &'a Path,
     execution: &'a Path,
 }
 
@@ -732,6 +765,8 @@ fn link_and_run_host(
         .arg(format!("link-arg={}", objects.property_write.display()))
         .arg("-C")
         .arg(format!("link-arg={}", objects.transition.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", objects.construct.display()))
         .arg("-C")
         .arg(format!("link-arg={}", objects.execution.display()));
     let build = command
@@ -796,6 +831,7 @@ fn link_and_run_host(
     );
     ensure!(
         stdout.contains("OGM65_NATIVE_GC_OK")
+            && stdout.contains("OGM66_NATIVE_CONSTRUCT_OK")
             && stdout.contains("OGM66_NATIVE_INTERPRETER_OK")
             && stdout.contains("OGM67_NATIVE_EXECUTION_OK")
             && stdout.contains("OGM68_HYBRID_RUNTIME_OK"),
@@ -823,6 +859,8 @@ fn emit_candidate(
     let property_write_repeated_path = backend_dir.join("ogma-native-property-write-repeat.o");
     let transition_object_path = backend_dir.join("ogma-native-interpreter-transition.o");
     let transition_repeated_path = backend_dir.join("ogma-native-interpreter-transition-repeat.o");
+    let construct_object_path = backend_dir.join("ogma-native-interpreter-construct.o");
+    let construct_repeated_path = backend_dir.join("ogma-native-interpreter-construct-repeat.o");
     let cfg_function = lower_native_gc_join_fixture()?;
     let property_function = lower_native_gc_property_fixture()?;
     let property_plan = native_gc_codegen::build_codegen_plan(&property_function)?;
@@ -831,6 +869,9 @@ fn emit_candidate(
     let transition_function = lower_native_reentrant_call_fixture()?;
     let transition_plan =
         native_gc_codegen::build_reentrant_call_codegen_plan(&transition_function)?;
+    let construct_function = lower_native_reentrant_construct_fixture()?;
+    let construct_plan =
+        native_gc_codegen::build_reentrant_construct_codegen_plan(&construct_function)?;
     let execution_function = lower_native_execution_loop_fixture()?;
 
     let execution_object_path = backend_dir.join("ogma-native-execution-polls.o");
@@ -870,6 +911,16 @@ fn emit_candidate(
                 &transition_repeated_path,
             )
             .context("repeat Cranelift OGM-66 Core IR call-boundary emission")?;
+            native_gc_codegen::emit_reentrant_construct_cranelift(
+                &construct_function,
+                &construct_object_path,
+            )
+            .context("emit Cranelift OGM-66 standard Core IR construction object")?;
+            native_gc_codegen::emit_reentrant_construct_cranelift(
+                &construct_function,
+                &construct_repeated_path,
+            )
+            .context("repeat Cranelift OGM-66 standard construction object emission")?;
             native_execution_codegen::emit_cranelift(&execution_function, &execution_object_path)
                 .context("emit Cranelift OGM-67 native execution polling object")?;
             native_execution_codegen::emit_cranelift(&execution_function, &execution_repeated_path)
@@ -902,6 +953,16 @@ fn emit_candidate(
                 &transition_repeated_path,
             )
             .context("repeat LLVM OGM-66 Core IR call-boundary emission")?;
+            native_gc_codegen::emit_reentrant_construct_llvm(
+                &construct_function,
+                &construct_object_path,
+            )
+            .context("emit LLVM OGM-66 standard Core IR construction object")?;
+            native_gc_codegen::emit_reentrant_construct_llvm(
+                &construct_function,
+                &construct_repeated_path,
+            )
+            .context("repeat LLVM OGM-66 standard construction object emission")?;
             native_execution_codegen::emit_llvm(&execution_function, &execution_object_path)
                 .context("emit LLVM OGM-67 native execution polling object")?;
             native_execution_codegen::emit_llvm(&execution_function, &execution_repeated_path)
@@ -940,6 +1001,12 @@ fn emit_candidate(
         transition_object_bytes == transition_repeated_bytes,
         "{backend} OGM-66 native interpreter transition object emission is not deterministic"
     );
+    let construct_object_bytes = fs::read(&construct_object_path)?;
+    let construct_repeated_bytes = fs::read(&construct_repeated_path)?;
+    ensure!(
+        construct_object_bytes == construct_repeated_bytes,
+        "{backend} OGM-66 standard construction object emission is not deterministic"
+    );
     let execution_object_bytes = fs::read(&execution_object_path)?;
     let execution_repeated_bytes = fs::read(&execution_repeated_path)?;
     ensure!(
@@ -974,6 +1041,9 @@ fn emit_candidate(
         transition_relocations,
         transition_required_symbols,
     ) = reentrant_call_object_inventory(&transition_object_path)?;
+    let construct_object_crc32 = format!("{:08x}", crc32fast::hash(&construct_object_bytes));
+    let (construct_sections, construct_symbols, construct_relocations, construct_required_symbols) =
+        reentrant_construct_object_inventory(&construct_object_path)?;
     let execution_object_crc32 = format!("{:08x}", crc32fast::hash(&execution_object_bytes));
     let (execution_sections, execution_symbols, execution_relocations, execution_required_symbols) =
         execution_object_inventory(&execution_object_path)?;
@@ -1047,6 +1117,7 @@ fn emit_candidate(
             property_read: &property_object_path,
             property_write: &property_write_object_path,
             transition: &transition_object_path,
+            construct: &construct_object_path,
             execution: &execution_object_path,
         },
         &hybrid_manifest_path,
@@ -1057,6 +1128,7 @@ fn emit_candidate(
     fs::remove_file(&property_repeated_path).ok();
     fs::remove_file(&property_write_repeated_path).ok();
     fs::remove_file(&transition_repeated_path).ok();
+    fs::remove_file(&construct_repeated_path).ok();
     fs::remove_file(&execution_repeated_path).ok();
     let property_write_evidence = json!({
         "object_file": property_write_object_path.display().to_string(),
@@ -1181,6 +1253,27 @@ fn emit_candidate(
         "ogm66_transition_safepoints": transition_plan.ordered_safepoints.iter().map(|map| json!({"id":map.id,"live_slots":map.live_slots})).collect::<Vec<_>>(),
         "ogm66_transition_post_call_collection": true,
         "ogm66_transition_runtime_execution": "passed",
+        "ogm66_construct_object_file": construct_object_path.display().to_string(),
+        "ogm66_construct_object_size_bytes": construct_object_bytes.len(),
+        "ogm66_construct_object_crc32": construct_object_crc32,
+        "ogm66_construct_object_sections": construct_sections,
+        "ogm66_construct_object_symbols": construct_symbols,
+        "ogm66_construct_object_relocations": construct_relocations,
+        "ogm66_construct_required_runtime_symbols": construct_required_symbols,
+        "ogm66_construct_deterministic_reemission": true,
+        "ogm66_construct_metadata_bytes": native_gc_codegen::reentrant_call_metadata_bytes(&construct_plan)?.len(),
+        "ogm66_construct_function_id": construct_plan.function_id,
+        "ogm66_construct_operation_id": construct_plan.operation_id,
+        "ogm66_construct_constructor": construct_plan.callee,
+        "ogm66_construct_arguments": construct_plan.arguments,
+        "ogm66_construct_result": construct_plan.result,
+        "ogm66_construct_result_slot": construct_plan.result_slot,
+        "ogm66_construct_root_slot_count": construct_plan.root_slot_count,
+        "ogm66_construct_entry_root_count": construct_plan.entry.live_slots.len(),
+        "ogm66_construct_live_root_slots": construct_plan.entry.live_slots,
+        "ogm66_construct_result_root_slots": construct_plan.after_call.live_slots,
+        "ogm66_construct_safepoints": construct_plan.ordered_safepoints.iter().map(|map| json!({"id":map.id,"live_slots":map.live_slots})).collect::<Vec<_>>(),
+        "ogm66_construct_runtime_execution": "passed",
         "ogm67_execution_object_file": execution_object_path.display().to_string(),
         "ogm67_execution_object_size_bytes": execution_object_bytes.len(),
         "ogm67_execution_object_crc32": execution_object_crc32,
@@ -1241,7 +1334,8 @@ fn main() -> Result<()> {
         "proof_scope": "generated host-native OGM-65/66/67/68 objects linked into the real Engine -> Runtime -> Context embedding host; shared fuel/cancellation/deadline, mixed native/interpreter execution, dynamic portable fallback and frame unwind proved on x86_64-unknown-linux-gnu only",
         "prerequisite_proofs": ["OGM-65", "OGM-66", "OGM-67"],
         "ogm68_hybrid_proof_scope": "per-function manifest selection binds a native AOT function and its verified OGMB fallback, plus a native OGM-66 interpreter-transition module entry; the real Runtime executes both fallback paths and the linked native/interpreter transition; dynamic addition remains portable",
-        "ogm66_transition_proof_scope": "one synchronous explicit-receiver Core IR js.call with callback-scoped boxed handles is lowered through the shared Runtime ABI 1.2 adapter and precise native shadow-root maps; all other js.call forms, js.construct and host.call remain portable fallback",
+        "ogm66_transition_proof_scope": "one synchronous explicit-receiver Core IR js.call with callback-scoped boxed handles is lowered through the shared Runtime ABI 1.2 adapter and precise native shadow-root maps; all other js.call forms and host.call remain portable fallback",
+        "ogm66_construct_proof_scope": "standard synchronous Core IR js.construct with constructor == newTarget, explicit boxed constructor/argument handles, a dedicated constructor shadow-root map and result root is lowered through the public Runtime ABI 1.7 ogma_context_construct adapter; constructor prototype lookup, primitive/object return rules, Throw, non-constructable functions and collection during user constructor execution are checked in the linked Rust host; distinct newTarget, captured closures and other unsupported profiles remain portable",
         "ogm66_property_read_proof_scope": "one static named js.get_property from a proven ObjectRef receiver is lowered through callback-scoped ABI 1.5 Runtime property access; the same Core IR is compiled to portable OGMB and both paths return the same own data property under forced GC",
         "ogm52_property_write_proof_scope": "one static named js.set_property to a proven ObjectRef receiver is lowered through callback-scoped ABI 1.6 Runtime mutation; the same Core IR is compiled to portable OGMB, both paths return the assigned managed object, both native input roots remain live across forced GC and dynamic/computed writes remain portable",
         "ogm67_execution_proof_scope": "canonical verified Core IR Number/F64 loop with one canonical work unit per operation/CFG edge, entry/back-edge/safepoint polling and exact empty GC root maps; production backend selection remains disabled",

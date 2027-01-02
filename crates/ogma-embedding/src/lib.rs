@@ -4277,8 +4277,9 @@ pub unsafe extern "C" fn ogma_context_call(
 /// Constructs a JavaScript Function during an active C host callback.
 ///
 /// This is additive ABI 1.7. The constructor must be an ordinary or registered
-/// host Function (arrow functions are rejected). Its prototype is used for the
-/// new instance, the constructor executes with that instance as this, and an
+/// host Function; non-constructable values and arrow functions produce a
+/// JavaScript TypeError Throw completion. Its prototype is used for the new
+/// instance, the constructor executes with that instance as this, and an
 /// object/function return overrides the instance while a primitive return does
 /// not. Return, Throw and Interrupted remain separate completion kinds.
 ///
@@ -4312,9 +4313,6 @@ pub unsafe extern "C" fn ogma_context_construct(
         let constructor = runtime
             .resolve_temp_handle(host_context, context, constructor)
             .map_err(host_error_to_status)?;
-        if constructor.value_type() != ValueType::Function {
-            return Err(OgmaStatus::TYPE_MISMATCH);
-        }
         let handles: &[OgmaHandle] = if arguments_len == 0 {
             &[]
         } else {
@@ -4333,9 +4331,19 @@ pub unsafe extern "C" fn ogma_context_construct(
             );
         }
 
-        let completion = host_context
-            .construct_function(constructor, &values)
-            .map_err(interpreter_error_to_status)?;
+        let completion = match host_context.construct_function(constructor, &values) {
+            Ok(completion) => completion,
+            Err(InterpreterError::Runtime(HeapError::NotCallable)) => {
+                // Non-constructable Function objects and non-Function values
+                // are JavaScript TypeError completions, not transport failures.
+                // Keep the distinction for native callers using try/catch.
+                match host_context.type_error("value is not a constructor") {
+                    HostError::Throw(value) => ExecutionCompletion::Throw(value),
+                    error => return Err(host_error_to_status(error)),
+                }
+            }
+            Err(error) => return Err(interpreter_error_to_status(error)),
+        };
         let mut result = OgmaExecutionCompletionV1 {
             struct_size: std::mem::size_of::<OgmaExecutionCompletionV1>() as u32,
             ..OgmaExecutionCompletionV1::default()
@@ -9086,7 +9094,6 @@ mod tests {
         let constructor = context
             .persist_function(constructor_value)
             .expect("persist constructor closure");
-
         context
             .load_module(compile_source(
                 "function invokeNativeConstructor(target, value) { return globalThis.nativeConstruct(target, value); }",
@@ -9101,10 +9108,7 @@ mod tests {
             .id;
 
         let cancellation = CancellationToken::new();
-        let mut capture = CNativeReentrantCapture {
-            cancellation: Some(cancellation.clone()),
-            ..CNativeReentrantCapture::default()
-        };
+        let mut capture = CNativeReentrantCapture::default();
         let mut descriptor = c_host_descriptor(
             b"ogma.native.construct-interrupted",
             0x6613,
@@ -9132,6 +9136,30 @@ mod tests {
             .define_own_data_property(global, "nativeConstruct", bridge_value)
             .expect("install constructor bridge");
 
+        let non_constructor_report = context
+            .execute(
+                &caller,
+                &[Value::number(4.0), Value::number(5.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("non-Function construction remains a JavaScript Throw completion");
+        let non_constructor_error = match non_constructor_report.completion {
+            ExecutionCompletion::Throw(value) => value,
+            completion => panic!("expected non-Function TypeError completion, got {completion:?}"),
+        };
+        let error_message = String::from_utf16(
+            &context
+                .read_string_utf16(non_constructor_error)
+                .expect("TypeError completion is a JavaScript string"),
+        )
+        .expect("TypeError message is valid UTF-16");
+        assert_eq!(error_message, "TypeError: value is not a constructor");
+        let non_constructor_completion = capture
+            .completion
+            .expect("C bridge records non-Function constructor completion");
+        assert_eq!(non_constructor_completion.kind, EXECUTION_COMPLETION_THROW);
+
+        capture.cancellation = Some(cancellation.clone());
         let report = context
             .execute(
                 &caller,
