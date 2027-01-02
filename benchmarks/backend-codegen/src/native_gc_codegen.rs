@@ -121,6 +121,23 @@ pub struct NativeReentrantCallPlan {
     pub ordered_safepoints: Vec<NativeGcMetadataMap>,
 }
 
+/// Return an arity that is guaranteed to differ from the valid native entry arity.
+///
+/// The Runtime host uses this to prove that each generated call/construct entry
+/// rejects malformed invocation before registering a native frame. Zero-argument
+/// profiles need one extra argument rather than saturating subtraction to zero.
+///
+/// This source module is included by both the object linker and the separate
+/// Runtime host binary; only the host binary consumes this helper.
+#[allow(dead_code)]
+pub(super) fn invalid_probe_argument_count(argument_count: usize) -> u64 {
+    if argument_count == 0 {
+        1
+    } else {
+        (argument_count - 1) as u64
+    }
+}
+
 fn map_by_kind(
     function: &NativeFunction,
     kind: &str,
@@ -5010,6 +5027,18 @@ mod tests {
                 .push(serde_json::Value::String(id));
         }
         serde_json::to_string(&value).unwrap()
+    }
+
+    #[test]
+    fn invalid_entry_arity_probe_differs_for_zero_through_six_argument_profiles() {
+        for argument_count in 0..=MAX_NATIVE_JS_CALL_ARGUMENTS {
+            let rejected = invalid_probe_argument_count(argument_count);
+            assert_ne!(
+                rejected as usize,
+                argument_count,
+                "the malformed-arity probe must not accidentally match the valid zero-argument profile"
+            );
+        }
     }
 
     #[test]

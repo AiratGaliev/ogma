@@ -1773,6 +1773,19 @@ unsafe extern "C-unwind" fn native_transition_callback(
         reserved: 0,
         value: OgmaHandle::default(),
     };
+    // For zero-argument profiles, subtracting one with saturation would still
+    // pass the expected arity and accidentally exercise the success path. Supply
+    // one already-rooted handle instead; the generated entry rejects the count
+    // before reading this deliberately extra argument or entering a native frame.
+    let unexpected_argument = this_value;
+    let rejected_arguments = if call_arguments.is_empty() {
+        ptr::addr_of!(unexpected_argument)
+    } else {
+        call_arguments.as_ptr()
+    };
+    let rejected_arguments_len =
+        native_gc_codegen::invalid_probe_argument_count(plan.arguments.len());
+    debug_assert_ne!(rejected_arguments_len as usize, plan.arguments.len());
     let rejected_status = unsafe {
         if plan.is_construct {
             ogma_ogm66_native_construct_probe(
@@ -1783,8 +1796,8 @@ unsafe extern "C-unwind" fn native_transition_callback(
                 &mut rejected_frame,
                 &callee,
                 &this_value,
-                call_arguments.as_ptr(),
-                plan.arguments.len().saturating_sub(1) as u64,
+                rejected_arguments,
+                rejected_arguments_len,
                 &mut rejected_completion,
                 &mut rejected_result_root,
             )
@@ -1797,8 +1810,8 @@ unsafe extern "C-unwind" fn native_transition_callback(
                 &mut rejected_frame,
                 &callee,
                 &this_value,
-                call_arguments.as_ptr(),
-                plan.arguments.len().saturating_sub(1) as u64,
+                rejected_arguments,
+                rejected_arguments_len,
                 &mut rejected_completion,
                 &mut rejected_result_root,
             )
