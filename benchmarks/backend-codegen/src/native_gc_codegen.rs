@@ -5033,11 +5033,7 @@ mod tests {
     fn invalid_entry_arity_probe_differs_for_zero_through_six_argument_profiles() {
         for argument_count in 0..=MAX_NATIVE_JS_CALL_ARGUMENTS {
             let rejected = invalid_probe_argument_count(argument_count);
-            assert_ne!(
-                rejected as usize,
-                argument_count,
-                "the malformed-arity probe must not accidentally match the valid zero-argument profile"
-            );
+            assert!(rejected as usize != argument_count);
         }
     }
 
