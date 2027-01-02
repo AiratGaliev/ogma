@@ -3809,7 +3809,7 @@ jobs:
           ld --version
           rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
 
-      - name: Compile the OGM-70 public C ABI 1.7 header as C11 and C++
+      - name: Compile the OGM-70 public C ABI 1.8 header as C11 and C++
         shell: bash
         run: |
           set -euo pipefail
@@ -3891,13 +3891,18 @@ jobs:
           assert report["production_backend_selected"] is False
           assert report["target"] == "x86_64-unknown-linux-gnu"
           assert report["native_root_protocol_version"] == 1
-          assert report["runtime_abi"] == {"major": 1, "minor": 7, "patch": 0}
+          assert report["runtime_abi"] == {"major": 1, "minor": 8, "patch": 0}
           assert report["native_execution_poll_feature"] is True
           assert report["ogm66_transition_proof_scope"].startswith("one synchronous explicit-receiver Core IR js.call")
           assert report["ogm66_property_read_proof_scope"].startswith("one static named js.get_property")
           assert report["ogm52_property_write_proof_scope"].startswith("one static named js.set_property")
           assert "both native input roots remain live across forced GC" in report["ogm52_property_write_proof_scope"]
-          assert "all other js.call forms and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
+          assert "one explicit static ABI 1.8 host.call capability profile" in report["ogm66_transition_proof_scope"]
+          assert "all other js.call forms and non-opted-in host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
+          assert report["ogm66_native_host_call_proof_scope"].startswith("one explicit static Core IR host.call capability identity")
+          assert "callback-scoped boxed arguments remain rooted across forced GC" in report["ogm66_native_host_call_proof_scope"]
+          assert "Normal, Throw and Interrupted completions preserve their distinct semantics" in report["ogm66_native_host_call_proof_scope"]
+          assert "unknown capabilities and unmarked host.call operations remain on portable OGMB fallback" in report["ogm66_native_host_call_proof_scope"]
           assert report["ogm66_construct_proof_scope"].startswith(
               "standard synchronous Core IR js.construct with constructor == newTarget"
           )
@@ -4086,10 +4091,16 @@ jobs:
                   "ogma_ogm66_publish_completion_root",
               }
               assert host_call_report["runtime_execution"] == "passed"
+              assert host_call_report["runtime_completion_modes"] == ["return", "throw", "interrupted"]
+              assert host_call_report["runtime_normal_result"] == 42
+              assert host_call_report["runtime_throw_result"] == -7
+              assert host_call_report["runtime_interruption"] == "cancelled"
+              assert host_call_report["forced_collections"] >= 3
               assert "OGM66_NATIVE_HOST_CALL_OK" in item["host_stdout"]
               for evidence in (
-                  "capability=native.host.echo", "result=42", "forced_collection=true",
-                  "argument_rooted_across_gc=true", "completion=return", "native_frames_after=0",
+                  "capability=native.host.echo", "normal_result=42", "throw_result=-7",
+                  "interrupted=cancelled", "completion_modes=return,throw,interrupted",
+                  "argument_rooted_across_gc=true", "native_frames_after=0",
               ):
                   assert evidence in item["host_stdout"]
               property_read_report = item["ogm66_property_read"]
@@ -4378,6 +4389,9 @@ jobs:
               budget_match = re.search(r"budget_overshoot=(\d+)", item["host_stdout"])
               assert budget_match and int(budget_match.group(1)) == 0
               assert "mixed_native_delta=50" in item["host_stdout"]
+              native_polls = re.search(r"short_native_polls=(\d+) mixed_native_polls=(\d+)", item["host_stdout"])
+              assert native_polls, "missing mixed native safepoint polling evidence"
+              assert int(native_polls.group(2)) - int(native_polls.group(1)) == 10
               assert Path(item["ogm67_execution_object_file"]).is_file()
               assert Path(item["host_executable"]).is_file()
           print("Validated OGM-68 hybrid manifests and fallbacks plus Cranelift/LLVM OGM-65 root maps/CFG transfers, OGM-66 interpreter-call objects and OGM-67 shared execution-budget/cancellation objects, relocations, deterministic re-emission, poll overhead and linked Runtime-host execution.")

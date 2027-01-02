@@ -51,6 +51,8 @@ extern "C" {
 #define OGMA_COMPLETION_RETURN   2u
 #define OGMA_COMPLETION_BREAK    3u
 #define OGMA_COMPLETION_CONTINUE 4u
+/* ABI 1.8+: reserved carries OGMA_EXECUTION_INTERRUPTION_*; value must be zero. */
+#define OGMA_COMPLETION_INTERRUPTED 5u
 
 #define OGMA_HOST_SIGNATURE_GENERIC              0u
 #define OGMA_HOST_SIGNATURE_F64_BINARY           1u
@@ -115,7 +117,10 @@ typedef struct OgmaNativeRootSlotV1 {
     OgmaHandle value;
 } OgmaNativeRootSlotV1;
 
-/* Script completion kind is separate from OgmaStatus transport status. */
+/* Script completion kind is separate from OgmaStatus transport status.
+ * ABI 1.8 host callbacks may return OGMA_COMPLETION_INTERRUPTED: reserved then
+ * carries a non-zero OGMA_EXECUTION_INTERRUPTION_* reason and value must be zero.
+ * All other completion kinds require reserved == 0. */
 typedef struct OgmaCompletion {
     uint32_t kind;
     uint32_t reserved;

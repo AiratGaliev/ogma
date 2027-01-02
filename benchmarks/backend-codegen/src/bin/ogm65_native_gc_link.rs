@@ -1184,7 +1184,7 @@ fn emit_candidate(
         .iter()
         .map(|map| json!({"id": map.id, "live_slots": map.live_slots}))
         .collect::<Vec<_>>();
-    let host_call_evidence = json!({
+    let mut host_call_evidence = json!({
         "object_file": host_call_object_path.display().to_string(),
         "object_size_bytes": host_call_object_bytes.len(),
         "object_crc32": host_call_object_crc32,
@@ -1287,6 +1287,34 @@ fn emit_candidate(
         &hybrid_manifest_path,
         root,
     )?;
+    let host_call_marker = host_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("OGM66_NATIVE_HOST_CALL_OK "))
+        .context("linked host omitted the ABI 1.8 Normal/Throw/Interrupted completion evidence")?;
+    let host_call_fields = host_call_marker
+        .split_whitespace()
+        .filter_map(|field| field.split_once('='))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    ensure!(host_call_fields.get("capability") == Some(&"native.host.echo"));
+    ensure!(host_call_fields.get("normal_result") == Some(&"42"));
+    ensure!(host_call_fields.get("throw_result") == Some(&"-7"));
+    ensure!(host_call_fields.get("interrupted") == Some(&"cancelled"));
+    ensure!(host_call_fields.get("completion_modes") == Some(&"return,throw,interrupted"));
+    ensure!(host_call_fields.get("argument_rooted_across_gc") == Some(&"true"));
+    ensure!(host_call_fields.get("native_frames_after") == Some(&"0"));
+    let forced_host_call_collections = host_call_fields
+        .get("forced_collections")
+        .and_then(|value| value.parse::<u64>().ok())
+        .context("linked host omitted its ABI 1.8 forced-collection count")?;
+    ensure!(
+        forced_host_call_collections >= 3,
+        "linked ABI 1.8 host.call proof must collect in all completion modes"
+    );
+    host_call_evidence["runtime_completion_modes"] = json!(["return", "throw", "interrupted"]);
+    host_call_evidence["runtime_normal_result"] = json!(42);
+    host_call_evidence["runtime_throw_result"] = json!(-7);
+    host_call_evidence["runtime_interruption"] = json!("cancelled");
+    host_call_evidence["forced_collections"] = json!(forced_host_call_collections);
     fs::remove_file(&repeated_path).ok();
     fs::remove_file(&cfg_repeated_path).ok();
     fs::remove_file(&property_repeated_path).ok();
@@ -1500,7 +1528,8 @@ fn main() -> Result<()> {
         "proof_scope": "generated host-native OGM-65/66/67/68 objects linked into the real Engine -> Runtime -> Context embedding host; shared fuel/cancellation/deadline, mixed native/interpreter execution, dynamic portable fallback and frame unwind proved on x86_64-unknown-linux-gnu only",
         "prerequisite_proofs": ["OGM-65", "OGM-66", "OGM-67"],
         "ogm68_hybrid_proof_scope": "per-function manifest selection binds a native AOT function and its verified OGMB fallback, plus a native OGM-66 interpreter-transition module entry; the real Runtime executes both fallback paths and the linked native/interpreter transition; dynamic addition remains portable",
-        "ogm66_transition_proof_scope": "one synchronous explicit-receiver Core IR js.call with callback-scoped boxed handles is lowered through the shared Runtime ABI 1.2 adapter and precise native shadow-root maps; all other js.call forms and host.call remain portable fallback",
+        "ogm66_transition_proof_scope": "one synchronous explicit-receiver Core IR js.call with callback-scoped boxed handles is lowered through the shared Runtime ABI 1.2 adapter and precise native shadow-root maps; one explicit static ABI 1.8 host.call capability profile is lowered through the Runtime HostFunctionRegistry adapter with precise native shadow-root maps; all other js.call forms and non-opted-in host.call remain portable fallback",
+        "ogm66_native_host_call_proof_scope": "one explicit static Core IR host.call capability identity admitted by the ABI 1.8 runtime_abi marker is resolved through the active Context HostFunctionRegistry; callback-scoped boxed arguments remain rooted across forced GC; Normal, Throw and Interrupted completions preserve their distinct semantics; unknown capabilities and unmarked host.call operations remain on portable OGMB fallback",
         "ogm66_construct_proof_scope": "standard synchronous Core IR js.construct with constructor == newTarget, explicit boxed constructor/argument handles, a dedicated constructor shadow-root map and result root is lowered through the public Runtime ABI 1.7 ogma_context_construct adapter; constructor prototype lookup, primitive/object return rules, Throw, non-constructable functions and collection during user constructor execution are checked in the linked Rust host; distinct newTarget, captured closures and other unsupported profiles remain portable",
         "ogm66_property_read_proof_scope": "one static named js.get_property from a proven ObjectRef receiver is lowered through callback-scoped ABI 1.5 Runtime property access; the same Core IR is compiled to portable OGMB and both paths return the same own data property under forced GC",
         "ogm52_property_write_proof_scope": "one static named js.set_property to a proven ObjectRef receiver is lowered through callback-scoped ABI 1.6 Runtime mutation; the same Core IR is compiled to portable OGMB, both paths return the assigned managed object, both native input roots remain live across forced GC and dynamic/computed writes remain portable",

@@ -3182,16 +3182,20 @@ pub const COMPLETION_RETURN: u32 = 2;
 pub const COMPLETION_BREAK: u32 = 3;
 /// Completion kind for a JavaScript continue completion.
 pub const COMPLETION_CONTINUE: u32 = 4;
+/// Completion kind for an interrupted synchronous host callback (ABI 1.8+).
+/// The reserved field carries one EXECUTION_INTERRUPTION_* reason and value must be zero.
+pub const COMPLETION_INTERRUPTED: u32 = 5;
 
 /// C-compatible completion carrying an opaque Runtime value.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OgmaCompletion {
-    /// One of the COMPLETION_* tags.
+    /// One of the COMPLETION_* tags. COMPLETION_INTERRUPTED requires ABI 1.8+.
     pub kind: u32,
-    /// Reserved; must be zero.
+    /// Zero except for ABI 1.8+ COMPLETION_INTERRUPTED, where it carries the
+    /// EXECUTION_INTERRUPTION_* reason.
     pub reserved: u32,
-    /// Opaque completion value.
+    /// Opaque completion value; must be zero for COMPLETION_INTERRUPTED.
     pub value: OgmaHandle,
 }
 
@@ -4970,6 +4974,7 @@ enum HostHandler {
 
 #[derive(Clone, Copy)]
 struct CHostHandler {
+    abi_minor: u16,
     signature: u32,
     signature_id: u64,
     effects: u32,
@@ -5729,7 +5734,8 @@ impl HostFunctionRegistry {
 
     /// Registers a version-2 native F64 entry whose polls carry exact OGM-65 safepoint IDs.
     ///
-    /// The descriptor must contain a sorted, unique safepoint list starting at ID 0.
+    /// The descriptor must contain a sorted, unique safepoint list that includes
+    /// its declared entry safepoint ID. IDs are function-local and need not start at zero.
     /// The active DebuggerSession resolves each ID to a final linked native offset;
     /// unknown IDs fail closed and no machine offsets are inferred by the Runtime.
     pub fn register_native_f64_debug_polling_function<F>(
@@ -5892,6 +5898,7 @@ impl HostFunctionRegistry {
             effects: descriptor.effects,
         };
         let handler = HostHandler::C(CHostHandler {
+            abi_minor: descriptor.abi_minor,
             signature: descriptor.signature,
             signature_id: descriptor.signature_id,
             effects: descriptor.effects,
@@ -6363,7 +6370,7 @@ impl Host for HostFunctionRegistry {
                 .collect(),
         };
         let native_frame = context
-            .enter_native_frame(descriptor, 0, &[])
+            .enter_native_frame(descriptor, entry.descriptor.entry_safepoint_id, &[])
             .map_err(HostError::Runtime)?;
         let execution_frame =
             match context.push_native_execution_frame(function_identity, native_frame) {
@@ -6638,6 +6645,18 @@ fn invoke_c_handler(
     .map_err(|_| HostError::Panicked)?;
     if status != OgmaStatus::OK {
         return callback_status_to_host_error(context, status);
+    }
+    if completion.kind == COMPLETION_INTERRUPTED {
+        if handler.abi_minor < 8 || completion.value != OgmaHandle::default() {
+            return Err(HostError::InvalidCompletion);
+        }
+        let interruption = match completion.reserved {
+            EXECUTION_INTERRUPTION_FUEL_EXHAUSTED => ExecutionInterruption::FuelExhausted,
+            EXECUTION_INTERRUPTION_CANCELLED => ExecutionInterruption::Cancelled,
+            EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED => ExecutionInterruption::DeadlineExceeded,
+            _ => return Err(HostError::InvalidCompletion),
+        };
+        return Ok(HostCallCompletion::Interrupted(interruption));
     }
     if completion.reserved != 0 || !matches!(completion.kind, COMPLETION_NORMAL | COMPLETION_THROW)
     {
@@ -8685,6 +8704,7 @@ mod tests {
         completion: Option<OgmaExecutionCompletionV1>,
         debug_poll: bool,
         cancellation: Option<CancellationToken>,
+        host_capability_identity: Option<u64>,
     }
 
     unsafe extern "C-unwind" fn c_host_constructor(
@@ -8879,6 +8899,16 @@ mod tests {
         {
             return OgmaStatus::INVALID_ARGUMENT;
         }
+        let capability_identity = if user_data.is_null() {
+            stable_host_capability_identity("native.host.echo")
+        } else {
+            // SAFETY: tests provide a live capture for the synchronous callback.
+            unsafe {
+                (*user_data.cast::<CNativeReentrantCapture>())
+                    .host_capability_identity
+                    .unwrap_or_else(|| stable_host_capability_identity("native.host.echo"))
+            }
+        };
         let mut nested = OgmaExecutionCompletionV1::default();
         // SAFETY: this C callback is active; its arguments are callback-scoped
         // handles and the completion output remains writable until return.
@@ -8886,7 +8916,7 @@ mod tests {
             ogma_context_host_call(
                 runtime,
                 context,
-                stable_host_capability_identity("native.host.echo"),
+                capability_identity,
                 arguments,
                 arguments_len,
                 &mut nested,
@@ -8911,22 +8941,14 @@ mod tests {
                 reserved: 0,
                 value: nested.value,
             },
-            // The legacy host callback completion only carries Normal/Throw.
-            // Preserve the full interruption in the capture and return the input
-            // placeholder; the shared Runtime state remains cancelled/fuelled.
-            EXECUTION_COMPLETION_INTERRUPTED => {
-                let input = if arguments_len == 0 {
-                    OgmaHandle::default()
-                } else {
-                    // SAFETY: arguments points at at least one live handle.
-                    unsafe { *arguments }
-                };
-                OgmaCompletion {
-                    kind: COMPLETION_NORMAL,
-                    reserved: 0,
-                    value: input,
-                }
-            }
+            // ABI 1.8 carries interruption in the existing reserved word without
+            // changing the C record size. The dispatcher validates the descriptor
+            // minor before accepting this completion kind.
+            EXECUTION_COMPLETION_INTERRUPTED => OgmaCompletion {
+                kind: COMPLETION_INTERRUPTED,
+                reserved: nested.interruption,
+                value: OgmaHandle::default(),
+            },
             _ => return OgmaStatus::INVALID_COMPLETION,
         };
         // SAFETY: caller supplied writable output storage.
@@ -9224,6 +9246,29 @@ mod tests {
         _user_data: *mut c_void,
     ) -> OgmaStatus {
         OgmaStatus::CALLBACK_ERROR
+    }
+
+    unsafe extern "C-unwind" fn c_abi_1_7_interrupted_completion(
+        _runtime: *const OgmaRuntime,
+        _context: OgmaContextHandle,
+        _arguments: *const OgmaHandle,
+        _arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if out_completion.is_null() {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // ABI 1.8 introduced this tag; an ABI 1.7 registration must reject it.
+        // SAFETY: caller supplied writable completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_INTERRUPTED,
+                reserved: EXECUTION_INTERRUPTION_CANCELLED,
+                value: OgmaHandle::default(),
+            })
+        };
+        OgmaStatus::OK
     }
 
     unsafe extern "C-unwind" fn c_invalid_completion(
@@ -10783,6 +10828,45 @@ mod tests {
     }
 
     #[test]
+    fn abi_1_7_c_callback_cannot_return_the_abi_1_8_interrupted_completion() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid config");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(host_call_artifacts())
+            .expect("verified OGMB");
+        let mut descriptor = c_host_descriptor(
+            b"benchmark.host.echo",
+            0x7717,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_abi_1_7_interrupted_completion,
+            std::ptr::null_mut(),
+        );
+        descriptor.abi_minor = 7;
+        // SAFETY: callback has static lifetime and user_data is null.
+        let slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("valid ABI 1.7 descriptor")
+        };
+        let error = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(19.0)],
+                ExecutionRequest::default(),
+            )
+            .expect_err("ABI 1.7 must reject the ABI 1.8 interrupted completion tag");
+        assert!(matches!(
+            error,
+            ContextError::Interpreter(InterpreterError::InvalidHostCompletion)
+        ));
+        context.unregister_host_function(slot).expect("unregister");
+    }
+
+    #[test]
     fn canonical_handle_thunk_uses_the_same_scoped_runtime_handles() {
         let engine = Engine::new(EngineConfig::default()).expect("valid config");
         let mut runtime = engine.create_runtime().expect("Runtime");
@@ -10969,6 +11053,11 @@ mod tests {
                     let Some(value) = arguments.first().and_then(|value| value.as_number()) else {
                         return Err(HostError::CallbackFailed);
                     };
+                    if value == 41.0 {
+                        return Ok(HostCallCompletion::Interrupted(
+                            ExecutionInterruption::Cancelled,
+                        ));
+                    }
                     Ok(HostCallCompletion::Normal(Value::number(value + 11.0)))
                 },
             )
@@ -11010,7 +11099,31 @@ mod tests {
             .completion
             .expect("C adapter records the ABI 1.8 nested completion");
         assert_eq!(nested.kind, EXECUTION_COMPLETION_RETURN);
+        assert_eq!(nested.reserved, 0);
         assert!(matches!(context.root_snapshot().native_frames, 0));
+
+        // ABI 1.8 transports nested cancellation through the unchanged C
+        // OgmaCompletion layout, all the way back to the outer VM execution.
+        let interrupted = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(41.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("nested C callback interruption remains an execution completion");
+        assert!(matches!(
+            interrupted.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        let nested = capture
+            .completion
+            .expect("C ABI captures the nested interrupted completion");
+        assert_eq!(nested.kind, EXECUTION_COMPLETION_INTERRUPTED);
+        assert_eq!(nested.interruption, EXECUTION_INTERRUPTION_CANCELLED);
+        assert_eq!(nested.value, OgmaHandle::default());
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
 
         context
             .unregister_host_function(outer_slot)
@@ -12577,6 +12690,62 @@ mod tests {
         ));
         assert_eq!(context.root_snapshot().native_frames, 0);
         assert_eq!(context.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn native_f64_debug_polling_enters_at_the_declared_nonzero_safepoint() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "'use strict'; function run(value) { function nativeAdd(input) { return input + 1; } return nativeAdd(value); }",
+            ))
+            .expect("source compiles to OGMB");
+        let functions = context.functions().expect("function metadata");
+        let native_id = functions
+            .iter()
+            .find(|function| function.name == "nativeAdd")
+            .expect("nativeAdd function")
+            .id
+            .clone();
+        let run_id = functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function")
+            .id
+            .clone();
+        context
+            .register_native_f64_debug_polling_function(
+                NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 1, 1)
+                    .with_safepoint_ids(7, vec![7, 9]),
+                |native, arguments| {
+                    // Exercise exactly the callback contract used by generated v2
+                    // native objects: a nonzero entry map followed by a return map.
+                    // SAFETY: the opaque pointer is used only with this poll callback
+                    // during the current synchronous native entry.
+                    let user_data = unsafe { native.as_opaque_ptr() };
+                    let poll = NativeF64ExecutionContext::debug_poll_callback();
+                    let entry_status = unsafe { poll(user_data, 7, 0, 1) };
+                    if entry_status != NATIVE_F64_ENTRY_RETURNED {
+                        return Err(HostError::CallbackFailed);
+                    }
+                    let return_status = unsafe { poll(user_data, 9, 1, 0) };
+                    native.finish_entry(return_status, arguments[0] + 1.0)
+                },
+            )
+            .expect("register nonzero entry/return map IDs");
+
+        let report = context
+            .execute(&run_id, &[Value::number(41.0)], ExecutionRequest::default())
+            .expect("native frame enters using its declared entry safepoint ID 7");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ));
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
     }
 
     #[test]

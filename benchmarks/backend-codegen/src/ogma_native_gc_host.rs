@@ -17,8 +17,9 @@ use native_gc_codegen::{
 use ogma_compiler::compile_to_bytecode;
 use ogma_core_ir::parse_and_verify;
 use ogma_embedding::{
-    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
-    EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
+    ABI_MINOR, ABI_VERSION, COMPLETION_INTERRUPTED, COMPLETION_NORMAL, COMPLETION_THROW,
+    EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW,
+    EXECUTION_COMPLETION_INTERRUPTED, EXECUTION_INTERRUPTION_CANCELLED,
     EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
     ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_EXECUTION_CONSTRUCTS,
     FEATURE_NATIVE_EXECUTION_POLLS, FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES,
@@ -60,7 +61,7 @@ const OGM66_TRANSITION_SOURCE: &str =
     include_str!("../sources/ogm66-native-transition-consumer.js");
 
 const OGM66_HOST_CALL_SOURCE: &str =
-    "function runOgm66NativeHostCall(bridge) { return bridge(31); }";
+    "function runOgm66NativeHostCall(bridge, value) { return bridge(value); }";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1786,16 +1787,37 @@ unsafe extern "C-unwind" fn native_host_call_echo_callback(
     if status != OgmaStatus::OK {
         return status;
     }
+    // Exercise every completion supported by the ABI 1.8 host-call bridge:
+    // a normal value, a JavaScript Throw completion and a cooperative interruption.
+    // These branches intentionally share the same capability identity and generated
+    // native entry; unsupported capability IDs still fail closed in the Runtime.
+    if input == 41.0 {
+        // SAFETY: caller supplied writable completion storage. ABI 1.8 validates
+        // the interruption reason and the required zero value before accepting it.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_INTERRUPTED,
+                reserved: EXECUTION_INTERRUPTION_CANCELLED,
+                value: OgmaHandle::default(),
+            })
+        };
+        return OgmaStatus::OK;
+    }
+    let (kind, number) = if input == 73.0 {
+        (COMPLETION_THROW, -7.0)
+    } else {
+        (COMPLETION_NORMAL, input + 11.0)
+    };
     let mut value = OgmaHandle::default();
     // SAFETY: allocate the callback result after collection.
-    let status = unsafe { ogma_context_create_number(runtime, context, input + 11.0, &mut value) };
+    let status = unsafe { ogma_context_create_number(runtime, context, number, &mut value) };
     if status != OgmaStatus::OK {
         return status;
     }
     // SAFETY: caller provided writable completion storage.
     unsafe {
         out_completion.write(OgmaCompletion {
-            kind: COMPLETION_NORMAL,
+            kind,
             reserved: 0,
             value,
         })
@@ -1957,19 +1979,15 @@ unsafe extern "C-unwind" fn native_transition_callback(
         EXECUTION_COMPLETION_RETURN => COMPLETION_NORMAL,
         EXECUTION_COMPLETION_THROW => COMPLETION_THROW,
         EXECUTION_COMPLETION_INTERRUPTED => {
-            // The legacy C callback completion DTO cannot represent Interrupted.
-            // The Runtime ABI keeps the true tag; this callback returns a rooted
-            // input value, and the shared execution poll observes interruption.
-            // SAFETY: arguments[2] remains callback-rooted for this active callback.
+            // ABI 1.8 forwards the nested interruption through the unchanged C
+            // completion record; no placeholder Normal value may escape here.
+            // The outer dispatcher validates the registered callback ABI minor.
+            // SAFETY: out_completion is writable for this synchronous callback.
             unsafe {
                 out_completion.write(OgmaCompletion {
-                    kind: COMPLETION_NORMAL,
-                    reserved: 0,
-                    value: if plan.is_host_call {
-                        call_arguments.first().copied().unwrap_or_default()
-                    } else {
-                        this_value
-                    },
+                    kind: COMPLETION_INTERRUPTED,
+                    reserved: nested.interruption,
+                    value: OgmaHandle::default(),
                 })
             };
             return OgmaStatus::OK;
@@ -3481,22 +3499,59 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .execute_in_module(
             host_call_module_id,
             &run_native_host_call,
-            &[native_host_call_bridge_value],
+            &[native_host_call_bridge_value, Value::number(31.0)],
             ExecutionRequest::default(),
         )
-        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability call: {error:?}"))?;
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability return: {error:?}"))?;
     ensure!(
         matches!(
             host_call_report.completion,
             ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
         ),
-        "ABI 1.8 native host.call did not preserve the registered capability result: {:?}",
+        "ABI 1.8 native host.call did not preserve the registered capability's Normal result: {:?}",
         host_call_report.completion
     );
-    let after_native_host_call = context.heap_stats();
+
+    let host_call_throw_report = context
+        .execute_in_module(
+            host_call_module_id,
+            &run_native_host_call,
+            &[native_host_call_bridge_value, Value::number(73.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability Throw: {error:?}"))?;
     ensure!(
-        after_native_host_call.collections > before_native_host_call.collections,
-        "ABI 1.8 inner Host capability did not force GC while the native argument root was live"
+        matches!(
+            host_call_throw_report.completion,
+            ExecutionCompletion::Throw(value) if value.as_number() == Some(-7.0)
+        ),
+        "ABI 1.8 native host.call did not preserve the registered capability's Throw completion: {:?}",
+        host_call_throw_report.completion
+    );
+
+    let host_call_interrupt_report = context
+        .execute_in_module(
+            host_call_module_id,
+            &run_native_host_call,
+            &[native_host_call_bridge_value, Value::number(41.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability interruption: {error:?}"))?;
+    ensure!(
+        matches!(
+            host_call_interrupt_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ),
+        "ABI 1.8 native host.call did not preserve the registered capability's Interrupted completion: {:?}",
+        host_call_interrupt_report.completion
+    );
+
+    let after_native_host_call = context.heap_stats();
+    let forced_host_call_collections =
+        after_native_host_call.collections.saturating_sub(before_native_host_call.collections);
+    ensure!(
+        forced_host_call_collections >= 3,
+        "all three ABI 1.8 host.call completion paths must force GC while native argument roots are live: collections={forced_host_call_collections}"
     );
     ensure!(
         context.root_snapshot().native_frames == 0
@@ -3505,8 +3560,9 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "ABI 1.8 host.call left native frames or root slots after the nested completion"
     );
     println!(
-        "OGM66_NATIVE_HOST_CALL_OK backend={backend} abi_minor={} capability=native.host.echo arguments=1 result=42 forced_collection=true argument_rooted_across_gc=true completion=return native_frames_after=0",
-        abi.minor
+        "OGM66_NATIVE_HOST_CALL_OK backend={backend} abi_minor={} capability=native.host.echo arguments=1 normal_result=42 throw_result=-7 interrupted=cancelled completion_modes=return,throw,interrupted forced_collections={} argument_rooted_across_gc=true native_frames_after=0",
+        abi.minor,
+        forced_host_call_collections
     );
     ensure!(
         after_transition.collections > before_transition.collections,
@@ -3868,6 +3924,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
 
     // Mixed interpreter/native fairness: changing only native loop iterations
     // must charge exactly five additional Core IR units per completed iteration.
+    NATIVE_EXECUTION_LAST_POLL_COUNT.store(0, Ordering::Release);
     let short_report = context
         .execute_in_module(
             js_dispatch_module_id,
@@ -3881,6 +3938,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             ExecutionRequest::default(),
         )
         .map_err(|error| anyhow::anyhow!("execute empty OGM-67 loop: {error:?}"))?;
+    let short_native_polls = NATIVE_EXECUTION_LAST_POLL_COUNT.load(Ordering::Acquire);
     let mixed_report = context
         .execute_in_module(
             js_dispatch_module_id,
@@ -3894,6 +3952,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             ExecutionRequest::default(),
         )
         .map_err(|error| anyhow::anyhow!("execute mixed OGM-67 loop: {error:?}"))?;
+    let mixed_native_polls = NATIVE_EXECUTION_LAST_POLL_COUNT.load(Ordering::Acquire);
     ensure!(
         matches!(short_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(1.0))
             && matches!(mixed_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(11.0)),
@@ -3907,6 +3966,10 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "mixed interpreter/native work was not charged to the shared fuel: short={}, mixed={}",
         short_report.instructions_executed,
         mixed_report.instructions_executed
+    );
+    ensure!(
+        mixed_native_polls.saturating_sub(short_native_polls) == 10,
+        "ten completed native loop iterations must publish exactly ten additional CFG-edge polls: short={short_native_polls}, mixed={mixed_native_polls}"
     );
     ensure!(
         context.root_snapshot().native_frames == 0
@@ -4057,7 +4120,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     );
 
     println!(
-        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta=50",
+        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta=50 short_native_polls={short_native_polls} mixed_native_polls={mixed_native_polls}",
         abi.minor,
         native_execution_metadata.function_id,
         native_execution_metadata.safepoints.len(),
