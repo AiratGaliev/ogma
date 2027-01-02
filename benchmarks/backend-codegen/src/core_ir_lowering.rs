@@ -13,10 +13,17 @@
 /// Shared by code generation and the linked host-side metadata verifier.
 pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
 
+/// Maximum explicit arguments in the bounded native-to-interpreter call profile.
+pub const MAX_NATIVE_JS_CALL_ARGUMENTS: usize = 6;
+
+/// Maximum explicit arguments in the bounded static host-capability call profile.
+pub const MAX_NATIVE_HOST_CALL_ARGUMENTS: usize = 8;
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
-        AbiParam, Block, InstBuilder, SourceLoc, UserFuncName, Value as ClifValue,
+        AbiParam, Block, InstBuilder, SourceLoc, StackSlotData, StackSlotKind, UserFuncName,
+        Value as ClifValue,
         condcodes::{FloatCC, IntCC},
         instructions::BlockArg,
         types,
@@ -35,9 +42,14 @@ use inkwell::{
     values::{BasicValueEnum, PhiValue},
 };
 use ogma_core_ir::{
-    BasicBlock, BlockParameter, Effects, ExceptionFlow, FunctionDocument, Representation,
-    SemanticType, Source, Terminator, UnreachableReason, verify_document,
+    BasicBlock, BindingKind, BlockParameter, Effects, ExceptionFlow, FunctionDocument,
+    NATIVE_HOST_CAPABILITY_CALL_ABI_V1, Representation, SemanticType, Source, Terminator,
+    UnreachableReason, verify_document,
 };
+use ogma_embedding::{MAX_C_PROPERTY_KEY_BYTES, stable_host_capability_identity};
+
+/// Shared upper bound for a static UTF-8 key embedded in native property-read objects.
+pub const MAX_NATIVE_PROPERTY_KEY_BYTES: usize = MAX_C_PROPERTY_KEY_BYTES;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::{
@@ -51,7 +63,7 @@ use std::{
 pub mod native_gc_liveness;
 #[path = "ogm69_native_debug_info.rs"]
 pub mod ogm69_native_debug_info;
-use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
+use native_gc_liveness::{NativeGcFramePlan, NativeGcSafepointKind, analyze_native_gc_liveness};
 
 /// Physical type emitted by this deliberately narrow first native profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -61,7 +73,7 @@ pub enum NativeType {
     F64,
     /// Boolean stored as a one-byte value in the Cranelift ABI.
     I1,
-    /// Opaque GC-managed JavaScript reference carried as a non-dereferenced handle word.
+    /// Opaque boxed/managed JavaScript value word; native code only passes it through and never dereferences a heap object.
     GcRef,
 }
 
@@ -70,7 +82,17 @@ impl NativeType {
         match (semantic, representation) {
             (SemanticType::Number, Representation::F64) => Some(Self::F64),
             (SemanticType::Boolean, Representation::I1) => Some(Self::I1),
-            (SemanticType::Object, Representation::ObjectRef) => Some(Self::GcRef),
+            (_, Representation::Boxed)
+            | (SemanticType::String, Representation::StringRef)
+            | (SemanticType::Symbol, Representation::SymbolRef)
+            | (SemanticType::Bigint, Representation::BigintRef)
+            | (
+                SemanticType::Object | SemanticType::Array | SemanticType::Function,
+                Representation::ObjectRef,
+            )
+            | (SemanticType::Array, Representation::ArrayRef)
+            | (SemanticType::Function, Representation::FunctionRef)
+            | (SemanticType::Exception, Representation::ExceptionRef) => Some(Self::GcRef),
             _ => None,
         }
     }
@@ -154,6 +176,18 @@ pub enum NativeArithmetic {
     Multiply,
 }
 
+/// Proven object-like receiver category for a static named-property read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeObjectKind {
+    /// Ordinary object reference.
+    Object,
+    /// Array reference, including its Runtime-defined named data properties.
+    Array,
+    /// Function object reference.
+    Function,
+}
+
 /// One operation in the backend-neutral native SSA plan.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -183,8 +217,57 @@ pub enum NativeOperation {
     ToNumberBoolean { value: String },
     /// Representation-preserving copy or proven ToNumber(Number) identity.
     Copy { value: String },
+    /// Read a verifier-approved uncaptured mutable Number binding from a native stack slot.
+    BindingLoad { binding: String },
+    /// Write a verifier-approved uncaptured mutable Number binding to a native stack slot.
+    BindingStore { binding: String, value: String },
     /// Managed object allocation delegated to the shared Runtime helper ABI.
     ObjectCreate,
+    /// Static named-property read delegated to the shared Runtime property helper.
+    GetProperty {
+        /// Object-like receiver proven from the Core IR declaration/producer.
+        object: String,
+        /// Exact UTF-8 property key retained from the canonical Core IR attribute.
+        key: String,
+        /// Static object category used to establish that primitive boxing is unnecessary.
+        receiver_kind: NativeObjectKind,
+    },
+    /// Static named-property write delegated to the shared Runtime property helper.
+    SetProperty {
+        /// Object-like receiver proven from the Core IR declaration/producer.
+        object: String,
+        /// Boxed value assigned to the property.
+        value: String,
+        /// Exact UTF-8 property key retained from the canonical Core IR attribute.
+        key: String,
+        /// Static object category proven for the receiver.
+        receiver_kind: NativeObjectKind,
+    },
+    /// JavaScript call delegated to the shared Runtime call ABI with an explicit receiver.
+    JsCall {
+        /// Callee Function handle.
+        callee: String,
+        /// Explicit JavaScript thisArg handle.
+        this_value: String,
+        /// JavaScript arguments in source evaluation order.
+        arguments: Vec<String>,
+    },
+    /// JavaScript construction delegated to the shared Runtime construct ABI.
+    JsConstruct {
+        /// Constructor Function handle (also the standard newTarget).
+        constructor: String,
+        /// Constructor arguments in source evaluation order.
+        arguments: Vec<String>,
+    },
+    /// Static host capability invoked through the active Runtime registry.
+    HostCall {
+        /// Exact UTF-8 capability name declared by Core IR.
+        capability: String,
+        /// Stable FNV-1a identity resolved by the existing HostFunctionRegistry.
+        capability_identity: u64,
+        /// Boxed arguments in source evaluation order.
+        arguments: Vec<String>,
+    },
 }
 
 /// One native SSA instruction preserving the Core IR instruction identity.
@@ -224,7 +307,20 @@ pub struct NativeInstruction {
 pub struct NativeParameter {
     /// Stable SSA identity.
     pub id: String,
+    /// Lexical binding identity for a selected function parameter; absent for CFG parameters.
+    pub binding: Option<String>,
     /// Physical representation.
+    pub value_type: NativeType,
+}
+
+/// Lexical binding proven safe for a scalar native stack slot.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeStackBinding {
+    pub id: String,
+    pub kind: BindingKind,
+    pub mutable: bool,
+    pub semantic_type: SemanticType,
+    pub representation: Representation,
     pub value_type: NativeType,
 }
 
@@ -334,6 +430,15 @@ pub struct FallbackDiagnostic {
     pub exception: Option<ExceptionFlow>,
 }
 
+/// Runtime checks required before dispatching a specialized native entry.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeEntryGuard {
+    /// Every public entry argument must pass Runtime Value::as_number.
+    /// A failed guard dispatches the original function through portable OGMB.
+    EveryArgumentIsNumber,
+}
+
 /// Verified native function plan shared by both code-generation candidates.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NativeFunction {
@@ -349,6 +454,10 @@ pub struct NativeFunction {
     pub effect_entry: Option<String>,
     /// Specialized native function parameters.
     pub parameters: Vec<NativeParameter>,
+    /// Original lexical binding IDs captured by this function.
+    pub captures: Vec<String>,
+    /// Lexical bindings independently validated as native scalar stack slots.
+    pub stack_bindings: Vec<NativeStackBinding>,
     /// Specialized native return type.
     pub return_type: NativeType,
     /// Precise GC-root and safepoint plan derived from the verified source Core IR.
@@ -363,8 +472,166 @@ pub struct NativeFunction {
     pub inline_operation_count: usize,
     /// Number of conservative Core IR effects removed only after a proof.
     pub elided_effect_operation_count: usize,
-    /// Required call-site contract for the specialized native entry.
+    /// Machine-readable Runtime argument guard required before native dispatch.
+    pub entry_guard: Option<NativeEntryGuard>,
+    /// Human-readable call-site contract for the specialized native entry.
     pub entry_contract: String,
+}
+
+/// Exact OGM-65 safepoint identities consumed by the version-2 polling-aware F64 ABI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativePollingSafepointPlan {
+    /// Stable function-entry map published before the first native operation.
+    pub entry_safepoint_id: u32,
+    /// Normal CFG edge maps in the same order as each Core IR block terminator's edges.
+    pub edge_safepoints: BTreeMap<String, Vec<u32>>,
+    /// Function-return maps keyed by their source block.
+    pub return_safepoints: BTreeMap<String, u32>,
+    /// Sorted unique entry, edge and return map IDs accepted by Runtime.
+    pub safepoint_ids: Vec<u32>,
+}
+
+/// Derive the exact native polling sites from the verified OGM-65 GC frame plan.
+///
+/// F64-only native functions have no managed root slots, but their Runtime polls
+/// still publish stable function-local safepoint IDs shared with OGM-69 metadata.
+pub fn native_polling_safepoint_plan(
+    function: &NativeFunction,
+) -> Result<NativePollingSafepointPlan> {
+    function.gc_frame.validate()?;
+    let entry_maps = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|map| {
+            map.kind == NativeGcSafepointKind::FunctionEntry
+                && map.block_id.as_deref() == Some(function.entry_block.as_str())
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        entry_maps.len() == 1,
+        "native function {} must have exactly one function-entry GC map",
+        function.id
+    );
+    let entry_safepoint_id = entry_maps[0].id;
+    let mut edge_safepoints = BTreeMap::new();
+    let mut return_safepoints = BTreeMap::new();
+    let mut safepoint_ids = vec![entry_safepoint_id];
+
+    for block in &function.blocks {
+        let mut edge_maps = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .filter(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some(block.id.as_str())
+            })
+            .collect::<Vec<_>>();
+        edge_maps.sort_by_key(|map| map.id);
+        match &block.terminator {
+            NativeTerminator::Jump { target, .. } => {
+                let matching = edge_maps
+                    .iter()
+                    .filter(|map| map.edge_target.as_deref() == Some(target.as_str()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    matching.len() == 1 && edge_maps.len() == 1,
+                    "native block {} must have exactly one verified OGM-65 edge map for jump to {}",
+                    block.id,
+                    target
+                );
+                let id = matching[0].id;
+                edge_safepoints.insert(block.id.clone(), vec![id]);
+                safepoint_ids.push(id);
+            }
+            NativeTerminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                ensure!(
+                    edge_maps.len() == 2,
+                    "native branch {} must have exactly two OGM-65 edge maps",
+                    block.id
+                );
+                let then_map = edge_maps
+                    .iter()
+                    .find(|map| map.edge_target.as_deref() == Some(then_target.as_str()))
+                    .context("native branch is missing its OGM-65 then-edge map")?;
+                let else_map = edge_maps
+                    .iter()
+                    .find(|map| map.edge_target.as_deref() == Some(else_target.as_str()))
+                    .context("native branch is missing its OGM-65 else-edge map")?;
+                let ids = vec![then_map.id, else_map.id];
+                safepoint_ids.extend(ids.iter().copied());
+                edge_safepoints.insert(block.id.clone(), ids);
+            }
+            NativeTerminator::Return { .. } => {
+                ensure!(
+                    edge_maps.is_empty(),
+                    "native return block {} unexpectedly has normal CFG edge maps",
+                    block.id
+                );
+                let returns = function
+                    .gc_frame
+                    .safepoints
+                    .iter()
+                    .filter(|map| {
+                        map.kind == NativeGcSafepointKind::FunctionReturn
+                            && map.block_id.as_deref() == Some(block.id.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                ensure!(
+                    returns.len() == 1,
+                    "native return block {} must have exactly one OGM-65 function-return map",
+                    block.id
+                );
+                let id = returns[0].id;
+                safepoint_ids.push(id);
+                return_safepoints.insert(block.id.clone(), id);
+            }
+            NativeTerminator::Unreachable { .. } => {
+                ensure!(
+                    edge_maps.is_empty(),
+                    "unreachable native block {} unexpectedly has normal CFG edge maps",
+                    block.id
+                );
+            }
+        }
+    }
+
+    safepoint_ids.sort_unstable();
+    safepoint_ids.dedup();
+    ensure!(
+        safepoint_ids.len() <= ogma_runtime::MAX_NATIVE_SAFEPOINTS,
+        "native function {} exceeds the Runtime safepoint-map limit",
+        function.id
+    );
+    ensure!(
+        safepoint_ids.len()
+            == function
+                .gc_frame
+                .safepoints
+                .iter()
+                .filter(|map| {
+                    matches!(
+                        map.kind,
+                        NativeGcSafepointKind::FunctionEntry
+                            | NativeGcSafepointKind::ControlFlowEdge
+                            | NativeGcSafepointKind::FunctionReturn
+                    )
+                })
+                .count(),
+        "native function {} has unconsumed OGM-65 polling maps",
+        function.id
+    );
+    Ok(NativePollingSafepointPlan {
+        entry_safepoint_id,
+        edge_safepoints,
+        return_safepoints,
+        safepoint_ids,
+    })
 }
 
 /// Outcome of the native lowering eligibility decision.
@@ -581,12 +848,31 @@ fn operand_fact<'a>(
 fn result_fact(
     instruction: &ogma_core_ir::Instruction,
     facts: &HashMap<String, ValueFact>,
+    binding_types: &HashMap<String, NativeType>,
 ) -> Option<ValueFact> {
     let result = instruction.result.as_ref()?;
     if let Some(constant) = constant_from_instruction(instruction) {
         return Some(constant);
     }
     match instruction.op.as_str() {
+        // Lexical reads use a native stack slot only after binding analysis proves
+        // the slot itself is F64; a transient operand fact is not sufficient.
+        "env.load" if instruction.operands.is_empty() => {
+            let binding = instruction.attributes.get("binding")?.as_str()?;
+            (binding_types.get(binding) == Some(&NativeType::F64)).then_some(ValueFact {
+                value_type: NativeType::F64,
+                constant: None,
+            })
+        }
+        // A numeric RHS cannot specialize a Dynamic/Boxed lexical cell. Preserve
+        // its Runtime representation unless the binding already has an F64 proof.
+        "env.store" if instruction.operands.len() == 1 => {
+            let binding = instruction.attributes.get("binding")?.as_str()?;
+            let input = operand_fact(instruction, 0, facts)?;
+            (binding_types.get(binding) == Some(&NativeType::F64)
+                && input.value_type == NativeType::F64)
+                .then_some(input)
+        }
         "js.strict_equal"
             if instruction.operands.len() == 2
                 && NativeType::from_declaration(result.semantic_type, result.representation)
@@ -640,8 +926,10 @@ fn result_fact(
         }
         "js.subtract" | "js.multiply"
             if instruction.operands.len() == 2
-                && NativeType::from_declaration(result.semantic_type, result.representation)
-                    == Some(NativeType::F64) =>
+                && (NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::F64)
+                    || (result.semantic_type == SemanticType::Dynamic
+                        && result.representation == Representation::Boxed)) =>
         {
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
@@ -655,8 +943,10 @@ fn result_fact(
         }
         "js.less_than" | "js.greater_than"
             if instruction.operands.len() == 2
-                && NativeType::from_declaration(result.semantic_type, result.representation)
-                    == Some(NativeType::I1) =>
+                && (NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(NativeType::I1)
+                    || (result.semantic_type == SemanticType::Dynamic
+                        && result.representation == Representation::Boxed)) =>
         {
             let left = operand_fact(instruction, 0, facts)?;
             let right = operand_fact(instruction, 1, facts)?;
@@ -725,6 +1015,33 @@ fn result_fact(
                 NativeType::GcRef => None,
             }
         }
+        "js.get_property"
+            if instruction.operands.len() == 1
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && operand_fact(instruction, 0, facts)
+                    .is_some_and(|fact| fact.value_type == NativeType::GcRef) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
+        "js.set_property"
+            if instruction.operands.len() == 2
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && instruction.operands.iter().all(|operand| {
+                    facts
+                        .get(operand)
+                        .is_some_and(|fact| fact.value_type == NativeType::GcRef)
+                }) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
         "js.object_create"
             if instruction.operands.is_empty()
                 && (NativeType::from_declaration(result.semantic_type, result.representation)
@@ -737,15 +1054,46 @@ fn result_fact(
                 constant: None,
             })
         }
+        "js.call" | "js.construct"
+            if instruction.operands.len() >= 2
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && instruction.operands.iter().all(|operand| {
+                    facts
+                        .get(operand)
+                        .is_some_and(|fact| fact.value_type == NativeType::GcRef)
+                }) =>
+        {
+            Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
+        "host.call"
+            if result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && instruction.operands.iter().all(|operand| {
+                    facts
+                        .get(operand)
+                        .is_some_and(|fact| fact.value_type == NativeType::GcRef)
+                }) =>
+        {
+            Some(ValueFact {
+                // Host capabilities return arbitrary tagged Runtime Values. Keep
+                // the callback-scoped managed handle, never assume a raw F64.
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
         "js.copy" if instruction.operands.len() == 1 => {
             let input = operand_fact(instruction, 0, facts)?;
-            if NativeType::from_declaration(result.semantic_type, result.representation)
-                == Some(input.value_type)
-            {
-                Some(input)
-            } else {
-                None
-            }
+            let preserves_declared_type =
+                NativeType::from_declaration(result.semantic_type, result.representation)
+                    == Some(input.value_type);
+            let preserves_guarded_number = input.value_type == NativeType::F64
+                && result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed;
+            (preserves_declared_type || preserves_guarded_number).then_some(input)
         }
         _ => None,
     }
@@ -757,35 +1105,39 @@ fn native_return_type(
 ) -> Option<NativeType> {
     let function = &document.function;
     let signature = function.return_signature.as_ref()?;
-    if let Some(value_type) =
-        NativeType::from_declaration(signature.semantic_type, signature.representation)
+    if signature.semantic_type == SemanticType::Undefined
+        && signature.representation == Representation::Boxed
     {
-        return Some(value_type);
-    }
-    if signature.semantic_type != SemanticType::Dynamic
-        || signature.representation != Representation::Boxed
-    {
+        // Undefined is an immediate ECMAScript value, not a managed GC reference.
+        // Representation::Boxed alone is only an abstract carrier classification;
+        // it cannot establish the concrete native GcRef return ABI.
         return None;
     }
-
-    // A dynamic/boxed public signature can be specialized only when every
-    // actual return value has the same proven opaque managed representation.
-    let mut inferred = None;
-    for block in &function.blocks {
-        if let Terminator::Return {
-            value: Some(value), ..
-        } = &block.terminator
-        {
-            let value_type = facts.get(value)?.value_type;
-            if value_type != NativeType::GcRef
-                || inferred.is_some_and(|previous| previous != value_type)
-            {
-                return None;
+    if signature.semantic_type == SemanticType::Dynamic
+        && signature.representation == Representation::Boxed
+    {
+        // The declared Dynamic/Boxed signature does not identify the physical
+        // return ABI. Specialize only when every Core IR return carries one
+        // proven native representation; bare and mixed returns stay portable.
+        let mut inferred = None;
+        let mut saw_return = false;
+        for block in &function.blocks {
+            if let Terminator::Return { value, .. } = &block.terminator {
+                saw_return = true;
+                let value = value.as_ref()?;
+                let value_type = facts.get(value)?.value_type;
+                if !matches!(value_type, NativeType::F64 | NativeType::GcRef)
+                    || inferred.is_some_and(|previous| previous != value_type)
+                {
+                    return None;
+                }
+                inferred = Some(value_type);
             }
-            inferred = Some(value_type);
         }
+        return if saw_return { inferred } else { None };
     }
-    inferred
+
+    NativeType::from_declaration(signature.semantic_type, signature.representation)
 }
 
 fn numeric_arithmetic_has_proven_f64_operands(
@@ -810,14 +1162,402 @@ fn numeric_arithmetic_has_proven_f64_operands(
 
 /// Derive physical SSA facts from verified value definitions and proven
 /// primitive operations. The canonical Core IR document is never rewritten.
-fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact> {
+/// Whether an uncaptured local binding can be materialized as a scalar stack slot.
+fn is_uncaptured_mutable_local(document: &FunctionDocument, binding_id: &str) -> bool {
+    let mut matches = document
+        .function
+        .environment
+        .bindings
+        .iter()
+        .filter(|binding| binding.id == binding_id);
+    let Some(binding) = matches.next() else {
+        return false;
+    };
+    matches.next().is_none()
+        && binding.mutable
+        && matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+        && !document
+            .function
+            .captures
+            .iter()
+            .any(|capture| capture.binding == binding_id)
+        && (binding.kind != BindingKind::Parameter
+            || document
+                .function
+                .parameters
+                .iter()
+                .any(|parameter| parameter.binding == binding_id))
+}
+
+fn instruction_binding(instruction: &ogma_core_ir::Instruction) -> Option<&str> {
+    instruction.attributes.get("binding")?.as_str()
+}
+
+/// Prove that every lexical load is preceded by an initialization store on all paths.
+/// Stores in the same block must precede the load; stores in another block must dominate it.
+fn binding_initialization_dominates_all_accesses(
+    function: &ogma_core_ir::Function,
+    binding_id: &str,
+) -> bool {
+    let is_parameter = function
+        .parameters
+        .iter()
+        .any(|parameter| parameter.binding == binding_id);
+    let mut predecessors = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.clone(), Vec::<String>::new()))
+        .collect::<HashMap<_, _>>();
+    for block in &function.blocks {
+        let targets: Vec<&str> = match &block.terminator {
+            Terminator::Jump { target, .. } => vec![target],
+            Terminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => vec![then_edge.target.as_str(), else_edge.target.as_str()],
+            Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+        };
+        for target in targets {
+            let Some(items) = predecessors.get_mut(target) else {
+                return false;
+            };
+            items.push(block.id.clone());
+        }
+    }
+
+    let all_blocks = function
+        .blocks
+        .iter()
+        .map(|block| block.id.clone())
+        .collect::<HashSet<_>>();
+    let mut dominators = function
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.id.clone(),
+                if block.id == function.entry_block {
+                    HashSet::from([block.id.clone()])
+                } else {
+                    all_blocks.clone()
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            if block.id == function.entry_block {
+                continue;
+            }
+            let incoming = &predecessors[&block.id];
+            let mut next = incoming
+                .first()
+                .map(|first| dominators[first].clone())
+                .unwrap_or_default();
+            for predecessor in incoming.iter().skip(1) {
+                let previous = &dominators[predecessor];
+                next.retain(|candidate| previous.contains(candidate));
+            }
+            next.insert(block.id.clone());
+            if dominators[&block.id] != next {
+                dominators.insert(block.id.clone(), next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let accesses = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    matches!(instruction.op.as_str(), "env.load" | "env.store")
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, _)| (block.id.as_str(), index))
+        })
+        .collect::<Vec<_>>();
+    if accesses.is_empty() {
+        return false;
+    }
+
+    if is_parameter {
+        // The function argument initializes the F64 stack slot in the entry
+        // prologue, before the first Runtime poll and before every Core IR op.
+        return accesses.iter().all(|(block, _)| {
+            dominators
+                .get(*block)
+                .is_some_and(|items| items.contains(&function.entry_block))
+        });
+    }
+
+    let stores = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    instruction.op == "env.store"
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, _)| (block.id.as_str(), index))
+        })
+        .collect::<Vec<_>>();
+    if stores.is_empty() {
+        return false;
+    }
+
+    // One initializer must dominate every subsequent read and write. This rejects
+    // branch-local initialization, possible TDZ paths and loop-only initialization.
+    stores.iter().any(|(initializer_block, initializer_index)| {
+        accesses.iter().all(|(access_block, access_index)| {
+            if initializer_block == access_block {
+                initializer_index <= access_index
+            } else {
+                dominators
+                    .get(*access_block)
+                    .is_some_and(|items| items.contains(*initializer_block))
+            }
+        })
+    })
+}
+
+fn dominating_let_initializer<'a>(
+    function: &'a ogma_core_ir::Function,
+    binding_id: &str,
+) -> Option<&'a ogma_core_ir::Instruction> {
+    if function
+        .parameters
+        .iter()
+        .any(|parameter| parameter.binding == binding_id)
+    {
+        return None;
+    }
+    let mut predecessors = function
+        .blocks
+        .iter()
+        .map(|block| (block.id.clone(), Vec::<String>::new()))
+        .collect::<HashMap<_, _>>();
+    for block in &function.blocks {
+        let targets: Vec<&str> = match &block.terminator {
+            Terminator::Jump { target, .. } => vec![target],
+            Terminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => vec![then_edge.target.as_str(), else_edge.target.as_str()],
+            Terminator::Return { .. } | Terminator::Unreachable { .. } => Vec::new(),
+        };
+        for target in targets {
+            predecessors.get_mut(target)?.push(block.id.clone());
+        }
+    }
+
+    let all_blocks = function
+        .blocks
+        .iter()
+        .map(|block| block.id.clone())
+        .collect::<HashSet<_>>();
+    let mut dominators = function
+        .blocks
+        .iter()
+        .map(|block| {
+            (
+                block.id.clone(),
+                if block.id == function.entry_block {
+                    HashSet::from([block.id.clone()])
+                } else {
+                    all_blocks.clone()
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    loop {
+        let mut changed = false;
+        for block in &function.blocks {
+            if block.id == function.entry_block {
+                continue;
+            }
+            let incoming = predecessors.get(&block.id)?;
+            let mut next = incoming
+                .first()
+                .and_then(|first| dominators.get(first).cloned())
+                .unwrap_or_default();
+            for predecessor in incoming.iter().skip(1) {
+                let previous = dominators.get(predecessor)?;
+                next.retain(|candidate| previous.contains(candidate));
+            }
+            next.insert(block.id.clone());
+            if dominators.get(&block.id) != Some(&next) {
+                dominators.insert(block.id.clone(), next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let accesses = function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    matches!(instruction.op.as_str(), "env.load" | "env.store")
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, _)| (block.id.as_str(), index))
+        })
+        .collect::<Vec<_>>();
+    if !accesses.iter().any(|(block, _)| {
+        function
+            .blocks
+            .iter()
+            .find(|candidate| candidate.id == *block)
+            .is_some_and(|candidate| {
+                candidate.instructions.iter().any(|instruction| {
+                    instruction.op == "env.load"
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+            })
+    }) {
+        return None;
+    }
+
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .instructions
+                .iter()
+                .enumerate()
+                .filter(move |(_, instruction)| {
+                    instruction.op == "env.store"
+                        && instruction_binding(instruction) == Some(binding_id)
+                })
+                .map(move |(index, instruction)| (block.id.as_str(), index, instruction))
+        })
+        .find(|(initializer_block, initializer_index, _)| {
+            accesses.iter().all(|(access_block, access_index)| {
+                if initializer_block == access_block {
+                    initializer_index <= access_index
+                } else {
+                    dominators
+                        .get(*access_block)
+                        .is_some_and(|items| items.contains(*initializer_block))
+                }
+            })
+        })
+        .map(|(_, _, instruction)| instruction)
+}
+
+/// Select only mutable Parameter/Let bindings whose reads are dominated by an
+/// initialization store and whose complete store set is proven Number/F64.
+/// No captured binding, outer binding, TDZ path, or non-numeric mutation is admitted.
+fn native_stack_binding_ids(
+    document: &FunctionDocument,
+    facts: &HashMap<String, ValueFact>,
+    binding_types: &HashMap<String, NativeType>,
+) -> HashSet<String> {
+    let function = &document.function;
+    let mut used = HashSet::new();
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        if matches!(instruction.op.as_str(), "env.load" | "env.store") {
+            let Some(binding) = instruction_binding(instruction) else {
+                return HashSet::new();
+            };
+            used.insert(binding.to_owned());
+        }
+    }
+
+    used.retain(|binding_id| {
+        if !is_uncaptured_mutable_local(document, binding_id)
+            || binding_types.get(binding_id) != Some(&NativeType::F64)
+            || !binding_initialization_dominates_all_accesses(function, binding_id)
+        {
+            return false;
+        }
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter(|instruction| {
+                matches!(instruction.op.as_str(), "env.load" | "env.store")
+                    && instruction_binding(instruction) == Some(binding_id.as_str())
+            })
+            .all(|instruction| {
+                let no_non_throw_effects = !instruction.effects.may_allocate
+                    && !instruction.effects.may_gc
+                    && !instruction.effects.may_suspend
+                    && !instruction.effects.may_call_host
+                    && !instruction.effects.may_reenter
+                    && !instruction.effects.may_mutate_shape;
+                let supported_exception = instruction.exception.is_none()
+                    || matches!(instruction.exception, Some(ExceptionFlow::Propagate));
+                let valid_value = match instruction.op.as_str() {
+                    "env.load" => {
+                        instruction.operands.is_empty()
+                            && instruction.result.as_ref().is_some_and(|result| {
+                                facts
+                                    .get(&result.id)
+                                    .is_some_and(|fact| fact.value_type == NativeType::F64)
+                            })
+                    }
+                    "env.store" => {
+                        instruction.operands.len() == 1
+                            && facts
+                                .get(&instruction.operands[0])
+                                .is_some_and(|fact| fact.value_type == NativeType::F64)
+                            && instruction.result.as_ref().is_some_and(|result| {
+                                facts
+                                    .get(&result.id)
+                                    .is_some_and(|fact| fact.value_type == NativeType::F64)
+                            })
+                    }
+                    _ => false,
+                };
+                no_non_throw_effects && supported_exception && valid_value
+            })
+    });
+    used
+}
+
+fn analyse_value_facts(
+    document: &FunctionDocument,
+    number_guarded_entry: bool,
+) -> (HashMap<String, ValueFact>, HashMap<String, NativeType>) {
     let function = &document.function;
     let mut facts = HashMap::new();
-
+    let mut binding_types = HashMap::new();
     for parameter in &function.parameters {
-        if let Some(value_type) =
-            NativeType::from_declaration(parameter.semantic_type, parameter.representation)
-        {
+        let declared =
+            NativeType::from_declaration(parameter.semantic_type, parameter.representation);
+        let guarded_number = number_guarded_entry
+            && parameter.semantic_type == SemanticType::Dynamic
+            && parameter.representation == Representation::Boxed;
+        let value_type = if guarded_number {
+            Some(NativeType::F64)
+        } else {
+            declared
+        };
+        if let Some(value_type) = value_type {
             facts.insert(
                 parameter.id.clone(),
                 ValueFact {
@@ -825,6 +1565,19 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
                     constant: None,
                 },
             );
+            if is_uncaptured_mutable_local(document, &parameter.binding)
+                && value_type == NativeType::F64
+            {
+                binding_types.insert(parameter.binding.clone(), value_type);
+            }
+        }
+    }
+    for binding in &function.environment.bindings {
+        if is_uncaptured_mutable_local(document, &binding.id)
+            && NativeType::from_declaration(binding.semantic_type, binding.representation)
+                == Some(NativeType::F64)
+        {
+            binding_types.insert(binding.id.clone(), NativeType::F64);
         }
     }
     for block in &function.blocks {
@@ -842,15 +1595,35 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
             }
         }
     }
-
-    for _ in 0..function.blocks.len().saturating_mul(4).max(8) {
+    let instruction_count = function
+        .blocks
+        .iter()
+        .map(|block| block.instructions.len())
+        .sum::<usize>();
+    for _ in 0..instruction_count.saturating_add(1).max(8) {
         let mut changed = false;
+        if number_guarded_entry {
+            for binding in &function.environment.bindings {
+                if binding.kind == BindingKind::Let
+                    && binding.semantic_type == SemanticType::Dynamic
+                    && binding.representation == Representation::Boxed
+                    && !binding_types.contains_key(&binding.id)
+                    && is_uncaptured_mutable_local(document, &binding.id)
+                    && let Some(initializer) = dominating_let_initializer(function, &binding.id)
+                    && initializer.operands.len() == 1
+                    && facts
+                        .get(&initializer.operands[0])
+                        .is_some_and(|fact| fact.value_type == NativeType::F64)
+                {
+                    binding_types.insert(binding.id.clone(), NativeType::F64);
+                    changed = true;
+                }
+            }
+        }
         for block in &function.blocks {
             for instruction in &block.instructions {
-                let Some(result) = instruction.result.as_ref() else {
-                    continue;
-                };
-                if let Some(fact) = result_fact(instruction, &facts)
+                if let Some(result) = instruction.result.as_ref()
+                    && let Some(fact) = result_fact(instruction, &facts, &binding_types)
                     && facts.get(&result.id).copied() != Some(fact)
                 {
                     facts.insert(result.id.clone(), fact);
@@ -862,7 +1635,7 @@ fn analyse_value_facts(document: &FunctionDocument) -> HashMap<String, ValueFact
             break;
         }
     }
-    facts
+    (facts, binding_types)
 }
 
 fn edge_values(
@@ -1166,11 +1939,368 @@ fn specialize_gc_frame_for_native_facts(
         .context("validate GC frame specialized to native value representations")?;
     Ok(frame)
 }
+/// Return true only for the deliberately narrow Core IR call-boundary profile
+/// that can be lowered through the shared Runtime ABI without synthesizing JS semantics.
+fn declared_native_object_kind(
+    semantic_type: SemanticType,
+    representation: Representation,
+) -> Option<NativeObjectKind> {
+    match (semantic_type, representation) {
+        (
+            SemanticType::Object | SemanticType::Array | SemanticType::Function,
+            Representation::ObjectRef,
+        ) => Some(NativeObjectKind::Object),
+        (SemanticType::Array, Representation::ArrayRef) => Some(NativeObjectKind::Array),
+        (SemanticType::Function, Representation::FunctionRef) => Some(NativeObjectKind::Function),
+        _ => None,
+    }
+}
+
+fn native_object_kind_for_value(
+    function: &ogma_core_ir::Function,
+    value_id: &str,
+    visiting: &mut HashSet<String>,
+) -> Option<NativeObjectKind> {
+    if !visiting.insert(value_id.to_owned()) {
+        return None;
+    }
+    if let Some(parameter) = function
+        .parameters
+        .iter()
+        .find(|parameter| parameter.id == value_id)
+    {
+        return declared_native_object_kind(parameter.semantic_type, parameter.representation);
+    }
+    for block in &function.blocks {
+        if let Some(BlockParameter::Value(parameter)) = block.parameters.iter().find(
+            |parameter| matches!(parameter, BlockParameter::Value(value) if value.id == value_id),
+        ) && let Some(kind) =
+            declared_native_object_kind(parameter.semantic_type, parameter.representation)
+        {
+            return Some(kind);
+        }
+        for instruction in &block.instructions {
+            let Some(result) = instruction
+                .result
+                .as_ref()
+                .filter(|result| result.id == value_id)
+            else {
+                continue;
+            };
+            if let Some(kind) =
+                declared_native_object_kind(result.semantic_type, result.representation)
+            {
+                return Some(kind);
+            }
+            return match instruction.op.as_str() {
+                "js.object_create" if instruction.operands.is_empty() => {
+                    Some(NativeObjectKind::Object)
+                }
+                "js.array_create" if instruction.operands.is_empty() => {
+                    Some(NativeObjectKind::Array)
+                }
+                "js.copy" if instruction.operands.len() == 1 => {
+                    native_object_kind_for_value(function, &instruction.operands[0], visiting)
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn named_property_read_receiver_kind(
+    function: &ogma_core_ir::Function,
+    instruction: &ogma_core_ir::Instruction,
+) -> Option<NativeObjectKind> {
+    if instruction.op != "js.get_property"
+        || instruction.operands.len() != 1
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || !instruction
+            .attributes
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| key.len() <= MAX_C_PROPERTY_KEY_BYTES)
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return None;
+    }
+    native_object_kind_for_value(function, &instruction.operands[0], &mut HashSet::new())
+}
+
+fn is_supported_named_property_read(
+    function: &ogma_core_ir::Function,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    named_property_read_receiver_kind(function, instruction).is_some()
+}
+
+fn named_property_write_receiver_kind(
+    function: &ogma_core_ir::Function,
+    instruction: &ogma_core_ir::Instruction,
+) -> Option<NativeObjectKind> {
+    if instruction.op != "js.set_property"
+        || instruction.operands.len() != 2
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || !instruction
+            .attributes
+            .get("key")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|key| key.len() <= MAX_C_PROPERTY_KEY_BYTES)
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return None;
+    }
+    native_object_kind_for_value(function, &instruction.operands[0], &mut HashSet::new())
+}
+
+fn is_supported_named_property_write(
+    function: &ogma_core_ir::Function,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    named_property_write_receiver_kind(function, instruction).is_some()
+}
+
+fn is_supported_reentrant_construct_profile(
+    document: &FunctionDocument,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    let function = &document.function;
+    if instruction.op != "js.construct"
+        || !function.captures.is_empty()
+        || function.blocks.len() != 1
+        || function.parameters.is_empty()
+        || function.parameters.len() > MAX_NATIVE_JS_CALL_ARGUMENTS + 1
+        || function.parameters.iter().any(|parameter| {
+            parameter.semantic_type != SemanticType::Dynamic
+                || parameter.representation != Representation::Boxed
+        })
+        || function.return_signature.as_ref().is_none_or(|signature| {
+            signature.semantic_type != SemanticType::Dynamic
+                || signature.representation != Representation::Boxed
+        })
+        || instruction.operands.len() != function.parameters.len() + 1
+        || instruction.operands.first() != instruction.operands.get(1)
+        || instruction.operands.first()
+            != function.parameters.first().map(|parameter| &parameter.id)
+        || instruction.operands[2..]
+            .iter()
+            .zip(&function.parameters[1..])
+            .any(|(operand, parameter)| operand != &parameter.id)
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return false;
+    }
+
+    let block = &function.blocks[0];
+    block.exception_parameter.is_none()
+        && block.instructions.len() == 1
+        && block.instructions[0].id == instruction.id
+        && block
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter, BlockParameter::Effect(_)))
+        && matches!(
+            &block.terminator,
+            Terminator::Return { value: Some(value), .. }
+                if instruction.result.as_ref().is_some_and(|result| result.id == *value)
+        )
+}
+
+fn is_supported_reentrant_call_profile(
+    document: &FunctionDocument,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    let function = &document.function;
+    if instruction.op != "js.call"
+        || !function.captures.is_empty()
+        || function.blocks.len() != 1
+        || function.parameters.len() < 2
+        || function.parameters.len() > MAX_NATIVE_JS_CALL_ARGUMENTS + 2
+        || function.parameters[0].semantic_type != SemanticType::Function
+        || function.parameters[0].representation != Representation::FunctionRef
+        || function.parameters[1..].iter().any(|parameter| {
+            parameter.semantic_type != SemanticType::Dynamic
+                || parameter.representation != Representation::Boxed
+        })
+        || function.return_signature.as_ref().is_none_or(|signature| {
+            signature.semantic_type != SemanticType::Dynamic
+                || signature.representation != Representation::Boxed
+        })
+        || instruction.operands.len() != function.parameters.len()
+        || instruction
+            .operands
+            .iter()
+            .zip(&function.parameters)
+            .any(|(operand, parameter)| operand != &parameter.id)
+        || instruction.result.as_ref().is_none_or(|result| {
+            result.semantic_type != SemanticType::Dynamic
+                || result.representation != Representation::Boxed
+        })
+        || instruction.effects.may_suspend
+        || !instruction.effects.may_allocate
+        || !instruction.effects.may_gc
+        || !instruction.effects.may_throw
+        || !instruction.effects.may_call_host
+        || !instruction.effects.may_reenter
+        || !instruction.effects.may_mutate_shape
+        || !matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+    {
+        return false;
+    }
+
+    let block = &function.blocks[0];
+    block.exception_parameter.is_none()
+        && block.instructions.len() == 1
+        && block.instructions[0].id == instruction.id
+        && block
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter, BlockParameter::Effect(_)))
+        && matches!(
+            &block.terminator,
+            Terminator::Return { value: Some(value), .. }
+                if instruction.result.as_ref().is_some_and(|result| result.id == *value)
+        )
+}
+
+fn is_supported_static_host_call_profile(
+    document: &FunctionDocument,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    let function = &document.function;
+    let Some(capability) = instruction
+        .attributes
+        .get("symbol")
+        .and_then(JsonValue::as_str)
+    else {
+        return false;
+    };
+    // Generic host.call remains portable by default. Native dispatch requires
+    // an explicit compiler/linker ABI binding carried in verified Core IR.
+    if instruction
+        .attributes
+        .get("runtime_abi")
+        .and_then(JsonValue::as_str)
+        != Some(NATIVE_HOST_CAPABILITY_CALL_ABI_V1)
+    {
+        return false;
+    }
+    !capability.is_empty()
+        && capability.len() <= 255
+        && !capability.bytes().any(|byte| byte == 0)
+        && instruction.op == "host.call"
+        && function.captures.is_empty()
+        && function.blocks.len() == 1
+        && function.parameters.len() <= MAX_NATIVE_HOST_CALL_ARGUMENTS
+        && function.parameters.iter().all(|parameter| {
+            parameter.semantic_type == SemanticType::Dynamic
+                && parameter.representation == Representation::Boxed
+        })
+        && function.return_signature.as_ref().is_some_and(|signature| {
+            signature.semantic_type == SemanticType::Dynamic
+                && signature.representation == Representation::Boxed
+        })
+        && instruction.operands.len() == function.parameters.len()
+        && instruction
+            .operands
+            .iter()
+            .zip(&function.parameters)
+            .all(|(operand, parameter)| operand == &parameter.id)
+        && instruction.result.as_ref().is_some_and(|result| {
+            result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+        })
+        && instruction.effects.may_allocate
+        && instruction.effects.may_gc
+        && instruction.effects.may_throw
+        && !instruction.effects.may_suspend
+        && instruction.effects.may_call_host
+        && instruction.effects.may_reenter
+        && instruction.effects.may_mutate_shape
+        && matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+        && function.blocks[0].exception_parameter.is_none()
+        && function.blocks[0].instructions.len() == 1
+        && function.blocks[0].instructions[0].id == instruction.id
+        && function.blocks[0]
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter, BlockParameter::Effect(_)))
+        && matches!(
+            &function.blocks[0].terminator,
+            Terminator::Return { value: Some(value), .. }
+                if instruction.result.as_ref().is_some_and(|result| result.id == *value)
+        )
+}
+
 /// Lower one verified function into the common native SSA form or return an
-/// explicit portable fallback decision. Entry parameters are specialized:
-/// only callers that have proven the declared Number/F64 signature may call
-/// this native symbol; dynamic callers must retain the portable path.
+/// explicit portable fallback decision. Entry values are specialized to proven
+/// scalar values or opaque callback-scoped Runtime handles; unsupported callers
+/// retain the portable path.
 pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
+    lower_function_internal(document, false)
+}
+
+/// Lower a function for the Runtime's guarded Number/F64 native entry.
+///
+/// Dynamic/boxed entry parameters are specialized only for this plan: the VM
+/// checks every argument with `Value::as_number` before native dispatch and
+/// falls back to the original OGMB function on any guard miss.
+pub fn lower_function_with_number_guard(document: &FunctionDocument) -> Result<LoweringDecision> {
+    match lower_function_internal(document, true)? {
+        native @ LoweringDecision::Native { .. } => Ok(native),
+        guarded_fallback @ LoweringDecision::PortableFallback { .. } => {
+            // When both the guarded application profile and the backend-neutral
+            // profile reject a function, report the canonical backend-neutral
+            // reasons. The Number guard changes admission only when it enables a
+            // native plan; it must not duplicate or replace portable diagnostics.
+            // If the generic profile would be native but the Number-only guard
+            // rejects the entry, preserve the guarded fallback instead.
+            match lower_function_internal(document, false)? {
+                unguarded_fallback @ LoweringDecision::PortableFallback { .. } => {
+                    Ok(unguarded_fallback)
+                }
+                LoweringDecision::Native { .. } => Ok(guarded_fallback),
+            }
+        }
+    }
+}
+
+fn lower_function_internal(
+    document: &FunctionDocument,
+    number_guarded_entry: bool,
+) -> Result<LoweringDecision> {
     let diagnostics = verify_document(document);
     if !diagnostics.is_empty() {
         let detail = diagnostics
@@ -1184,7 +2314,8 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     let function = &document.function;
     let gc_frame = analyze_native_gc_liveness(document)
         .map_err(|error| anyhow!("derive native GC frame plan: {error:#}"))?;
-    let facts = analyse_value_facts(document);
+    let (facts, binding_types) = analyse_value_facts(document, number_guarded_entry);
+    let stack_binding_ids = native_stack_binding_ids(document, &facts, &binding_types);
     let gc_frame = specialize_gc_frame_for_native_facts(gc_frame, &facts, Some(document))?;
     let mut reasons = Vec::new();
 
@@ -1197,13 +2328,24 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
     }
     if function.parameters.iter().any(|parameter| {
         !matches!(
-            NativeType::from_declaration(parameter.semantic_type, parameter.representation),
+            facts.get(&parameter.id).map(|fact| fact.value_type),
             Some(NativeType::F64 | NativeType::GcRef)
         )
     }) {
         reasons.push(fallback(
             "native.entry_signature_fallback",
             "The native entry ABI accepts proven Number/F64 or ObjectRef/GC-reference arguments. Unsupported dynamic and Boolean entry values remain on the portable dispatcher.",
+            None,
+        ));
+    }
+    if number_guarded_entry
+        && function.parameters.iter().any(|parameter| {
+            facts.get(&parameter.id).map(|fact| fact.value_type) != Some(NativeType::F64)
+        })
+    {
+        reasons.push(fallback(
+            "native.number_entry_guard_fallback",
+            "The Runtime Number entry guard validates every argument with Value::as_number; functions with any non-F64 parameter must keep the original OGMB dispatcher.",
             None,
         ));
     }
@@ -1239,38 +2381,63 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             ));
         }
         let unsupported = match instruction.op.as_str() {
-            "js.get_property" => Some((
-                "native.object_shape_guard_fallback",
-                "Named property reads require a verified object-shape/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
-            )),
+            "js.get_property" if !is_supported_named_property_read(function, instruction) => {
+                Some((
+                    "native.object_shape_guard_fallback",
+                    "Only static named-property reads from a proven ObjectRef/ArrayRef/FunctionRef receiver can use the Runtime helper; dynamic keys, primitive receivers and unsupported declarations remain portable.",
+                ))
+            }
+            "js.get_property" => None,
             "js.get_element" => Some((
                 "native.element_shape_guard_fallback",
                 "Computed element reads require a verified element-kind/bounds/prototype guard and a generic Runtime miss path; retain the operation on portable OGMB.",
             )),
-            "js.set_property" | "js.set_element" => Some((
+            "js.set_property" if !is_supported_named_property_write(function, instruction) => {
+                Some((
+                    "native.property_write_guard_fallback",
+                    "Only static named writes to a proven ObjectRef/ArrayRef/FunctionRef receiver with a boxed assigned value can use the shared Runtime helper; dynamic keys, unproven receivers and unsupported object semantics remain portable.",
+                ))
+            }
+            "js.set_property" => None,
+            "js.set_element" => Some((
                 "native.dynamic_property_write_fallback",
-                "Property writes require descriptor/prototype semantics, mutation tracking and a generic Runtime helper path; retain the operation on portable OGMB.",
+                "Computed element writes require a verified element-kind/bounds/prototype guard, mutation tracking and a generic Runtime miss path; retain the operation on portable OGMB.",
             )),
             "js.add" if !numeric_arithmetic_has_proven_f64_operands(instruction, &facts) => Some((
                 "native.dynamic_add_fallback",
                 "Generic JavaScript addition may concatenate strings or invoke ToPrimitive; only proven Number/F64 operands can use the native numeric path. Dynamic or boxed values must retain the portable Runtime semantics.",
             )),
-            "js.call" | "js.construct" => Some((
+            "js.call" if !is_supported_reentrant_call_profile(document, instruction) => Some((
                 "native.call_boundary_fallback",
-                "Calls and construction require the shared Runtime call convention, receiver/newTarget semantics, reentrancy and explicit completion propagation.",
+                "Only a single synchronous, explicit-receiver call with callback-scoped opaque handles can use this Runtime ABI profile; all other calls retain portable semantics.",
             )),
-            "host.call" => Some((
+            "js.construct" if !is_supported_reentrant_construct_profile(document, instruction) => {
+                Some((
+                    "native.construct_boundary_fallback",
+                    "Only standard synchronous construction with an identical constructor/newTarget, explicit rooted arguments and propagated completion is admitted; all other construct forms retain portable semantics.",
+                ))
+            }
+            "js.construct" => None,
+            "js.call" => None,
+            "host.call" if !is_supported_static_host_call_profile(document, instruction) => Some((
                 "native.host_call_fallback",
-                "Host calls require the versioned host ABI, capability validation, callback lifetime and reentrant completion path.",
+                "Only a single synchronous static capability call with boxed arguments/result, MAY_REENTER and propagated completion uses the versioned Host registry ABI; dynamic, suspending, captured or incomplete effect contracts remain portable.",
             )),
+            "host.call" => None,
             "closure.create" => Some((
                 "native.closure_create_fallback",
                 "Closure allocation requires the Runtime function table, captured environment materialization and GC root lifecycle.",
             )),
-            "env.load" | "env.store" => Some((
-                "native.lexical_environment_fallback",
-                "Lexical environment operations require the shared Runtime binding-cell, TDZ and capture-alias semantics.",
-            )),
+            "env.load" | "env.store"
+                if instruction_binding(instruction)
+                    .is_none_or(|binding| !stack_binding_ids.contains(binding)) =>
+            {
+                Some((
+                    "native.lexical_environment_fallback",
+                    "Only uncaptured mutable Parameter/Let Number bindings with F64-only stores and dominating initialization can use native stack slots; all other lexical accesses preserve Runtime TDZ/cell/capture semantics.",
+                ))
+            }
+            "env.load" | "env.store" => None,
             "js.throw" => Some((
                 "native.throw_completion_fallback",
                 "Throw requires an explicit native completion convention and handler/activation propagation; retain the operation on portable OGMB.",
@@ -1323,10 +2490,12 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                     "Relational comparison is specialized only for proven Number/F64 operands; dynamic coercion remains on the portable Runtime path.",
                 ))
             }
-            "js.strict_equal" if result_fact(instruction, &facts).is_none() => Some((
-                "native.dynamic_equality_fallback",
-                "Strict equality requires two matching proven scalar representations in this native profile.",
-            )),
+            "js.strict_equal" if result_fact(instruction, &facts, &binding_types).is_none() => {
+                Some((
+                    "native.dynamic_equality_fallback",
+                    "Strict equality requires two matching proven scalar representations in this native profile.",
+                ))
+            }
             "js.constant" | "js.copy"
                 if instruction
                     .result
@@ -1339,7 +2508,9 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 ))
             }
             "js.add" | "js.subtract" | "js.multiply" => None, // Guarded arithmetic diagnostics are authoritative.
-            "js.object_create" if result_fact(instruction, &facts).is_some() => None,
+            "js.object_create" if result_fact(instruction, &facts, &binding_types).is_some() => {
+                None
+            }
             "js.constant" | "js.copy" | "js.strict_equal" | "js.less_than" | "js.greater_than"
             | "js.to_number" | "js.to_boolean" => None,
             _ => Some((
@@ -1359,20 +2530,38 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         return Ok(LoweringDecision::PortableFallback { reasons });
     }
 
+    let stack_bindings = function
+        .environment
+        .bindings
+        .iter()
+        .filter(|binding| stack_binding_ids.contains(&binding.id))
+        .map(|binding| NativeStackBinding {
+            id: binding.id.clone(),
+            kind: binding.kind,
+            mutable: binding.mutable,
+            semantic_type: binding.semantic_type,
+            representation: binding.representation,
+            value_type: NativeType::F64,
+        })
+        .collect::<Vec<_>>();
     let parameters = function
         .parameters
         .iter()
         .map(|parameter| {
-            let value_type =
-                NativeType::from_declaration(parameter.semantic_type, parameter.representation)
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "native parameter {} has no supported representation",
-                            parameter.id
-                        )
-                    })?;
+            let value_type = facts
+                .get(&parameter.id)
+                .map(|fact| fact.value_type)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "native parameter {} has no supported representation",
+                        parameter.id
+                    )
+                })?;
             Ok(NativeParameter {
                 id: parameter.id.clone(),
+                binding: stack_binding_ids
+                    .contains(&parameter.binding)
+                    .then(|| parameter.binding.clone()),
                 value_type,
             })
         })
@@ -1412,6 +2601,7 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 match facts.get(&value.id) {
                     Some(fact) => native_parameters.push(NativeParameter {
                         id: value.id.clone(),
+                        binding: None,
                         value_type: fact.value_type,
                     }),
                     None => reasons.push(fallback(
@@ -1499,6 +2689,38 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
             let mut operation = None;
             let mut proof = None;
             match instruction.op.as_str() {
+                "env.load"
+                    if instruction_binding(instruction)
+                        .is_some_and(|binding| stack_binding_ids.contains(binding))
+                        && instruction.operands.is_empty()
+                        && result_fact.value_type == NativeType::F64 =>
+                {
+                    let binding =
+                        instruction_binding(instruction).expect("verified binding load identity");
+                    operation = Some(NativeOperation::BindingLoad {
+                        binding: binding.to_owned(),
+                    });
+                    proof = Some(format!(
+                        "binding {binding} is an uncaptured mutable Parameter/Let Number slot whose initialization dominates every access"
+                    ));
+                }
+                "env.store"
+                    if instruction_binding(instruction)
+                        .is_some_and(|binding| stack_binding_ids.contains(binding))
+                        && instruction.operands.len() == 1
+                        && operand_facts[0].value_type == NativeType::F64
+                        && result_fact.value_type == NativeType::F64 =>
+                {
+                    let binding =
+                        instruction_binding(instruction).expect("verified binding store identity");
+                    operation = Some(NativeOperation::BindingStore {
+                        binding: binding.to_owned(),
+                        value: instruction.operands[0].clone(),
+                    });
+                    proof = Some(format!(
+                        "binding {binding} is an uncaptured mutable Parameter/Let Number slot; every write is proven F64"
+                    ));
+                }
                 "js.constant" if instruction.operands.is_empty() => {
                     operation = constant_from_instruction(instruction)
                         .and_then(|fact| fact.constant)
@@ -1676,10 +2898,92 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         );
                     }
                 }
+                "js.get_property"
+                    if operand_facts.len() == 1
+                        && operand_facts[0].value_type == NativeType::GcRef
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    let receiver_kind = named_property_read_receiver_kind(function, instruction)
+                        .context("named property read passed the profile gate without a proven object-like receiver")?;
+                    let key = instruction
+                        .attributes
+                        .get("key")
+                        .and_then(JsonValue::as_str)
+                        .context("verified js.get_property is missing its static UTF-8 key")?;
+                    operation = Some(NativeOperation::GetProperty {
+                        object: instruction.operands[0].clone(),
+                        key: key.to_owned(),
+                        receiver_kind,
+                    });
+                }
+                "js.set_property"
+                    if operand_facts.len() == 2
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    let receiver_kind = named_property_write_receiver_kind(function, instruction)
+                        .context("named property write passed the profile gate without a proven object-like receiver")?;
+                    let key = instruction
+                        .attributes
+                        .get("key")
+                        .and_then(JsonValue::as_str)
+                        .context("verified js.set_property is missing its static UTF-8 key")?;
+                    operation = Some(NativeOperation::SetProperty {
+                        object: instruction.operands[0].clone(),
+                        value: instruction.operands[1].clone(),
+                        key: key.to_owned(),
+                        receiver_kind,
+                    });
+                }
                 "js.object_create"
                     if operand_facts.is_empty() && result_fact.value_type == NativeType::GcRef =>
                 {
                     operation = Some(NativeOperation::ObjectCreate);
+                }
+                "js.call"
+                    if is_supported_reentrant_call_profile(document, instruction)
+                        && operand_facts.len() >= 2
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    operation = Some(NativeOperation::JsCall {
+                        callee: instruction.operands[0].clone(),
+                        this_value: instruction.operands[1].clone(),
+                        arguments: instruction.operands[2..].to_vec(),
+                    });
+                }
+                "js.construct"
+                    if is_supported_reentrant_construct_profile(document, instruction)
+                        && operand_facts.len() >= 2
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    operation = Some(NativeOperation::JsConstruct {
+                        constructor: instruction.operands[0].clone(),
+                        arguments: instruction.operands[2..].to_vec(),
+                    });
+                }
+                "host.call"
+                    if is_supported_static_host_call_profile(document, instruction)
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    let capability = instruction.attributes["symbol"]
+                        .as_str()
+                        .expect("static host-call profile checked the capability symbol");
+                    operation = Some(NativeOperation::HostCall {
+                        capability: capability.to_owned(),
+                        capability_identity: stable_host_capability_identity(capability),
+                        arguments: instruction.operands.clone(),
+                    });
                 }
                 "js.copy"
                     if operand_facts.len() == 1
@@ -1721,6 +3025,13 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                             | "js.subtract"
                             | "js.multiply"
                             | "js.object_create"
+                            | "js.get_property"
+                            | "js.set_property"
+                            | "js.call"
+                            | "js.construct"
+                            | "host.call"
+                            | "env.load"
+                            | "env.store"
                     ) =>
                 {
                     reasons.push(fallback(
@@ -1737,6 +3048,38 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                 && matches!(&operation, NativeOperation::ObjectCreate)
                 && result_fact.value_type == NativeType::GcRef
                 && operand_facts.is_empty();
+            let native_runtime_property_read = instruction.op == "js.get_property"
+                && matches!(&operation, NativeOperation::GetProperty { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() == 1
+                && operand_facts[0].value_type == NativeType::GcRef;
+            let native_runtime_property_write = instruction.op == "js.set_property"
+                && matches!(&operation, NativeOperation::SetProperty { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() == 2
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
+            let native_runtime_js_call = instruction.op == "js.call"
+                && matches!(&operation, NativeOperation::JsCall { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() >= 2
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
+            let native_runtime_js_construct = instruction.op == "js.construct"
+                && matches!(&operation, NativeOperation::JsConstruct { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts.len() >= 2
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
+            let native_runtime_host_call = instruction.op == "host.call"
+                && matches!(&operation, NativeOperation::HostCall { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
             let native_gc_reference_copy = instruction.op == "js.copy"
                 && instruction.effects.may_gc
                 && !instruction.effects.may_allocate
@@ -1754,19 +3097,27 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
                         .to_owned(),
                 );
             }
-            let elided_effects = if native_runtime_object_create {
-                // RuntimeObjectCreate preserves allocation/GC effects through the helper ABI.
+            let elided_effects = if native_runtime_object_create
+                || native_runtime_property_read
+                || native_runtime_property_write
+                || native_runtime_js_call
+                || native_runtime_js_construct
+                || native_runtime_host_call
+            {
+                // Runtime helpers preserve allocation, GC, callback and completion effects.
                 Vec::new()
-            } else if (matches!(
-                instruction.op.as_str(),
-                "js.add"
-                    | "js.to_number"
-                    | "js.to_boolean"
-                    | "js.less_than"
-                    | "js.greater_than"
-                    | "js.subtract"
-                    | "js.multiply"
-            ) && proof.is_some())
+            } else if (matches!(instruction.op.as_str(), "env.load" | "env.store")
+                && proof.is_some())
+                || (matches!(
+                    instruction.op.as_str(),
+                    "js.add"
+                        | "js.to_number"
+                        | "js.to_boolean"
+                        | "js.less_than"
+                        | "js.greater_than"
+                        | "js.subtract"
+                        | "js.multiply"
+                ) && proof.is_some())
                 || native_gc_reference_copy
             {
                 elided_effect_names(instruction.effects)
@@ -2030,6 +3381,12 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         entry_block: function.entry_block.clone(),
         effect_entry: function.effect_entry.clone(),
         parameters,
+        captures: function
+            .captures
+            .iter()
+            .map(|capture| capture.binding.clone())
+            .collect(),
+        stack_bindings,
         return_type,
         gc_frame,
         blocks,
@@ -2037,7 +3394,14 @@ pub fn lower_function(document: &FunctionDocument) -> Result<LoweringDecision> {
         optimizations,
         inline_operation_count,
         elided_effect_operation_count,
-        entry_contract: "Specialized internal Number/F64 or opaque GC-reference ABI. GC-managed references require a native-root-aware caller that registers the attached frame plan; dynamic callers remain on portable OGMB/interpreter.".to_owned(),
+        entry_guard: number_guarded_entry.then_some(NativeEntryGuard::EveryArgumentIsNumber),
+        entry_contract: if number_guarded_entry {
+            "Runtime-guarded Number/F64 entry: Value::as_number checks every parameter before native dispatch; guard misses fall back to portable OGMB. Dynamic/Boxed Parameter slots are initialized from guarded F64 arguments; Dynamic/Boxed Let slots require a dominating F64 initializer, at least one read, and F64-only accesses."
+                .to_owned()
+        } else {
+            "Specialized internal Number/F64 or opaque GC-reference ABI. GC-managed references require a native-root-aware caller that registers the attached frame plan; dynamic callers remain on portable OGMB/interpreter."
+                .to_owned()
+        },
     };
     verify_native_function(&native)?;
     Ok(LoweringDecision::Native {
@@ -2052,8 +3416,35 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
         | NativeOperation::Arithmetic { left, right, .. } => vec![left, right],
         NativeOperation::ToBoolean { value, .. }
         | NativeOperation::ToNumberBoolean { value }
-        | NativeOperation::Copy { value } => vec![value],
-        NativeOperation::ObjectCreate => Vec::new(),
+        | NativeOperation::Copy { value }
+        | NativeOperation::BindingStore { value, .. } => vec![value],
+        NativeOperation::BindingLoad { .. } | NativeOperation::ObjectCreate => Vec::new(),
+        NativeOperation::GetProperty { object, .. } => vec![object],
+        NativeOperation::SetProperty { object, value, .. } => vec![object, value],
+        NativeOperation::JsCall {
+            callee,
+            this_value,
+            arguments,
+        } => {
+            let mut operands = Vec::with_capacity(arguments.len() + 2);
+            operands.push(callee.as_str());
+            operands.push(this_value.as_str());
+            operands.extend(arguments.iter().map(String::as_str));
+            operands
+        }
+        NativeOperation::JsConstruct {
+            constructor,
+            arguments,
+        } => {
+            let mut operands = Vec::with_capacity(arguments.len() + 2);
+            operands.push(constructor.as_str());
+            operands.push(constructor.as_str());
+            operands.extend(arguments.iter().map(String::as_str));
+            operands
+        }
+        NativeOperation::HostCall { arguments, .. } => {
+            arguments.iter().map(String::as_str).collect()
+        }
     }
 }
 
@@ -2143,6 +3534,86 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
     }
     if !matches!(function.return_type, NativeType::F64 | NativeType::GcRef) {
         bail!("native verifier: entry return must use Number/F64 or an opaque GC reference");
+    }
+    let guarded_number_entry =
+        function.entry_guard == Some(NativeEntryGuard::EveryArgumentIsNumber);
+    if guarded_number_entry
+        && function
+            .parameters
+            .iter()
+            .any(|parameter| parameter.value_type != NativeType::F64)
+    {
+        bail!(
+            "native verifier: an all-Number entry guard requires every native parameter to be F64"
+        );
+    }
+    let mut stack_bindings_by_id = HashMap::<&str, &NativeStackBinding>::new();
+    if function
+        .stack_bindings
+        .iter()
+        .any(|binding| function.captures.contains(&binding.id))
+    {
+        bail!("native verifier: a captured lexical binding cannot use a scalar stack slot");
+    }
+    for binding in &function.stack_bindings {
+        if stack_bindings_by_id.insert(&binding.id, binding).is_some() {
+            bail!(
+                "native verifier: duplicate lexical stack binding {}",
+                binding.id
+            );
+        }
+        let declared_number = binding.semantic_type == SemanticType::Number
+            && binding.representation == Representation::F64;
+        let guarded_dynamic = guarded_number_entry
+            && binding.semantic_type == SemanticType::Dynamic
+            && binding.representation == Representation::Boxed;
+        if !binding.mutable
+            || !matches!(binding.kind, BindingKind::Parameter | BindingKind::Let)
+            || !(declared_number || guarded_dynamic)
+            || binding.value_type != NativeType::F64
+        {
+            bail!(
+                "native verifier: lexical stack binding {} is not a mutable Number/F64 Parameter or Let",
+                binding.id
+            );
+        }
+    }
+    for parameter in &function.parameters {
+        if let Some(binding_id) = &parameter.binding {
+            let binding = stack_bindings_by_id.get(binding_id.as_str()).ok_or_else(|| anyhow!("native verifier: parameter {} references missing stack binding {binding_id}", parameter.id))?;
+            if binding.kind != BindingKind::Parameter || parameter.value_type != NativeType::F64 {
+                bail!(
+                    "native verifier: parameter {} has invalid lexical binding",
+                    parameter.id
+                );
+            }
+            if function
+                .parameters
+                .iter()
+                .filter(|candidate| candidate.binding.as_deref() == Some(binding_id.as_str()))
+                .count()
+                != 1
+            {
+                bail!(
+                    "native verifier: parameter stack binding {binding_id} is not uniquely mapped"
+                );
+            }
+        }
+    }
+    for binding in &function.stack_bindings {
+        let count = function
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str()))
+            .count();
+        if (binding.kind == BindingKind::Parameter && count != 1)
+            || (binding.kind == BindingKind::Let && count != 0)
+        {
+            bail!(
+                "native verifier: stack binding {} has inconsistent ABI mapping",
+                binding.id
+            );
+        }
     }
     function.gc_frame.validate()?;
     if function.gc_frame.root_slot_count > 4096 {
@@ -2325,6 +3796,96 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
         }
     }
 
+    let mut binding_accesses = HashMap::<String, Vec<(String, usize, bool)>>::new();
+    for block in &function.blocks {
+        for (index, instruction) in block.instructions.iter().enumerate() {
+            let (binding_id, is_store) = match &instruction.operation {
+                NativeOperation::BindingLoad { binding } => (Some(binding.as_str()), false),
+                NativeOperation::BindingStore { binding, .. } => (Some(binding.as_str()), true),
+                _ => (None, false),
+            };
+            let Some(binding_id) = binding_id else {
+                continue;
+            };
+            if !stack_bindings_by_id.contains_key(binding_id)
+                || instruction
+                    .attributes
+                    .get("binding")
+                    .and_then(JsonValue::as_str)
+                    != Some(binding_id)
+                || instruction.result_type != NativeType::F64
+                || instruction.effects.may_allocate
+                || instruction.effects.may_gc
+                || instruction.effects.may_suspend
+                || instruction.effects.may_call_host
+                || instruction.effects.may_reenter
+                || instruction.effects.may_mutate_shape
+                || !matches!(instruction.exception, None | Some(ExceptionFlow::Propagate))
+            {
+                bail!(
+                    "native verifier: lexical stack access {} violates its F64/effect contract",
+                    instruction.id
+                );
+            }
+            binding_accesses
+                .entry(binding_id.to_owned())
+                .or_default()
+                .push((block.id.clone(), index, is_store));
+        }
+    }
+    if binding_accesses.len() != stack_bindings_by_id.len() {
+        bail!("native verifier: lexical stack descriptors and accesses differ");
+    }
+    for (binding_id, binding) in &stack_bindings_by_id {
+        let accesses = binding_accesses.get(*binding_id).ok_or_else(|| {
+            anyhow!("native verifier: stack binding {binding_id} has no accesses")
+        })?;
+        if binding.kind == BindingKind::Parameter {
+            for (block_id, _, _) in accesses {
+                if !dominators
+                    .get(block_id)
+                    .is_some_and(|items| items.contains(&function.entry_block))
+                {
+                    bail!(
+                        "native verifier: parameter stack binding {binding_id} is accessed outside its initialized entry region"
+                    );
+                }
+            }
+        } else {
+            let stores = accesses
+                .iter()
+                .filter(|(_, _, is_store)| *is_store)
+                .collect::<Vec<_>>();
+            if stores.is_empty() {
+                bail!("native verifier: Let binding {binding_id} has no initialization store");
+            }
+            let initialized = stores.iter().any(|(store_block, store_index, _)| {
+                accesses.iter().all(|(access_block, access_index, _)| {
+                    if store_block == access_block {
+                        store_index <= access_index
+                    } else {
+                        dominators
+                            .get(access_block)
+                            .is_some_and(|items| items.contains(store_block))
+                    }
+                })
+            });
+            if !initialized {
+                bail!(
+                    "native verifier: no initialization store for Let binding {binding_id} dominates every access"
+                );
+            }
+            if binding.semantic_type == SemanticType::Dynamic
+                && binding.representation == Representation::Boxed
+                && !accesses.iter().any(|(_, _, is_store)| !is_store)
+            {
+                bail!(
+                    "native verifier: Dynamic/Boxed Let binding {binding_id} requires at least one F64-proven read before it can use a guarded stack slot"
+                );
+            }
+        }
+    }
+
     let mut expected_source_ids = HashSet::<String>::new();
     for block in &function.blocks {
         let mut current_effect = match (
@@ -2471,6 +4032,41 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::BindingLoad { binding } => {
+                    if instruction.core_ir_operation != "env.load"
+                        || !instruction.operands.is_empty()
+                        || instruction.result_type != NativeType::F64
+                        || !stack_bindings_by_id.contains_key(binding.as_str())
+                        || instruction
+                            .attributes
+                            .get("binding")
+                            .and_then(JsonValue::as_str)
+                            != Some(binding.as_str())
+                    {
+                        bail!(
+                            "native verifier: lexical stack load {} has invalid identity or representation",
+                            instruction.id
+                        );
+                    }
+                }
+                NativeOperation::BindingStore { binding, value } => {
+                    if instruction.core_ir_operation != "env.store"
+                        || instruction.operands != [value.clone()]
+                        || instruction.result_type != NativeType::F64
+                        || definitions.get(value) != Some(&NativeType::F64)
+                        || !stack_bindings_by_id.contains_key(binding.as_str())
+                        || instruction
+                            .attributes
+                            .get("binding")
+                            .and_then(JsonValue::as_str)
+                            != Some(binding.as_str())
+                    {
+                        bail!(
+                            "native verifier: lexical stack store {} has invalid identity or representation",
+                            instruction.id
+                        );
+                    }
+                }
                 NativeOperation::Copy { value } => {
                     let valid_source_operation = match instruction.core_ir_operation.as_str() {
                         "js.copy" => true,
@@ -2524,6 +4120,176 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     {
                         bail!(
                             "native verifier: Runtime object allocation {} has an invalid Core IR operation or representation",
+                            instruction.id
+                        );
+                    }
+                }
+                NativeOperation::GetProperty {
+                    object,
+                    key,
+                    receiver_kind,
+                } => {
+                    if instruction.core_ir_operation != "js.get_property"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands != [object.clone()]
+                        || definitions.get(object) != Some(&NativeType::GcRef)
+                        || instruction
+                            .attributes
+                            .get("key")
+                            .and_then(JsonValue::as_str)
+                            != Some(key.as_str())
+                        || key.len() > MAX_C_PROPERTY_KEY_BYTES
+                        || !matches!(
+                            receiver_kind,
+                            NativeObjectKind::Object
+                                | NativeObjectKind::Array
+                                | NativeObjectKind::Function
+                        )
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime named-property read {} has an invalid static key, receiver or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
+                NativeOperation::SetProperty {
+                    object,
+                    value,
+                    key,
+                    receiver_kind,
+                } => {
+                    if instruction.core_ir_operation != "js.set_property"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands != [object.clone(), value.clone()]
+                        || definitions.get(object) != Some(&NativeType::GcRef)
+                        || definitions.get(value) != Some(&NativeType::GcRef)
+                        || instruction
+                            .attributes
+                            .get("key")
+                            .and_then(JsonValue::as_str)
+                            != Some(key.as_str())
+                        || key.len() > MAX_C_PROPERTY_KEY_BYTES
+                        || !matches!(
+                            receiver_kind,
+                            NativeObjectKind::Object
+                                | NativeObjectKind::Array
+                                | NativeObjectKind::Function
+                        )
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime named-property write {} has an invalid static key, receiver, assigned value or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
+                NativeOperation::JsCall {
+                    callee,
+                    this_value,
+                    arguments,
+                } => {
+                    if instruction.core_ir_operation != "js.call"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands.len() != arguments.len() + 2
+                        || instruction.operands.first() != Some(callee)
+                        || instruction.operands.get(1) != Some(this_value)
+                        || instruction.operands[2..] != arguments[..]
+                        || definitions.get(callee) != Some(&NativeType::GcRef)
+                        || definitions.get(this_value) != Some(&NativeType::GcRef)
+                        || arguments
+                            .iter()
+                            .any(|argument| definitions.get(argument) != Some(&NativeType::GcRef))
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime JS call {} has an invalid explicit-receiver ABI or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
+                NativeOperation::JsConstruct {
+                    constructor,
+                    arguments,
+                } => {
+                    if instruction.core_ir_operation != "js.construct"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands.len() != arguments.len() + 2
+                        || instruction.operands.first() != Some(constructor)
+                        || instruction.operands.get(1) != Some(constructor)
+                        || instruction.operands[2..] != arguments[..]
+                        || definitions.get(constructor) != Some(&NativeType::GcRef)
+                        || arguments
+                            .iter()
+                            .any(|argument| definitions.get(argument) != Some(&NativeType::GcRef))
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime JS construct {} has an invalid constructor/newTarget ABI or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
+                NativeOperation::HostCall {
+                    capability,
+                    capability_identity,
+                    arguments,
+                } => {
+                    if instruction.core_ir_operation != "host.call"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands != *arguments
+                        || arguments.len() > MAX_NATIVE_HOST_CALL_ARGUMENTS
+                        || arguments
+                            .iter()
+                            .any(|argument| definitions.get(argument) != Some(&NativeType::GcRef))
+                        || instruction
+                            .attributes
+                            .get("symbol")
+                            .and_then(JsonValue::as_str)
+                            != Some(capability.as_str())
+                        || instruction
+                            .attributes
+                            .get("runtime_abi")
+                            .and_then(JsonValue::as_str)
+                            != Some(NATIVE_HOST_CAPABILITY_CALL_ABI_V1)
+                        || capability.is_empty()
+                        || capability.len() > 255
+                        || capability.bytes().any(|byte| byte == 0)
+                        || *capability_identity != stable_host_capability_identity(capability)
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime host call {} has an invalid static capability, boxed arguments or effect contract",
                             instruction.id
                         );
                     }
@@ -2592,6 +4358,11 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     &instruction.operation,
                 ),
                 ("js.object_create", NativeOperation::ObjectCreate)
+                    | ("js.get_property", NativeOperation::GetProperty { .. })
+                    | ("js.set_property", NativeOperation::SetProperty { .. })
+                    | ("js.call", NativeOperation::JsCall { .. })
+                    | ("js.construct", NativeOperation::JsConstruct { .. })
+                    | ("host.call", NativeOperation::HostCall { .. })
             );
             let expected_elided_effects = if runtime_effects_preserved {
                 Vec::new()
@@ -2627,25 +4398,137 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
 
             let has_observable_effect_metadata =
                 instruction.effects.is_effectful() || instruction.exception.is_some();
-            if runtime_effects_preserved
+            if matches!(&instruction.operation, NativeOperation::ObjectCreate)
+                && runtime_effects_preserved
                 && (!instruction.operands.is_empty()
                     || instruction.result_type != NativeType::GcRef
                     || !instruction.effects.may_allocate
                     || !instruction.effects.may_gc
                     || instruction.effect_in.is_none()
                     || instruction.effect_out.is_none()
-                    || matches!(
-                        instruction.exception.as_ref(),
-                        Some(ExceptionFlow::Edge { .. })
-                    ))
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
             {
                 bail!(
                     "native verifier: Runtime object allocation {} lost its GC-capable helper contract",
                     instruction.id
                 );
             }
+            if matches!(&instruction.operation, NativeOperation::GetProperty { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() != 1
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime named-property read {} lost its Runtime/GC/exception contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::SetProperty { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() != 2
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime named-property write {} lost its Runtime/GC/exception contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::JsCall { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() < 2
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime JS call {} lost its explicit-receiver completion/GC helper contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::JsConstruct { .. })
+                && runtime_effects_preserved
+                && (instruction.operands.len() < 2
+                    || instruction.operands[0] != instruction.operands[1]
+                    || instruction.result_type != NativeType::GcRef
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime JS construct {} lost its standard newTarget completion/GC helper contract",
+                    instruction.id
+                );
+            }
+            if matches!(&instruction.operation, NativeOperation::HostCall { .. })
+                && runtime_effects_preserved
+                && (instruction.result_type != NativeType::GcRef
+                    || instruction.operands.len() > MAX_NATIVE_HOST_CALL_ARGUMENTS
+                    || instruction
+                        .operands
+                        .iter()
+                        .any(|operand| definitions.get(operand) != Some(&NativeType::GcRef))
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime host call {} lost its capability, completion, GC-root or re-entry contract",
+                    instruction.id
+                );
+            }
+
             if has_observable_effect_metadata {
                 let proof_allowed = runtime_effects_preserved
+                    || matches!(
+                        (
+                            instruction.core_ir_operation.as_str(),
+                            &instruction.operation
+                        ),
+                        ("env.load", NativeOperation::BindingLoad { .. })
+                            | ("env.store", NativeOperation::BindingStore { .. })
+                    )
                     || matches!(
                         (
                             instruction.core_ir_operation.as_str(),
@@ -2956,7 +4839,26 @@ fn verify_native_edge(
 
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_cranelift_inner(function, path, false).map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, None, "speed").map(|(elapsed, _, _)| elapsed)
+}
+
+/// Compile a Cranelift PIC object for the generic x86-64 CPU baseline.
+pub fn compile_cranelift_with_x86_64_baseline(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_inner(function, path, false, Some("x86-64"), "speed")
+        .map(|(elapsed, _, _)| elapsed)
+}
+
+/// Compile a Cranelift PIC object for the generic x86-64 baseline using its
+/// size-oriented optimization profile (speed_and_size).
+pub fn compile_cranelift_with_x86_64_baseline_size(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_inner(function, path, false, Some("x86-64"), "speed_and_size")
+        .map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
@@ -2964,13 +4866,15 @@ pub fn compile_cranelift_with_source_locations(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
-    compile_cranelift_inner(function, path, true)
+    compile_cranelift_inner(function, path, true, None, "speed")
 }
 
 fn compile_cranelift_inner(
     function: &NativeFunction,
     path: &Path,
     collect_source_locations: bool,
+    target_cpu: Option<&str>,
+    optimization_level: &str,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -2978,12 +4882,23 @@ fn compile_cranelift_inner(
     }
     let started = Instant::now();
     let mut flag_builder = settings::builder();
-    flag_builder.set("opt_level", "speed")?;
+    flag_builder.set("opt_level", optimization_level)?;
     flag_builder.set("is_pic", "true")?;
     let flags = settings::Flags::new(flag_builder);
-    let isa = cranelift_native::builder()
-        .map_err(|error| anyhow!(error))?
-        .finish(flags)?;
+    let isa_builder = if target_cpu.is_some() {
+        ensure!(
+            target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
+            "the x86-64 CPU baseline can only be emitted by an x86-64 host runner"
+        );
+        // The generic x64 ISA builder uses Cranelift's architectural baseline
+        // defaults (x86-64/SSE2) and does not inherit host CPUID feature flags.
+        cranelift_codegen::isa::lookup(target_lexicon::HOST.clone())
+            .map_err(|error| anyhow!("look up Cranelift host ISA: {error}"))?
+    } else {
+        cranelift_native::builder().map_err(|error| anyhow!(error))?
+    };
+    let isa = isa_builder.finish(flags)?;
+    let pointer_type = isa.pointer_type();
     let mut module =
         ObjectModule::new(ObjectBuilder::new(isa, "ogma-63", default_libcall_names())?);
     let mut signature = module.make_signature();
@@ -3029,6 +4944,15 @@ fn compile_cranelift_inner(
 
     {
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let mut binding_slots = HashMap::new();
+        for binding in &function.stack_bindings {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            binding_slots.insert(binding.id.clone(), slot);
+        }
         let mut clif_blocks = HashMap::<String, Block>::new();
         for block in &function.blocks {
             clif_blocks.insert(block.id.clone(), builder.create_block());
@@ -3070,6 +4994,37 @@ fn compile_cranelift_inner(
         for block in &function.blocks {
             let target = *clif_blocks.get(&block.id).unwrap();
             builder.switch_to_block(target);
+            if block.id == function.entry_block {
+                for binding in function
+                    .stack_bindings
+                    .iter()
+                    .filter(|binding| binding.kind == BindingKind::Parameter)
+                {
+                    let parameter = function
+                        .parameters
+                        .iter()
+                        .find(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str()))
+                        .with_context(|| {
+                            format!(
+                                "Cranelift ABI parameter missing for stack binding {}",
+                                binding.id
+                            )
+                        })?;
+                    let slot = *binding_slots.get(&binding.id).with_context(|| {
+                        format!(
+                            "Cranelift slot missing for parameter binding {}",
+                            binding.id
+                        )
+                    })?;
+                    let value = *values.get(&parameter.id).with_context(|| {
+                        format!(
+                            "Cranelift value missing for parameter binding {}",
+                            binding.id
+                        )
+                    })?;
+                    builder.ins().stack_store(pointer_type, value, slot, 0);
+                }
+            }
             for instruction in &block.instructions {
                 if collect_source_locations {
                     let source_loc = source_loc_by_id
@@ -3184,9 +5139,49 @@ fn compile_cranelift_inner(
                     NativeOperation::Copy { value } => *values.get(value).with_context(|| {
                         format!("Cranelift copy operand missing in {}", instruction.id)
                     })?,
+                    NativeOperation::BindingLoad { binding } => {
+                        let slot = *binding_slots.get(binding).with_context(|| {
+                            format!("Cranelift stack slot missing for binding {binding}")
+                        })?;
+                        builder.ins().stack_load(pointer_type, types::F64, slot, 0)
+                    }
+                    NativeOperation::BindingStore { binding, value } => {
+                        let slot = *binding_slots.get(binding).with_context(|| {
+                            format!("Cranelift stack slot missing for binding {binding}")
+                        })?;
+                        let input = *values.get(value).with_context(|| {
+                            format!("Cranelift stack store value missing in {}", instruction.id)
+                        })?;
+                        builder.ins().stack_store(pointer_type, input, slot, 0);
+                        input
+                    }
                     NativeOperation::ObjectCreate => {
                         bail!(
                             "Runtime object allocation {} requires the native-root-aware object linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::GetProperty { .. } | NativeOperation::SetProperty { .. } => {
+                        bail!(
+                            "Runtime named-property read/write {} requires the native-root-aware property linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::JsCall { .. } => {
+                        bail!(
+                            "Runtime JavaScript call {} requires the native-root-aware call-boundary linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::JsConstruct { .. } => {
+                        bail!(
+                            "Runtime JavaScript construction {} requires the native-root-aware construct-boundary linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::HostCall { .. } => {
+                        bail!(
+                            "Runtime host call {} requires the native-root-aware host-capability linker",
                             instruction.id
                         )
                     }
@@ -3356,10 +5351,29 @@ fn compile_cranelift_inner(
     ))
 }
 
-/// Compile one shared native plan into an LLVM PIC object.
+/// Compile the explicit F64X2 selection kernel using host CPU features.
+///
+/// Kept for historical local experiments. OGM-62's product comparison must use
+/// the reviewed generic x86-64/SSE2 baseline below.
 pub fn compile_cranelift_f64x2_selection_kernel(
     function: &NativeFunction,
     path: &Path,
+) -> Result<u64> {
+    compile_cranelift_f64x2_selection_kernel_inner(function, path, false)
+}
+
+/// Compile the explicit F64X2 selection kernel for the generic x86-64/SSE2 baseline.
+pub fn compile_cranelift_f64x2_selection_kernel_with_x86_64_baseline(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_f64x2_selection_kernel_inner(function, path, true)
+}
+
+fn compile_cranelift_f64x2_selection_kernel_inner(
+    function: &NativeFunction,
+    path: &Path,
+    x86_64_baseline: bool,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -3487,9 +5501,19 @@ pub fn compile_cranelift_f64x2_selection_kernel(
     flag_builder.set("opt_level", "speed")?;
     flag_builder.set("is_pic", "true")?;
     let flags = settings::Flags::new(flag_builder);
-    let isa = cranelift_native::builder()
-        .map_err(|error| anyhow!(error))?
-        .finish(flags)?;
+    let isa = if x86_64_baseline {
+        ensure!(
+            target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
+            "the x86-64 SIMD selection kernel can only be emitted by an x86-64 host runner"
+        );
+        cranelift_codegen::isa::lookup(target_lexicon::HOST.clone())
+            .map_err(|error| anyhow!("look up Cranelift x86-64 baseline ISA: {error}"))?
+            .finish(flags)?
+    } else {
+        cranelift_native::builder()
+            .map_err(|error| anyhow!(error))?
+            .finish(flags)?
+    };
     let mut module = ObjectModule::new(ObjectBuilder::new(
         isa,
         "ogma-62-simd-f64x2",
@@ -3562,7 +5586,15 @@ pub fn compile_llvm_with_debug(
     repository_root: &Path,
     path: &Path,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, None, Some((document, repository_root)))
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        Some((document, repository_root)),
+        None,
+        OptimizationLevel::Default,
+        None,
+    )
 }
 
 pub fn compile_llvm_with_passes(
@@ -3570,7 +5602,160 @@ pub fn compile_llvm_with_passes(
     path: &Path,
     pass_pipeline: Option<&str>,
 ) -> Result<u64> {
-    compile_llvm_inner(function, path, pass_pipeline, None)
+    compile_llvm_inner(
+        function,
+        path,
+        pass_pipeline,
+        None,
+        None,
+        OptimizationLevel::Default,
+        None,
+    )
+}
+
+/// Compile an LLVM PIC object for the generic x86-64 CPU baseline.
+pub fn compile_llvm_with_x86_64_baseline(function: &NativeFunction, path: &Path) -> Result<u64> {
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Default,
+        None,
+    )
+}
+
+/// Compile an LLVM PIC object for the generic x86-64 baseline with the size
+/// optimization level used by the OGM-30 comparison.
+pub fn compile_llvm_with_x86_64_baseline_size(
+    function: &NativeFunction,
+    path: &Path,
+) -> Result<u64> {
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Less,
+        None,
+    )
+}
+
+/// Compile an LLVM PIC object with the generic x86-64/SSE2 baseline and a
+/// caller-selected optimization pipeline (for example LLVM's default<O2>).
+pub fn compile_llvm_with_x86_64_baseline_and_passes(
+    function: &NativeFunction,
+    path: &Path,
+    pass_pipeline: Option<&str>,
+) -> Result<u64> {
+    compile_llvm_inner(
+        function,
+        path,
+        pass_pipeline,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Default,
+        None,
+    )
+}
+
+/// Compile an LLVM Runtime-polled F64 entry using the same callback ABI and
+/// poll boundaries as the experimental Cranelift application candidate.
+pub fn compile_llvm_polling(
+    function: &NativeFunction,
+    safepoints: &NativePollingSafepointPlan,
+    path: &Path,
+    max_work_units_per_poll: u32,
+) -> Result<u64> {
+    ensure!(
+        max_work_units_per_poll > 0,
+        "LLVM polling entry requires a non-zero bounded-work limit"
+    );
+    ensure!(
+        safepoints
+            .safepoint_ids
+            .contains(&safepoints.entry_safepoint_id),
+        "LLVM polling entry map is absent from the OGM-65 safepoint set"
+    );
+    compile_llvm_inner(
+        function,
+        path,
+        None,
+        None,
+        Some(("x86-64", "")),
+        OptimizationLevel::Default,
+        Some((safepoints, max_work_units_per_poll)),
+    )
+}
+
+struct LlvmRuntimePoll<'ctx> {
+    runtime_context: inkwell::values::PointerValue<'ctx>,
+    poll_callback: inkwell::values::PointerValue<'ctx>,
+    safepoint_id: u32,
+    completed_work_units: u32,
+    will_continue: bool,
+    label: String,
+}
+
+fn emit_llvm_runtime_poll<'ctx>(
+    builder: &inkwell::builder::Builder<'ctx>,
+    context: &'ctx Context,
+    poll: LlvmRuntimePoll<'ctx>,
+) -> Result<()> {
+    let pointer_type = context.ptr_type(inkwell::AddressSpace::default());
+    let i32_type = context.i32_type();
+    let callback_type = i32_type.fn_type(
+        &[
+            pointer_type.into(),
+            i32_type.into(),
+            context.i64_type().into(),
+            i32_type.into(),
+        ],
+        false,
+    );
+    let call = builder.build_indirect_call(
+        callback_type,
+        poll.poll_callback,
+        &[
+            poll.runtime_context.into(),
+            i32_type
+                .const_int(u64::from(poll.safepoint_id), false)
+                .into(),
+            context
+                .i64_type()
+                .const_int(u64::from(poll.completed_work_units), false)
+                .into(),
+            i32_type
+                .const_int(u64::from(poll.will_continue), false)
+                .into(),
+        ],
+        &format!("{}_runtime_poll", poll.label),
+    )?;
+    let status = call
+        .try_as_basic_value()
+        .basic()
+        .context("LLVM Runtime poll callback returned no status")?
+        .into_int_value();
+    let succeeded = builder.build_int_compare(
+        IntPredicate::EQ,
+        status,
+        i32_type.const_zero(),
+        &format!("{}_poll_succeeded", poll.label),
+    )?;
+    let parent = builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .context("LLVM Runtime poll has no containing native function")?;
+    let resume = context.append_basic_block(parent, &format!("{}_poll_resume", poll.label));
+    let interrupted =
+        context.append_basic_block(parent, &format!("{}_poll_interrupted", poll.label));
+    builder.build_conditional_branch(succeeded, resume, interrupted)?;
+    builder.position_at_end(interrupted);
+    builder.build_return(Some(&status))?;
+    builder.position_at_end(resume);
+    Ok(())
 }
 
 fn compile_llvm_inner(
@@ -3578,6 +5763,9 @@ fn compile_llvm_inner(
     path: &Path,
     pass_pipeline: Option<&str>,
     debug_document: Option<(&FunctionDocument, &Path)>,
+    target_cpu_profile: Option<(&str, &str)>,
+    optimization_level: OptimizationLevel,
+    polling_safepoints: Option<(&NativePollingSafepointPlan, u32)>,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -3587,18 +5775,31 @@ fn compile_llvm_inner(
     Target::initialize_all(&InitializationConfig::default());
     let triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
-    let cpu = TargetMachine::get_host_cpu_name();
-    let features = TargetMachine::get_host_cpu_features();
-    let cpu = cpu.to_str().context("LLVM host CPU name is not UTF-8")?;
-    let features = features
-        .to_str()
-        .context("LLVM CPU features are not UTF-8")?;
+    let (cpu, features): (String, String) = if let Some((cpu, features)) = target_cpu_profile {
+        ensure!(
+            target_lexicon::HOST.architecture == target_lexicon::Architecture::X86_64,
+            "the x86-64 CPU baseline can only be emitted by an x86-64 host runner"
+        );
+        (cpu.to_owned(), features.to_owned())
+    } else {
+        let cpu = TargetMachine::get_host_cpu_name();
+        let features = TargetMachine::get_host_cpu_features();
+        let cpu = cpu
+            .to_str()
+            .context("LLVM host CPU name is not UTF-8")?
+            .to_owned();
+        let features = features
+            .to_str()
+            .context("LLVM CPU features are not UTF-8")?
+            .to_owned();
+        (cpu, features)
+    };
     let machine = target
         .create_target_machine(
             &triple,
-            cpu,
-            features,
-            OptimizationLevel::Default,
+            &cpu,
+            &features,
+            optimization_level,
             RelocMode::PIC,
             CodeModel::Default,
         )
@@ -3608,16 +5809,58 @@ fn compile_llvm_inner(
     let module = context.create_module("ogma_ogm63");
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
-    let parameter_types = function
-        .parameters
-        .iter()
-        .map(|parameter| parameter.value_type.llvm(&context).into())
-        .collect::<Vec<inkwell::types::BasicMetadataTypeEnum>>();
-    let function_type = function
-        .return_type
-        .llvm(&context)
-        .fn_type(&parameter_types, false);
+    let pointer_type = context.ptr_type(inkwell::AddressSpace::default());
+    let polling_entry = polling_safepoints.is_some();
+    if polling_entry {
+        ensure!(
+            function.return_type == NativeType::F64,
+            "LLVM Runtime-polled ABI currently requires an F64 result"
+        );
+    }
+    let mut parameter_types: Vec<inkwell::types::BasicMetadataTypeEnum> =
+        Vec::with_capacity(function.parameters.len() + if polling_entry { 3 } else { 0 });
+    if polling_entry {
+        let poll_parameters: [inkwell::types::BasicMetadataTypeEnum; 3] = [
+            pointer_type.into(),
+            pointer_type.into(),
+            pointer_type.into(),
+        ];
+        parameter_types.extend(poll_parameters);
+    }
+    parameter_types.extend(function.parameters.iter().map(|parameter| {
+        inkwell::types::BasicMetadataTypeEnum::from(parameter.value_type.llvm(&context))
+    }));
+    let return_type: inkwell::types::BasicTypeEnum = if polling_entry {
+        context.i32_type().into()
+    } else {
+        function.return_type.llvm(&context)
+    };
+    let function_type = return_type.fn_type(&parameter_types, false);
     let native_function = module.add_function(&function.symbol, function_type, None);
+    let (runtime_context, poll_callback, result_pointer) = if polling_entry {
+        (
+            Some(
+                native_function
+                    .get_nth_param(0)
+                    .context("LLVM Runtime context parameter missing")?
+                    .into_pointer_value(),
+            ),
+            Some(
+                native_function
+                    .get_nth_param(1)
+                    .context("LLVM Runtime poll callback parameter missing")?
+                    .into_pointer_value(),
+            ),
+            Some(
+                native_function
+                    .get_nth_param(2)
+                    .context("LLVM native result slot parameter missing")?
+                    .into_pointer_value(),
+            ),
+        )
+    } else {
+        (None, None, None)
+    };
 
     let mut llvm_blocks = HashMap::new();
     for block in &function.blocks {
@@ -3642,10 +5885,52 @@ fn compile_llvm_inner(
         .transpose()?;
     let mut values = HashMap::<String, BasicValueEnum>::new();
     for (index, parameter) in function.parameters.iter().enumerate() {
+        let abi_index = index + if polling_entry { 3 } else { 0 };
         let value = native_function
-            .get_nth_param(index as u32)
+            .get_nth_param(abi_index as u32)
             .context("LLVM native function parameter missing")?;
         values.insert(parameter.id.clone(), value);
+    }
+
+    let entry = *llvm_blocks
+        .get(&function.entry_block)
+        .context("LLVM entry block missing")?;
+    builder.position_at_end(entry);
+    let mut binding_slots = HashMap::new();
+    for binding in &function.stack_bindings {
+        let slot = builder
+            .build_alloca(context.f64_type(), &binding.id)
+            .with_context(|| format!("allocate LLVM stack slot for binding {}", binding.id))?;
+        binding_slots.insert(binding.id.clone(), slot);
+    }
+    for binding in function
+        .stack_bindings
+        .iter()
+        .filter(|binding| binding.kind == BindingKind::Parameter)
+    {
+        let parameter = function
+            .parameters
+            .iter()
+            .find(|parameter| parameter.binding.as_deref() == Some(binding.id.as_str()))
+            .with_context(|| {
+                format!(
+                    "LLVM ABI parameter missing for stack binding {}",
+                    binding.id
+                )
+            })?;
+        let slot = *binding_slots
+            .get(&binding.id)
+            .context("LLVM parameter stack slot missing")?;
+        let value = values
+            .get(&parameter.id)
+            .copied()
+            .with_context(|| format!("LLVM parameter value missing for binding {}", binding.id))?;
+        builder
+            .build_store(slot, value)
+            .with_context(|| format!("initialize LLVM stack slot for parameter {}", binding.id))?;
+    }
+    if let (Some(debug_info), Some((document, _))) = (debug_info.as_mut(), debug_document) {
+        debug_info.emit_local_variable_locations(entry, function, document, &binding_slots)?;
     }
 
     let mut phis = HashMap::<String, PhiValue>::new();
@@ -3665,6 +5950,27 @@ fn compile_llvm_inner(
     for block in &function.blocks {
         let current = *llvm_blocks.get(&block.id).context("LLVM block missing")?;
         builder.position_at_end(current);
+        if block.id == function.entry_block
+            && let (Some(runtime_context), Some(poll_callback)) = (runtime_context, poll_callback)
+        {
+            let entry_safepoint_id = polling_safepoints
+                .as_ref()
+                .expect("safepoint plan for LLVM polling entry")
+                .0
+                .entry_safepoint_id;
+            emit_llvm_runtime_poll(
+                &builder,
+                &context,
+                LlvmRuntimePoll {
+                    runtime_context,
+                    poll_callback,
+                    safepoint_id: entry_safepoint_id,
+                    completed_work_units: 0,
+                    will_continue: true,
+                    label: "entry".to_owned(),
+                },
+            )?;
+        }
         for instruction in &block.instructions {
             if let Some(debug_info) = debug_info.as_mut() {
                 let source = function
@@ -3798,9 +6104,54 @@ fn compile_llvm_inner(
                     .get(value)
                     .copied()
                     .with_context(|| format!("LLVM copy source {value} missing"))?,
+                NativeOperation::BindingLoad { binding } => {
+                    let slot = *binding_slots.get(binding).with_context(|| {
+                        format!("LLVM stack slot missing for binding {binding}")
+                    })?;
+                    builder
+                        .build_load(context.f64_type(), slot, &instruction.result)
+                        .with_context(|| format!("load LLVM stack binding {binding}"))?
+                }
+                NativeOperation::BindingStore { binding, value } => {
+                    let slot = *binding_slots.get(binding).with_context(|| {
+                        format!("LLVM stack slot missing for binding {binding}")
+                    })?;
+                    let input = values
+                        .get(value)
+                        .copied()
+                        .with_context(|| format!("LLVM stack store value {value} missing"))?;
+                    builder
+                        .build_store(slot, input)
+                        .with_context(|| format!("store LLVM stack binding {binding}"))?;
+                    input
+                }
                 NativeOperation::ObjectCreate => {
                     bail!(
                         "Runtime object allocation {} requires the native-root-aware object linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::GetProperty { .. } | NativeOperation::SetProperty { .. } => {
+                    bail!(
+                        "Runtime named-property read/write {} requires the native-root-aware property linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::JsCall { .. } => {
+                    bail!(
+                        "Runtime JavaScript call {} requires the native-root-aware call-boundary linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::JsConstruct { .. } => {
+                    bail!(
+                        "Runtime JavaScript construction {} requires the native-root-aware construct-boundary linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::HostCall { .. } => {
+                    bail!(
+                        "Runtime host call {} requires the native-root-aware host-capability linker",
                         instruction.id
                     )
                 }
@@ -3817,6 +6168,7 @@ fn compile_llvm_inner(
                 .with_context(|| format!("LLVM source map missing terminator {terminator_id}"))?;
             debug_info.set_location(&builder, &source.source)?;
         }
+
         match &block.terminator {
             NativeTerminator::Jump {
                 target, arguments, ..
@@ -3826,7 +6178,39 @@ fn compile_llvm_inner(
                     .iter()
                     .find(|candidate| candidate.id == *target)
                     .context("LLVM jump target plan missing")?;
-                add_llvm_phi_inputs(target_plan, arguments, current, &values, &phis)?;
+                if let Some((polling_plan, max_work_units)) = polling_safepoints {
+                    let safepoint_id = *polling_plan
+                        .edge_safepoints
+                        .get(&block.id)
+                        .and_then(|ids| ids.first())
+                        .context("LLVM jump has no OGM-65 edge map")?;
+                    let completed_work = u32::try_from(block.instructions.len())
+                        .context("LLVM native block work count exceeds u32")?
+                        .checked_add(1)
+                        .context("LLVM native block work count overflow")?;
+                    ensure!(
+                        completed_work <= max_work_units,
+                        "LLVM native block requires {completed_work} work units between polls; maximum is {max_work_units}"
+                    );
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id,
+                            completed_work_units: completed_work,
+                            will_continue: true,
+                            label: format!("{}_edge", block.id),
+                        },
+                    )?;
+                }
+                let predecessor = builder
+                    .get_insert_block()
+                    .context("LLVM jump predecessor missing after Runtime poll")?;
+                add_llvm_phi_inputs(target_plan, arguments, predecessor, &values, &phis)?;
                 builder.build_unconditional_branch(
                     *llvm_blocks.get(target).context("LLVM jump block missing")?,
                 )?;
@@ -3854,26 +6238,152 @@ fn compile_llvm_inner(
                     .iter()
                     .find(|candidate| candidate.id == *else_target)
                     .context("LLVM else target plan missing")?;
-                add_llvm_phi_inputs(then_plan, then_arguments, current, &values, &phis)?;
-                add_llvm_phi_inputs(else_plan, else_arguments, current, &values, &phis)?;
-                builder.build_conditional_branch(
-                    condition,
-                    *llvm_blocks
-                        .get(then_target)
-                        .context("LLVM then block missing")?,
-                    *llvm_blocks
-                        .get(else_target)
-                        .context("LLVM else block missing")?,
-                )?;
+                if let Some((polling_plan, max_work_units)) = polling_safepoints {
+                    let edge_ids = polling_plan
+                        .edge_safepoints
+                        .get(&block.id)
+                        .context("LLVM branch has no OGM-65 edge maps")?;
+                    ensure!(
+                        edge_ids.len() == 2,
+                        "LLVM branch {} requires two OGM-65 edge maps",
+                        block.id
+                    );
+                    let completed_work = u32::try_from(block.instructions.len())
+                        .context("LLVM native block work count exceeds u32")?
+                        .checked_add(1)
+                        .context("LLVM native block work count overflow")?;
+                    ensure!(
+                        completed_work <= max_work_units,
+                        "LLVM native branch requires {completed_work} work units between polls; maximum is {max_work_units}"
+                    );
+                    let parent = current
+                        .get_parent()
+                        .context("LLVM branch has no containing function")?;
+                    let then_edge =
+                        context.append_basic_block(parent, &format!("{}_then_poll_edge", block.id));
+                    let else_edge =
+                        context.append_basic_block(parent, &format!("{}_else_poll_edge", block.id));
+                    builder.build_conditional_branch(condition, then_edge, else_edge)?;
+
+                    builder.position_at_end(then_edge);
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id: edge_ids[0],
+                            completed_work_units: completed_work,
+                            will_continue: true,
+                            label: format!("{}_then", block.id),
+                        },
+                    )?;
+                    let then_predecessor = builder
+                        .get_insert_block()
+                        .context("LLVM then-edge predecessor missing after Runtime poll")?;
+                    add_llvm_phi_inputs(
+                        then_plan,
+                        then_arguments,
+                        then_predecessor,
+                        &values,
+                        &phis,
+                    )?;
+                    builder.build_unconditional_branch(
+                        *llvm_blocks
+                            .get(then_target)
+                            .context("LLVM then block missing")?,
+                    )?;
+
+                    builder.position_at_end(else_edge);
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id: edge_ids[1],
+                            completed_work_units: completed_work,
+                            will_continue: true,
+                            label: format!("{}_else", block.id),
+                        },
+                    )?;
+                    let else_predecessor = builder
+                        .get_insert_block()
+                        .context("LLVM else-edge predecessor missing after Runtime poll")?;
+                    add_llvm_phi_inputs(
+                        else_plan,
+                        else_arguments,
+                        else_predecessor,
+                        &values,
+                        &phis,
+                    )?;
+                    builder.build_unconditional_branch(
+                        *llvm_blocks
+                            .get(else_target)
+                            .context("LLVM else block missing")?,
+                    )?;
+                } else {
+                    add_llvm_phi_inputs(then_plan, then_arguments, current, &values, &phis)?;
+                    add_llvm_phi_inputs(else_plan, else_arguments, current, &values, &phis)?;
+                    builder.build_conditional_branch(
+                        condition,
+                        *llvm_blocks
+                            .get(then_target)
+                            .context("LLVM then block missing")?,
+                        *llvm_blocks
+                            .get(else_target)
+                            .context("LLVM else block missing")?,
+                    )?;
+                }
             }
             NativeTerminator::Return { value, .. } => {
                 let value = values
                     .get(value)
                     .copied()
                     .context("LLVM return value missing")?;
-                builder.build_return(Some(&value))?;
+                if let Some((polling_plan, max_work_units)) = polling_safepoints {
+                    let safepoint_id = *polling_plan
+                        .return_safepoints
+                        .get(&block.id)
+                        .context("LLVM return has no OGM-65 function-return map")?;
+                    let completed_work = u32::try_from(block.instructions.len())
+                        .context("LLVM return work count exceeds u32")?
+                        .checked_add(1)
+                        .context("LLVM return work count overflow")?;
+                    ensure!(
+                        completed_work <= max_work_units,
+                        "LLVM native return requires {completed_work} work units before return; maximum is {max_work_units}"
+                    );
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        LlvmRuntimePoll {
+                            runtime_context: runtime_context
+                                .context("LLVM Runtime context missing for poll")?,
+                            poll_callback: poll_callback
+                                .context("LLVM Runtime callback missing for poll")?,
+                            safepoint_id,
+                            completed_work_units: completed_work,
+                            will_continue: false,
+                            label: format!("{}_return", block.id),
+                        },
+                    )?;
+                    let output = result_pointer.context("LLVM native result slot missing")?;
+                    builder.build_store(output, value)?;
+                    builder.build_return(Some(&context.i32_type().const_zero()))?;
+                } else {
+                    builder.build_return(Some(&value))?;
+                }
             }
             NativeTerminator::Unreachable { .. } => {
+                ensure!(
+                    !polling_entry,
+                    "LLVM polling-aware native F64 entries cannot contain unreachable CFG blocks"
+                );
                 builder.build_unreachable()?;
             }
         }
@@ -3946,12 +6456,136 @@ mod tests {
     use super::*;
     use ogma_core_ir::{EffectDefinition, Effects};
 
+    #[test]
+    fn compiler_construct_shape_uses_standard_same_constructor_new_target() {
+        let allocator = oxc_allocator::Allocator::default();
+        let source = ogma_frontend::SourceFile::new(
+            "ogm66-construct-probe",
+            "memory:///ogm66-construct-probe.js",
+            None,
+            "function construct(C, value) { return new C(value); }",
+        )
+        .expect("valid construct source");
+        let parsed = ogma_frontend::parse(
+            &allocator,
+            &source,
+            ogma_frontend::ParseRequestOptions::default(),
+        )
+        .expect("parse construct source");
+        let compiled = ogma_compiler::compile(&parsed).expect("compile construct source");
+        let construct = compiled
+            .functions
+            .iter()
+            .flat_map(|function| &function.function.blocks)
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| instruction.op == "js.construct")
+            .expect("compiler emits canonical js.construct");
+        assert_eq!(construct.operands.len(), 3);
+        assert_eq!(construct.operands[0], construct.operands[1]);
+        assert!(matches!(
+            construct.exception,
+            Some(ExceptionFlow::Propagate)
+        ));
+        let source_function = compiled
+            .functions
+            .iter()
+            .find(|function| function.function.name == "construct")
+            .expect("compiler retains the source-level constructor function");
+        assert!(
+            matches!(
+                lower_function(source_function).expect("source function remains valid"),
+                LoweringDecision::PortableFallback { .. }
+            ),
+            "source-level env.store/env.load operations must not be elided when admitting js.construct"
+        );
+    }
+
+    #[test]
+    fn standard_reentrant_construct_lowers_with_one_constructor_root_and_portable_new_target_miss()
+    {
+        let document =
+            load_fixture("benchmarks/backend-codegen/fixtures/ogm66-native-js-construct.json");
+        let LoweringDecision::Native { function } =
+            lower_function(&document).expect("lower standard new profile")
+        else {
+            panic!("standard same-constructor new profile should use the Runtime construct ABI");
+        };
+        let function = *function;
+        assert_eq!(function.parameters.len(), 3);
+        assert_eq!(function.gc_frame.root_slot_count, 4);
+        assert_eq!(function.return_type, NativeType::GcRef);
+        assert_eq!(
+            function.blocks[0].instructions[0].operation,
+            NativeOperation::JsConstruct {
+                constructor: "constructor".to_owned(),
+                arguments: vec!["numeric".to_owned(), "extra".to_owned()],
+            }
+        );
+        let entry = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FunctionEntry)
+            .expect("constructor entry map");
+        assert_eq!(entry.live_values, vec!["constructor", "extra", "numeric"]);
+
+        let mut custom_new_target = document.clone();
+        let construct = &mut custom_new_target.function.blocks[0].instructions[0];
+        construct.operands[1] = "numeric".to_owned();
+        let decision = lower_function(&custom_new_target)
+            .expect("unsupported custom newTarget remains a valid portable function");
+        assert!(
+            matches!(decision, LoweringDecision::PortableFallback { .. }),
+            "different constructor/newTarget must retain portable Runtime semantics"
+        );
+    }
+
     fn load_fixture(path: &str) -> FunctionDocument {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let raw = fs::read_to_string(manifest.join("../../").join(path)).unwrap();
         ogma_core_ir::parse_and_verify(&raw).unwrap()
     }
 
+    #[test]
+    fn dynamic_boxed_lexical_store_does_not_infer_f64_from_store_operand() {
+        let document =
+            load_fixture("tests/core-ir/fixtures/positive-dynamic-environment-store.json");
+        let (facts, binding_types) = analyse_value_facts(&document, false);
+
+        assert_eq!(
+            facts.get("number_value").map(|fact| fact.value_type),
+            Some(NativeType::F64)
+        );
+        assert!(!binding_types.contains_key("binding_value"));
+        assert!(
+            !facts.contains_key("stored_value"),
+            "a numeric store operand is not a proof that a Dynamic/Boxed lexical binding is F64"
+        );
+    }
+
+    #[test]
+    fn number_guarded_portable_fallback_reuses_backend_neutral_diagnostics() {
+        let document =
+            load_fixture("tests/core-ir/fixtures/positive-dynamic-environment-store.json");
+        let generic = lower_function(&document).expect("generic lowering succeeds");
+        let guarded =
+            lower_function_with_number_guard(&document).expect("Number-guarded lowering succeeds");
+        let codes = |decision: LoweringDecision| match decision {
+            LoweringDecision::PortableFallback { reasons } => reasons
+                .into_iter()
+                .map(|reason| reason.code)
+                .collect::<Vec<_>>(),
+            LoweringDecision::Native { .. } => {
+                panic!("dynamic lexical store must remain on portable OGMB")
+            }
+        };
+
+        assert_eq!(
+            codes(guarded),
+            codes(generic),
+            "a guarded profile must not add duplicate or profile-specific diagnostics when both lowerers reject the same function"
+        );
+    }
     fn folded_constant_document(operation: &str) -> FunctionDocument {
         assert!(matches!(
             operation,
@@ -5249,6 +7883,205 @@ mod tests {
     }
 
     #[test]
+    fn static_named_property_read_lowers_only_for_a_proven_object_reference() {
+        let source = include_str!("../fixtures/ogm65-native-gc-property-read.json");
+        let document = ogma_core_ir::parse_and_verify(source)
+            .expect("static named-property Core IR fixture must verify");
+        let decision = lower_function(&document).expect("lower static named-property read");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("proven ObjectRef static property read should use the Runtime helper profile");
+        };
+        let read = &function.blocks[0].instructions[0];
+        assert_eq!(read.core_ir_operation, "js.get_property");
+        assert_eq!(
+            read.operation,
+            NativeOperation::GetProperty {
+                object: "arg".to_owned(),
+                key: "score".to_owned(),
+                receiver_kind: NativeObjectKind::Object,
+            }
+        );
+        assert!(read.effects.may_allocate && read.effects.may_gc && read.effects.may_throw);
+        assert!(
+            read.effects.may_call_host && read.effects.may_reenter && read.effects.may_mutate_shape
+        );
+        assert!(!read.effects.may_suspend);
+        assert_eq!(read.effect_in.as_deref(), Some("e0"));
+        assert_eq!(read.effect_out.as_deref(), Some("e1"));
+        assert_eq!(read.exception, Some(ExceptionFlow::Propagate));
+        assert!(read.elided_effects.is_empty());
+        assert!(!read.exception_flow_elided);
+        assert_eq!(function.gc_frame.root_slot_count, 2);
+        assert_eq!(
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| map.live_slots.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0], vec![0], vec![1], vec![1], vec![]]
+        );
+        verify_native_function(&function)
+            .expect("verify named-property native Runtime-helper plan");
+    }
+
+    #[test]
+    fn static_named_property_write_lowers_only_for_a_proven_object_and_boxed_value() {
+        let source = include_str!("../fixtures/ogm65-native-gc-property-write.json");
+        let document = ogma_core_ir::parse_and_verify(source)
+            .expect("static named-property write fixture must verify");
+        let decision = lower_function(&document).expect("lower static named-property write");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("proven ObjectRef static property write should use the Runtime helper profile");
+        };
+        let write = &function.blocks[0].instructions[0];
+        assert_eq!(write.core_ir_operation, "js.set_property");
+        assert_eq!(
+            write.operation,
+            NativeOperation::SetProperty {
+                object: "arg".to_owned(),
+                value: "assigned".to_owned(),
+                key: "score".to_owned(),
+                receiver_kind: NativeObjectKind::Object,
+            }
+        );
+        assert!(write.effects.may_allocate && write.effects.may_gc && write.effects.may_throw);
+        assert!(
+            write.effects.may_call_host
+                && write.effects.may_reenter
+                && write.effects.may_mutate_shape
+        );
+        assert!(!write.effects.may_suspend);
+        assert_eq!(write.operands, vec!["arg", "assigned"]);
+        assert_eq!(write.effect_in.as_deref(), Some("e0"));
+        assert_eq!(write.effect_out.as_deref(), Some("e1"));
+        assert_eq!(write.exception, Some(ExceptionFlow::Propagate));
+        assert!(write.elided_effects.is_empty());
+        assert!(!write.exception_flow_elided);
+        assert_eq!(function.gc_frame.root_slot_count, 3);
+        assert_eq!(
+            function
+                .gc_frame
+                .safepoints
+                .iter()
+                .map(|map| map.live_slots.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0, 1], vec![0, 1], vec![2], vec![2], vec![]]
+        );
+        verify_native_function(&function).expect("verify named-property write Runtime-helper plan");
+    }
+
+    #[test]
+    fn dynamic_or_unproven_named_property_write_receivers_remain_portable() {
+        let source = include_str!("../fixtures/ogm65-native-gc-property-write.json");
+        let mut document = ogma_core_ir::parse_and_verify(source)
+            .expect("static property-write fixture must verify");
+        document.function.parameters[0].semantic_type = SemanticType::Dynamic;
+        document.function.parameters[0].representation = Representation::Boxed;
+        let binding = document
+            .function
+            .environment
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.id == "bind_arg")
+            .expect("receiver binding must exist");
+        binding.semantic_type = SemanticType::Dynamic;
+        binding.representation = Representation::Boxed;
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized).unwrap();
+        let LoweringDecision::PortableFallback { reasons } =
+            lower_function(&document).expect("analyze dynamic property-write receiver")
+        else {
+            panic!("unproven boxed receiver must remain on the portable Runtime path");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason.code == "native.property_write_guard_fallback"
+                && reason.operation.as_deref() == Some("js.set_property")
+                && reason.attributes.as_ref().is_some_and(|attributes| {
+                    attributes.get("key").and_then(JsonValue::as_str) == Some("score")
+                })
+        }));
+    }
+
+    #[test]
+    fn array_and_function_generic_object_refs_are_valid_property_receivers() {
+        let source = include_str!("../fixtures/ogm65-native-gc-property-read.json");
+        for semantic_type in [SemanticType::Array, SemanticType::Function] {
+            let mut document = ogma_core_ir::parse_and_verify(source)
+                .expect("static property-read fixture must verify");
+            document.function.parameters[0].semantic_type = semantic_type;
+            document.function.parameters[0].representation = Representation::ObjectRef;
+            let parameter_binding_id = document.function.parameters[0].binding.clone();
+            let parameter_binding = document
+                .function
+                .environment
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.id == parameter_binding_id)
+                .expect("parameter lexical binding must exist");
+            parameter_binding.semantic_type = semantic_type;
+            parameter_binding.representation = Representation::ObjectRef;
+            let serialized =
+                serde_json::to_string(&document).expect("serialize generic ObjectRef variant");
+            let document = ogma_core_ir::parse_and_verify(&serialized)
+                .expect("generic Array/Function ObjectRef remains valid Core IR");
+
+            let LoweringDecision::Native { function } =
+                lower_function(&document).expect("lower generic ObjectRef property read")
+            else {
+                panic!("{semantic_type:?} ObjectRef must remain an eligible object receiver");
+            };
+            assert!(matches!(
+                function.blocks[0].instructions[0].operation,
+                NativeOperation::GetProperty {
+                    receiver_kind: NativeObjectKind::Object,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn dynamic_or_unproven_named_property_receivers_remain_portable() {
+        let document = dynamic_property_access_document("js.get_property");
+        let LoweringDecision::PortableFallback { reasons } =
+            lower_function(&document).expect("analyze dynamic named property read")
+        else {
+            panic!("dynamic boxed receiver must remain on the portable Runtime path");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason.code == "native.object_shape_guard_fallback"
+                && reason.operation.as_deref() == Some("js.get_property")
+        }));
+    }
+
+    #[test]
+    fn oversized_static_property_keys_remain_portable() {
+        let mut document = ogma_core_ir::parse_and_verify(include_str!(
+            "../fixtures/ogm65-native-gc-property-read.json"
+        ))
+        .expect("property-read fixture must verify");
+        document.function.blocks[0].instructions[0]
+            .attributes
+            .insert(
+                "key".to_owned(),
+                JsonValue::String("x".repeat(MAX_C_PROPERTY_KEY_BYTES + 1)),
+            );
+        let serialized = serde_json::to_string(&document).unwrap();
+        let document = ogma_core_ir::parse_and_verify(&serialized)
+            .expect("Core IR allows the static key; native lowering enforces the ABI bound");
+        let LoweringDecision::PortableFallback { reasons } =
+            lower_function(&document).expect("analyze oversized static key")
+        else {
+            panic!("oversized property key must fail closed");
+        };
+        assert!(reasons.iter().any(|reason| {
+            reason.code == "native.object_shape_guard_fallback"
+                && reason.operation.as_deref() == Some("js.get_property")
+        }));
+    }
+
+    #[test]
     fn portable_fallback_diagnostics_preserve_original_effects_and_exception_flow() {
         let document = dynamic_numeric_arithmetic_document("js.add");
         let LoweringDecision::PortableFallback { reasons } = lower_function(&document).unwrap()
@@ -5270,6 +8103,83 @@ mod tests {
     }
 
     #[test]
+    fn verified_reentrant_js_call_lowers_only_through_the_shared_runtime_boundary() {
+        let document =
+            load_fixture("benchmarks/backend-codegen/fixtures/ogm66-native-js-call.json");
+        let decision = lower_function(&document).expect("lower narrow Core IR js.call");
+        let LoweringDecision::Native { function } = decision else {
+            panic!("narrow Runtime-backed js.call should have an explicit native boundary plan");
+        };
+        let function = *function;
+        assert_eq!(function.parameters.len(), 4);
+        assert!(
+            function
+                .parameters
+                .iter()
+                .all(|parameter| parameter.value_type == NativeType::GcRef)
+        );
+        assert_eq!(function.return_type, NativeType::GcRef);
+        assert_eq!(function.gc_frame.root_slot_count, 5);
+        let instruction = &function.blocks[0].instructions[0];
+        assert_eq!(instruction.core_ir_operation, "js.call");
+        assert_eq!(
+            instruction.operation,
+            NativeOperation::JsCall {
+                callee: "callee".to_owned(),
+                this_value: "receiver".to_owned(),
+                arguments: vec!["numeric".to_owned(), "extra".to_owned()],
+            }
+        );
+        assert!(instruction.elided_effects.is_empty());
+        assert!(!instruction.exception_flow_elided);
+        let entry = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FunctionEntry)
+            .expect("entry root map");
+        let before = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == native_gc_liveness::NativeGcSafepointKind::InstructionBefore
+                    && map.instruction_id.as_deref() == Some("invoke_dynamic")
+            })
+            .expect("pre-call root map");
+        let after = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| {
+                map.kind == native_gc_liveness::NativeGcSafepointKind::InstructionAfter
+                    && map.instruction_id.as_deref() == Some("invoke_dynamic")
+            })
+            .expect("post-call result root map");
+        let returned = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FunctionReturn)
+            .expect("return root map");
+        let cleanup = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .find(|map| map.kind == native_gc_liveness::NativeGcSafepointKind::FrameCleanup)
+            .expect("cleanup root map");
+        assert_eq!(
+            entry.live_values,
+            vec!["callee", "extra", "numeric", "receiver"]
+        );
+        assert_eq!(before.live_values, entry.live_values);
+        assert_eq!(after.live_values, vec!["call_result"]);
+        assert_eq!(returned.live_values, vec!["call_result"]);
+        assert!(cleanup.live_values.is_empty());
+        verify_native_function(&function).expect("native call boundary plan passes verifier");
+    }
+
+    #[test]
     fn dynamic_calls_closures_host_and_exceptions_fail_closed_to_portable() {
         for path in [
             "tests/core-ir/fixtures/positive-dynamic-exception.json",
@@ -5287,6 +8197,49 @@ mod tests {
                 "{path} must remain on portable OGMB"
             );
         }
+    }
+
+    #[test]
+    fn static_reentrant_host_call_lowers_to_collision_checked_native_capability_plan() {
+        let document =
+            load_fixture("benchmarks/backend-codegen/fixtures/ogm66-native-host-call.json");
+        let function = match lower_function(&document).unwrap() {
+            LoweringDecision::Native { function } => *function,
+            LoweringDecision::PortableFallback { reasons } => {
+                panic!("bounded static host.call profile unexpectedly fell back: {reasons:?}")
+            }
+        };
+        assert_eq!(function.blocks.len(), 1);
+        assert_eq!(function.blocks[0].instructions.len(), 1);
+        let instruction = &function.blocks[0].instructions[0];
+        assert_eq!(instruction.core_ir_operation, "host.call");
+        let NativeOperation::HostCall {
+            capability,
+            capability_identity,
+            arguments,
+        } = &instruction.operation
+        else {
+            panic!("static host.call did not lower to NativeOperation::HostCall")
+        };
+        assert_eq!(capability, "native.host.echo");
+        assert_eq!(
+            *capability_identity,
+            ogma_embedding::stable_host_capability_identity("native.host.echo")
+        );
+        assert_eq!(arguments, &["arg".to_owned()]);
+        assert_eq!(instruction.result_type, NativeType::GcRef);
+        assert!(instruction.effects.may_call_host);
+        assert!(instruction.effects.may_reenter);
+        assert!(instruction.effects.may_allocate);
+        assert!(instruction.effects.may_gc);
+        assert!(instruction.effects.may_throw);
+        assert!(!instruction.effects.may_suspend);
+        assert!(matches!(
+            instruction.exception,
+            Some(ExceptionFlow::Propagate)
+        ));
+        verify_native_function(&function)
+            .expect("host-call native plan passes structural verification");
     }
 
     #[test]

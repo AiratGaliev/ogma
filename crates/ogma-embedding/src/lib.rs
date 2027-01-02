@@ -22,8 +22,8 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,7 @@ pub use ogma_interpreter::{
     ExecutionPollError, ExecutionReport, Host, HostCallCompletion, HostCallContext, HostCallRoot,
     HostError, InstructionLocation, InterpreterError, ModuleDescriptor, ModuleExport,
     ModuleExportKind, ModuleImport, ModuleImportKind, NoHost, PromiseReaction, ScopedHostValue,
+    stable_host_capability_identity,
 };
 
 #[cfg(any(debug_assertions, feature = "debugger"))]
@@ -87,10 +88,17 @@ use ogma_runtime::{
     ScopeToken,
 };
 
+static NATIVE_DISPATCH_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn native_dispatch_trace_enabled() -> bool {
+    *NATIVE_DISPATCH_TRACE_ENABLED
+        .get_or_init(|| std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some())
+}
+
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
 /// ABI minor version implemented by this crate.
-pub const ABI_MINOR: u16 = 4;
+pub const ABI_MINOR: u16 = 8;
 /// ABI patch version implemented by this crate.
 pub const ABI_PATCH: u16 = 0;
 
@@ -112,6 +120,14 @@ pub const FEATURE_EXECUTION_CALLS: u64 = 1 << 6;
 pub const FEATURE_NATIVE_EXECUTION_POLLS: u64 = 1 << 7;
 /// Feature bit for safe-point debugger polls in debug/development builds.
 pub const FEATURE_NATIVE_DEBUGGER_POLLS: u64 = 1 << 8;
+/// Feature bit for callback-scoped static named-property reads from native code.
+pub const FEATURE_PROPERTY_READS: u64 = 1 << 9;
+/// Feature bit for callback-scoped static named-property writes from native code.
+pub const FEATURE_PROPERTY_WRITES: u64 = 1 << 10;
+/// Feature bit for reentrant native-to-interpreter JavaScript constructor calls.
+pub const FEATURE_EXECUTION_CONSTRUCTS: u64 = 1 << 11;
+/// Feature bit for statically linked native host-capability calls through the canonical Runtime registry.
+pub const FEATURE_HOST_CAPABILITY_CALLS: u64 = 1 << 12;
 
 /// Maximum arity accepted by the first production native F64 profile.
 pub const MAX_NATIVE_F64_ARGUMENTS: usize = 16;
@@ -127,6 +143,10 @@ pub const ABI_FEATURES: u64 = FEATURE_OPAQUE_HANDLES
     | FEATURE_NATIVE_ROOT_FRAMES
     | FEATURE_EXECUTION_CALLS
     | FEATURE_NATIVE_EXECUTION_POLLS
+    | FEATURE_PROPERTY_READS
+    | FEATURE_PROPERTY_WRITES
+    | FEATURE_EXECUTION_CONSTRUCTS
+    | FEATURE_HOST_CAPABILITY_CALLS
     | if cfg!(any(debug_assertions, feature = "debugger")) {
         FEATURE_NATIVE_DEBUGGER_POLLS
     } else {
@@ -137,6 +157,8 @@ const DESCRIPTOR_VERSION: u16 = 1;
 const MAX_HOST_NAME_BYTES: usize = 128;
 const MAX_HOST_ARGUMENTS: usize = 4096;
 const MAX_C_CALLBACK_HANDLES: usize = 4096;
+/// Maximum UTF-8 byte length of one static property key passed through the native ABI.
+pub const MAX_C_PROPERTY_KEY_BYTES: usize = 4096;
 const KNOWN_EFFECTS: u32 = EFFECT_MAY_ALLOCATE
     | EFFECT_MAY_GC
     | EFFECT_MAY_THROW
@@ -2072,6 +2094,34 @@ impl Context<'_> {
             .register_native_f64_function(descriptor, callback)
     }
 
+    /// Registers a generated F64 native entry that polls the shared Runtime from inside code.
+    pub fn register_native_f64_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.host_functions
+            .register_native_f64_polling_function(descriptor, callback)
+    }
+
+    /// Registers a version-2 native F64 entry with explicit OGM-65 safepoint identities.
+    pub fn register_native_f64_debug_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.host_functions
+            .register_native_f64_debug_polling_function(descriptor, callback)
+    }
+
     /// Registers an asynchronous Rust host function that returns a Promise.
     pub fn register_async_host_function<F>(
         &self,
@@ -2641,6 +2691,21 @@ impl Context<'_> {
         }
     }
 
+    /// Performs ordinary property assignment with the supplied object as receiver.
+    ///
+    /// Unlike define_own_data_property, this preserves existing non-configurable
+    /// property attributes and updates a writable data property as JavaScript
+    /// assignment does (for example, replacing an ordinary function's prototype).
+    pub fn set_property(
+        &mut self,
+        object: Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let key = self.runtime.heap.intern_property_key(name)?;
+        self.runtime.heap.set_property_or_throw(object, key, value)
+    }
+
     /// Reads an own or inherited data property by static name.
     pub fn get_property(&mut self, object: Value, name: &str) -> Result<Value, HeapError> {
         let key = self.runtime.heap.intern_property_key(name)?;
@@ -2957,6 +3022,8 @@ pub enum HostRegistrationError {
     DuplicateFunctionId,
     /// Function name is already registered in this table.
     DuplicateName,
+    /// A different capability has the same stable native-call identity.
+    DuplicateCapabilityIdentity,
     /// Slot is stale or belongs to another registry.
     StaleSlot,
     /// A callback is active; unregister may be retried after it returns.
@@ -3064,7 +3131,7 @@ pub struct OgmaNativeSafepointMapV1 {
     pub live_slots: *const u32,
 }
 
-/// One managed value published into a native shadow-root slot.
+/// One boxed live JavaScript value published into a native shadow-root slot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OgmaNativeRootSlotV1 {
@@ -3072,7 +3139,7 @@ pub struct OgmaNativeRootSlotV1 {
     pub slot: u32,
     /// Reserved; must be zero.
     pub reserved: u32,
-    /// Opaque callback-scoped managed value handle.
+    /// Opaque callback-scoped JavaScript value handle; only managed references are traced by the Heap.
     pub value: OgmaHandle,
 }
 
@@ -3115,16 +3182,20 @@ pub const COMPLETION_RETURN: u32 = 2;
 pub const COMPLETION_BREAK: u32 = 3;
 /// Completion kind for a JavaScript continue completion.
 pub const COMPLETION_CONTINUE: u32 = 4;
+/// Completion kind for an interrupted synchronous host callback (ABI 1.8+).
+/// The reserved field carries one EXECUTION_INTERRUPTION_* reason and value must be zero.
+pub const COMPLETION_INTERRUPTED: u32 = 5;
 
 /// C-compatible completion carrying an opaque Runtime value.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OgmaCompletion {
-    /// One of the COMPLETION_* tags.
+    /// One of the COMPLETION_* tags. COMPLETION_INTERRUPTED requires ABI 1.8+.
     pub kind: u32,
-    /// Reserved; must be zero.
+    /// Zero except for ABI 1.8+ COMPLETION_INTERRUPTED, where it carries the
+    /// EXECUTION_INTERRUPTION_* reason.
     pub reserved: u32,
-    /// Opaque completion value.
+    /// Opaque completion value; must be zero for COMPLETION_INTERRUPTED.
     pub value: OgmaHandle,
 }
 
@@ -3557,12 +3628,10 @@ unsafe fn collect_native_root_values(
         let value = runtime
             .resolve_temp_handle(host_context, context, entry.value)
             .map_err(|_| OgmaStatus::STALE_HANDLE)?;
-        if !matches!(
-            value.value_type(),
-            ValueType::String | ValueType::Object | ValueType::Function
-        ) {
-            return Err(OgmaStatus::TYPE_MISMATCH);
-        }
+        // The root map describes live boxed SSA values, not a promise that
+        // every value is a GC cell. The shared Heap traces only Values whose
+        // tagged representation carries a managed reference; immediate
+        // Number/Boolean/null/undefined values remain valid live slots too.
         values.push((entry.slot, value));
     }
     Ok(values)
@@ -3816,6 +3885,12 @@ pub unsafe extern "C" fn ogma_native_frame_poll(
         };
         // SAFETY: caller supplied writable output storage.
         unsafe { out_interruption.write(interruption) };
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        if reason.is_none() {
+            host_context
+                .debug_native_safepoint_if_registered(native_frame.function_id, safepoint)
+                .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        }
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -4035,7 +4110,7 @@ pub unsafe extern "C" fn ogma_context_release_value(
     }
 }
 
-/// Creates a callback-scoped handle for one managed value in an active native frame.
+/// Creates a callback-scoped handle for one boxed value in an active native frame slot.
 ///
 /// This helper lets inspection tools verify that published roots remain
 /// resolvable while native execution is paused or after a forced collection.
@@ -4155,8 +4230,9 @@ pub unsafe extern "C" fn ogma_context_get_this_value(
 /// OGMA_STATUS_OK and must not be interpreted as an ABI transport failure.
 ///
 /// Returned/throw values are callback-scoped handles. Native callers must
-/// publish retained managed values into their active native shadow-root frame
-/// before another allocation, collection or reentrant call.
+/// publish each retained live boxed value into its active native shadow-root
+/// frame before another allocation, collection or reentrant call; the Heap
+/// traces it only when the value carries a managed reference.
 ///
 /// # Safety
 /// runtime/context identify the active callback. arguments is readable for
@@ -4250,6 +4326,209 @@ pub unsafe extern "C" fn ogma_context_call(
     }
 }
 
+/// Invokes a statically linked host capability during an active C host callback.
+///
+/// This is additive ABI 1.8. The capability identity is the stable FNV-1a hash
+/// of the exact registered UTF-8 capability name. Resolution happens only in
+/// the active Context's existing HostFunctionRegistry; capability masks and
+/// MAY_REENTER effects are revalidated for every call. Return, Throw and
+/// Interrupted use the separate versioned completion record.
+///
+/// Arguments and returned/throw values are callback-scoped handles. Native
+/// callers must publish retained managed values in their exact live root map
+/// before another allocation, collection or reentrant call.
+///
+/// # Safety
+/// runtime/context identify the active callback. arguments is readable for
+/// arguments_len handles (or null when the length is zero), and out_completion
+/// is writable and aligned for one OgmaExecutionCompletionV1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_host_call(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    capability_identity: u64,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if out_completion.is_null()
+        || arguments_len > MAX_C_CALLBACK_HANDLES
+        || (arguments_len != 0 && arguments.is_null())
+        || capability_identity == 0
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: supplied by the active host callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let handles: &[OgmaHandle] = if arguments_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees this pointer is readable for the length.
+            unsafe { std::slice::from_raw_parts(arguments, arguments_len) }
+        };
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(arguments_len)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        for handle in handles {
+            values.push(
+                runtime
+                    .resolve_temp_handle(host_context, context, *handle)
+                    .map_err(host_error_to_status)?,
+            );
+        }
+        let completion = host_context
+            .call_host_capability(capability_identity, &values)
+            .map_err(host_error_to_status)?;
+        let mut result = OgmaExecutionCompletionV1 {
+            struct_size: std::mem::size_of::<OgmaExecutionCompletionV1>() as u32,
+            ..OgmaExecutionCompletionV1::default()
+        };
+        match completion {
+            HostCallCompletion::Normal(value) => {
+                result.kind = EXECUTION_COMPLETION_RETURN;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            HostCallCompletion::Throw(value) => {
+                result.kind = EXECUTION_COMPLETION_THROW;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            HostCallCompletion::Interrupted(reason) => {
+                result.kind = EXECUTION_COMPLETION_INTERRUPTED;
+                result.interruption = match reason {
+                    ExecutionInterruption::FuelExhausted => EXECUTION_INTERRUPTION_FUEL_EXHAUSTED,
+                    ExecutionInterruption::Cancelled => EXECUTION_INTERRUPTION_CANCELLED,
+                    ExecutionInterruption::DeadlineExceeded => {
+                        EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED
+                    }
+                };
+            }
+        }
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_completion.write(result) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Constructs a JavaScript Function during an active C host callback.
+///
+/// This is additive ABI 1.7. The constructor must be an ordinary or registered
+/// host Function; non-constructable values and arrow functions produce a
+/// JavaScript TypeError Throw completion. Its prototype is used for the new
+/// instance, the constructor executes with that instance as this, and an
+/// object/function return overrides the instance while a primitive return does
+/// not. Return, Throw and Interrupted remain separate completion kinds.
+///
+/// Callee, arguments, and the completion value are callback-scoped handles.
+/// Native callers must keep arguments in their exact live shadow-root map across
+/// this call and publish any returned managed handle before another allocating
+/// operation or collection.
+///
+/// # Safety
+/// runtime/context identify the active callback. arguments is readable for
+/// arguments_len handles (or null when the length is zero), and out_completion
+/// is writable and aligned for one OgmaExecutionCompletionV1.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_construct(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    constructor: OgmaHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if out_completion.is_null()
+        || arguments_len > MAX_C_CALLBACK_HANDLES
+        || (arguments_len != 0 && arguments.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: supplied by the active host callback.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let constructor = runtime
+            .resolve_temp_handle(host_context, context, constructor)
+            .map_err(host_error_to_status)?;
+        let handles: &[OgmaHandle] = if arguments_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees this pointer is readable for the length.
+            unsafe { std::slice::from_raw_parts(arguments, arguments_len) }
+        };
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(arguments_len)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        for handle in handles {
+            values.push(
+                runtime
+                    .resolve_temp_handle(host_context, context, *handle)
+                    .map_err(host_error_to_status)?,
+            );
+        }
+
+        let completion = match host_context.construct_function(constructor, &values) {
+            Ok(completion) => completion,
+            Err(InterpreterError::Runtime(HeapError::NotCallable)) => {
+                // Non-constructable Function objects and non-Function values
+                // are JavaScript TypeError completions, not transport failures.
+                // Keep the distinction for native callers using try/catch.
+                match host_context.type_error("value is not a constructor") {
+                    HostError::Throw(value) => ExecutionCompletion::Throw(value),
+                    error => return Err(host_error_to_status(error)),
+                }
+            }
+            Err(error) => return Err(interpreter_error_to_status(error)),
+        };
+        let mut result = OgmaExecutionCompletionV1 {
+            struct_size: std::mem::size_of::<OgmaExecutionCompletionV1>() as u32,
+            ..OgmaExecutionCompletionV1::default()
+        };
+        match completion {
+            ExecutionCompletion::Return(value) => {
+                result.kind = EXECUTION_COMPLETION_RETURN;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            ExecutionCompletion::Throw(value) => {
+                result.kind = EXECUTION_COMPLETION_THROW;
+                result.value = runtime
+                    .create_temp_handle(host_context, context, value)
+                    .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+            }
+            ExecutionCompletion::Interrupted(reason) => {
+                result.kind = EXECUTION_COMPLETION_INTERRUPTED;
+                result.interruption = match reason {
+                    ExecutionInterruption::FuelExhausted => EXECUTION_INTERRUPTION_FUEL_EXHAUSTED,
+                    ExecutionInterruption::Cancelled => EXECUTION_INTERRUPTION_CANCELLED,
+                    ExecutionInterruption::DeadlineExceeded => {
+                        EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED
+                    }
+                };
+            }
+        }
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_completion.write(result) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
 /// Creates a managed JavaScript Object during an active C host callback.
 ///
 /// # Safety
@@ -4276,6 +4555,145 @@ pub unsafe extern "C" fn ogma_context_create_object(
             .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         // SAFETY: caller supplied writable output storage.
         unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+fn native_property_read_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::NotObject | HeapError::InvalidObjectKind => OgmaStatus::TYPE_MISMATCH,
+        other => native_heap_status(other),
+    }
+}
+
+fn native_property_write_status(error: HeapError) -> OgmaStatus {
+    match error {
+        HeapError::NotObject | HeapError::InvalidObjectKind => OgmaStatus::TYPE_MISMATCH,
+        other => native_heap_status(other),
+    }
+}
+
+/// Reads a named JavaScript property through the active Runtime.
+///
+/// The key is UTF-8 text with an explicit byte length. The Runtime performs
+/// ordinary property-key interning and prototype-chain lookup; native code
+/// never reads managed object layouts directly. Accessor/Proxy/primitive
+/// boxing support remains exactly that of the active Runtime object model.
+///
+/// # Safety
+/// runtime and context identify the active owner-thread callback. object must
+/// point to a readable callback-scoped handle, key_utf8 must point to key_len
+/// readable bytes (or may be null only when key_len is zero), and out_value
+/// must point to writable, properly aligned storage for one OgmaHandle. Keys
+/// longer than MAX_C_PROPERTY_KEY_BYTES are rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_get_property(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    object: *const OgmaHandle,
+    key_utf8: *const u8,
+    key_len: usize,
+    out_value: *mut OgmaHandle,
+) -> OgmaStatus {
+    if context.is_null()
+        || object.is_null()
+        || out_value.is_null()
+        || key_len > MAX_C_PROPERTY_KEY_BYTES
+        || (key_len != 0 && key_utf8.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and object handle records.
+        let context = unsafe { *context };
+        let object_handle = unsafe { *object };
+        let key_bytes: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees the key buffer is readable for key_len bytes.
+            unsafe { std::slice::from_raw_parts(key_utf8, key_len) }
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: supplied by the active callback and checked against the active Context.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let object = runtime
+            .resolve_temp_handle(host_context, context, object_handle)
+            .map_err(host_error_to_status)?;
+        let value = host_context
+            .read_property(object, key)
+            .map_err(native_property_read_status)?;
+        let handle = runtime
+            .create_temp_handle(host_context, context, value)
+            .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        // SAFETY: caller provided writable output storage.
+        unsafe { out_value.write(handle) };
+        Ok::<_, OgmaStatus>(())
+    }));
+    match result {
+        Ok(Ok(())) => OgmaStatus::OK,
+        Ok(Err(status)) => status,
+        Err(_) => OgmaStatus::PANIC,
+    }
+}
+
+/// Writes a named JavaScript property through the active Runtime.
+///
+/// The helper uses the same property descriptor, prototype and mutation
+/// semantics as the portable interpreter. The receiver and assigned value
+/// remain callback-scoped opaque handles; native code never accesses object
+/// layouts or property storage directly. The value handle is borrowed and is
+/// not consumed by this operation.
+///
+/// # Safety
+/// runtime/context identify the active owner-thread callback. object and
+/// value point to readable callback-scoped handles. key_utf8 points to
+/// key_len readable bytes (or may be null only when key_len is zero). Keys
+/// longer than MAX_C_PROPERTY_KEY_BYTES are rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ogma_context_set_property(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    object: *const OgmaHandle,
+    value: *const OgmaHandle,
+    key_utf8: *const u8,
+    key_len: usize,
+) -> OgmaStatus {
+    if context.is_null()
+        || object.is_null()
+        || value.is_null()
+        || key_len > MAX_C_PROPERTY_KEY_BYTES
+        || (key_len != 0 && key_utf8.is_null())
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides readable Context and callback-scoped handle records.
+        let context = unsafe { *context };
+        let object_handle = unsafe { *object };
+        let value_handle = unsafe { *value };
+        let key_bytes: &[u8] = if key_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees the key buffer is readable for key_len bytes.
+            unsafe { std::slice::from_raw_parts(key_utf8, key_len) }
+        };
+        let key = std::str::from_utf8(key_bytes).map_err(|_| OgmaStatus::INVALID_ARGUMENT)?;
+        // SAFETY: supplied by the active callback and checked against the active Context.
+        let (runtime, host_context) = unsafe { active_c_host_context(runtime, context)? };
+        let object = runtime
+            .resolve_temp_handle(host_context, context, object_handle)
+            .map_err(host_error_to_status)?;
+        let value = runtime
+            .resolve_temp_handle(host_context, context, value_handle)
+            .map_err(host_error_to_status)?;
+        host_context
+            .write_property(object, key, value)
+            .map_err(native_property_write_status)?;
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -4556,6 +4974,7 @@ enum HostHandler {
 
 #[derive(Clone, Copy)]
 struct CHostHandler {
+    abi_minor: u16,
     signature: u32,
     signature_id: u64,
     effects: u32,
@@ -4581,6 +5000,7 @@ struct RegistryState {
     slots: Vec<HostSlotCell>,
     by_id: HashMap<u64, usize>,
     by_name: HashMap<String, usize>,
+    by_capability_identity: HashMap<u64, usize>,
     native_f64_by_function: HashMap<String, RegisteredNativeF64Function>,
     table_version: u64,
 }
@@ -4604,7 +5024,7 @@ pub(crate) struct QueuedPromiseReaction {
     accounting: ogma_runtime::ExternalMemoryCharge,
 }
 
-/// Static descriptor for one application-linked, pure Number/F64 native function.
+/// Static descriptor for one application-linked scalar Number/F64 native function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeF64FunctionDescriptor {
     /// Stable Core IR function identity used by the VM call dispatcher.
@@ -4613,8 +5033,20 @@ pub struct NativeF64FunctionDescriptor {
     pub function_name: String,
     /// Exact number of Number arguments required by the native entry.
     pub argument_count: usize,
-    /// Deterministic Core IR work units charged to the shared Runtime on completion.
+    /// Maximum logical work units between Runtime polls for the polling ABI; total
+    /// compiler-accounted work for the legacy one-shot ABI.
     pub work_units: u64,
+    /// Stable function-local OGM-65 entry safepoint ID.
+    pub entry_safepoint_id: u32,
+    /// Stable function-local OGM-65 safepoint IDs emitted by the polling-aware object.
+    ///
+    /// Version-1 polling entries use only the entry ID. Debug-capable version-2
+    /// entries provide every entry, CFG-edge and return poll ID from the verified
+    /// Core IR native frame plan.
+    pub safepoint_ids: Vec<u32>,
+    /// Optional OGM-69 metadata registered into DebuggerSession before debug execution.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub native_debug_function: Option<NativeDebugFunction>,
 }
 
 impl NativeF64FunctionDescriptor {
@@ -4631,16 +5063,307 @@ impl NativeF64FunctionDescriptor {
             function_name: function_name.into(),
             argument_count,
             work_units,
+            entry_safepoint_id: 0,
+            safepoint_ids: vec![0],
+            #[cfg(any(debug_assertions, feature = "debugger"))]
+            native_debug_function: None,
         }
+    }
+
+    /// Attaches the verified OGM-69 source ranges and exact OGM-65 poll offsets to this entry.
+    ///
+    /// The embedding Host registers this metadata into each DebuggerSession before
+    /// activation. A v2 native entry without this metadata is kept portable while debugging.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    #[must_use]
+    pub fn with_native_debug_function(mut self, function: NativeDebugFunction) -> Self {
+        self.native_debug_function = Some(function);
+        self
+    }
+
+    /// Adds the exact verified OGM-65 entry and poll IDs used by a version-2 polling entry.
+    ///
+    /// IDs must be strictly increasing. The entry ID must occur in the list and is
+    /// polled first; Runtime registration revalidates the complete map.
+    #[must_use]
+    pub fn with_safepoint_ids(
+        mut self,
+        entry_safepoint_id: u32,
+        mut safepoint_ids: Vec<u32>,
+    ) -> Self {
+        safepoint_ids.sort_unstable();
+        self.entry_safepoint_id = entry_safepoint_id;
+        self.safepoint_ids = safepoint_ids;
+        self
+    }
+
+    /// Returns the stable numeric identity shared with NativeDebugFunction metadata.
+    #[must_use]
+    pub fn native_function_identity(&self) -> u64 {
+        stable_native_function_identity(&self.function_id)
     }
 }
 
+/// Status returned by a generated polling-aware native F64 entry.
+pub const NATIVE_F64_ENTRY_RETURNED: u32 = 0;
+/// The shared instruction/fuel budget interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_FUEL_EXHAUSTED: u32 = 1;
+/// The shared cancellation token interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_CANCELLED: u32 = 2;
+/// The shared deadline interrupted a native F64 entry.
+pub const NATIVE_F64_ENTRY_DEADLINE_EXCEEDED: u32 = 3;
+/// The generated entry violated the polling contract or the poll callback failed.
+pub const NATIVE_F64_ENTRY_POLL_FAILED: u32 = 4;
+
+/// Version-1 C callback type for generated polling-aware native F64 entries.
+pub type NativeF64PollCallback = unsafe extern "C" fn(*mut c_void, u64, u32) -> u32;
+
+/// Version-2 C callback type that also publishes the exact OGM-65 safepoint ID.
+pub type NativeF64DebugPollCallback = unsafe extern "C" fn(*mut c_void, u32, u64, u32) -> u32;
+
 type NativeF64Callback = dyn Fn(&[f64]) -> f64 + 'static;
+type NativeF64PollingCallback = dyn Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+    + 'static;
+
+#[derive(Clone)]
+enum RegisteredNativeF64Callback {
+    /// Legacy one-shot entry; its fixed work bound is charged when it returns.
+    Complete(Rc<NativeF64Callback>),
+    /// Version-1 generated entry with budget/cancellation polls but no source debug IDs.
+    Polling(Rc<NativeF64PollingCallback>),
+    /// Version-2 generated entry with exact OGM-65 safepoint IDs for native debugging.
+    DebugPolling(Rc<NativeF64PollingCallback>),
+}
 
 #[derive(Clone)]
 struct RegisteredNativeF64Function {
     descriptor: NativeF64FunctionDescriptor,
-    callback: Rc<NativeF64Callback>,
+    callback: RegisteredNativeF64Callback,
+}
+
+/// Synchronous, callback-scoped access to the active native F64 execution budget.
+///
+/// The value is created by the embedding Runtime immediately before calling a
+/// registered polling-aware native entry. Its opaque pointer is valid only until
+/// that entry returns, on the current owner thread. Generated code must not retain
+/// it, transfer it to another thread, or call the poll callback after returning.
+pub struct NativeF64ExecutionContext {
+    host_context: *mut c_void,
+    native_frame: NativeFrameToken,
+    maximum_work_units: u64,
+    function_identity: u64,
+    debugger_attached: bool,
+    entry_safepoint_id: u32,
+    allowed_safepoints: Vec<u32>,
+    entry_poll_seen: bool,
+    final_poll_seen: bool,
+    last_poll_status: u32,
+    _thread_affinity: PhantomData<Rc<()>>,
+}
+
+impl NativeF64ExecutionContext {
+    fn new(
+        context: &mut HostCallContext<'_>,
+        native_frame: NativeFrameToken,
+        maximum_work_units: u64,
+        function_identity: u64,
+        debugger_attached: bool,
+        entry_safepoint_id: u32,
+        allowed_safepoints: Vec<u32>,
+    ) -> Self {
+        Self {
+            host_context: (context as *mut HostCallContext<'_>).cast(),
+            native_frame,
+            maximum_work_units,
+            function_identity,
+            debugger_attached,
+            entry_safepoint_id,
+            allowed_safepoints,
+            entry_poll_seen: false,
+            final_poll_seen: false,
+            last_poll_status: NATIVE_F64_ENTRY_POLL_FAILED,
+            _thread_affinity: PhantomData,
+        }
+    }
+
+    /// Returns the poll callback that generated code must call at function entry,
+    /// after each bounded CFG block/edge, and before a normal return.
+    #[must_use]
+    pub const fn poll_callback() -> NativeF64PollCallback {
+        native_f64_poll_callback
+    }
+
+    /// Returns the version-2 poll callback that carries exact OGM-65 safepoint IDs.
+    #[must_use]
+    pub const fn debug_poll_callback() -> NativeF64DebugPollCallback {
+        native_f64_debug_poll_callback
+    }
+
+    /// Indicates whether this entry is executing inside an active DebuggerSession.
+    #[must_use]
+    pub const fn debugger_attached(&self) -> bool {
+        self.debugger_attached
+    }
+
+    /// Returns this callback-scoped context as opaque C user data.
+    ///
+    /// # Safety
+    ///
+    /// The pointer may be passed only to the poll callback returned by
+    /// [`Self::poll_callback`] and only during the synchronous native entry that
+    /// received it. It must not be stored or used after that entry returns.
+    #[must_use]
+    pub unsafe fn as_opaque_ptr(&mut self) -> *mut c_void {
+        (self as *mut Self).cast()
+    }
+
+    /// Validates the native entry's terminal status and converts it to a Runtime
+    /// completion. A normal return is accepted only after an entry poll and a final
+    /// `will_continue = 0` poll; an interruption is accepted only when it matches
+    /// the exact interruption returned by the most recent poll.
+    pub fn finish_entry(&self, status: u32, value: f64) -> Result<HostCallCompletion, HostError> {
+        if !self.entry_poll_seen || self.host_context.is_null() {
+            return Err(HostError::CallbackFailed);
+        }
+        match status {
+            NATIVE_F64_ENTRY_RETURNED
+                if self.final_poll_seen && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED =>
+            {
+                Ok(HostCallCompletion::Normal(Value::number(value)))
+            }
+            NATIVE_F64_ENTRY_FUEL_EXHAUSTED
+            | NATIVE_F64_ENTRY_CANCELLED
+            | NATIVE_F64_ENTRY_DEADLINE_EXCEEDED
+                if self.last_poll_status == status && !self.final_poll_seen =>
+            {
+                let interruption = match status {
+                    NATIVE_F64_ENTRY_FUEL_EXHAUSTED => ExecutionInterruption::FuelExhausted,
+                    NATIVE_F64_ENTRY_CANCELLED => ExecutionInterruption::Cancelled,
+                    NATIVE_F64_ENTRY_DEADLINE_EXCEEDED => ExecutionInterruption::DeadlineExceeded,
+                    _ => unreachable!("status was checked above"),
+                };
+                Ok(HostCallCompletion::Interrupted(interruption))
+            }
+            _ => Err(HostError::CallbackFailed),
+        }
+    }
+
+    fn poll(&mut self, completed_work_units: u64, will_continue: u32) -> u32 {
+        self.poll_internal(0, completed_work_units, will_continue, false)
+    }
+
+    fn poll_with_safepoint(
+        &mut self,
+        safepoint_id: u32,
+        completed_work_units: u64,
+        will_continue: u32,
+    ) -> u32 {
+        self.poll_internal(safepoint_id, completed_work_units, will_continue, true)
+    }
+
+    fn poll_internal(
+        &mut self,
+        safepoint_id: u32,
+        completed_work_units: u64,
+        will_continue: u32,
+        service_debugger: bool,
+    ) -> u32 {
+        if self.host_context.is_null()
+            || will_continue > 1
+            || self.final_poll_seen
+            || self
+                .allowed_safepoints
+                .binary_search(&safepoint_id)
+                .is_err()
+        {
+            return NATIVE_F64_ENTRY_POLL_FAILED;
+        }
+        if !self.entry_poll_seen {
+            if safepoint_id != self.entry_safepoint_id
+                || completed_work_units != 0
+                || will_continue != 1
+            {
+                return NATIVE_F64_ENTRY_POLL_FAILED;
+            }
+            self.entry_poll_seen = true;
+        } else if completed_work_units == 0 || completed_work_units > self.maximum_work_units {
+            return NATIVE_F64_ENTRY_POLL_FAILED;
+        }
+
+        // SAFETY: the Runtime callback owns this HostCallContext for the complete
+        // synchronous native entry; the opaque pointer cannot outlive that call.
+        let context = unsafe { &mut *self.host_context.cast::<HostCallContext<'_>>() };
+        if context
+            .publish_native_safepoint(self.native_frame, safepoint_id, &[])
+            .is_err()
+        {
+            self.last_poll_status = NATIVE_F64_ENTRY_POLL_FAILED;
+            return self.last_poll_status;
+        }
+        let interruption = context.poll_native_execution(completed_work_units, will_continue != 0);
+        self.last_poll_status = match interruption {
+            Ok(None) => NATIVE_F64_ENTRY_RETURNED,
+            Ok(Some(ExecutionInterruption::FuelExhausted)) => NATIVE_F64_ENTRY_FUEL_EXHAUSTED,
+            Ok(Some(ExecutionInterruption::Cancelled)) => NATIVE_F64_ENTRY_CANCELLED,
+            Ok(Some(ExecutionInterruption::DeadlineExceeded)) => NATIVE_F64_ENTRY_DEADLINE_EXCEEDED,
+            Err(_) => NATIVE_F64_ENTRY_POLL_FAILED,
+        };
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        if service_debugger
+            && self.debugger_attached
+            && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED
+            && context
+                .debug_native_safepoint_by_id(self.function_identity, safepoint_id)
+                .is_err()
+        {
+            self.last_poll_status = NATIVE_F64_ENTRY_POLL_FAILED;
+            return self.last_poll_status;
+        }
+        if will_continue == 0 && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED {
+            self.final_poll_seen = true;
+        }
+        self.last_poll_status
+    }
+}
+
+unsafe extern "C" fn native_f64_poll_callback(
+    user_data: *mut c_void,
+    completed_work_units: u64,
+    will_continue: u32,
+) -> u32 {
+    if user_data.is_null() {
+        return NATIVE_F64_ENTRY_POLL_FAILED;
+    }
+    // SAFETY: the generated entry receives this exact stack-scoped context through
+    // NativeF64ExecutionContext::as_opaque_ptr and calls the function synchronously.
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (&mut *user_data.cast::<NativeF64ExecutionContext>())
+            .poll(completed_work_units, will_continue)
+    }))
+    .unwrap_or(NATIVE_F64_ENTRY_POLL_FAILED)
+}
+
+/// Version-2 counterpart to the version-1 polling callback. The native object supplies
+/// the exact function-local OGM-65 map ID at each entry/CFG/return polling site.
+unsafe extern "C" fn native_f64_debug_poll_callback(
+    user_data: *mut c_void,
+    safepoint_id: u32,
+    completed_work_units: u64,
+    will_continue: u32,
+) -> u32 {
+    if user_data.is_null() {
+        return NATIVE_F64_ENTRY_POLL_FAILED;
+    }
+    // SAFETY: the generated entry receives this exact stack-scoped context through
+    // NativeF64ExecutionContext::as_opaque_ptr and calls the function synchronously.
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (&mut *user_data.cast::<NativeF64ExecutionContext>()).poll_with_safepoint(
+            safepoint_id,
+            completed_work_units,
+            will_continue,
+        )
+    }))
+    .unwrap_or(NATIVE_F64_ENTRY_POLL_FAILED)
 }
 
 /// Registry lookups are snapshotted and all table borrows are released before
@@ -4944,7 +5667,145 @@ impl HostFunctionRegistry {
             descriptor.function_id.clone(),
             RegisteredNativeF64Function {
                 descriptor,
-                callback: Rc::new(callback),
+                callback: RegisteredNativeF64Callback::Complete(Rc::new(callback)),
+            },
+        );
+        state.table_version = state.table_version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Registers a native F64 entry that polls the shared Runtime from generated code.
+    ///
+    /// The descriptor work bound is the maximum work units between any two native
+    /// polls, not the total number of operations in the function. Generated code
+    /// must invoke [`NativeF64ExecutionContext::poll_callback`] with `(0, 1)` at
+    /// entry, a non-zero bounded work count at every CFG edge, and `(work, 0)` at
+    /// normal return. Runtime-backed values are not permitted in this scalar profile.
+    pub fn register_native_f64_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.ensure_owner_thread()?;
+        if descriptor.function_id.is_empty()
+            || descriptor.function_id.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_name.is_empty()
+            || descriptor.function_name.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_id.as_bytes().contains(&0)
+            || descriptor.function_name.as_bytes().contains(&0)
+            || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
+            || descriptor.work_units == 0
+            || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+            || descriptor.safepoint_ids != [descriptor.entry_safepoint_id]
+            || {
+                #[cfg(any(debug_assertions, feature = "debugger"))]
+                {
+                    descriptor.native_debug_function.is_some()
+                }
+                #[cfg(not(any(debug_assertions, feature = "debugger")))]
+                {
+                    false
+                }
+            }
+        {
+            return Err(HostRegistrationError::InvalidDescriptor);
+        }
+        let mut state = self.inner.state.borrow_mut();
+        if state
+            .native_f64_by_function
+            .contains_key(&descriptor.function_id)
+        {
+            return Err(HostRegistrationError::DuplicateFunctionId);
+        }
+        state.native_f64_by_function.insert(
+            descriptor.function_id.clone(),
+            RegisteredNativeF64Function {
+                descriptor,
+                callback: RegisteredNativeF64Callback::Polling(Rc::new(callback)),
+            },
+        );
+        state.table_version = state.table_version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Registers a version-2 native F64 entry whose polls carry exact OGM-65 safepoint IDs.
+    ///
+    /// The descriptor must contain a sorted, unique safepoint list that includes
+    /// its declared entry safepoint ID. IDs are function-local and need not start at zero.
+    /// The active DebuggerSession resolves each ID to a final linked native offset;
+    /// unknown IDs fail closed and no machine offsets are inferred by the Runtime.
+    pub fn register_native_f64_debug_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.ensure_owner_thread()?;
+        if descriptor.function_id.is_empty()
+            || descriptor.function_id.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_name.is_empty()
+            || descriptor.function_name.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_id.as_bytes().contains(&0)
+            || descriptor.function_name.as_bytes().contains(&0)
+            || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
+            || descriptor.work_units == 0
+            || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+            || descriptor.safepoint_ids.is_empty()
+            || descriptor.safepoint_ids.len() > MAX_NATIVE_SAFEPOINTS
+            || !descriptor
+                .safepoint_ids
+                .contains(&descriptor.entry_safepoint_id)
+            || descriptor
+                .safepoint_ids
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            || {
+                #[cfg(any(debug_assertions, feature = "debugger"))]
+                {
+                    descriptor
+                        .native_debug_function
+                        .as_ref()
+                        .is_some_and(|function| {
+                            let function_safepoints = function
+                                .safepoints
+                                .iter()
+                                .map(|point| point.safepoint_id)
+                                .collect::<Vec<_>>();
+                            function.function_id != descriptor.native_function_identity()
+                                || function_safepoints != descriptor.safepoint_ids
+                                || function
+                                    .safepoints
+                                    .iter()
+                                    .any(|point| !point.expected_live_slots.is_empty())
+                        })
+                }
+                #[cfg(not(any(debug_assertions, feature = "debugger")))]
+                {
+                    false
+                }
+            }
+        {
+            return Err(HostRegistrationError::InvalidDescriptor);
+        }
+        let mut state = self.inner.state.borrow_mut();
+        if state
+            .native_f64_by_function
+            .contains_key(&descriptor.function_id)
+        {
+            return Err(HostRegistrationError::DuplicateFunctionId);
+        }
+        state.native_f64_by_function.insert(
+            descriptor.function_id.clone(),
+            RegisteredNativeF64Function {
+                descriptor,
+                callback: RegisteredNativeF64Callback::DebugPolling(Rc::new(callback)),
             },
         );
         state.table_version = state.table_version.saturating_add(1);
@@ -5037,6 +5898,7 @@ impl HostFunctionRegistry {
             effects: descriptor.effects,
         };
         let handler = HostHandler::C(CHostHandler {
+            abi_minor: descriptor.abi_minor,
             signature: descriptor.signature,
             signature_id: descriptor.signature_id,
             effects: descriptor.effects,
@@ -5063,6 +5925,13 @@ impl HostFunctionRegistry {
         if state.by_name.contains_key(&descriptor.name) {
             return Err(HostRegistrationError::DuplicateName);
         }
+        let capability_identity = stable_host_capability_identity(&descriptor.name);
+        if state
+            .by_capability_identity
+            .contains_key(&capability_identity)
+        {
+            return Err(HostRegistrationError::DuplicateCapabilityIdentity);
+        }
         let index = match state
             .slots
             .iter()
@@ -5084,6 +5953,9 @@ impl HostFunctionRegistry {
         });
         state.by_id.insert(descriptor.function_id, index);
         state.by_name.insert(descriptor.name, index);
+        state
+            .by_capability_identity
+            .insert(capability_identity, index);
         state.table_version = state.table_version.saturating_add(1);
         Ok(HostFunctionSlot {
             registry_id: self.inner.id,
@@ -5151,6 +6023,9 @@ impl HostFunctionRegistry {
         cell.generation = next_generation;
         state.by_id.remove(&entry.descriptor.function_id);
         state.by_name.remove(&entry.descriptor.name);
+        state
+            .by_capability_identity
+            .remove(&stable_host_capability_identity(&entry.descriptor.name));
         state.table_version = state.table_version.saturating_add(1);
         Ok(())
     }
@@ -5334,16 +6209,80 @@ impl Drop for DispatchGuard {
 }
 
 impl Host for HostFunctionRegistry {
+    fn native_f64_debug_polling_enabled(&self, function_id: &str) -> bool {
+        self.inner
+            .state
+            .borrow()
+            .native_f64_by_function
+            .get(function_id)
+            .is_some_and(|entry| {
+                matches!(entry.callback, RegisteredNativeF64Callback::DebugPolling(_)) && {
+                    #[cfg(any(debug_assertions, feature = "debugger"))]
+                    {
+                        entry.descriptor.native_debug_function.is_some()
+                    }
+                    #[cfg(not(any(debug_assertions, feature = "debugger")))]
+                    {
+                        false
+                    }
+                }
+            })
+    }
+
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    fn register_native_debug_functions(
+        &self,
+        debugger: &mut DebuggerSession,
+    ) -> Result<(), String> {
+        let functions = self
+            .inner
+            .state
+            .borrow()
+            .native_f64_by_function
+            .values()
+            .filter_map(|entry| entry.descriptor.native_debug_function.clone())
+            .collect::<Vec<_>>();
+        for function in functions {
+            debugger
+                .register_native_debug_function(function)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn call_native_f64_with_context(
         &mut self,
         context: &mut HostCallContext<'_>,
         function_id: &str,
         arguments: &[Value],
     ) -> Result<Option<HostCallCompletion>, HostError> {
+        let trace_native_dispatch = native_dispatch_trace_enabled();
         if context.heap_identity() != self.heap_identity {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=wrong_runtime",
+                    function_id
+                );
+            }
             return Err(HostError::WrongRuntime);
         }
-        if !context.this_value().is_undefined() || arguments.len() > MAX_NATIVE_F64_ARGUMENTS {
+        if !context.this_value().is_undefined() {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=receiver_guard_miss",
+                    function_id
+                );
+            }
+            return Ok(None);
+        }
+        if arguments.len() > MAX_NATIVE_F64_ARGUMENTS {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=argument_limit_miss argument_count={}",
+                    function_id,
+                    arguments.len()
+                );
+            }
             return Ok(None);
         }
         let Some(entry) = self
@@ -5354,13 +6293,36 @@ impl Host for HostFunctionRegistry {
             .get(function_id)
             .cloned()
         else {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=unregistered_function",
+                    function_id
+                );
+            }
             return Ok(None);
         };
-        if arguments.len() != entry.descriptor.argument_count
-            || entry.descriptor.work_units > u64::from(context.options().interrupt_poll_interval)
-        {
+        if arguments.len() != entry.descriptor.argument_count {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=arity_miss expected={} actual={}",
+                    function_id,
+                    entry.descriptor.argument_count,
+                    arguments.len()
+                );
+            }
+            return Ok(None);
+        }
+        if entry.descriptor.work_units > u64::from(context.options().interrupt_poll_interval) {
             // Reject before entering native code when the Runtime configures a
             // stricter poll window than the object's proven static work bound.
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=poll_window_miss work_units={} poll_interval={}",
+                    function_id,
+                    entry.descriptor.work_units,
+                    context.options().interrupt_poll_interval
+                );
+            }
             return Ok(None);
         }
         let Some(numeric_arguments) = arguments
@@ -5369,21 +6331,46 @@ impl Host for HostFunctionRegistry {
             .map(Value::as_number)
             .collect::<Option<Vec<_>>>()
         else {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=non_numeric_argument argument_types={:?}",
+                    function_id,
+                    arguments
+                        .iter()
+                        .map(|value| (*value).value_type())
+                        .collect::<Vec<_>>()
+                );
+            }
             return Ok(None);
         };
 
+        if trace_native_dispatch {
+            println!(
+                "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=admitted function_name={} argument_count={} work_units={}",
+                function_id,
+                entry.descriptor.function_name,
+                arguments.len(),
+                entry.descriptor.work_units
+            );
+        }
         let _active = self.enter_dispatch().map_err(|_| HostError::Denied)?;
         let function_identity = stable_native_function_identity(function_id);
         let descriptor = NativeFrameDescriptor {
             function_id: function_identity,
             root_slot_count: 0,
-            safepoints: vec![NativeSafepointMap {
-                id: 0,
-                live_slots: Vec::new(),
-            }],
+            safepoints: entry
+                .descriptor
+                .safepoint_ids
+                .iter()
+                .copied()
+                .map(|id| NativeSafepointMap {
+                    id,
+                    live_slots: Vec::new(),
+                })
+                .collect(),
         };
         let native_frame = context
-            .enter_native_frame(descriptor, 0, &[])
+            .enter_native_frame(descriptor, entry.descriptor.entry_safepoint_id, &[])
             .map_err(HostError::Runtime)?;
         let execution_frame =
             match context.push_native_execution_frame(function_identity, native_frame) {
@@ -5396,17 +6383,35 @@ impl Host for HostFunctionRegistry {
                 }
             };
 
-        let invocation = catch_unwind(AssertUnwindSafe(|| (entry.callback)(&numeric_arguments)));
+        let invocation = catch_unwind(AssertUnwindSafe(|| match &entry.callback {
+            RegisteredNativeF64Callback::Complete(callback) => {
+                let value = callback(&numeric_arguments);
+                context
+                    .poll_native_execution(entry.descriptor.work_units, false)
+                    .map(|interruption| {
+                        interruption.map_or(
+                            HostCallCompletion::Normal(Value::number(value)),
+                            HostCallCompletion::Interrupted,
+                        )
+                    })
+                    .map_err(|_| HostError::CallbackFailed)
+            }
+            RegisteredNativeF64Callback::Polling(callback)
+            | RegisteredNativeF64Callback::DebugPolling(callback) => {
+                let mut native_context = NativeF64ExecutionContext::new(
+                    context,
+                    native_frame,
+                    entry.descriptor.work_units,
+                    function_identity,
+                    context.debugger_attached(),
+                    entry.descriptor.entry_safepoint_id,
+                    entry.descriptor.safepoint_ids.clone(),
+                );
+                callback(&mut native_context, &numeric_arguments)
+            }
+        }));
         let poll = match invocation {
-            Ok(value) => context
-                .poll_native_execution(entry.descriptor.work_units, false)
-                .map(|interruption| {
-                    interruption.map_or(
-                        HostCallCompletion::Normal(Value::number(value)),
-                        HostCallCompletion::Interrupted,
-                    )
-                })
-                .map_err(|_| HostError::CallbackFailed),
+            Ok(result) => result,
             Err(_) => Err(HostError::Panicked),
         };
         let pop_result = context.pop_native_execution_frame(execution_frame);
@@ -5453,6 +6458,18 @@ impl Host for HostFunctionRegistry {
     fn capability_may_reenter(&self, capability: &str) -> bool {
         self.snapshot(capability)
             .is_ok_and(|entry| entry.descriptor.effects & EFFECT_MAY_REENTER != 0)
+    }
+
+    fn capability_name_by_identity(&self, identity: u64) -> Option<String> {
+        self.ensure_owner_thread().ok()?;
+        let state = self.inner.state.borrow();
+        let index = *state.by_capability_identity.get(&identity)?;
+        state
+            .slots
+            .get(index)?
+            .registered
+            .as_ref()
+            .map(|entry| entry.descriptor.name.clone())
     }
 
     fn enqueue_promise_job(
@@ -5628,6 +6645,18 @@ fn invoke_c_handler(
     .map_err(|_| HostError::Panicked)?;
     if status != OgmaStatus::OK {
         return callback_status_to_host_error(context, status);
+    }
+    if completion.kind == COMPLETION_INTERRUPTED {
+        if handler.abi_minor < 8 || completion.value != OgmaHandle::default() {
+            return Err(HostError::InvalidCompletion);
+        }
+        let interruption = match completion.reserved {
+            EXECUTION_INTERRUPTION_FUEL_EXHAUSTED => ExecutionInterruption::FuelExhausted,
+            EXECUTION_INTERRUPTION_CANCELLED => ExecutionInterruption::Cancelled,
+            EXECUTION_INTERRUPTION_DEADLINE_EXCEEDED => ExecutionInterruption::DeadlineExceeded,
+            _ => return Err(HostError::InvalidCompletion),
+        };
+        return Ok(HostCallCompletion::Interrupted(interruption));
     }
     if completion.reserved != 0 || !matches!(completion.kind, COMPLETION_NORMAL | COMPLETION_THROW)
     {
@@ -6011,6 +7040,69 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn ogm66_native_transition_consumer_fixture_compiles_and_loads_without_tdz_errors() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        let module = context
+            .load_module_with_id(compile_source(include_str!(
+                "../../../benchmarks/backend-codegen/sources/ogm66-native-transition-consumer.js"
+            )))
+            .expect("the exact native transition/construct consumer fixture verifies");
+        let functions = context
+            .functions_in_module(module)
+            .expect("enumerate verified transition functions");
+        for expected in [
+            "runOgm66NativeConstruct",
+            "runOgm66NativeConstructPrimitive",
+            "runOgm66NativeConstructObject",
+            "runOgm66NativeConstructThrow",
+            "runOgm66NativeConstructNonConstructor",
+        ] {
+            assert!(
+                functions.iter().any(|function| function.name == expected),
+                "verified transition fixture must retain {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_javascript_constructor_has_assignable_default_prototype_and_inherited_method() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        let module = context
+            .load_module_with_id(compile_source(
+                r#"
+                    function run() {
+                        function Target(value) {
+                            this.value = value;
+                        }
+                        Target.prototype.bump = function() {
+                            return this.value + 1;
+                        };
+                        return (new Target(73)).bump();
+                    }
+                "#,
+            ))
+            .expect("ordinary function declaration and prototype assignment compile");
+        let entry = context
+            .functions_in_module(module)
+            .expect("enumerate module functions")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run entry")
+            .id;
+        let report = context
+            .execute_in_module(module, &entry, &[], ExecutionRequest::default())
+            .expect("new Target(73).bump() executes");
+        match report.completion {
+            ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(74.0)),
+            completion => panic!("expected constructor result 74, got {completion:?}"),
+        }
+    }
+
     fn compile_esm_failure(module_id: &str, source_text: &str) -> ogma_compiler::CompileFailure {
         let allocator = Allocator::default();
         let source = SourceFile::new(module_id, "memory:///module.mjs", None, source_text)
@@ -6154,6 +7246,9 @@ mod tests {
         let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
         let mut runtime = engine.create_runtime().expect("Runtime");
         let mut context = runtime.create_context().expect("Context");
+        context
+            .collect()
+            .expect("normalize Context initialization allocations before measuring the baseline");
         let initial_live_objects = context.heap_stats().live_objects;
 
         let error = context
@@ -6875,7 +7970,59 @@ mod tests {
             OgmaAbiVersion::current().features & FEATURE_NATIVE_EXECUTION_POLLS,
             0
         );
-        assert_eq!(OgmaAbiVersion::current().minor, 4);
+        assert_eq!(OgmaAbiVersion::current().minor, 8);
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_EXECUTION_CONSTRUCTS,
+            0,
+            "ABI 1.7 must advertise reentrant constructor calls"
+        );
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_HOST_CAPABILITY_CALLS,
+            0,
+            "ABI 1.8 must advertise native host-capability calls"
+        );
+        assert_eq!(
+            negotiate_abi(1, 8, FEATURE_HOST_CAPABILITY_CALLS),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 7, FEATURE_EXECUTION_CONSTRUCTS),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 6, 0),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.6 callers that do not require the 1.7 constructor capability remain compatible"
+        );
+        assert_ne!(
+            OgmaAbiVersion::current().features & FEATURE_PROPERTY_READS,
+            0,
+            "ABI 1.5 must advertise callback-scoped named-property reads"
+        );
+        assert_eq!(
+            negotiate_abi(1, 6, FEATURE_PROPERTY_WRITES),
+            Ok(OgmaAbiVersion::current())
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS | FEATURE_PROPERTY_WRITES),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.5 callers may opt into capabilities advertised by ABI 1.6"
+        );
+        assert_eq!(
+            negotiate_abi(1, 5, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.5 property reads remain compatible"
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, FEATURE_PROPERTY_READS),
+            Ok(OgmaAbiVersion::current()),
+            "minor-1.4 consumers may opt into a feature advertised by ABI 1.5"
+        );
+        assert_eq!(
+            negotiate_abi(1, 4, 0),
+            Ok(OgmaAbiVersion::current()),
+            "ABI 1.4 consumers that do not require the new feature remain compatible"
+        );
         let debugger_poll_enabled = cfg!(any(debug_assertions, feature = "debugger"));
         assert_eq!(
             OgmaAbiVersion::current().features & FEATURE_NATIVE_DEBUGGER_POLLS != 0,
@@ -7556,6 +8703,257 @@ mod tests {
     struct CNativeReentrantCapture {
         completion: Option<OgmaExecutionCompletionV1>,
         debug_poll: bool,
+        cancellation: Option<CancellationToken>,
+        host_capability_identity: Option<u64>,
+    }
+
+    unsafe extern "C-unwind" fn c_host_constructor(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments.is_null() || out_completion.is_null() || arguments_len != 1 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: the dispatcher supplies one readable callback-scoped handle.
+        let argument = unsafe { *arguments };
+        // Collect from inside the registered host constructor. Its receiver and
+        // argument must remain rooted for the entire host callback.
+        // SAFETY: supplied by the active host callback.
+        let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut this_value = OgmaHandle::default();
+        // SAFETY: the host callback's constructor receiver is callback-scoped.
+        let status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let context_handle = context;
+        let property_key = b"hostValue";
+        // SAFETY: this_value and argument are live callback-scoped handles;
+        // context_handle and property_key remain readable for the call.
+        let status = unsafe {
+            ogma_context_set_property(
+                runtime,
+                std::ptr::addr_of!(context_handle),
+                std::ptr::addr_of!(this_value),
+                std::ptr::addr_of!(argument),
+                property_key.as_ptr(),
+                property_key.len(),
+            )
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut primitive = OgmaHandle::default();
+        // SAFETY: the active callback owns its Runtime/Context and output slot.
+        let status = unsafe { ogma_context_create_number(runtime, context, 99.0, &mut primitive) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        // Returning a primitive must not replace the constructor instance.
+        // SAFETY: the VM supplies writable completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: primitive,
+            });
+        }
+        OgmaStatus::OK
+    }
+
+    unsafe extern "C-unwind" fn c_native_reentrant_construct(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments.is_null() || out_completion.is_null() || arguments_len != 2 {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: the registry supplies a callback-scoped slice with two entries.
+        let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
+        let mut capture = if user_data.is_null() {
+            None
+        } else {
+            // SAFETY: this test callback is registered with a live mutable capture
+            // owned by the synchronous caller for the duration of this callback.
+            Some(unsafe { &mut *user_data.cast::<CNativeReentrantCapture>() })
+        };
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.completion = None;
+            if let Some(cancellation) = &capture.cancellation {
+                cancellation.cancel();
+            }
+        }
+        // The callback-scoped constructor and argument roots must remain valid
+        // when collection occurs before the nested construction operation.
+        // SAFETY: these are the active callback's Runtime and Context handles.
+        let collect = unsafe { ogma_context_collect_unrooted(runtime, context) };
+        if collect != OgmaStatus::OK {
+            return collect;
+        }
+        let mut nested = OgmaExecutionCompletionV1::default();
+        // SAFETY: callback-scoped handles stay live until this callback returns.
+        let status = unsafe {
+            ogma_context_construct(
+                runtime,
+                context,
+                arguments[0],
+                std::ptr::addr_of!(arguments[1]),
+                1,
+                &mut nested,
+            )
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.completion = Some(nested);
+        }
+        let completion = match nested.kind {
+            EXECUTION_COMPLETION_RETURN => OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: nested.value,
+            },
+            EXECUTION_COMPLETION_THROW => OgmaCompletion {
+                kind: COMPLETION_THROW,
+                reserved: 0,
+                value: nested.value,
+            },
+            EXECUTION_COMPLETION_INTERRUPTED => {
+                let Some(_capture) = capture else {
+                    return OgmaStatus::REENTRANCY_LIMIT;
+                };
+                // OgmaCompletion intentionally carries only Normal/Throw. Keep
+                // the richer nested interruption record in the native caller's
+                // capture and return a callback-scoped placeholder, allowing the
+                // shared Runtime state to surface cancellation/deadline/fuel when
+                // execution resumes after this host callback.
+                OgmaCompletion {
+                    kind: COMPLETION_NORMAL,
+                    reserved: 0,
+                    value: arguments[1],
+                }
+            }
+            _ => return OgmaStatus::INVALID_COMPLETION,
+        };
+        // SAFETY: the VM supplies writable host-completion storage.
+        unsafe { out_completion.write(completion) };
+        OgmaStatus::OK
+    }
+
+    unsafe extern "C-unwind" fn c_force_collect(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        _arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if arguments_len != 0 || out_completion.is_null() {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // SAFETY: supplied by the active host callback.
+        let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        let mut this_value = OgmaHandle::default();
+        // SAFETY: callback receives the active receiver, which is a valid rooted value.
+        let status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        // SAFETY: the VM supplies writable host-completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: this_value,
+            });
+        }
+        OgmaStatus::OK
+    }
+
+    unsafe extern "C-unwind" fn c_native_reentrant_host_call(
+        runtime: *const OgmaRuntime,
+        context: OgmaContextHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if out_completion.is_null()
+            || arguments_len > MAX_C_CALLBACK_HANDLES
+            || (arguments_len != 0 && arguments.is_null())
+        {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        let capability_identity = if user_data.is_null() {
+            stable_host_capability_identity("native.host.echo")
+        } else {
+            // SAFETY: tests provide a live capture for the synchronous callback.
+            unsafe {
+                (*user_data.cast::<CNativeReentrantCapture>())
+                    .host_capability_identity
+                    .unwrap_or_else(|| stable_host_capability_identity("native.host.echo"))
+            }
+        };
+        let mut nested = OgmaExecutionCompletionV1::default();
+        // SAFETY: this C callback is active; its arguments are callback-scoped
+        // handles and the completion output remains writable until return.
+        let status = unsafe {
+            ogma_context_host_call(
+                runtime,
+                context,
+                capability_identity,
+                arguments,
+                arguments_len,
+                &mut nested,
+            )
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+        if !user_data.is_null() {
+            // SAFETY: tests register this adapter with a live mutable capture for
+            // the synchronous callback duration.
+            unsafe { (*user_data.cast::<CNativeReentrantCapture>()).completion = Some(nested) };
+        }
+        let completion = match nested.kind {
+            EXECUTION_COMPLETION_RETURN => OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: nested.value,
+            },
+            EXECUTION_COMPLETION_THROW => OgmaCompletion {
+                kind: COMPLETION_THROW,
+                reserved: 0,
+                value: nested.value,
+            },
+            // ABI 1.8 carries interruption in the existing reserved word without
+            // changing the C record size. The dispatcher validates the descriptor
+            // minor before accepting this completion kind.
+            EXECUTION_COMPLETION_INTERRUPTED => OgmaCompletion {
+                kind: COMPLETION_INTERRUPTED,
+                reserved: nested.interruption,
+                value: OgmaHandle::default(),
+            },
+            _ => return OgmaStatus::INVALID_COMPLETION,
+        };
+        // SAFETY: caller supplied writable output storage.
+        unsafe { out_completion.write(completion) };
+        OgmaStatus::OK
     }
 
     unsafe extern "C-unwind" fn c_native_reentrant_call(
@@ -7590,13 +8988,13 @@ mod tests {
         if this_status != OgmaStatus::OK {
             return this_status;
         }
-        // Primitive Number arguments remain in callback-scoped handles and
-        // are not GC-managed roots. Only the Function and receiver occupy slots.
-        let live_entry = [0_u32, 1_u32];
+        // The live map includes all three boxed inputs. The Number handle is a
+        // valid live slot even though the Heap does not trace it as a GC reference.
+        let live_entry = [0_u32, 1_u32, 2_u32];
         let safepoints = [OgmaNativeSafepointMapV1 {
             struct_size: std::mem::size_of::<OgmaNativeSafepointMapV1>() as u32,
             safepoint_id: 0,
-            live_slot_count: 2,
+            live_slot_count: 3,
             reserved: 0,
             live_slots: live_entry.as_ptr(),
         }];
@@ -7604,7 +9002,7 @@ mod tests {
             struct_size: std::mem::size_of::<OgmaNativeFrameDescriptorV1>() as u32,
             protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
             function_id: 0x6601,
-            root_slot_count: 2,
+            root_slot_count: 3,
             safepoint_count: 1,
             safepoints: safepoints.as_ptr(),
         };
@@ -7618,6 +9016,11 @@ mod tests {
                 slot: 1,
                 reserved: 0,
                 value: this_value,
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 2,
+                reserved: 0,
+                value: arguments[1],
             },
         ];
         let mut frame = OgmaNativeFrameHandle::default();
@@ -7637,8 +9040,8 @@ mod tests {
             return enter;
         }
 
-        // Force a real Runtime collection while both the callee and receiver
-        // are live only through callback handles and the published native map.
+        // Force a real Runtime collection while the callee, receiver and
+        // immediate Number handle are all present in the published live-value map.
         // SAFETY: frame and roots belong to this active callback.
         let collected = unsafe {
             ogma_native_frame_safepoint(
@@ -7655,7 +9058,7 @@ mod tests {
             return collected;
         }
 
-        // Exercise the ABI 1.3 budget poll against this live two-slot root map.
+        // Exercise the ABI 1.3 budget poll against this live three-slot value map.
         // An oversized chunk must fail before charging; a bounded poll must
         // publish the exact same roots and report a defined interruption code.
         let mut rejected_interruption = u32::MAX;
@@ -7679,10 +9082,12 @@ mod tests {
         let mut interruption = u32::MAX;
         // SAFETY: this is the same active frame and exact root-slot set.
         let poll = if debug_poll {
-            // SAFETY: the debugger test registers the matching native function,
-            // safepoint and source map before execution and resumes from another thread.
+            // The ordinary ABI poll must route through the registered debugger
+            // safepoint map when execute_debugged has attached a DebuggerSession.
+            // The final native offset is resolved by function/safepoint identity;
+            // generated code does not guess or duplicate backend instruction offsets.
             unsafe {
-                ogma_native_frame_debug_poll(
+                ogma_native_frame_poll(
                     runtime,
                     &context,
                     &frame,
@@ -7691,7 +9096,6 @@ mod tests {
                     roots.len(),
                     0,
                     1,
-                    16,
                     &mut interruption,
                 )
             }
@@ -7756,7 +9160,8 @@ mod tests {
 
         let mut nested = OgmaExecutionCompletionV1::default();
         let call_status = if collected == OgmaStatus::OK {
-            // SAFETY: callee and receiver are rooted in the active native frame.
+            // SAFETY: callee and receiver references are rooted in the active frame;
+            // the immediate argument remains present in the exact boxed-value map.
             unsafe {
                 ogma_context_call(
                     runtime,
@@ -7841,6 +9246,29 @@ mod tests {
         _user_data: *mut c_void,
     ) -> OgmaStatus {
         OgmaStatus::CALLBACK_ERROR
+    }
+
+    unsafe extern "C-unwind" fn c_abi_1_7_interrupted_completion(
+        _runtime: *const OgmaRuntime,
+        _context: OgmaContextHandle,
+        _arguments: *const OgmaHandle,
+        _arguments_len: usize,
+        out_completion: *mut OgmaCompletion,
+        _user_data: *mut c_void,
+    ) -> OgmaStatus {
+        if out_completion.is_null() {
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        // ABI 1.8 introduced this tag; an ABI 1.7 registration must reject it.
+        // SAFETY: caller supplied writable completion storage.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_INTERRUPTED,
+                reserved: EXECUTION_INTERRUPTION_CANCELLED,
+                value: OgmaHandle::default(),
+            })
+        };
+        OgmaStatus::OK
     }
 
     unsafe extern "C-unwind" fn c_invalid_completion(
@@ -8023,6 +9451,456 @@ mod tests {
             .expect("callback frame stack")
             .pop();
         assert_eq!(require_top_native_frame(&runtime, outer), Ok(()));
+    }
+
+    #[test]
+    fn native_to_interpreter_construct_preserves_prototype_closure_roots_and_completion() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+
+        context
+            .load_module(compile_source(
+                r#"
+                    function makeValueConstructor(delta) {
+                        function ValueConstructor(value) {
+                            globalThis.forceCollect();
+                            this.value = value + delta;
+                        }
+                        return ValueConstructor;
+                    }
+                    function makeObjectConstructor(delta) {
+                        return function(value) {
+                            globalThis.forceCollect();
+                            return { value: value + delta, overridden: true };
+                        };
+                    }
+                    function makePrimitiveConstructor(delta) {
+                        function PrimitiveConstructor(value) {
+                            globalThis.forceCollect();
+                            this.value = value + delta;
+                            return 99;
+                        }
+                        return PrimitiveConstructor;
+                    }
+                    function makeThrowingConstructor(delta) {
+                        return function(value) {
+                            globalThis.forceCollect();
+                            throw value + delta;
+                        };
+                    }
+                "#,
+            ))
+            .expect("constructor owner module verifies");
+        let owner_functions = context.functions().expect("constructor owner functions");
+        let maker_ids = [
+            "makeValueConstructor",
+            "makeObjectConstructor",
+            "makePrimitiveConstructor",
+            "makeThrowingConstructor",
+        ]
+        .map(|name| {
+            owner_functions
+                .iter()
+                .find(|function| function.name == name)
+                .unwrap_or_else(|| panic!("missing constructor maker {name}"))
+                .id
+                .clone()
+        });
+
+        let mut constructors = Vec::new();
+        for maker in maker_ids {
+            let value = match context
+                .execute(&maker, &[Value::number(7.0)], ExecutionRequest::default())
+                .expect("constructor maker executes")
+                .completion
+            {
+                ExecutionCompletion::Return(value) => value,
+                completion => panic!("expected constructor maker return, got {completion:?}"),
+            };
+            constructors.push(
+                context
+                    .persist_function(value)
+                    .expect("persist constructor closure"),
+            );
+        }
+
+        // Function objects own their prototype property. Keep the prototype
+        // externally rooted only while installing the edge; after that the
+        // constructor's FunctionData must retain it across the forced GC below.
+        let mut prototype_roots = Vec::new();
+        for (constructor_index, kind) in [(0, 77.0), (2, 88.0)] {
+            let prototype = context
+                .create_object()
+                .expect("allocate constructor prototype");
+            let prototype_root = context
+                .persist_object(prototype)
+                .expect("root constructor prototype while installing it");
+            context
+                .define_own_data_property(prototype, "kind", Value::number(kind))
+                .expect("define inherited constructor prototype property");
+            let constructor = context
+                .resolve_function(constructors[constructor_index])
+                .expect("resolve constructor for prototype installation");
+            context
+                .set_property(constructor, "prototype", prototype)
+                .expect("assign constructor prototype property");
+            prototype_roots.push(prototype_root);
+        }
+
+        context
+            .load_module(compile_source(
+                "function invokeNativeConstructor(target, value) { return globalThis.nativeConstruct(target, value); }",
+            ))
+            .expect("caller module verifies independently from constructor closures");
+        let caller = context
+            .functions()
+            .expect("caller functions")
+            .into_iter()
+            .find(|function| function.name == "invokeNativeConstructor")
+            .expect("native constructor caller entry")
+            .id;
+
+        let mut construct_descriptor = c_host_descriptor(
+            b"ogma.native.construct",
+            0x6610,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_construct,
+            std::ptr::null_mut(),
+        );
+        construct_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: the C callback has static lifetime and null user data.
+        let construct_slot = unsafe {
+            context
+                .register_c_host_function(&construct_descriptor)
+                .expect("register reentrant constructor bridge")
+        };
+        let construct_bridge = context
+            .create_host_function(construct_slot)
+            .expect("create reentrant constructor bridge");
+        let construct_value = context
+            .resolve(construct_bridge)
+            .expect("resolve constructor bridge");
+        let global = context.global_this().expect("globalThis");
+        context
+            .define_own_data_property(global, "nativeConstruct", construct_value)
+            .expect("install native constructor bridge");
+
+        let mut host_constructor_descriptor = c_host_descriptor(
+            b"ogma.native.hostConstructor",
+            0x6612,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_host_constructor,
+            std::ptr::null_mut(),
+        );
+        host_constructor_descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW;
+        // SAFETY: the registered callback has static lifetime and null user data.
+        let host_constructor_slot = unsafe {
+            context
+                .register_c_host_function(&host_constructor_descriptor)
+                .expect("register constructable native host function")
+        };
+        let host_constructor_bridge = context
+            .create_host_function(host_constructor_slot)
+            .expect("create host constructor function");
+        let host_constructor_value = context
+            .resolve(host_constructor_bridge)
+            .expect("resolve host constructor function");
+        let host_constructor_root = context
+            .persist_function(host_constructor_value)
+            .expect("persist host constructor function");
+
+        let mut collect_descriptor = c_host_descriptor(
+            b"ogma.forceCollect",
+            0x6611,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_force_collect,
+            std::ptr::null_mut(),
+        );
+        collect_descriptor.effects = EFFECT_MAY_GC;
+        // SAFETY: the C callback has static lifetime and null user data.
+        let collect_slot = unsafe {
+            context
+                .register_c_host_function(&collect_descriptor)
+                .expect("register forced collection callback")
+        };
+        let collect_bridge = context
+            .create_host_function(collect_slot)
+            .expect("create forced collection callback");
+        let collect_value = context
+            .resolve(collect_bridge)
+            .expect("resolve GC callback");
+        context
+            .define_own_data_property(global, "forceCollect", collect_value)
+            .expect("install forced collection callback");
+
+        let invoke = |context: &mut Context<'_>, constructor: PersistentFunctionHandle| {
+            let constructor = context
+                .resolve_function(constructor)
+                .expect("resolve persistent constructor");
+            context.execute(
+                &caller,
+                &[constructor, Value::number(5.0)],
+                ExecutionRequest::default(),
+            )
+        };
+
+        let value_instance = invoke(&mut context, constructors[0])
+            .expect("ordinary closure constructor survives GC inside its body");
+        let ExecutionCompletion::Return(value_instance) = value_instance.completion else {
+            panic!("expected constructor instance");
+        };
+        assert_eq!(
+            context
+                .get_property(value_instance, "value")
+                .expect("instance value")
+                .as_number(),
+            Some(12.0)
+        );
+        assert_eq!(
+            context
+                .get_property(value_instance, "kind")
+                .expect("constructor prototype property survives collection and is inherited")
+                .as_number(),
+            Some(77.0)
+        );
+
+        let object_override = invoke(&mut context, constructors[1])
+            .expect("object return override executes through native constructor bridge");
+        let ExecutionCompletion::Return(object_override) = object_override.completion else {
+            panic!("expected object return override");
+        };
+        assert_eq!(
+            context
+                .get_property(object_override, "value")
+                .expect("override object value")
+                .as_number(),
+            Some(12.0)
+        );
+        assert_eq!(
+            context
+                .get_property(object_override, "overridden")
+                .expect("override marker")
+                .as_boolean(),
+            Some(true)
+        );
+
+        let primitive_override = invoke(&mut context, constructors[2])
+            .expect("primitive constructor return falls back to the allocated instance");
+        let ExecutionCompletion::Return(primitive_override) = primitive_override.completion else {
+            panic!("expected allocated instance after primitive return");
+        };
+        assert_eq!(
+            context
+                .get_property(primitive_override, "value")
+                .expect("instance field")
+                .as_number(),
+            Some(12.0)
+        );
+        assert_eq!(
+            context
+                .get_property(primitive_override, "kind")
+                .expect("primitive-return instance inherits its constructor prototype")
+                .as_number(),
+            Some(88.0)
+        );
+
+        let thrown = invoke(&mut context, constructors[3])
+            .expect("constructor Throw remains a JavaScript completion");
+        assert!(matches!(
+            thrown.completion,
+            ExecutionCompletion::Throw(value) if value.as_number() == Some(12.0)
+        ));
+
+        let host_constructed = invoke(&mut context, host_constructor_root)
+            .expect("registered C host Function is constructable through the same ABI");
+        let ExecutionCompletion::Return(host_constructed) = host_constructed.completion else {
+            panic!("expected host constructor instance");
+        };
+        assert_eq!(
+            context
+                .get_property(host_constructed, "hostValue")
+                .expect("C host constructor writes through the shared Runtime property API")
+                .as_number(),
+            Some(5.0)
+        );
+
+        context
+            .unregister_host_function(host_constructor_slot)
+            .expect("unregister native host constructor");
+        context
+            .release(host_constructor_bridge)
+            .expect("release native host constructor bridge root");
+        context
+            .release_function(host_constructor_root)
+            .expect("release persistent native host constructor root");
+
+        context
+            .unregister_host_function(collect_slot)
+            .expect("unregister force-collection callback");
+        context
+            .release(collect_bridge)
+            .expect("release force-collection callback root");
+        context
+            .unregister_host_function(construct_slot)
+            .expect("unregister native constructor callback");
+        context
+            .release(construct_bridge)
+            .expect("release native constructor callback root");
+        for constructor in constructors {
+            context
+                .release_function(constructor)
+                .expect("release constructor root");
+        }
+        for prototype in prototype_roots {
+            context
+                .release_object(prototype)
+                .expect("release constructor prototype root");
+        }
+    }
+
+    #[test]
+    fn native_to_interpreter_construct_preserves_interrupted_completion_and_unwinds_roots() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+
+        context
+            .load_module(compile_source(
+                "function makeConstructor() { return function(value) { this.value = value; }; }",
+            ))
+            .expect("constructor module verifies");
+        let maker = context
+            .functions()
+            .expect("constructor functions")
+            .into_iter()
+            .find(|function| function.name == "makeConstructor")
+            .expect("constructor maker")
+            .id;
+        let constructor_value = match context
+            .execute(&maker, &[], ExecutionRequest::default())
+            .expect("constructor maker executes")
+            .completion
+        {
+            ExecutionCompletion::Return(value) => value,
+            completion => panic!("expected constructor closure, got {completion:?}"),
+        };
+        let constructor = context
+            .persist_function(constructor_value)
+            .expect("persist constructor closure");
+        context
+            .load_module(compile_source(
+                "function invokeNativeConstructor(target, value) { return globalThis.nativeConstruct(target, value); }",
+            ))
+            .expect("native constructor caller verifies");
+        let caller = context
+            .functions()
+            .expect("caller functions")
+            .into_iter()
+            .find(|function| function.name == "invokeNativeConstructor")
+            .expect("caller entry")
+            .id;
+
+        let cancellation = CancellationToken::new();
+        let mut capture = CNativeReentrantCapture::default();
+        let mut descriptor = c_host_descriptor(
+            b"ogma.native.construct-interrupted",
+            0x6613,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_construct,
+            std::ptr::addr_of_mut!(capture).cast::<c_void>(),
+        );
+        descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: the callback is static and capture remains alive through execute().
+        let slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("register interrupted constructor bridge")
+        };
+        let bridge = context
+            .create_host_function(slot)
+            .expect("create interrupted constructor bridge");
+        let bridge_value = context.resolve(bridge).expect("resolve constructor bridge");
+        let global = context.global_this().expect("globalThis");
+        context
+            .define_own_data_property(global, "nativeConstruct", bridge_value)
+            .expect("install constructor bridge");
+
+        let non_constructor_report = context
+            .execute(
+                &caller,
+                &[Value::number(4.0), Value::number(5.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("non-Function construction remains a JavaScript Throw completion");
+        let non_constructor_error = match non_constructor_report.completion {
+            ExecutionCompletion::Throw(value) => value,
+            completion => panic!("expected non-Function TypeError completion, got {completion:?}"),
+        };
+        let error_message = String::from_utf16(
+            &context
+                .read_string_utf16(non_constructor_error)
+                .expect("TypeError completion is a JavaScript string"),
+        )
+        .expect("TypeError message is valid UTF-16");
+        assert_eq!(error_message, "TypeError: value is not a constructor");
+        let non_constructor_completion = capture
+            .completion
+            .expect("C bridge records non-Function constructor completion");
+        assert_eq!(non_constructor_completion.kind, EXECUTION_COMPLETION_THROW);
+
+        capture.cancellation = Some(cancellation.clone());
+        let report = context
+            .execute(
+                &caller,
+                &[
+                    context
+                        .resolve_function(constructor)
+                        .expect("resolve persistent constructor"),
+                    Value::number(5.0),
+                ],
+                ExecutionRequest {
+                    cancellation: Some(cancellation.clone()),
+                    ..ExecutionRequest::default()
+                },
+            )
+            .expect("nested constructor interruption remains an execution completion");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        let nested = capture
+            .completion
+            .expect("C bridge records nested constructor completion");
+        assert_eq!(nested.kind, EXECUTION_COMPLETION_INTERRUPTED);
+        assert_eq!(nested.interruption, EXECUTION_INTERRUPTION_CANCELLED);
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert!(context.native_frame_snapshots().is_empty());
+
+        context
+            .unregister_host_function(slot)
+            .expect("unregister interrupted constructor bridge");
+        context
+            .release(bridge)
+            .expect("release interrupted constructor bridge root");
+        context
+            .release_function(constructor)
+            .expect("release constructor root");
     }
 
     #[test]
@@ -8306,7 +10184,7 @@ mod tests {
                     safepoints: vec![NativeDebugSafepoint {
                         safepoint_id: 0,
                         native_offset: 16,
-                        expected_live_slots: vec![0, 1],
+                        expected_live_slots: vec![0, 1, 2],
                     }],
                     bindings: vec![
                         NativeDebugBinding {
@@ -8950,6 +10828,45 @@ mod tests {
     }
 
     #[test]
+    fn abi_1_7_c_callback_cannot_return_the_abi_1_8_interrupted_completion() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid config");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(host_call_artifacts())
+            .expect("verified OGMB");
+        let mut descriptor = c_host_descriptor(
+            b"benchmark.host.echo",
+            0x7717,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_abi_1_7_interrupted_completion,
+            std::ptr::null_mut(),
+        );
+        descriptor.abi_minor = 7;
+        // SAFETY: callback has static lifetime and user_data is null.
+        let slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("valid ABI 1.7 descriptor")
+        };
+        let error = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(19.0)],
+                ExecutionRequest::default(),
+            )
+            .expect_err("ABI 1.7 must reject the ABI 1.8 interrupted completion tag");
+        assert!(matches!(
+            error,
+            ContextError::Interpreter(InterpreterError::InvalidHostCompletion)
+        ));
+        context.unregister_host_function(slot).expect("unregister");
+    }
+
+    #[test]
     fn canonical_handle_thunk_uses_the_same_scoped_runtime_handles() {
         let engine = Engine::new(EngineConfig::default()).expect("valid config");
         let mut runtime = engine.create_runtime().expect("Runtime");
@@ -9042,6 +10959,178 @@ mod tests {
         context
             .unregister_host_function(slot)
             .expect("unregister descriptor");
+    }
+
+    #[test]
+    fn reentrant_host_callback_dispatches_static_capability_by_stable_identity() {
+        let engine = Engine::new(EngineConfig::default()).expect("Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(host_call_artifacts())
+            .expect("host-call module verifies");
+        context.set_capabilities(0b01);
+        context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x7710, "native.host.echo")
+                    .requiring_capabilities(0b01),
+                |_call, arguments| {
+                    let Some(value) = arguments.first().and_then(|value| value.as_number()) else {
+                        return Err(HostError::CallbackFailed);
+                    };
+                    Ok(HostCallCompletion::Normal(Value::number(value + 11.0)))
+                },
+            )
+            .expect("register capability selected by the native call-site identity");
+        let selected_identity = Rc::new(Cell::new(stable_host_capability_identity(
+            "native.host.echo",
+        )));
+        let callback_identity = Rc::clone(&selected_identity);
+        context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x7711, "benchmark.host.echo")
+                    .with_effects(EFFECT_MAY_REENTER),
+                move |call, arguments| {
+                    call.call_host_capability(callback_identity.get(), arguments)
+                },
+            )
+            .expect("register native-facing reentrant host callback");
+
+        let report = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(31.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("outer callback may invoke the statically linked host capability");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ));
+        assert_eq!(report.max_call_depth_reached, 1);
+
+        // Capability authorization is evaluated by the canonical registry on
+        // every nested invocation, not trusted from the native object's identity.
+        context.set_capabilities(0);
+        let denied = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(31.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("a capability denial is a JS Throw completion");
+        assert!(matches!(denied.completion, ExecutionCompletion::Throw(_)));
+
+        context.set_capabilities(0b01);
+        selected_identity.set(0xfedc_ba98_7654_3210);
+        let unknown = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(31.0)],
+                ExecutionRequest::default(),
+            )
+            .expect_err("unknown identities fail closed as host errors");
+        assert!(matches!(
+            unknown,
+            ContextError::Interpreter(InterpreterError::HostCapabilityDenied(_))
+        ));
+    }
+
+    #[test]
+    fn abi_1_8_native_host_callback_dispatches_registered_capability() {
+        let engine = Engine::new(EngineConfig::default()).expect("Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(host_call_artifacts())
+            .expect("host-call module verifies");
+        context.set_capabilities(0b01);
+        let inner_slot = context
+            .register_host_function(
+                HostFunctionDescriptor::new(0x7720, "native.host.echo")
+                    .requiring_capabilities(0b01),
+                |_call, arguments| {
+                    let Some(value) = arguments.first().and_then(|value| value.as_number()) else {
+                        return Err(HostError::CallbackFailed);
+                    };
+                    if value == 41.0 {
+                        return Ok(HostCallCompletion::Interrupted(
+                            ExecutionInterruption::Cancelled,
+                        ));
+                    }
+                    Ok(HostCallCompletion::Normal(Value::number(value + 11.0)))
+                },
+            )
+            .expect("register inner capability");
+
+        let mut capture = CNativeReentrantCapture::default();
+        let mut descriptor = c_host_descriptor(
+            b"benchmark.host.echo",
+            0x7721,
+            SIGNATURE_GENERIC,
+            SIGNATURE_ID_GENERIC,
+            None,
+            None,
+            c_native_reentrant_host_call,
+            std::ptr::addr_of_mut!(capture).cast::<c_void>(),
+        );
+        descriptor.abi_minor = 8;
+        descriptor.effects =
+            EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+        // SAFETY: the callback is static and capture remains live until unregistration.
+        let outer_slot = unsafe {
+            context
+                .register_c_host_function(&descriptor)
+                .expect("ABI 1.8 reentrant C callback registration")
+        };
+
+        let report = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(31.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("C callback dispatches nested registered host capability via ABI 1.8");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ));
+        let nested = capture
+            .completion
+            .expect("C adapter records the ABI 1.8 nested completion");
+        assert_eq!(nested.kind, EXECUTION_COMPLETION_RETURN);
+        assert_eq!(nested.reserved, 0);
+        assert!(matches!(context.root_snapshot().native_frames, 0));
+
+        // ABI 1.8 transports nested cancellation through the unchanged C
+        // OgmaCompletion layout, all the way back to the outer VM execution.
+        let interrupted = context
+            .execute(
+                "fn_host_call",
+                &[Value::number(41.0)],
+                ExecutionRequest::default(),
+            )
+            .expect("nested C callback interruption remains an execution completion");
+        assert!(matches!(
+            interrupted.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ));
+        let nested = capture
+            .completion
+            .expect("C ABI captures the nested interrupted completion");
+        assert_eq!(nested.kind, EXECUTION_COMPLETION_INTERRUPTED);
+        assert_eq!(nested.interruption, EXECUTION_INTERRUPTION_CANCELLED);
+        assert_eq!(nested.value, OgmaHandle::default());
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
+
+        context
+            .unregister_host_function(outer_slot)
+            .expect("unregister outer C callback");
+        context
+            .unregister_host_function(inner_slot)
+            .expect("unregister inner Rust capability");
     }
 
     #[test]
@@ -10601,6 +12690,62 @@ mod tests {
         ));
         assert_eq!(context.root_snapshot().native_frames, 0);
         assert_eq!(context.root_snapshot().native_frames, 0);
+    }
+
+    #[test]
+    fn native_f64_debug_polling_enters_at_the_declared_nonzero_safepoint() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        context
+            .load_module(compile_source(
+                "'use strict'; function run(value) { function nativeAdd(input) { return input + 1; } return nativeAdd(value); }",
+            ))
+            .expect("source compiles to OGMB");
+        let functions = context.functions().expect("function metadata");
+        let native_id = functions
+            .iter()
+            .find(|function| function.name == "nativeAdd")
+            .expect("nativeAdd function")
+            .id
+            .clone();
+        let run_id = functions
+            .iter()
+            .find(|function| function.name == "run")
+            .expect("run function")
+            .id
+            .clone();
+        context
+            .register_native_f64_debug_polling_function(
+                NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 1, 1)
+                    .with_safepoint_ids(7, vec![7, 9]),
+                |native, arguments| {
+                    // Exercise exactly the callback contract used by generated v2
+                    // native objects: a nonzero entry map followed by a return map.
+                    // SAFETY: the opaque pointer is used only with this poll callback
+                    // during the current synchronous native entry.
+                    let user_data = unsafe { native.as_opaque_ptr() };
+                    let poll = NativeF64ExecutionContext::debug_poll_callback();
+                    let entry_status = unsafe { poll(user_data, 7, 0, 1) };
+                    if entry_status != NATIVE_F64_ENTRY_RETURNED {
+                        return Err(HostError::CallbackFailed);
+                    }
+                    let return_status = unsafe { poll(user_data, 9, 1, 0) };
+                    native.finish_entry(return_status, arguments[0] + 1.0)
+                },
+            )
+            .expect("register nonzero entry/return map IDs");
+
+        let report = context
+            .execute(&run_id, &[Value::number(41.0)], ExecutionRequest::default())
+            .expect("native frame enters using its declared entry safepoint ID 7");
+        assert!(matches!(
+            report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ));
+        assert_eq!(context.root_snapshot().native_frames, 0);
+        assert_eq!(context.root_snapshot().native_frame_roots, 0);
+        assert!(context.native_frame_snapshots().is_empty());
     }
 
     #[test]

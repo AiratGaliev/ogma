@@ -192,7 +192,7 @@
     }
   },
   "ogmaHostInventory": {
-    "rustFilesScanned": 61,
+    "rustFilesScanned": 62,
     "webAssemblyApiReferences": [],
     "explicitWebAssemblyExecutionApiFound": false,
     "explicitJoltAssetLoaderFound": false,

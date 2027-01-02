@@ -407,6 +407,11 @@ pub(super) struct FunctionData {
     pub(super) id: Option<FunctionId>,
     pub(super) closure_environment: Option<GcRef>,
     pub(super) kind: FunctionKind,
+    /// Whether this Function object supports ECMAScript construction.
+    ///
+    /// Module Program closures are internal execution entrypoints, not JavaScript
+    /// constructors, even though they reuse the ordinary call receiver semantics.
+    pub(super) constructable: bool,
     pub(super) strict: bool,
     pub(super) lexical_this: Value,
     pub(super) host_function: Option<HostFunctionToken>,
@@ -419,6 +424,7 @@ impl FunctionData {
             id: None,
             closure_environment: None,
             kind: FunctionKind::Ordinary,
+            constructable: false,
             strict: true,
             lexical_this: Value::undefined(),
             host_function: None,
@@ -429,6 +435,7 @@ impl FunctionData {
         id: FunctionId,
         environment: GcRef,
         kind: FunctionKind,
+        constructable: bool,
         strict: bool,
         lexical_this: Value,
     ) -> Self {
@@ -437,8 +444,24 @@ impl FunctionData {
             id: Some(id),
             closure_environment: Some(environment),
             kind,
+            constructable,
             strict,
             lexical_this,
+            host_function: None,
+        }
+    }
+
+    /// Creates an internal module Program entrypoint. It is callable by the
+    /// interpreter but is never exposed as a JavaScript constructor.
+    pub(super) fn module_program(id: FunctionId, environment: GcRef, strict: bool) -> Self {
+        Self {
+            object: ObjectData::new(),
+            id: Some(id),
+            closure_environment: Some(environment),
+            kind: FunctionKind::Ordinary,
+            constructable: false,
+            strict,
+            lexical_this: Value::undefined(),
             host_function: None,
         }
     }
@@ -449,6 +472,7 @@ impl FunctionData {
             id: None,
             closure_environment: None,
             kind: FunctionKind::Ordinary,
+            constructable: true,
             strict: true,
             lexical_this: Value::undefined(),
             host_function: Some(token),
@@ -457,6 +481,44 @@ impl FunctionData {
 }
 
 impl Heap {
+    /// Initializes the own prototype object required by ordinary constructable
+    /// functions, including their default prototype.constructor back-reference.
+    ///
+    /// Both objects are rooted while allocation/property storage is prepared. The
+    /// resulting bidirectional edge is intentional: the Function owns its default
+    /// prototype and the prototype points back to the Function.
+    fn initialize_default_function_prototype(&mut self, function: Value) -> Result<(), HeapError> {
+        let scope = self.open_scope()?;
+        let result = (|| {
+            self.scope_root(scope, function)?;
+            let prototype = self.allocate_object()?;
+            self.scope_root(scope, prototype)?;
+            let prototype_key = self.intern_property_key("prototype")?;
+            let constructor_key = self.intern_property_key("constructor")?;
+            if !self.define_own_property(
+                function,
+                prototype_key,
+                PropertyDescriptor::data(prototype, true, false, false),
+            )? {
+                return Err(HeapError::ReadOnlyProperty);
+            }
+            if !self.define_own_property(
+                prototype,
+                constructor_key,
+                PropertyDescriptor::data(function, true, false, true),
+            )? {
+                return Err(HeapError::ReadOnlyProperty);
+            }
+            Ok(())
+        })();
+        let cleanup = self.close_scope(scope);
+        match (result, cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), _) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+        }
+    }
+
     /// Creates a GC-managed JavaScript Function value for a registered host callback.
     ///
     /// The function is immediately promoted to a persistent Runtime root so the
@@ -472,6 +534,7 @@ impl Heap {
             })?;
             let value = Value::from_function(function);
             self.scope_root(scope, value)?;
+            self.initialize_default_function_prototype(value)?;
             self.retain_host_value(value)
         })();
         let cleanup = self.close_scope(scope);
@@ -1655,12 +1718,10 @@ impl Heap {
         let result = (|| {
             self.scope_root_environment(scope, environment)?;
             let function = self.allocate_cell_with_retry(|| {
-                CellKind::Function(Box::new(FunctionData::closure(
+                CellKind::Function(Box::new(FunctionData::module_program(
                     definition.id,
                     environment.reference,
-                    definition.kind,
                     definition.strict,
-                    Value::undefined(),
                 )))
             })?;
             self.scope_root_reference(scope, function)?;
@@ -1683,6 +1744,35 @@ impl Heap {
         definition: &FunctionDefinition,
         outer: LexicalEnvironment,
         lexical_this: Value,
+    ) -> Result<Value, HeapError> {
+        self.create_closure_with_constructability(
+            definition,
+            outer,
+            lexical_this,
+            definition.kind == FunctionKind::Ordinary,
+        )
+    }
+
+    /// Creates an ephemeral entry closure for direct VM execution.
+    ///
+    /// This value is an internal call target, not a JavaScript-visible Function
+    /// object. It can be activated by the interpreter but must never be used as
+    /// a constructor and therefore does not allocate a default prototype object.
+    pub fn create_execution_entry_closure(
+        &mut self,
+        definition: &FunctionDefinition,
+        outer: LexicalEnvironment,
+        lexical_this: Value,
+    ) -> Result<Value, HeapError> {
+        self.create_closure_with_constructability(definition, outer, lexical_this, false)
+    }
+
+    fn create_closure_with_constructability(
+        &mut self,
+        definition: &FunctionDefinition,
+        outer: LexicalEnvironment,
+        lexical_this: Value,
+        constructable: bool,
     ) -> Result<Value, HeapError> {
         let stored_lexical_this = match definition.kind {
             FunctionKind::Arrow => {
@@ -1791,6 +1881,7 @@ impl Heap {
                     definition.id,
                     closure_ref,
                     definition.kind,
+                    constructable,
                     definition.strict,
                     stored_lexical_this,
                 )))
@@ -1800,13 +1891,35 @@ impl Heap {
             if let Some(reference) = stored_lexical_this.gc_ref() {
                 self.add_edge_ref(function, reference)?;
             }
-            Ok(Value::from_function(function))
+            let value = Value::from_function(function);
+            if constructable {
+                self.initialize_default_function_prototype(value)?;
+            }
+            Ok(value)
         })();
         self.close_scope(scope)?;
         if result.is_err() {
             self.collect()?;
         }
         result
+    }
+
+    /// Returns whether a JavaScript Function supports the ECMAScript constructor operation.
+    ///
+    /// Ordinary and registered host functions are constructable; arrow functions
+    /// are not. Native/interpreter transition APIs use this check before creating
+    /// an instance so they cannot bypass the VM FunctionKind contract.
+    pub fn is_constructable_function(&self, function: Value) -> Result<bool, HeapError> {
+        let index = self.function_index(function)?;
+        match &self.slots[index]
+            .cell
+            .as_ref()
+            .ok_or(HeapError::StaleReference)?
+            .kind
+        {
+            CellKind::Function(data) => Ok(data.constructable),
+            _ => Err(HeapError::NotCallable),
+        }
     }
 
     /// Returns the backend-owned function-table identity stored in a closure.
@@ -4586,6 +4699,7 @@ mod tests {
             heap.function_id(unbound),
             Err(HeapError::NotCallable)
         ));
+        assert!(!heap.is_constructable_function(unbound).unwrap());
 
         let definition = FunctionDefinition {
             id: FunctionId(33),
@@ -4625,6 +4739,14 @@ mod tests {
             .create_closure(&definition, outer, lexical_this)
             .unwrap();
         heap.scope_root(roots, arrow).unwrap();
+        assert!(!heap.is_constructable_function(arrow).unwrap());
+        let prototype_key = heap.intern_property_key("prototype").unwrap();
+        assert!(!heap.has_own_property(arrow, prototype_key).unwrap());
+        assert!(
+            heap.get_property(arrow, prototype_key)
+                .unwrap()
+                .is_undefined()
+        );
         let activation = heap
             .enter_function_call(
                 arrow,
@@ -4665,9 +4787,47 @@ mod tests {
             .create_closure(&definition, outer, unused_lexical_this)
             .unwrap();
         heap.scope_root(roots, function).unwrap();
+        assert!(heap.is_constructable_function(function).unwrap());
+
+        let entry = heap
+            .create_execution_entry_closure(&definition, outer, Value::undefined())
+            .unwrap();
+        heap.scope_root(roots, entry).unwrap();
+        assert!(
+            !heap.is_constructable_function(entry).unwrap(),
+            "internal execution entry closures are callable but are not JavaScript constructors"
+        );
+
+        let prototype_key = heap.intern_property_key("prototype").unwrap();
+        assert!(!heap.has_own_property(entry, prototype_key).unwrap());
+        let constructor_key = heap.intern_property_key("constructor").unwrap();
+        let prototype = heap.get_property(function, prototype_key).unwrap();
+        assert_eq!(prototype.value_type(), ValueType::Object);
+        let prototype_descriptor = heap
+            .get_own_property_descriptor(function, prototype_key)
+            .unwrap()
+            .expect("ordinary functions own their default prototype");
+        assert!(prototype_descriptor.writable);
+        assert!(!prototype_descriptor.enumerable);
+        assert!(!prototype_descriptor.configurable);
+        let constructor = heap.get_property(prototype, constructor_key).unwrap();
+        assert!(heap.strict_equal(function, constructor).unwrap());
+        let constructor_descriptor = heap
+            .get_own_property_descriptor(prototype, constructor_key)
+            .unwrap()
+            .expect("default prototype points back to its constructor");
+        assert!(constructor_descriptor.writable);
+        assert!(!constructor_descriptor.enumerable);
+        assert!(constructor_descriptor.configurable);
 
         let report = heap.collect().unwrap();
         assert!(report.reclaimed_objects >= 1);
+        let retained_prototype = heap.get_property(function, prototype_key).unwrap();
+        assert!(heap.strict_equal(prototype, retained_prototype).unwrap());
+        let retained_constructor = heap
+            .get_property(retained_prototype, constructor_key)
+            .unwrap();
+        assert!(heap.strict_equal(function, retained_constructor).unwrap());
         let activation = heap
             .enter_function_call(
                 function,

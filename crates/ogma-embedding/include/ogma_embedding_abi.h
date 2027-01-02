@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OGMA_ABI_MAJOR 1u
-#define OGMA_ABI_MINOR 4u
+#define OGMA_ABI_MINOR 8u
 #define OGMA_ABI_PATCH 0u
 #define OGMA_HOST_DESCRIPTOR_VERSION 1u
 
@@ -23,6 +23,11 @@ extern "C" {
 #define OGMA_FEATURE_NATIVE_EXECUTION_POLLS (UINT64_C(1) << 7)
 /* Debug/development builds only; omitted from release ABI feature negotiation. */
 #define OGMA_FEATURE_NATIVE_DEBUGGER_POLLS (UINT64_C(1) << 8)
+#define OGMA_FEATURE_PROPERTY_READS          (UINT64_C(1) << 9)
+#define OGMA_FEATURE_PROPERTY_WRITES         (UINT64_C(1) << 10)
+#define OGMA_FEATURE_EXECUTION_CONSTRUCTS    (UINT64_C(1) << 11)
+#define OGMA_FEATURE_HOST_CAPABILITY_CALLS   (UINT64_C(1) << 12)
+#define OGMA_MAX_PROPERTY_KEY_BYTES          4096u
 #define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
 #define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
 
@@ -46,6 +51,8 @@ extern "C" {
 #define OGMA_COMPLETION_RETURN   2u
 #define OGMA_COMPLETION_BREAK    3u
 #define OGMA_COMPLETION_CONTINUE 4u
+/* ABI 1.8+: reserved carries OGMA_EXECUTION_INTERRUPTION_*; value must be zero. */
+#define OGMA_COMPLETION_INTERRUPTED 5u
 
 #define OGMA_HOST_SIGNATURE_GENERIC              0u
 #define OGMA_HOST_SIGNATURE_F64_BINARY           1u
@@ -103,13 +110,17 @@ typedef struct OgmaNativeFrameDescriptorV1 {
     const OgmaNativeSafepointMapV1 *safepoints;
 } OgmaNativeFrameDescriptorV1;
 
+/* A live boxed JS value slot. The Heap traces value only when it is a managed reference. */
 typedef struct OgmaNativeRootSlotV1 {
     uint32_t slot;
     uint32_t reserved;
     OgmaHandle value;
 } OgmaNativeRootSlotV1;
 
-/* Script completion kind is separate from OgmaStatus transport status. */
+/* Script completion kind is separate from OgmaStatus transport status.
+ * ABI 1.8 host callbacks may return OGMA_COMPLETION_INTERRUPTED: reserved then
+ * carries a non-zero OGMA_EXECUTION_INTERRUPTION_* reason and value must be zero.
+ * All other completion kinds require reserved == 0. */
 typedef struct OgmaCompletion {
     uint32_t kind;
     uint32_t reserved;
@@ -202,6 +213,38 @@ OgmaStatus ogma_context_call(
     const OgmaHandle *arguments,
     size_t arguments_len,
     OgmaExecutionCompletionV1 *out_completion);
+/* ABI 1.8: invoke a static host capability through the active Runtime registry. */
+OgmaStatus ogma_context_host_call(
+    const OgmaRuntime *runtime,
+    OgmaContextHandle context,
+    uint64_t capability_identity,
+    const OgmaHandle *arguments,
+    size_t arguments_len,
+    OgmaExecutionCompletionV1 *out_completion);
+/* ABI 1.7: reentrant JavaScript construction with standard new/return semantics. */
+OgmaStatus ogma_context_construct(
+    const OgmaRuntime *runtime,
+    OgmaContextHandle context,
+    OgmaHandle constructor,
+    const OgmaHandle *arguments,
+    size_t arguments_len,
+    OgmaExecutionCompletionV1 *out_completion);
+/* ABI 1.5: static named-property reads stay inside the shared Runtime. */
+OgmaStatus ogma_context_get_property(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaHandle *object,
+    const uint8_t *key_utf8,
+    size_t key_len,
+    OgmaHandle *out_value);
+/* ABI 1.6: static named-property writes use the shared Runtime. */
+OgmaStatus ogma_context_set_property(
+    const OgmaRuntime *runtime,
+    const OgmaContextHandle *context,
+    const OgmaHandle *object,
+    const OgmaHandle *value,
+    const uint8_t *key_utf8,
+    size_t key_len);
 OgmaStatus ogma_context_collect_unrooted(
     const OgmaRuntime *runtime,
     OgmaContextHandle context);

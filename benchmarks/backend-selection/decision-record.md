@@ -1,17 +1,28 @@
 # OGM-62 — production native backend decision record
 
-**Status:** NO-GO — confirmed 2026-12-20 after OGM-63–71 and OGM-107; no production codegen crate or backend dependency is added.
-**Decision/evidence refresh date:** 2026-12-20
+**Status:** NO-GO — reaffirmed 2026-12-26 after exact-head Fast CI #2073 and OGM-62/64 evidence; no production backend or codegen dependency is selected.
+**Decision/evidence refresh date:** 2026-12-26
 **Repository:** AiratGaliev/ogma
-**Current reassessment baseline (dev):** `40f161f797f1b371058029b6b03f36b5d4f63f0c`
+**Latest audited PR code/evidence head:** `380d6c2b468ac64731dba52c19e876dbb5d56944` (PR #83; exact-head Fast CI #2073 and Rustfmt snapshot #8 passed)
 **Historical 2026-12-14 baseline:** `8c256479cfde5aa6e03f9c5748098e771657dbe6`
 **Historical M0 evidence revision:** 3f9c58e490b4858642439232e5624cd5c5de9a4a
-**Latest comparative benchmark revision:** `866bfb74fb2f112830a0b10b45ef00cc40402253`
-**Latest comparative benchmark run:** [48757105392](https://github.com/AiratGaliev/ogma/actions/runs/48757105392). New native evidence: OGM-63 [48962775055](https://github.com/AiratGaliev/ogma/actions/runs/48962775055), OGM-64 [49117848283](https://github.com/AiratGaliev/ogma/actions/runs/49117848283), OGM-65 [49366079988](https://github.com/AiratGaliev/ogma/actions/runs/49366079988).
-**Current reassessment branch:** docs/ogm-62-reassessment-2026-12-20
+**Historical M0 comparative benchmark revision:** `866bfb74fb2f112830a0b10b45ef00cc40402253`
+**Latest exact-head validation:** [Fast CI #2073](https://github.com/AiratGaliev/ogma/actions/runs/51834198176) passed on PR #83 head `380d6c2b468ac64731dba52c19e876dbb5d56944`; [Rustfmt snapshot #8](https://github.com/AiratGaliev/ogma/actions/runs/51834198230) also passed. OGM-62 selection/SIMD/DWARF5, OGM-31, OGM-65/66/67/68, OGM-69, Fast CI and all three OGM-64 target jobs passed.
+**Current reassessment:** `benchmarks/backend-selection/reassessment-2026-12-25.md` (PR #83 branch `feat/ogm-52-m3-production-aot-hybrid`)
 **M0 measured source revision:** 459305265372347befba90a1e3b3db2c0b4d7dfb
 
-## Reassessment — 2026-12-14
+
+## Current reassessment — 2026-12-26
+
+The 2026-12-20 report below is historical and is superseded by [reassessment-2026-12-25.md](reassessment-2026-12-25.md). The decision remains **NO-GO**. Exact-head PR #83 workflow [#2073](https://github.com/AiratGaliev/ogma/actions/runs/51834198176) passed on `380d6c2b468ac64731dba52c19e876dbb5d56944`. On 2026-12-24 the initial product target scope was approved as x86_64 Windows/MSVC, Linux/GNU and Intel macOS; AArch64 remains portable-only initially. OGM-64 linked and executed both candidates in the real Rust Runtime host on all three approved x64 triples at ABI 1.6.0, using generic x86-64/SSE2 and disabling host AVX. This closes the bounded x64 target-feasibility gap but does not declare production support.
+
+The OGM-62 artifact [17869857324](https://github.com/AiratGaliev/ogma/actions/runs/51834198176/artifacts/17869857324) reports the independent-value Core IR kernel and the frontend-produced `sumFiveMapped` loop separately. On the independent register-only kernel, Cranelift F64X2 is effectively tied with Cranelift scalar (p50 3.0645 vs 3.0648 ns/call); LLVM O2 is about 10% faster at p50 but emits no packed instructions for that kernel. The synthetic loop-carried CFG passes eight bitwise parity cases without vectorization. The source-produced loop now has a single guarded backend-neutral plan consumed by both candidates and completed Cranelift/LLVM native A/B execution.
+
+The shared and Cranelift-candidate lowerers now produce the same verified executable plan for `sumFiveMapped`. A typed `EveryArgumentIsNumber` guard, dominating F64 initialization for mutable Dynamic/Boxed locals, and proven F64 loads/stores admit the guarded profile while the unguarded lowerer remains fail-closed. Dynamic/Boxed return signatures infer F64 or GcRef only when every actual return value agrees; mixed/bare/unknown returns stay portable. Runtime guard misses continue through the original OGMB body. The native source-loop A/B calls unpolled F64 entries directly and excludes Runtime registry/argument guards, per-CFG poll callbacks and portable fallback costs. LLVM O2 p50 is 2.2349 ns/call versus Cranelift 8.0930 ns/call, with LLVM compile time about 707 ms versus 0.262 ms for Cranelift. A separate Cranelift application candidate was linked/executed for four polling-ABI cases (14 work units per poll under a limit of 64); equivalent LLVM application polling remains unproven. The pinned Brick Breaker remains 0/16 generally AOT-eligible; a separate source-derived paddle host-slice test passed in a packaged hybrid Runtime with its wrapper portable, not the full game lifecycle. DWARF5 function/entry-line feasibility passed for all three variants, without variable locations/CFI/debugger stepping.
+
+The remaining selection blockers are full representative consumer AOT coverage and the paired compile/runtime/memory/GC/helper/boxing/package cost model, actual Runtime guard/poll/dispatch costs, production-relevant memory/TypedArray SIMD, and deeper production debugger/unwind evidence. No production backend or codegen dependency is introduced. OGM-62 remains In Progress while PR #83 is Draft/Open and unmerged; OGM-52 remains blocked by OGM-62.
+
+## Historical reassessment — 2026-12-14
 
 **Decision: NO-GO remains.** The explicit reopening condition has been met: OGM-64 object/link evidence and OGM-65 native GC-root/safepoint evidence are both complete and merged; OGM-63 has also delivered a bounded common Core IR lowering proof. These results materially reduce uncertainty, but do not establish the product correctness and target coverage required to select exactly one production backend. No production codegen crate or backend dependency is added.
 
@@ -441,7 +452,7 @@ The decision remains **NO-GO**. Independent-lane loop-shaped canonical Core IR, 
 The PR's later commits only synchronized this decision record and corrected a future CI validator branch; the measured Rust/codegen implementation is unchanged from the evidence snapshot above. The successful CI run for that validator/documentation follow-up is recorded in the Linear delivery report.
 
 
-## Current reassessment — 2026-12-20
+## Historical reassessment — 2026-12-20 (superseded)
 
 The 2026-12-14 assessment is superseded by the current evidence review. OGM-66, OGM-67, OGM-68, OGM-69, OGM-70 and OGM-71 have since been merged to dev; their exact-head Fast CI runs passed. The new work closes or materially advances the prior bounded transition, execution-polling, hybrid-manifest, debug-metadata and evidence-provenance tasks. OGM-107 also adds logical Native requirement resolution through Providers.
 

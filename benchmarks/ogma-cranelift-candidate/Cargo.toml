@@ -31,3 +31,8 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+ogma-compiler = { path = "../../crates/ogma-compiler" }
+ogma-frontend = { path = "../../crates/ogma-frontend" }
+oxc_allocator = "=0.158.0"

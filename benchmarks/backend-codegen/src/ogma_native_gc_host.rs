@@ -2,29 +2,43 @@
 
 #[path = "core_ir_lowering.rs"]
 mod core_ir_lowering;
+// This host consumes the OGM-66 call/construct plans; OGM-65 emitters in the shared
+// module are exercised by the separate codegen/link driver, not by this binary.
+#[allow(dead_code)]
+#[path = "native_gc_codegen.rs"]
+mod native_gc_codegen;
 
 use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
+use native_gc_codegen::{
+    NativeReentrantCallPlan, build_reentrant_call_codegen_plan,
+    build_reentrant_construct_codegen_plan, build_reentrant_host_call_codegen_plan,
+};
 use ogma_compiler::compile_to_bytecode;
+use ogma_core_ir::parse_and_verify;
 use ogma_embedding::{
-    ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
-    EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
+    ABI_MINOR, ABI_VERSION, COMPLETION_INTERRUPTED, COMPLETION_NORMAL, COMPLETION_THROW,
+    EFFECT_MAY_ALLOCATE, EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW,
+    EXECUTION_COMPLETION_INTERRUPTED, EXECUTION_INTERRUPTION_CANCELLED,
     EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
-    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS,
-    HostCallCompletion, HostFunctionDescriptor, NATIVE_ROOT_PROTOCOL_VERSION, OgmaCompletion,
-    OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor,
-    OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle, OgmaNativeRootSlotV1,
-    OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC, SIGNATURE_ID_GENERIC,
-    Value, ogma_abi_version, ogma_context_call, ogma_context_collect_unrooted,
-    ogma_context_create_number, ogma_context_create_object, ogma_context_get_number,
-    ogma_context_get_this_value, ogma_context_release_value, ogma_native_frame_enter,
-    ogma_native_frame_retain_root,
+    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_EXECUTION_CONSTRUCTS,
+    FEATURE_NATIVE_EXECUTION_POLLS, FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES,
+    HostCallCompletion, HostFunctionDescriptor, LoadedModuleId, MAX_C_PROPERTY_KEY_BYTES,
+    NATIVE_ROOT_PROTOCOL_VERSION, NATIVE_SAFEPOINT_COLLECT, NativeF64FunctionDescriptor,
+    OgmaCompletion, OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle,
+    OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
+    OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
+    SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call, ogma_context_host_call,
+    ogma_context_collect_unrooted, ogma_context_construct, ogma_context_create_number,
+    ogma_context_create_object, ogma_context_get_number, ogma_context_get_property,
+    ogma_context_release_value, ogma_context_set_property, ogma_native_frame_enter,
+    ogma_native_frame_retain_root, ogma_native_frame_safepoint,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use ogma_hybrid_artifacts::{
     FallbackPolicy, PrimaryExecutionPath, ProfileMode, sha256_hex, validate_manifest_path,
 };
-use ogma_interpreter::CancellationToken;
+use ogma_interpreter::{CancellationToken, HostError};
 use ogma_runtime::ValueType;
 use oxc_allocator::Allocator;
 use std::{
@@ -33,12 +47,21 @@ use std::{
     mem::size_of,
     path::Path,
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 const OGM65_NATIVE_GC_ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
+
+const OGM66_TRANSITION_SOURCE: &str =
+    include_str!("../sources/ogm66-native-transition-consumer.js");
+
+const OGM66_HOST_CALL_SOURCE: &str =
+    "function runOgm66NativeHostCall(bridge, value) { return bridge(value); }";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -127,6 +150,26 @@ unsafe extern "C" {
         result_handle: *mut OgmaHandle,
     ) -> OgmaStatus;
 
+    fn ogma_ogm65_property_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        result_handle: *mut OgmaHandle,
+    ) -> OgmaStatus;
+
+    static ogma_ogm65_property_write_gc_metadata: NativeGcMetadataV1;
+
+    fn ogma_ogm65_property_write_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        result_handle: *mut OgmaHandle,
+    ) -> OgmaStatus;
+
     fn ogma_ogm65_cfg_join_probe(
         runtime: *const c_void,
         context: *const OgmaContextHandle,
@@ -144,6 +187,8 @@ static PANIC_MODE: u8 = 2;
 static CALLBACK_ERROR_MODE: u8 = 3;
 static CFG_LEFT_MODE: u8 = 4;
 static CFG_RIGHT_MODE: u8 = 5;
+static PROPERTY_READ_MODE: u8 = 6;
+static PROPERTY_WRITE_MODE: u8 = 7;
 #[repr(C)]
 struct NativeExecutionCallbackConfig {
     descriptor: *const OgmaNativeFrameDescriptorV1,
@@ -163,6 +208,40 @@ fn lower_native_gc_function() -> Result<NativeFunction> {
         LoweringDecision::Native { function } => Ok(*function),
         LoweringDecision::PortableFallback { reasons } => {
             anyhow::bail!("OGM-65 Core IR fixture did not enter native lowering: {reasons:?}")
+        }
+    }
+}
+
+fn lower_native_gc_property_write_function() -> Result<NativeFunction> {
+    let document = ogma_core_ir::parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-property-write.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-52 named-property Core IR fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-52 named-property write fixture did not enter native lowering: {reasons:?}"
+            )
+        }
+    }
+}
+
+fn lower_native_gc_property_function() -> Result<NativeFunction> {
+    let document = ogma_core_ir::parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-property-read.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify OGM-65 named-property Core IR fixture: {diagnostics:?}")
+    })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-65 named-property fixture did not enter native lowering: {reasons:?}"
+            )
         }
     }
 }
@@ -310,9 +389,10 @@ fn validate_linked_execution_metadata(
     Ok(value)
 }
 
-fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
-    // SAFETY: the linked object defines this immutable, aligned data symbol.
-    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
+fn validate_metadata_value(
+    value: NativeGcMetadataV1,
+    function: &NativeFunction,
+) -> Result<NativeGcMetadataV1> {
     ensure!(
         value.magic == *b"OGMGC01\0",
         "linked object has no OGMGC01 metadata"
@@ -344,6 +424,20 @@ fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadat
         }
     }
     Ok(value)
+}
+
+fn validate_linked_metadata(function: &NativeFunction) -> Result<NativeGcMetadataV1> {
+    // SAFETY: the linked object defines this immutable, aligned data symbol.
+    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_native_gc_metadata)) };
+    validate_metadata_value(value, function)
+}
+
+fn validate_linked_property_write_metadata(
+    function: &NativeFunction,
+) -> Result<NativeGcMetadataV1> {
+    // SAFETY: the linked setter object defines this immutable, aligned metadata symbol.
+    let value = unsafe { ptr::read(ptr::addr_of!(ogma_ogm65_property_write_gc_metadata)) };
+    validate_metadata_value(value, function)
 }
 
 fn validate_linked_cfg_metadata(function: &NativeFunction) -> Result<NativeGcCfgMetadataV1> {
@@ -510,9 +604,239 @@ unsafe extern "C-unwind" fn native_gc_callback(
     completion: *mut OgmaCompletion,
     user_data: *mut c_void,
 ) -> OgmaStatus {
-    if completion.is_null() || arguments_len > 1 || (arguments_len != 0 && arguments.is_null()) {
+    let is_property_write = user_data
+        == ptr::addr_of!(PROPERTY_WRITE_MODE)
+            .cast_mut()
+            .cast::<c_void>();
+    if completion.is_null()
+        || arguments_len > if is_property_write { 2 } else { 1 }
+        || (arguments_len != 0 && arguments.is_null())
+    {
+        if user_data
+            == ptr::addr_of!(PROPERTY_READ_MODE)
+                .cast_mut()
+                .cast::<c_void>()
+        {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=callback_guard completion_null={} arguments_len={} arguments_null={}",
+                completion.is_null(),
+                arguments_len,
+                arguments.is_null()
+            );
+        }
         return OgmaStatus::INVALID_ARGUMENT;
     }
+    if user_data
+        == ptr::addr_of!(PROPERTY_READ_MODE)
+            .cast_mut()
+            .cast::<c_void>()
+    {
+        if arguments_len != 1 {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=argument_count actual={arguments_len} expected=1"
+            );
+            return OgmaStatus::INVALID_ARGUMENT;
+        }
+        eprintln!("OGM66_PROPERTY_CALLBACK_STAGE entered arguments_len={arguments_len}");
+
+        // Exercise the public ABI input contract before the successful native call.
+        // Invalid UTF-8 must be rejected before Runtime property-key interning.
+        let invalid_utf8_key = [0xff_u8];
+        let mut rejected_key_value = OgmaHandle::default();
+        // SAFETY: Runtime/Context and receiver handle belong to the active callback;
+        // the key and output buffers remain readable/writable for the synchronous call.
+        let invalid_utf8_status = unsafe {
+            ogma_context_get_property(
+                runtime,
+                &context,
+                arguments,
+                invalid_utf8_key.as_ptr(),
+                invalid_utf8_key.len(),
+                &mut rejected_key_value,
+            )
+        };
+        if invalid_utf8_status != OgmaStatus::INVALID_ARGUMENT {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=invalid_utf8 actual={invalid_utf8_status:?} expected=INVALID_ARGUMENT"
+            );
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+
+        // Oversized lengths are rejected before dereferencing the supplied key pointer.
+        // SAFETY: the function validates the length before reading key_utf8.
+        let oversized_key_status = unsafe {
+            ogma_context_get_property(
+                runtime,
+                &context,
+                arguments,
+                ptr::null(),
+                MAX_C_PROPERTY_KEY_BYTES + 1,
+                &mut rejected_key_value,
+            )
+        };
+        if oversized_key_status != OgmaStatus::INVALID_ARGUMENT {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=oversized_key actual={oversized_key_status:?} expected=INVALID_ARGUMENT"
+            );
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+
+        // A primitive receiver must follow the same Runtime type-error path as
+        // the portable property operation, rather than being treated as a stale handle.
+        let mut primitive_receiver = OgmaHandle::default();
+        let primitive_status =
+            unsafe { ogma_context_create_number(runtime, context, 7.0, &mut primitive_receiver) };
+        if primitive_status != OgmaStatus::OK {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=primitive_create actual={primitive_status:?}"
+            );
+            return primitive_status;
+        }
+        let property_key = b"score";
+        let mut primitive_property = OgmaHandle::default();
+        let primitive_read_status = unsafe {
+            ogma_context_get_property(
+                runtime,
+                &context,
+                &primitive_receiver,
+                property_key.as_ptr(),
+                property_key.len(),
+                &mut primitive_property,
+            )
+        };
+        let release_status =
+            unsafe { ogma_context_release_value(runtime, &context, &primitive_receiver) };
+        if release_status != OgmaStatus::OK {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=primitive_release actual={release_status:?}"
+            );
+            return release_status;
+        }
+        if primitive_read_status != OgmaStatus::TYPE_MISMATCH {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=primitive_read actual={primitive_read_status:?} expected=TYPE_MISMATCH"
+            );
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+
+        // Isolate the public ABI helper from generated native code before
+        // entering the native probe. This confirms the real callback receiver
+        // and the shared Runtime can resolve the expected own data property.
+        let mut direct_property_handle = OgmaHandle::default();
+        let direct_property_status = unsafe {
+            ogma_context_get_property(
+                runtime,
+                &context,
+                arguments,
+                property_key.as_ptr(),
+                property_key.len(),
+                &mut direct_property_handle,
+            )
+        };
+        if direct_property_status != OgmaStatus::OK {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_read actual={direct_property_status:?}"
+            );
+            return direct_property_status;
+        }
+        let mut direct_property_number = 0.0;
+        let direct_number_status = unsafe {
+            ogma_context_get_number(
+                runtime,
+                context,
+                direct_property_handle,
+                &mut direct_property_number,
+            )
+        };
+        let direct_release_status =
+            unsafe { ogma_context_release_value(runtime, &context, &direct_property_handle) };
+        if direct_number_status != OgmaStatus::OK {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_number actual={direct_number_status:?}"
+            );
+            return direct_number_status;
+        }
+        if direct_release_status != OgmaStatus::OK {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_release actual={direct_release_status:?}"
+            );
+            return direct_release_status;
+        }
+        if direct_property_number != 42.0 {
+            eprintln!(
+                "OGM66_PROPERTY_CALLBACK_FAILURE stage=direct_property_value actual={direct_property_number}"
+            );
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+        eprintln!(
+            "OGM66_PROPERTY_CALLBACK_STAGE direct_property_read_ok value={direct_property_number}"
+        );
+
+        let property_function = match lower_native_gc_property_function() {
+            Ok(function) => function,
+            Err(error) => {
+                eprintln!(
+                    "OGM66_PROPERTY_CALLBACK_FAILURE stage=lower_property_function error={error:#}"
+                );
+                return OgmaStatus::INTERNAL_ERROR;
+            }
+        };
+        let descriptor = match RuntimeFrameDescriptor::new(&property_function) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=frame_descriptor error={error:#}");
+                return OgmaStatus::INTERNAL_ERROR;
+            }
+        };
+        let mut roots = [
+            OgmaNativeRootSlotV1 {
+                slot: 0,
+                ..OgmaNativeRootSlotV1::default()
+            },
+            OgmaNativeRootSlotV1 {
+                slot: 1,
+                ..OgmaNativeRootSlotV1::default()
+            },
+        ];
+        // SAFETY: the callback ABI supplies one rooted managed object handle.
+        roots[0].value = unsafe { *arguments };
+        let mut frame = OgmaNativeFrameHandle::default();
+        let mut result_handle = OgmaHandle::default();
+        // SAFETY: descriptor and root/output storage live through the synchronous entry.
+        let status = unsafe {
+            ogma_ogm65_property_probe(
+                runtime.cast::<c_void>(),
+                &context,
+                &descriptor.descriptor,
+                roots.as_mut_ptr(),
+                &mut frame,
+                &mut result_handle,
+            )
+        };
+        if status != OgmaStatus::OK {
+            if status.0 & 0xffff_0000 == 0x4f47_0000 {
+                let helper_stage = (status.0 >> 8) & 0xff;
+                let original_status = OgmaStatus(status.0 & 0xff);
+                eprintln!(
+                    "OGM66_PROPERTY_CALLBACK_FAILURE stage=native_entry helper_stage={helper_stage} status={original_status:?}"
+                );
+                return original_status;
+            }
+            eprintln!("OGM66_PROPERTY_CALLBACK_FAILURE stage=native_entry status={status:?}");
+            return status;
+        }
+        eprintln!("OGM66_PROPERTY_CALLBACK_STAGE native_entry_ok");
+        // SAFETY: the callback supplied writable completion storage.
+        unsafe {
+            completion.write(OgmaCompletion {
+                kind: COMPLETION_NORMAL,
+                reserved: 0,
+                value: result_handle,
+            });
+        }
+        return OgmaStatus::OK;
+    }
+
     let function = match lower_native_gc_function() {
         Ok(function) => function,
         Err(_) => return OgmaStatus::INTERNAL_ERROR,
@@ -865,6 +1189,192 @@ unsafe extern "C-unwind" fn native_execution_callback(
     OgmaStatus::OK
 }
 
+unsafe extern "C-unwind" fn native_property_write_callback(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    completion: *mut OgmaCompletion,
+    user_data: *mut c_void,
+) -> OgmaStatus {
+    if runtime.is_null()
+        || completion.is_null()
+        || arguments.is_null()
+        || arguments_len != 2
+        || user_data
+            != ptr::addr_of!(PROPERTY_WRITE_MODE)
+                .cast_mut()
+                .cast::<c_void>()
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: the Runtime dispatcher supplies exactly two callback-scoped handles.
+    let arguments = unsafe { std::slice::from_raw_parts(arguments, 2) };
+    let receiver = arguments[0];
+    let assigned = arguments[1];
+    let key = b"score";
+
+    let invalid_utf8_key = [0xff_u8];
+    let invalid_utf8 = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &receiver,
+            &assigned,
+            invalid_utf8_key.as_ptr(),
+            invalid_utf8_key.len(),
+        )
+    };
+    if invalid_utf8 != OgmaStatus::INVALID_ARGUMENT {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+    let oversized = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &receiver,
+            &assigned,
+            ptr::null(),
+            MAX_C_PROPERTY_KEY_BYTES + 1,
+        )
+    };
+    if oversized != OgmaStatus::INVALID_ARGUMENT {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+
+    let mut primitive_receiver = OgmaHandle::default();
+    let create_status =
+        unsafe { ogma_context_create_number(runtime, context, 7.0, &mut primitive_receiver) };
+    if create_status != OgmaStatus::OK {
+        return create_status;
+    }
+    let primitive_status = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &primitive_receiver,
+            &assigned,
+            key.as_ptr(),
+            key.len(),
+        )
+    };
+    let release_status =
+        unsafe { ogma_context_release_value(runtime, &context, &primitive_receiver) };
+    if release_status != OgmaStatus::OK {
+        return release_status;
+    }
+    if primitive_status != OgmaStatus::TYPE_MISMATCH {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+
+    let mut stale_value = OgmaHandle::default();
+    let create_status =
+        unsafe { ogma_context_create_number(runtime, context, 123.0, &mut stale_value) };
+    if create_status != OgmaStatus::OK {
+        return create_status;
+    }
+    let release_status = unsafe { ogma_context_release_value(runtime, &context, &stale_value) };
+    if release_status != OgmaStatus::OK {
+        return release_status;
+    }
+    let stale_status = unsafe {
+        ogma_context_set_property(
+            runtime,
+            &context,
+            &receiver,
+            &stale_value,
+            key.as_ptr(),
+            key.len(),
+        )
+    };
+    if stale_status != OgmaStatus::STALE_HANDLE {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+
+    let function = match lower_native_gc_property_write_function() {
+        Ok(function) => function,
+        Err(error) => {
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=lower error={error:#}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+    };
+    let linked_metadata = match validate_linked_property_write_metadata(&function) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=metadata error={error:#}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+    };
+    if linked_metadata.root_slot_count != 3
+        || linked_metadata.maps[0].live_slots[..2] != [0, 1]
+        || linked_metadata.maps[1].live_slots[..2] != [0, 1]
+        || linked_metadata.maps[2].live_slots[0] != 2
+        || linked_metadata.maps[3].live_slots[0] != 2
+        || linked_metadata.maps[4].live_slot_count != 0
+    {
+        eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=metadata_liveness_mismatch");
+        return OgmaStatus::INTERNAL_ERROR;
+    }
+    let descriptor = match RuntimeFrameDescriptor::new(&function) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("OGM52_PROPERTY_WRITE_FAILURE stage=descriptor error={error:#}");
+            return OgmaStatus::INTERNAL_ERROR;
+        }
+    };
+    let mut roots = [
+        OgmaNativeRootSlotV1 {
+            slot: 0,
+            value: receiver,
+            reserved: 0,
+        },
+        OgmaNativeRootSlotV1 {
+            slot: 1,
+            value: assigned,
+            reserved: 0,
+        },
+        OgmaNativeRootSlotV1 {
+            slot: 2,
+            ..OgmaNativeRootSlotV1::default()
+        },
+    ];
+    let mut frame = OgmaNativeFrameHandle::default();
+    let mut result_handle = OgmaHandle::default();
+    // SAFETY: the exact descriptor and all callback handle storage remain valid for
+    // this synchronous generated entry; its Runtime helper publishes the precise roots.
+    let status = unsafe {
+        ogma_ogm65_property_write_probe(
+            runtime.cast::<c_void>(),
+            &context,
+            &descriptor.descriptor,
+            roots.as_mut_ptr(),
+            &mut frame,
+            &mut result_handle,
+        )
+    };
+    if status != OgmaStatus::OK {
+        if status.0 & 0xffff_0000 == 0x4f47_0000 {
+            let stage = (status.0 >> 8) & 0xff;
+            let original = OgmaStatus(status.0 & 0xff);
+            eprintln!(
+                "OGM52_PROPERTY_WRITE_FAILURE stage=native_entry helper_stage={stage} status={original:?}"
+            );
+            return original;
+        }
+        return status;
+    }
+    // SAFETY: the Runtime dispatcher supplied writable completion storage and the
+    // returned assigned-value handle is still callback-scoped.
+    unsafe {
+        completion.write(OgmaCompletion {
+            kind: COMPLETION_NORMAL,
+            reserved: 0,
+            value: result_handle,
+        });
+    }
+    OgmaStatus::OK
+}
+
 fn host_descriptor(
     function_id: u64,
     name: &[u8],
@@ -894,29 +1404,39 @@ fn host_descriptor(
     }
 }
 
-/// Owns the precise roots published by the bounded OGM-66 generated object entry.
+/// Owns the exact Core IR-derived root maps consumed by the generated OGM-66 entry.
 struct NativeTransitionFrameDescriptor {
-    _live_slots: Box<[u32; 3]>,
-    _maps: Box<[OgmaNativeSafepointMapV1; 1]>,
+    _live_slots: Vec<Box<[u32]>>,
+    _maps: Box<[OgmaNativeSafepointMapV1]>,
     descriptor: OgmaNativeFrameDescriptorV1,
 }
 
 impl NativeTransitionFrameDescriptor {
-    fn new() -> Self {
-        let _live_slots = Box::new([0, 1, 2]);
-        let _maps = Box::new([OgmaNativeSafepointMapV1 {
-            struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
-            safepoint_id: 0,
-            live_slot_count: 3,
-            reserved: 0,
-            live_slots: _live_slots.as_ptr(),
-        }]);
+    fn new(plan: &NativeReentrantCallPlan) -> Self {
+        let _live_slots = plan
+            .ordered_safepoints
+            .iter()
+            .map(|map| map.live_slots.clone().into_boxed_slice())
+            .collect::<Vec<_>>();
+        let _maps = plan
+            .ordered_safepoints
+            .iter()
+            .zip(&_live_slots)
+            .map(|(map, live_slots)| OgmaNativeSafepointMapV1 {
+                struct_size: size_of::<OgmaNativeSafepointMapV1>() as u32,
+                safepoint_id: map.id,
+                live_slot_count: map.live_slots.len() as u32,
+                reserved: 0,
+                live_slots: live_slots.as_ptr(),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let descriptor = OgmaNativeFrameDescriptorV1 {
             struct_size: size_of::<OgmaNativeFrameDescriptorV1>() as u32,
             protocol_version: NATIVE_ROOT_PROTOCOL_VERSION,
-            function_id: 0x6601,
-            root_slot_count: 3,
-            safepoint_count: 1,
+            function_id: plan.function_id,
+            root_slot_count: plan.root_slot_count,
+            safepoint_count: _maps.len() as u32,
             safepoints: _maps.as_ptr(),
         };
         Self {
@@ -927,8 +1447,36 @@ impl NativeTransitionFrameDescriptor {
     }
 }
 
+struct NativeTransitionCallbackState {
+    plan: NativeReentrantCallPlan,
+    descriptor: NativeTransitionFrameDescriptor,
+}
+
+impl NativeTransitionCallbackState {
+    fn new(plan: NativeReentrantCallPlan) -> Self {
+        let descriptor = NativeTransitionFrameDescriptor::new(&plan);
+        Self { plan, descriptor }
+    }
+}
+
 unsafe extern "C" {
-    static ogma_ogm66_native_call_metadata: [u8; 60];
+    static ogma_ogm66_native_call_metadata: [u8; 232];
+    static ogma_ogm66_native_construct_metadata: [u8; 232];
+    static ogma_ogm66_native_host_call_metadata: [u8; 240];
+
+    fn ogma_ogm66_native_construct_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        callee: *const OgmaHandle,
+        this_value: *const OgmaHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: u64,
+        completion: *mut OgmaExecutionCompletionV1,
+        result_root: *mut OgmaNativeRootSlotV1,
+    ) -> OgmaStatus;
 
     fn ogma_ogm66_native_call_probe(
         runtime: *const c_void,
@@ -941,6 +1489,19 @@ unsafe extern "C" {
         arguments: *const OgmaHandle,
         arguments_len: u64,
         completion: *mut OgmaExecutionCompletionV1,
+        result_root: *mut OgmaNativeRootSlotV1,
+    ) -> OgmaStatus;
+
+    fn ogma_ogm66_native_host_call_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: u64,
+        completion: *mut OgmaExecutionCompletionV1,
+        result_root: *mut OgmaNativeRootSlotV1,
     ) -> OgmaStatus;
 }
 
@@ -969,7 +1530,7 @@ unsafe extern "C" fn ogma_ogm66_context_call_adapter(
     };
     // SAFETY: the generated caller forwards handles borrowed from this active
     // host callback; ogma_context_call validates the count and callback scope.
-    unsafe {
+    let status = unsafe {
         ogma_context_call(
             runtime,
             *context,
@@ -979,7 +1540,289 @@ unsafe extern "C" fn ogma_ogm66_context_call_adapter(
             arguments_len,
             completion,
         )
+    };
+    if status == OgmaStatus::OK {
+        // The C callback ABI has no Interrupted tag. Preserve its distinction in
+        // the versioned completion record and provide a valid callback-scoped
+        // handle for the native return-root handoff; the outer Runtime poll then
+        // observes the sticky interruption before JavaScript resumes.
+        let completion = unsafe { &mut *completion };
+        if completion.struct_size as usize != size_of::<OgmaExecutionCompletionV1>()
+            || completion.reserved != 0
+        {
+            return OgmaStatus::INVALID_COMPLETION;
+        }
+        if completion.kind == EXECUTION_COMPLETION_INTERRUPTED {
+            completion.value = unsafe { *this_value };
+        }
     }
+    status
+}
+
+/// Construct through ABI 1.7 while generated native code keeps all live values rooted.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ogma_ogm66_context_construct_adapter(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    constructor: *const OgmaHandle,
+    new_target: *const OgmaHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: u64,
+    completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if runtime.is_null()
+        || context.is_null()
+        || constructor.is_null()
+        || new_target.is_null()
+        || completion.is_null()
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // The native profile admits only standard new: constructor and newTarget
+    // must carry the same callback-scoped Function handle.
+    // SAFETY: both pointers reference handles owned by the active native frame.
+    if unsafe { *constructor } != unsafe { *new_target } {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let Ok(arguments_len) = usize::try_from(arguments_len) else {
+        return OgmaStatus::INVALID_ARGUMENT;
+    };
+    // SAFETY: the caller forwards handles from the active native frame;
+    // ABI 1.7 validates callback scope, Function-ness and constructor semantics.
+    let status = unsafe {
+        ogma_context_construct(
+            runtime,
+            *context,
+            *constructor,
+            arguments,
+            arguments_len,
+            completion,
+        )
+    };
+    if status == OgmaStatus::OK {
+        // Interrupted has no completion value. Reuse the still-rooted constructor
+        // as a valid native handoff; the Runtime retains the true Interrupted tag.
+        // SAFETY: the Runtime just initialized the caller-provided record.
+        let completion = unsafe { &mut *completion };
+        if completion.struct_size as usize != size_of::<OgmaExecutionCompletionV1>()
+            || completion.reserved != 0
+        {
+            return OgmaStatus::INVALID_COMPLETION;
+        }
+        if completion.kind == EXECUTION_COMPLETION_INTERRUPTED {
+            // SAFETY: constructor remains callback-scoped and rooted in this frame.
+            completion.value = unsafe { *constructor };
+        }
+    }
+    status
+}
+
+/// Invoke a static HostFunctionRegistry capability from a generated native frame.
+///
+/// The stable identity is embedded in verified Core IR and resolved through the
+/// active Context's canonical registry by ABI 1.8. Arguments are borrowed from
+/// the exact native frame roots published before this call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ogma_ogm66_context_host_call_adapter(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    capability_identity: u64,
+    arguments: *const OgmaHandle,
+    arguments_len: u64,
+    completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if runtime.is_null() || context.is_null() || completion.is_null() || capability_identity == 0 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let Ok(arguments_len) = usize::try_from(arguments_len) else {
+        return OgmaStatus::INVALID_ARGUMENT;
+    };
+    if arguments_len > 8 || (arguments_len != 0 && arguments.is_null()) {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: the generated entry forwards callback-scoped arguments and the
+    // active Context that owns the current C host callback.
+    unsafe {
+        ogma_context_host_call(
+            runtime,
+            *context,
+            capability_identity,
+            arguments,
+            arguments_len,
+            completion,
+        )
+    }
+}
+
+/// Publish a callback-scoped Runtime completion handle into its exact native result slot.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ogma_ogm66_publish_completion_root(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    frame: *const OgmaNativeFrameHandle,
+    completion: *const OgmaExecutionCompletionV1,
+    result_root: *mut OgmaNativeRootSlotV1,
+    result_slot: u32,
+    after_safepoint: u32,
+    return_safepoint: u32,
+    cleanup_safepoint: u32,
+) -> OgmaStatus {
+    if runtime.is_null()
+        || context.is_null()
+        || frame.is_null()
+        || completion.is_null()
+        || result_root.is_null()
+    {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: generated code supplies active callback-scoped frame/completion storage.
+    let completion = unsafe { &*completion };
+    if completion.struct_size as usize != size_of::<OgmaExecutionCompletionV1>()
+        || completion.reserved != 0
+        || !matches!(
+            completion.kind,
+            EXECUTION_COMPLETION_RETURN
+                | EXECUTION_COMPLETION_THROW
+                | EXECUTION_COMPLETION_INTERRUPTED
+        )
+    {
+        return OgmaStatus::INVALID_COMPLETION;
+    }
+    // SAFETY: result_root points to the call-boundary's dedicated writable root record.
+    let result_root = unsafe { &mut *result_root };
+    if result_root.slot != result_slot || result_root.reserved != 0 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    result_root.value = completion.value;
+
+    // Publish the result at the exact call-after map and force a real collection
+    // while the result is live only through this native slot. Then publish the
+    // function-return map; the input roots were retired by Core IR liveness.
+    for (index, safepoint) in [after_safepoint, return_safepoint].into_iter().enumerate() {
+        let flags = if index == 0 {
+            NATIVE_SAFEPOINT_COLLECT
+        } else {
+            0
+        };
+        // SAFETY: result_root is one readable root record and the native frame is active.
+        let status = unsafe {
+            ogma_native_frame_safepoint(runtime, context, frame, safepoint, flags, result_root, 1)
+        };
+        if status != OgmaStatus::OK {
+            return status;
+        }
+    }
+    // SAFETY: the exact frame-cleanup map has no live references.
+    unsafe {
+        ogma_native_frame_safepoint(
+            runtime,
+            context,
+            frame,
+            cleanup_safepoint,
+            0,
+            ptr::null(),
+            0,
+        )
+    }
+}
+
+unsafe extern "C-unwind" fn native_construct_collect_callback(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    _arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaCompletion,
+    _user_data: *mut c_void,
+) -> OgmaStatus {
+    if runtime.is_null() || out_completion.is_null() || arguments_len != 0 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // Force a tracing collection from inside a user constructor while the
+    // generated native shadow frame is active and its entry map is published.
+    // SAFETY: Runtime and Context are supplied by the active C host dispatcher.
+    let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    let mut value = OgmaHandle::default();
+    // SAFETY: allocate a valid callback-scoped result after collection.
+    let status = unsafe { ogma_context_create_number(runtime, context, 0.0, &mut value) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: caller supplied writable completion storage.
+    unsafe {
+        out_completion.write(OgmaCompletion {
+            kind: COMPLETION_NORMAL,
+            reserved: 0,
+            value,
+        })
+    };
+    OgmaStatus::OK
+}
+
+unsafe extern "C-unwind" fn native_host_call_echo_callback(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaCompletion,
+    _user_data: *mut c_void,
+) -> OgmaStatus {
+    if runtime.is_null() || arguments.is_null() || out_completion.is_null() || arguments_len != 1 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // The caller's native root map keeps the boxed input live across this
+    // collection, even though the reentrant C callback owns no persistent root.
+    let mut input = 0.0;
+    // SAFETY: the single argument is callback-scoped and the native shadow frame
+    // published its exact slot before entering ABI 1.8.
+    let status = unsafe { ogma_context_get_number(runtime, context, *arguments, &mut input) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: collection runs inside the active host callback while native input
+    // roots are published by the generated frame.
+    let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // Exercise every completion supported by the ABI 1.8 host-call bridge:
+    // a normal value, a JavaScript Throw completion and a cooperative interruption.
+    // These branches intentionally share the same capability identity and generated
+    // native entry; unsupported capability IDs still fail closed in the Runtime.
+    if input == 41.0 {
+        // SAFETY: caller supplied writable completion storage. ABI 1.8 validates
+        // the interruption reason and the required zero value before accepting it.
+        unsafe {
+            out_completion.write(OgmaCompletion {
+                kind: COMPLETION_INTERRUPTED,
+                reserved: EXECUTION_INTERRUPTION_CANCELLED,
+                value: OgmaHandle::default(),
+            })
+        };
+        return OgmaStatus::OK;
+    }
+    let (kind, number) = if input == 73.0 {
+        (COMPLETION_THROW, -7.0)
+    } else {
+        (COMPLETION_NORMAL, input + 11.0)
+    };
+    let mut value = OgmaHandle::default();
+    // SAFETY: allocate the callback result after collection.
+    let status = unsafe { ogma_context_create_number(runtime, context, number, &mut value) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: caller provided writable completion storage.
+    unsafe {
+        out_completion.write(OgmaCompletion {
+            kind,
+            reserved: 0,
+            value,
+        })
+    };
+    OgmaStatus::OK
 }
 
 unsafe extern "C-unwind" fn native_transition_callback(
@@ -988,57 +1831,142 @@ unsafe extern "C-unwind" fn native_transition_callback(
     arguments: *const OgmaHandle,
     arguments_len: usize,
     out_completion: *mut OgmaCompletion,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) -> OgmaStatus {
-    if runtime.is_null() || out_completion.is_null() || arguments.is_null() || arguments_len != 2 {
+    if runtime.is_null() || out_completion.is_null() || arguments.is_null() || user_data.is_null() {
         return OgmaStatus::INVALID_ARGUMENT;
     }
-    // SAFETY: the dispatcher supplies two callback-scoped readable handles.
-    let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
-    let callee = arguments[0];
-    let argument = arguments[1];
-    let mut this_value = OgmaHandle::default();
-    // SAFETY: this callback is active on the Runtime owner thread.
-    let status = unsafe { ogma_context_get_this_value(runtime, context, &mut this_value) };
-    if status != OgmaStatus::OK {
-        return status;
+    // SAFETY: this callback is registered with a stable boxed state and the dispatcher
+    // provides callback-scoped handles for the exact Core IR call-boundary signature.
+    let state = unsafe { &*user_data.cast::<NativeTransitionCallbackState>() };
+    let plan = &state.plan;
+    let argument_offset = if plan.is_host_call {
+        0
+    } else if plan.is_construct {
+        1
+    } else {
+        2
+    };
+    let expected_arguments = plan.arguments.len() + argument_offset;
+    if arguments_len != expected_arguments {
+        return OgmaStatus::INVALID_ARGUMENT;
     }
+    // SAFETY: the dispatcher supplies callback-scoped readable argument handles.
+    let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
+    let callee = if plan.is_host_call { OgmaHandle::default() } else { arguments[0] };
+    // Native host.call has no callee/receiver inputs; construct uses its
+    // constructor as newTarget; call carries an explicit receiver.
+    let this_value = if plan.is_host_call {
+        OgmaHandle::default()
+    } else if plan.is_construct {
+        callee
+    } else {
+        arguments[1]
+    };
+    let call_arguments = &arguments[argument_offset..];
 
-    let descriptor = NativeTransitionFrameDescriptor::new();
-    let mut roots = [
-        OgmaNativeRootSlotV1 {
-            slot: 0,
+    let mut roots = Vec::with_capacity(plan.entry.live_slots.len());
+    for slot in &plan.entry.live_slots {
+        let Some(root) = plan.root_slots.iter().find(|root| root.slot == *slot) else {
+            return OgmaStatus::INVALID_COMPLETION;
+        };
+        let value = if !plan.is_host_call && root.value_id == plan.callee {
+            callee
+        } else if !plan.is_host_call && root.value_id == plan.this_value {
+            this_value
+        } else if let Some(index) = plan.arguments.iter().position(|id| id == &root.value_id) {
+            call_arguments[index]
+        } else {
+            return OgmaStatus::INVALID_COMPLETION;
+        };
+        roots.push(OgmaNativeRootSlotV1 {
+            slot: *slot,
             reserved: 0,
-            value: callee,
-        },
-        OgmaNativeRootSlotV1 {
-            slot: 1,
-            reserved: 0,
-            value: this_value,
-        },
-        OgmaNativeRootSlotV1 {
-            slot: 2,
-            reserved: 0,
-            value: argument,
-        },
-    ];
+            value,
+        });
+    }
+    let mut result_root = OgmaNativeRootSlotV1 {
+        slot: plan.result_slot,
+        reserved: 0,
+        value: OgmaHandle::default(),
+    };
+
+    // Reject the wrong arity before frame entry or Runtime dispatch. If the
+    // generated guard is missing, this non-callable receiver returns TYPE_MISMATCH.
+    let mut rejected_frame = OgmaNativeFrameHandle::default();
+    let mut rejected_completion = OgmaExecutionCompletionV1::default();
+    let mut rejected_result_root = OgmaNativeRootSlotV1 {
+        slot: plan.result_slot,
+        reserved: 0,
+        value: OgmaHandle::default(),
+    };
+    // For zero-argument profiles, subtracting one with saturation would still
+    // pass the expected arity and accidentally exercise the success path. Supply
+    // one already-rooted handle instead; the generated entry rejects the count
+    // before reading this deliberately extra argument or entering a native frame.
+    let unexpected_argument = this_value;
+    let rejected_arguments = if call_arguments.is_empty() {
+        ptr::addr_of!(unexpected_argument)
+    } else {
+        call_arguments.as_ptr()
+    };
+    let rejected_arguments_len =
+        native_gc_codegen::invalid_probe_argument_count(plan.arguments.len());
+    debug_assert_ne!(rejected_arguments_len as usize, plan.arguments.len());
+    let rejected_status = unsafe {
+        if plan.is_host_call {
+            ogma_ogm66_native_host_call_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut rejected_frame, rejected_arguments,
+                rejected_arguments_len, &mut rejected_completion, &mut rejected_result_root,
+            )
+        } else if plan.is_construct {
+            ogma_ogm66_native_construct_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut rejected_frame, &callee, &this_value,
+                rejected_arguments, rejected_arguments_len, &mut rejected_completion,
+                &mut rejected_result_root,
+            )
+        } else {
+            ogma_ogm66_native_call_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut rejected_frame, &callee, &this_value,
+                rejected_arguments, rejected_arguments_len, &mut rejected_completion,
+                &mut rejected_result_root,
+            )
+        }
+    };
+    if rejected_status != OgmaStatus::INVALID_ARGUMENT
+        || rejected_frame != OgmaNativeFrameHandle::default()
+    {
+        return OgmaStatus::INTERNAL_ERROR;
+    }
     let mut frame = OgmaNativeFrameHandle::default();
     let mut nested = OgmaExecutionCompletionV1::default();
-    // SAFETY: all descriptor maps, roots, handles and output records outlive the
-    // synchronous generated call. The object enters the frame before collecting.
+    // SAFETY: the plan-derived descriptor, exact entry roots, result-root record,
+    // borrowed handles and completion storage outlive this synchronous native call.
     let status = unsafe {
-        ogma_ogm66_native_call_probe(
-            runtime.cast::<c_void>(),
-            &context,
-            &descriptor.descriptor,
-            roots.as_mut_ptr(),
-            &mut frame,
-            &callee,
-            &this_value,
-            &argument,
-            1,
-            &mut nested,
-        )
+        if plan.is_host_call {
+            ogma_ogm66_native_host_call_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut frame, call_arguments.as_ptr(),
+                plan.arguments.len() as u64, &mut nested, &mut result_root,
+            )
+        } else if plan.is_construct {
+            ogma_ogm66_native_construct_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut frame, &callee, &this_value,
+                call_arguments.as_ptr(), plan.arguments.len() as u64, &mut nested,
+                &mut result_root,
+            )
+        } else {
+            ogma_ogm66_native_call_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut frame, &callee, &this_value,
+                call_arguments.as_ptr(), plan.arguments.len() as u64, &mut nested,
+                &mut result_root,
+            )
+        }
     };
     if status != OgmaStatus::OK {
         return status;
@@ -1051,16 +1979,15 @@ unsafe extern "C-unwind" fn native_transition_callback(
         EXECUTION_COMPLETION_RETURN => COMPLETION_NORMAL,
         EXECUTION_COMPLETION_THROW => COMPLETION_THROW,
         EXECUTION_COMPLETION_INTERRUPTED => {
-            // The C callback completion record only represents script Return/Throw.
-            // Return an already callback-rooted input handle and let the interpreter
-            // poll the shared fuel/cancellation/deadline state after this callback.
-            // This preserves Interrupted as execution control, not transport failure.
-            // SAFETY: arguments[1] remains rooted for the active outer callback.
+            // ABI 1.8 forwards the nested interruption through the unchanged C
+            // completion record; no placeholder Normal value may escape here.
+            // The outer dispatcher validates the registered callback ABI minor.
+            // SAFETY: out_completion is writable for this synchronous callback.
             unsafe {
                 out_completion.write(OgmaCompletion {
-                    kind: COMPLETION_NORMAL,
-                    reserved: 0,
-                    value: arguments[1],
+                    kind: COMPLETION_INTERRUPTED,
+                    reserved: nested.interruption,
+                    value: OgmaHandle::default(),
                 })
             };
             return OgmaStatus::OK;
@@ -1079,38 +2006,109 @@ unsafe extern "C-unwind" fn native_transition_callback(
     OgmaStatus::OK
 }
 
-fn validate_native_transition_metadata(descriptor: &NativeTransitionFrameDescriptor) -> Result<()> {
-    // SAFETY: both backend objects export this immutable 60-byte metadata record.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            std::ptr::addr_of!(ogma_ogm66_native_call_metadata).cast::<u8>(),
-            60,
-        )
+fn validate_native_transition_metadata(
+    descriptor: &NativeTransitionFrameDescriptor,
+    plan: &NativeReentrantCallPlan,
+) -> Result<()> {
+    // Both backend objects export distinct immutable metadata records for
+    // the call and construction ABI; their safepoint layout is versioned equally.
+    // SAFETY: the matching generated entry is linked with its exact metadata symbol.
+    let (metadata, metadata_len, expected_magic) = if plan.is_host_call {
+        (std::ptr::addr_of!(ogma_ogm66_native_host_call_metadata).cast::<u8>(), 240, b"OGM66H01".as_slice())
+    } else if plan.is_construct {
+        (std::ptr::addr_of!(ogma_ogm66_native_construct_metadata).cast::<u8>(), 232, b"OGM66C01".as_slice())
+    } else {
+        (std::ptr::addr_of!(ogma_ogm66_native_call_metadata).cast::<u8>(), 232, b"OGM66R03".as_slice())
     };
+    let bytes = unsafe { std::slice::from_raw_parts(metadata, metadata_len) };
     let read_u32 = |offset: usize| {
         u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("metadata u32"))
     };
     let read_u64 = |offset: usize| {
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("metadata u64"))
     };
-    ensure!(&bytes[..8] == b"OGM66R01");
-    ensure!(read_u32(8) == 60 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
-    ensure!(read_u64(16) == descriptor.descriptor.function_id);
-    ensure!(read_u32(24) == 3 && read_u32(28) == 1);
-    ensure!(read_u32(32) == 28 && read_u32(36) == 0);
-    ensure!(read_u32(40) == 3 && read_u32(44) == 0);
-    ensure!((0..3).all(|index| read_u32(48 + index * 4) == index as u32));
+    ensure!(
+        &bytes[..8] == expected_magic
+    );
+    ensure!(read_u32(8) == metadata_len as u32 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
+    ensure!(read_u64(16) == plan.function_id);
+    ensure!(read_u32(24) == plan.root_slot_count);
+    ensure!(read_u32(28) == 5);
+    if plan.is_host_call {
+        let identity = u64::from_le_bytes(bytes[232..240].try_into().expect("host capability identity"));
+        ensure!(Some(identity) == plan.capability_identity);
+    }
     ensure!(descriptor.descriptor.struct_size as usize == size_of::<OgmaNativeFrameDescriptorV1>());
     ensure!(descriptor.descriptor.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION);
-    ensure!(descriptor.descriptor.safepoint_count == 1);
-    ensure!(descriptor.descriptor.root_slot_count == 3);
-    ensure!(descriptor._maps[0].struct_size as usize == size_of::<OgmaNativeSafepointMapV1>());
-    ensure!(descriptor._maps[0].safepoint_id == 0);
-    ensure!(descriptor._maps[0].reserved == 0);
-    ensure!(descriptor._maps[0].live_slot_count == 3);
-    ensure!(descriptor._maps[0].live_slots == descriptor._live_slots.as_ptr());
-    ensure!(&*descriptor._live_slots == &[0, 1, 2]);
+    ensure!(descriptor.descriptor.function_id == plan.function_id);
+    ensure!(descriptor.descriptor.root_slot_count == plan.root_slot_count);
+    ensure!(descriptor.descriptor.safepoint_count as usize == plan.ordered_safepoints.len());
+    ensure!(descriptor._maps.len() == plan.ordered_safepoints.len());
+    ensure!(descriptor._live_slots.len() == plan.ordered_safepoints.len());
+    for (index, expected) in plan.ordered_safepoints.iter().enumerate() {
+        let offset = 32 + index * 40;
+        let map = &descriptor._maps[index];
+        ensure!(read_u32(offset) == expected.id);
+        ensure!(read_u32(offset + 4) as usize == expected.live_slots.len());
+        ensure!(map.struct_size as usize == size_of::<OgmaNativeSafepointMapV1>());
+        ensure!(map.safepoint_id == expected.id && map.reserved == 0);
+        ensure!(map.live_slot_count as usize == expected.live_slots.len());
+        ensure!(map.live_slots == descriptor._live_slots[index].as_ptr());
+        ensure!(descriptor._live_slots[index].as_ref() == expected.live_slots.as_slice());
+        for slot_index in 0..8 {
+            let expected_slot = expected
+                .live_slots
+                .get(slot_index)
+                .copied()
+                .unwrap_or(u32::MAX);
+            ensure!(read_u32(offset + 8 + slot_index * 4) == expected_slot);
+        }
+    }
     Ok(())
+}
+
+fn lower_ogm66_host_call_plan() -> Result<NativeReentrantCallPlan> {
+    let document = parse_and_verify(include_str!("../fixtures/ogm66-native-host-call.json"))
+        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-66 Core IR host.call fixture: {diagnostics:?}"))?;
+    let function = match lower_function(&document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => anyhow::bail!(
+            "OGM-66 host.call fixture did not lower to a native plan: {reasons:?}"
+        ),
+    };
+    build_reentrant_host_call_codegen_plan(&function)
+}
+
+fn lower_ogm66_call_plan() -> Result<NativeReentrantCallPlan> {
+    let document = parse_and_verify(include_str!("../fixtures/ogm66-native-js-call.json"))
+        .map_err(|diagnostics| {
+            anyhow::anyhow!("verify OGM-66 Core IR js.call fixture: {diagnostics:?}")
+        })?;
+    let function = match lower_function(&document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-66 Core IR js.call fixture fell back instead of producing a native helper plan: {reasons:?}"
+            )
+        }
+    };
+    build_reentrant_call_codegen_plan(&function)
+}
+
+fn lower_ogm66_construct_plan() -> Result<NativeReentrantCallPlan> {
+    let document = parse_and_verify(include_str!("../fixtures/ogm66-native-js-construct.json"))
+        .map_err(|diagnostics| {
+            anyhow::anyhow!("verify OGM-66 Core IR js.construct fixture: {diagnostics:?}")
+        })?;
+    let function = match lower_function(&document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!(
+                "OGM-66 Core IR js.construct fixture fell back instead of producing a native helper plan: {reasons:?}"
+            )
+        }
+    };
+    build_reentrant_construct_codegen_plan(&function)
 }
 
 fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
@@ -1129,6 +2127,32 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
         .into_iter()
         .map(|function| function.artifact.bytes)
         .collect()
+}
+
+fn completion_returns_same_object(
+    context: &mut ogma_embedding::Context<'_>,
+    dispatch_module_id: LoadedModuleId,
+    same_value_function_id: &str,
+    completion: ExecutionCompletion,
+    expected: Value,
+) -> Result<bool> {
+    let ExecutionCompletion::Return(actual) = completion else {
+        return Ok(false);
+    };
+    let comparison = context
+        .execute_in_module(
+            dispatch_module_id,
+            same_value_function_id,
+            &[actual, expected],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("compare managed JavaScript object identity: {error:?}")
+        })?;
+    Ok(matches!(
+        comparison.completion,
+        ExecutionCompletion::Return(value) if value.as_boolean() == Some(true)
+    ))
 }
 
 pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
@@ -1211,6 +2235,82 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             && transition_entry.signature == "ogma.runtime.native-interpreter-transition.v1",
         "OGM-66 native transition entry ABI metadata is incompatible"
     );
+    let construct_object = manifest
+        .native_objects
+        .iter()
+        .find(|item| item.id == "ogm66-native-construct")
+        .context("hybrid manifest omits the linked OGM-66 standard construct object")?;
+    ensure!(
+        construct_object.relative_path == "ogma-native-interpreter-construct.o",
+        "manifest OGM-66 construct object does not match the linked object path"
+    );
+    let construct_entry = manifest
+        .native_module_entries
+        .iter()
+        .find(|item| {
+            item.module_id == "ogma:runtime.native-interpreter-transition"
+                && item.export_name == "construct"
+                && item.object_id == "ogm66-native-construct"
+                && item.symbol == "ogma_ogm66_native_construct_probe"
+        })
+        .context("hybrid manifest does not bind OGM-66 standard construct export to its linked entry point")?;
+    ensure!(
+        construct_entry.calling_convention == "C"
+            && construct_entry.signature == "ogma.runtime.native-interpreter-construct.v1",
+        "OGM-66 native construct entry ABI metadata is incompatible"
+    );
+    let construct_module = manifest
+        .module_graph
+        .included_modules
+        .iter()
+        .find(|item| item.specifier == "ogma:runtime.native-interpreter-transition")
+        .context("hybrid manifest omits the native interpreter-transition host module")?;
+    ensure!(
+        construct_module.exports.contains("construct"),
+        "native interpreter-transition host module omits the construct export"
+    );
+    let host_call_object = manifest
+        .native_objects
+        .iter()
+        .find(|item| item.id == "ogm66-native-host-call")
+        .context("hybrid manifest omits the ABI 1.8 host-capability-call object")?;
+    ensure!(
+        host_call_object.relative_path == "ogma-native-host-call.o",
+        "manifest OGM-66 host-call object does not match the linked object path"
+    );
+    let host_call_entry = manifest
+        .native_module_entries
+        .iter()
+        .find(|item| {
+            item.module_id == "ogma:runtime.native-host-capability-call"
+                && item.export_name == "call"
+                && item.object_id == "ogm66-native-host-call"
+                && item.symbol == "ogma_ogm66_native_host_call_probe"
+        })
+        .context("manifest does not bind ABI 1.8 host-call export to its linked entry point")?;
+    ensure!(
+        host_call_entry.calling_convention == "C"
+            && host_call_entry.signature == "ogma.runtime.native-host-capability-call.v1",
+        "ABI 1.8 native host-call entry metadata is incompatible"
+    );
+    let host_call_module = manifest
+        .module_graph
+        .included_modules
+        .iter()
+        .find(|item| item.specifier == "ogma:runtime.native-host-capability-call")
+        .context("hybrid manifest omits the ABI 1.8 native host-capability-call module")?;
+    ensure!(
+        host_call_module.exports.contains("call")
+            && manifest
+                .module_graph
+                .roots
+                .contains("ogma:runtime.native-host-capability-call")
+            && manifest.module_graph.native_module_references.iter().any(|reference| {
+                reference.specifier == "ogma:runtime.native-host-capability-call"
+                    && reference.imported_names.contains("call")
+            }),
+        "ABI 1.8 native host-call module is not rooted and referenced by its call export"
+    );
     let dynamic_fallback = manifest
         .functions
         .iter()
@@ -1243,6 +2343,26 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     ensure!(
         abi.features & FEATURE_NATIVE_EXECUTION_POLLS != 0,
         "Runtime does not advertise shared native execution polling"
+    );
+    ensure!(
+        abi.features & FEATURE_PROPERTY_READS != 0,
+        "Runtime does not advertise callback-scoped static named-property reads"
+    );
+    ensure!(
+        abi.features & FEATURE_PROPERTY_WRITES != 0,
+        "Runtime does not advertise callback-scoped static named-property writes"
+    );
+    ensure!(
+        abi.features & FEATURE_EXECUTION_CONSTRUCTS != 0,
+        "Runtime does not advertise native-to-interpreter JavaScript construction"
+    );
+    ensure!(
+        abi.features & ogma_embedding::FEATURE_HOST_CAPABILITY_CALLS != 0,
+        "Runtime does not advertise ABI 1.8 native host-capability calls"
+    );
+    ensure!(
+        abi.features & ogma_embedding::FEATURE_HOST_CAPABILITY_CALLS != 0,
+        "Runtime does not advertise ABI 1.8 native host-capability calls"
     );
     let native_execution_function = lower_native_execution_loop_function()?;
     let native_execution_metadata = validate_linked_execution_metadata(&native_execution_function)?;
@@ -1442,7 +2562,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // JS helper IDs through the mutable active-module selection.
     let js_dispatch_module_id = context
         .load_module_with_id(compile_module(
-            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
+            "function run(callback) { var captured = {}; var nested = function() { return callback(captured); }; return nested(); } function runProperty(callback, object) { return callback(object); } function runPropertyWrite(callback, object, value) { return callback(object, value); } function sameValue(left, right) { return left === right; } function runExecution(callback, start, limit, step) { return callback(start, limit, step) + 1; }",
         ))
         .map_err(|error| anyhow::anyhow!("load JS callback dispatch module: {error:?}"))?;
     let functions = context
@@ -1452,6 +2572,26 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .iter()
         .find(|function| function.name == "run")
         .ok_or_else(|| anyhow::anyhow!("missing run(callback) entry point"))?
+        .id
+        .clone();
+    let run_property_id = functions
+        .iter()
+        .find(|function| function.name == "runProperty")
+        .ok_or_else(|| anyhow::anyhow!("missing runProperty(callback,object) entry point"))?
+        .id
+        .clone();
+    let run_property_write_id = functions
+        .iter()
+        .find(|function| function.name == "runPropertyWrite")
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing runPropertyWrite(callback,object,value) entry point")
+        })?
+        .id
+        .clone();
+    let same_value_function_id = functions
+        .iter()
+        .find(|function| function.name == "sameValue")
+        .ok_or_else(|| anyhow::anyhow!("missing sameValue(left,right) identity assertion helper"))?
         .id
         .clone();
     let run_execution_id = functions
@@ -1491,6 +2631,21 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         b"native.gc.cfg-right",
         ptr::addr_of!(CFG_RIGHT_MODE).cast_mut().cast::<c_void>(),
     );
+    let property_read_descriptor = host_descriptor(
+        0x6508,
+        b"native.gc.property-read",
+        ptr::addr_of!(PROPERTY_READ_MODE)
+            .cast_mut()
+            .cast::<c_void>(),
+    );
+    let mut property_write_descriptor = host_descriptor(
+        0x6509,
+        b"native.gc.property-write",
+        ptr::addr_of!(PROPERTY_WRITE_MODE)
+            .cast_mut()
+            .cast::<c_void>(),
+    );
+    property_write_descriptor.generic_callback = Some(native_property_write_callback);
     let mut native_execution_descriptor = host_descriptor(
         0x6701,
         b"native.execution.poll",
@@ -1526,6 +2681,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     // SAFETY: CFG branch mode markers remain valid for the complete Context lifetime.
     let cfg_right_slot = unsafe { context.register_c_host_function(&cfg_right_descriptor) }
         .map_err(|error| anyhow::anyhow!("register CFG-right callback: {error:?}"))?;
+    let property_read_slot = unsafe { context.register_c_host_function(&property_read_descriptor) }
+        .map_err(|error| anyhow::anyhow!("register native property-read callback: {error:?}"))?;
+    let property_write_slot =
+        unsafe { context.register_c_host_function(&property_write_descriptor) }.map_err(
+            |error| anyhow::anyhow!("register native property-write callback: {error:?}"),
+        )?;
     let native_execution_slot =
         unsafe { context.register_c_host_function(&native_execution_descriptor) }.map_err(
             |error| anyhow::anyhow!("register OGM-67 native execution callback: {error:?}"),
@@ -1551,12 +2712,274 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let cfg_right_function = context
         .create_host_function(cfg_right_slot)
         .map_err(|error| anyhow::anyhow!("create CFG-right callback handle: {error:?}"))?;
+    let property_read_function =
+        context
+            .create_host_function(property_read_slot)
+            .map_err(|error| {
+                anyhow::anyhow!("create native property-read callback handle: {error:?}")
+            })?;
+    let property_write_function =
+        context
+            .create_host_function(property_write_slot)
+            .map_err(|error| {
+                anyhow::anyhow!("create native property-write callback handle: {error:?}")
+            })?;
     let native_execution_function_handle = context
         .create_host_function(native_execution_slot)
         .map_err(|error| anyhow::anyhow!("create OGM-67 native execution Function: {error:?}"))?;
     let native_execution_measure_handle = context
         .create_host_function(native_execution_measure_slot)
         .map_err(|error| anyhow::anyhow!("create OGM-67 measurement Function: {error:?}"))?;
+
+    // Compare the same canonical Core IR named-property function on the
+    // portable OGMB interpreter and the linked native object, using one object
+    // instance and one Runtime. The object remains persistently rooted across
+    // the two executions so only the execution path changes.
+    let property_document = parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-property-read.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify portable named-property Core IR fixture: {diagnostics:?}")
+    })?;
+    let property_portable =
+        ogma_compiler::bytecode::compile_function(&property_document).map_err(|diagnostics| {
+            anyhow::anyhow!("compile portable named-property fixture: {diagnostics:?}")
+        })?;
+    let property_portable_module = context
+        .load_module_with_id([property_portable.artifact.bytes])
+        .map_err(|error| anyhow::anyhow!("load portable named-property OGMB: {error:?}"))?;
+    let property_portable_id = context
+        .functions_in_module(property_portable_module)
+        .map_err(|error| anyhow::anyhow!("enumerate portable named-property OGMB: {error:?}"))?
+        .into_iter()
+        .find(|function| function.name == "native_gc_static_property_read")
+        .context("portable named-property function is absent from its OGMB artifact")?
+        .id;
+    let property_object = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create property-read test receiver: {error:?}"))?;
+    let property_object_root = context
+        .persist(property_object)
+        .map_err(|error| anyhow::anyhow!("persist property-read test receiver: {error:?}"))?;
+    let property_object = context
+        .resolve(property_object_root)
+        .map_err(|error| anyhow::anyhow!("resolve property-read test receiver: {error:?}"))?;
+    context
+        .define_own_data_property(property_object, "score", Value::number(42.0))
+        .map_err(|error| anyhow::anyhow!("define property-read test data property: {error:?}"))?;
+
+    let portable_property_report = context
+        .execute_in_module(
+            property_portable_module,
+            &property_portable_id,
+            &[property_object],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute portable named-property read: {error:?}"))?;
+    ensure!(
+        matches!(
+            portable_property_report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ),
+        "portable named-property read did not return the own data property: {:?}",
+        portable_property_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "portable property-read comparison unexpectedly left native frame roots"
+    );
+
+    let property_callback = context
+        .resolve(property_read_function)
+        .map_err(|error| anyhow::anyhow!("resolve native property-read callback: {error:?}"))?;
+    let property_baseline = context.heap_stats();
+    let native_property_report = context
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_property_id,
+            &[property_callback, property_object],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute linked native property read: {error:?}"))?;
+    ensure!(
+        matches!(
+            native_property_report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ),
+        "native named-property read differs from the portable OGMB result: {:?}",
+        native_property_report.completion
+    );
+    let property_after = context.heap_stats();
+    ensure!(
+        property_after.collections >= property_baseline.collections + 3,
+        "native property read did not collect before/after the Runtime helper"
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "native property-read return leaked its GC frame or shadow roots"
+    );
+    // Compile and execute the same Core IR setter through the portable OGMB
+    // interpreter and each linked native candidate. Use managed object values
+    // so both receiver and assigned-value shadow roots are required across GC.
+    let property_write_document = parse_and_verify(include_str!(
+        "../fixtures/ogm65-native-gc-property-write.json"
+    ))
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("verify property-write Core IR fixture: {diagnostics:?}")
+    })?;
+    let property_write_portable = ogma_compiler::bytecode::compile_function(
+        &property_write_document,
+    )
+    .map_err(|diagnostics| {
+        anyhow::anyhow!("compile portable property-write fixture: {diagnostics:?}")
+    })?;
+    let property_write_module = context
+        .load_module_with_id([property_write_portable.artifact.bytes])
+        .map_err(|error| anyhow::anyhow!("load portable property-write OGMB: {error:?}"))?;
+    let property_write_id = context
+        .functions_in_module(property_write_module)
+        .map_err(|error| anyhow::anyhow!("enumerate property-write OGMB: {error:?}"))?
+        .into_iter()
+        .find(|function| function.name == "native_gc_static_property_write")
+        .context("portable property-write function is absent from its OGMB artifact")?
+        .id;
+
+    let portable_write_receiver = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create portable setter receiver: {error:?}"))?;
+    let portable_write_receiver_root = context
+        .persist(portable_write_receiver)
+        .map_err(|error| anyhow::anyhow!("persist portable setter receiver: {error:?}"))?;
+    let portable_write_receiver = context
+        .resolve(portable_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("resolve portable setter receiver: {error:?}"))?;
+    context
+        .define_own_data_property(portable_write_receiver, "score", Value::number(42.0))
+        .map_err(|error| anyhow::anyhow!("initialize portable setter property: {error:?}"))?;
+    let portable_assigned = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create portable assigned object: {error:?}"))?;
+    let portable_write_report = context
+        .execute_in_module(
+            property_write_module,
+            &property_write_id,
+            &[portable_write_receiver, portable_assigned],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute portable named-property write: {error:?}"))?;
+    ensure!(
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            portable_write_report.completion,
+            portable_assigned,
+        )?,
+        "portable property assignment did not return the same managed JavaScript object"
+    );
+    let portable_read_after_write = context
+        .execute_in_module(
+            property_portable_module,
+            &property_portable_id,
+            &[portable_write_receiver],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("read portable property after write: {error:?}"))?;
+    ensure!(
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            portable_read_after_write.completion,
+            portable_assigned,
+        )?,
+        "portable property assignment did not update the own property"
+    );
+
+    let native_write_receiver = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create native setter receiver: {error:?}"))?;
+    let native_write_receiver_root = context
+        .persist(native_write_receiver)
+        .map_err(|error| anyhow::anyhow!("persist native setter receiver: {error:?}"))?;
+    let native_write_receiver = context
+        .resolve(native_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("resolve native setter receiver: {error:?}"))?;
+    context
+        .define_own_data_property(native_write_receiver, "score", Value::number(42.0))
+        .map_err(|error| anyhow::anyhow!("initialize native setter property: {error:?}"))?;
+    let native_assigned = context
+        .create_object()
+        .map_err(|error| anyhow::anyhow!("create native assigned object: {error:?}"))?;
+    let property_write_callback = context
+        .resolve(property_write_function)
+        .map_err(|error| anyhow::anyhow!("resolve native property-write callback: {error:?}"))?;
+    let property_write_baseline = context.heap_stats();
+    let native_write_report = context
+        .execute_in_module(
+            js_dispatch_module_id,
+            &run_property_write_id,
+            &[
+                property_write_callback,
+                native_write_receiver,
+                native_assigned,
+            ],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute linked native property write: {error:?}"))?;
+    ensure!(
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            native_write_report.completion,
+            native_assigned,
+        )?,
+        "native property assignment did not return the same managed JavaScript object"
+    );
+    let native_read_after_write = context
+        .execute_in_module(
+            property_portable_module,
+            &property_portable_id,
+            &[native_write_receiver],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("read property after native write: {error:?}"))?;
+    ensure!(
+        completion_returns_same_object(
+            &mut context,
+            js_dispatch_module_id,
+            &same_value_function_id,
+            native_read_after_write.completion,
+            native_assigned,
+        )?,
+        "native property assignment did not publish the assigned object into the shared Runtime"
+    );
+    let property_write_after = context.heap_stats();
+    ensure!(
+        property_write_after.collections >= property_write_baseline.collections + 3,
+        "native property write did not collect before, after and at the return safepoint"
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "native property-write return leaked its GC frame or shadow roots"
+    );
+    context
+        .release(portable_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("release portable setter receiver root: {error:?}"))?;
+    context
+        .release(native_write_receiver_root)
+        .map_err(|error| anyhow::anyhow!("release native setter receiver root: {error:?}"))?;
+
+    context
+        .release(property_object_root)
+        .map_err(|error| anyhow::anyhow!("release property-read test receiver root: {error:?}"))?;
 
     let baseline = context.heap_stats();
     let callback = context
@@ -1696,24 +3119,50 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .collect()
         .map_err(|error| anyhow::anyhow!("collect after callback unwind cleanup: {error:?}"))?;
 
-    // Validate and execute a real object emitted by the selected experimental
-    // backend candidate. The generated native frame roots the closure, receiver
-    // and argument across forced GC before calling the public ABI 1.2 adapter.
-    let transition_descriptor = NativeTransitionFrameDescriptor::new();
-    validate_native_transition_metadata(&transition_descriptor)?;
+    // Rebuild the exact native call plan from the same canonical Core IR fixture
+    // consumed by both object backends, then validate the emitted object metadata
+    // against its function identity, SSA-to-root slots and all five safepoints.
+    let transition_plan = lower_ogm66_call_plan()?;
+    let transition_state = Box::new(NativeTransitionCallbackState::new(transition_plan));
+    validate_native_transition_metadata(&transition_state.descriptor, &transition_state.plan)?;
+    let construct_plan = lower_ogm66_construct_plan()?;
+    let construct_state = Box::new(NativeTransitionCallbackState::new(construct_plan));
+    validate_native_transition_metadata(&construct_state.descriptor, &construct_state.plan)?;
+    let host_call_plan = lower_ogm66_host_call_plan()?;
+    let host_call_state = Box::new(NativeTransitionCallbackState::new(host_call_plan));
+    validate_native_transition_metadata(&host_call_state.descriptor, &host_call_state.plan)?;
     let transition_abi = ogma_abi_version();
-    ensure!(transition_abi.major == ABI_VERSION && transition_abi.minor >= 2);
+    ensure!(transition_abi.major == ABI_VERSION && transition_abi.minor >= 8);
     ensure!(size_of::<OgmaExecutionCompletionV1>() == 56);
+    ensure!(
+        host_call_state.plan.capability_identity
+            == Some(ogma_embedding::stable_host_capability_identity("native.host.echo"))
+    );
 
     // OGM-66 owns a separate function-ID namespace as well.
+    let transition_source = OGM66_TRANSITION_SOURCE;
+    let rust_reentry_function_offset = transition_source
+        .find("function(value) { return value + 2; }")
+        .context("nested native Rust re-entry leaf source span is missing")?;
+    let rust_reentry_function_name = format!("<function@{rust_reentry_function_offset}>");
     let transition_module_id = context
-        .load_module_with_id(compile_module(
-            "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(value) { return this.base + value.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), { offset: 7 }); } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), { marker: 73 }); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(value) { globalThis.cancelInner(); return this.base + value.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), { offset: 7 }); }",
-        ))
+        .load_module_with_id(compile_module(transition_source))
         .map_err(|error| anyhow::anyhow!("load OGM-66 native transition module: {error:?}"))?;
     let transition_functions = context
         .functions_in_module(transition_module_id)
         .map_err(|error| anyhow::anyhow!("enumerate OGM-66 functions: {error:?}"))?;
+    let host_call_module_id = context
+        .load_module_with_id(compile_module(OGM66_HOST_CALL_SOURCE))
+        .map_err(|error| anyhow::anyhow!("load OGM-66 native host-call consumer: {error:?}"))?;
+    let host_call_functions = context
+        .functions_in_module(host_call_module_id)
+        .map_err(|error| anyhow::anyhow!("enumerate OGM-66 host-call consumer: {error:?}"))?;
+    let run_native_host_call = host_call_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeHostCall")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeHostCall consumer"))?
+        .id
+        .clone();
     ensure!(
         transition_functions
             .iter()
@@ -1721,10 +3170,53 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "OGM-67 module-local function-ID collision regression fixture is no longer exercised: {run_execution_id}"
     );
 
+    let run_native_construct = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeConstruct")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeConstruct function"))?
+        .id
+        .clone();
+    let run_native_construct_primitive = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeConstructPrimitive")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeConstructPrimitive function"))?
+        .id
+        .clone();
+    let run_native_construct_object = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeConstructObject")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeConstructObject function"))?
+        .id
+        .clone();
+    let run_native_construct_throw = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeConstructThrow")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeConstructThrow function"))?
+        .id
+        .clone();
+    let run_native_construct_non_constructor = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeConstructNonConstructor")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeConstructNonConstructor function"))?
+        .id
+        .clone();
+
     let run_transition = transition_functions
         .iter()
         .find(|function| function.name == "runOgm66NativeBridge")
         .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeBridge function"))?
+        .id
+        .clone();
+    let run_transition_primitive = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66PrimitiveBridge")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66PrimitiveBridge function"))?
+        .id
+        .clone();
+    let run_transition_managed = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66ManagedBridge")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66ManagedBridge function"))?
         .id
         .clone();
     let run_transition_throw = transition_functions
@@ -1740,12 +3232,113 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .id
         .clone();
 
+    let run_transition_fuel = transition_functions
+        .iter()
+        .find(|function| function.name == "runOgm66FuelBridge")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66FuelBridge function"))?
+        .id
+        .clone();
+
+    let rust_reentry_function_id = transition_functions
+        .iter()
+        .find(|function| function.name == rust_reentry_function_name)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "nested native Rust re-entry function is missing at {rust_reentry_function_name}"
+            )
+        })?
+        .id
+        .clone();
+    // NativeF64FunctionDescriptor currently keys the VM fast path by Core IR
+    // function ID. Reject any collision with an already loaded module rather
+    // than allowing the proof callback to intercept an unrelated function.
+    for (module_name, module_id) in [
+        ("native fallback", native_fallback_module_id),
+        ("dynamic fallback", dynamic_module_id),
+        ("JS dispatch", js_dispatch_module_id),
+        ("portable property", property_portable_module),
+    ] {
+        let existing_functions = context.functions_in_module(module_id).map_err(|error| {
+            anyhow::anyhow!("enumerate {module_name} function identities: {error:?}")
+        })?;
+        ensure!(
+            existing_functions
+                .iter()
+                .all(|function| function.id != rust_reentry_function_id),
+            "reentrant native function ID {:?} collides with a function in the {module_name} module",
+            rust_reentry_function_id
+        );
+    }
+    let rust_reentry_factory_id = transition_functions
+        .iter()
+        .find(|function| function.name == "rustReentryFactory")
+        .context("nested Rust re-entry factory is missing")?
+        .id
+        .clone();
+    let reentry_factory_report = context
+        .execute_in_module(
+            transition_module_id,
+            &rust_reentry_factory_id,
+            &[],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("create OGM-66 reentrant function value: {error:?}"))?;
+    let rust_reentry_function = match reentry_factory_report.completion {
+        ExecutionCompletion::Return(value) if value.value_type() == ValueType::Function => value,
+        completion => {
+            anyhow::bail!("OGM-66 reentry factory did not return a Function: {completion:?}")
+        }
+    };
+    let rust_reentry_handle = context
+        .persist(rust_reentry_function)
+        .map_err(|error| anyhow::anyhow!("root reentrant native Function: {error:?}"))?;
+    let rust_reentry_value = context
+        .resolve(rust_reentry_handle)
+        .map_err(|error| anyhow::anyhow!("resolve reentrant native Function: {error:?}"))?;
+
+    let reentry_native_dispatches = Arc::new(AtomicU64::new(0));
+    let reentry_dispatch_counter = Arc::clone(&reentry_native_dispatches);
+    context
+        .register_native_f64_function(
+            NativeF64FunctionDescriptor::new(rust_reentry_function_id, "rustReentryLeaf", 1, 1),
+            move |arguments| {
+                reentry_dispatch_counter.fetch_add(1, Ordering::Relaxed);
+                arguments[0] + 2.0
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("register OGM-66 reentrant native F64 leaf: {error:?}"))?;
+
     let inner_slot = context
         .register_host_function(
-            HostFunctionDescriptor::new(0x6603, "native.rust.inner-service"),
-            |_call, _arguments| Ok(HostCallCompletion::Normal(Value::number(3.0))),
+            HostFunctionDescriptor::new(0x6603, "native.rust.inner-service")
+                .with_effects(EFFECT_MAY_REENTER),
+            move |call, _arguments| {
+                let root = call
+                    .retain_value(rust_reentry_value)
+                    .map_err(HostError::Runtime)?;
+                let callee = call.resolve_root(root).map_err(HostError::Runtime)?;
+                let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    call.call_function(callee, Value::undefined(), &[Value::number(1.0)])
+                }));
+                let cleanup = call.release_root(root);
+                let completion = match execution {
+                    Ok(result) => result.map_err(|_| HostError::CallbackFailed)?,
+                    Err(payload) => {
+                        let _ = cleanup;
+                        std::panic::resume_unwind(payload)
+                    }
+                };
+                cleanup.map_err(HostError::Runtime)?;
+                Ok(match completion {
+                    ExecutionCompletion::Return(value) => HostCallCompletion::Normal(value),
+                    ExecutionCompletion::Throw(value) => HostCallCompletion::Throw(value),
+                    ExecutionCompletion::Interrupted(reason) => {
+                        HostCallCompletion::Interrupted(reason)
+                    }
+                })
+            },
         )
-        .map_err(|error| anyhow::anyhow!("register nested Rust service: {error:?}"))?;
+        .map_err(|error| anyhow::anyhow!("register nested reentrant Rust service: {error:?}"))?;
     let inner_bridge = context
         .create_host_function(inner_slot)
         .map_err(|error| anyhow::anyhow!("create nested Rust service Function: {error:?}"))?;
@@ -1780,11 +3373,52 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .define_own_data_property(global, "cancelInner", cancel_value)
         .map_err(|error| anyhow::anyhow!("install nested cancellation service: {error:?}"))?;
 
-    let mut native_bridge_descriptor =
-        host_descriptor(0x6602, b"native.aot.interpreter-bridge", ptr::null_mut());
+    let mut construct_collect_descriptor = host_descriptor(
+        0x6606,
+        b"native.gc.collect-during-construct",
+        ptr::null_mut(),
+    );
+    construct_collect_descriptor.effects |= EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC;
+    construct_collect_descriptor.generic_callback = Some(native_construct_collect_callback);
+    // SAFETY: this callback does not retain user_data and is valid for the Context lifetime.
+    let construct_collect_slot =
+        unsafe { context.register_c_host_function(&construct_collect_descriptor) }
+            .map_err(|error| anyhow::anyhow!("register construct GC callback: {error:?}"))?;
+    let construct_collect_function = context
+        .create_host_function(construct_collect_slot)
+        .map_err(|error| anyhow::anyhow!("create construct GC Function: {error:?}"))?;
+    let construct_collect_value = context
+        .resolve(construct_collect_function)
+        .map_err(|error| anyhow::anyhow!("resolve construct GC Function: {error:?}"))?;
+    context
+        .define_own_data_property(global, "collectDuringConstruct", construct_collect_value)
+        .map_err(|error| anyhow::anyhow!("install construct GC callback: {error:?}"))?;
+
+    let mut native_host_call_echo_descriptor = host_descriptor(
+        0x6610,
+        b"native.host.echo",
+        ptr::null_mut(),
+    );
+    native_host_call_echo_descriptor.effects |=
+        EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+    native_host_call_echo_descriptor.generic_callback = Some(native_host_call_echo_callback);
+    // SAFETY: the echo callback is static and retains no user_data.
+    let native_host_call_echo_slot = unsafe {
+        context.register_c_host_function(&native_host_call_echo_descriptor)
+    }
+    .map_err(|error| anyhow::anyhow!("register ABI 1.8 inner capability: {error:?}"))?;
+
+    let transition_state_ptr = (&*transition_state as *const NativeTransitionCallbackState)
+        .cast_mut()
+        .cast::<c_void>();
+    let mut native_bridge_descriptor = host_descriptor(
+        0x6602,
+        b"native.aot.interpreter-bridge",
+        transition_state_ptr,
+    );
     native_bridge_descriptor.effects |= EFFECT_MAY_REENTER;
     native_bridge_descriptor.generic_callback = Some(native_transition_callback);
-    // SAFETY: the callback has static lifetime and does not retain user_data.
+    // SAFETY: the boxed callback state remains alive and stable until after the callback is unregistered.
     let native_bridge_slot = unsafe { context.register_c_host_function(&native_bridge_descriptor) }
         .map_err(|error| anyhow::anyhow!("register generated native bridge: {error:?}"))?;
     let native_bridge = context
@@ -1793,6 +3427,48 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let native_bridge_value = context
         .resolve(native_bridge)
         .map_err(|error| anyhow::anyhow!("resolve generated native bridge Function: {error:?}"))?;
+
+    let construct_state_ptr = (&*construct_state as *const NativeTransitionCallbackState)
+        .cast_mut()
+        .cast::<c_void>();
+    let mut native_construct_descriptor =
+        host_descriptor(0x6605, b"native.aot.construct-bridge", construct_state_ptr);
+    native_construct_descriptor.effects |= EFFECT_MAY_REENTER;
+    native_construct_descriptor.generic_callback = Some(native_transition_callback);
+    // SAFETY: the boxed construction plan remains alive through all callback calls.
+    let native_construct_slot =
+        unsafe { context.register_c_host_function(&native_construct_descriptor) }.map_err(
+            |error| anyhow::anyhow!("register generated native construct bridge: {error:?}"),
+        )?;
+    let native_construct_bridge = context
+        .create_host_function(native_construct_slot)
+        .map_err(|error| anyhow::anyhow!("create generated native construct bridge: {error:?}"))?;
+    let native_construct_bridge_value = context
+        .resolve(native_construct_bridge)
+        .map_err(|error| anyhow::anyhow!("resolve generated native construct bridge: {error:?}"))?;
+
+    let host_call_state_ptr = (&*host_call_state as *const NativeTransitionCallbackState)
+        .cast_mut()
+        .cast::<c_void>();
+    let mut native_host_call_bridge_descriptor = host_descriptor(
+        0x6611,
+        b"native.aot.host-capability-bridge",
+        host_call_state_ptr,
+    );
+    native_host_call_bridge_descriptor.effects |=
+        EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+    native_host_call_bridge_descriptor.generic_callback = Some(native_transition_callback);
+    // SAFETY: host_call_state is boxed and remains alive until after this slot is unregistered.
+    let native_host_call_bridge_slot = unsafe {
+        context.register_c_host_function(&native_host_call_bridge_descriptor)
+    }
+    .map_err(|error| anyhow::anyhow!("register native host-call bridge: {error:?}"))?;
+    let native_host_call_bridge = context
+        .create_host_function(native_host_call_bridge_slot)
+        .map_err(|error| anyhow::anyhow!("create native host-call bridge: {error:?}"))?;
+    let native_host_call_bridge_value = context
+        .resolve(native_host_call_bridge)
+        .map_err(|error| anyhow::anyhow!("resolve native host-call bridge: {error:?}"))?;
 
     let before_transition = context.heap_stats();
     let transition_report = context
@@ -1811,7 +3487,83 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "generated native transition did not preserve closure, receiver, argument or nested Rust callback: {:?}",
         transition_report.completion
     );
+    let native_reentry_dispatches_after_main = reentry_native_dispatches.load(Ordering::Relaxed);
+    ensure!(
+        native_reentry_dispatches_after_main == 1,
+        "Rust host re-entry must return through the shared native F64 dispatcher exactly once; observed={native_reentry_dispatches_after_main}"
+    );
     let after_transition = context.heap_stats();
+
+    let before_native_host_call = context.heap_stats();
+    let host_call_report = context
+        .execute_in_module(
+            host_call_module_id,
+            &run_native_host_call,
+            &[native_host_call_bridge_value, Value::number(31.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability return: {error:?}"))?;
+    ensure!(
+        matches!(
+            host_call_report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ),
+        "ABI 1.8 native host.call did not preserve the registered capability's Normal result: {:?}",
+        host_call_report.completion
+    );
+
+    let host_call_throw_report = context
+        .execute_in_module(
+            host_call_module_id,
+            &run_native_host_call,
+            &[native_host_call_bridge_value, Value::number(73.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability Throw: {error:?}"))?;
+    ensure!(
+        matches!(
+            host_call_throw_report.completion,
+            ExecutionCompletion::Throw(value) if value.as_number() == Some(-7.0)
+        ),
+        "ABI 1.8 native host.call did not preserve the registered capability's Throw completion: {:?}",
+        host_call_throw_report.completion
+    );
+
+    let host_call_interrupt_report = context
+        .execute_in_module(
+            host_call_module_id,
+            &run_native_host_call,
+            &[native_host_call_bridge_value, Value::number(41.0)],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability interruption: {error:?}"))?;
+    ensure!(
+        matches!(
+            host_call_interrupt_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::Cancelled)
+        ),
+        "ABI 1.8 native host.call did not preserve the registered capability's Interrupted completion: {:?}",
+        host_call_interrupt_report.completion
+    );
+
+    let after_native_host_call = context.heap_stats();
+    let forced_host_call_collections =
+        after_native_host_call.collections.saturating_sub(before_native_host_call.collections);
+    ensure!(
+        forced_host_call_collections >= 3,
+        "all three ABI 1.8 host.call completion paths must force GC while native argument roots are live: collections={forced_host_call_collections}"
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "ABI 1.8 host.call left native frames or root slots after the nested completion"
+    );
+    println!(
+        "OGM66_NATIVE_HOST_CALL_OK backend={backend} abi_minor={} capability=native.host.echo arguments=1 normal_result=42 throw_result=-7 interrupted=cancelled completion_modes=return,throw,interrupted forced_collections={} argument_rooted_across_gc=true native_frames_after=0",
+        abi.minor,
+        forced_host_call_collections
+    );
     ensure!(
         after_transition.collections > before_transition.collections,
         "generated native transition did not force collection while its native frame was active"
@@ -1824,6 +3576,164 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     ensure!(
         context.native_frame_snapshots().is_empty(),
         "generated native transition leaked native frame snapshots"
+    );
+
+    let before_construct = context.heap_stats();
+    let construct_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_native_construct,
+            &[native_construct_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 native standard construction: {error:?}")
+        })?;
+    ensure!(
+        matches!(construct_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(74.0)),
+        "native standard construction did not preserve constructor this, arguments or prototype lookup: {:?}",
+        construct_report.completion
+    );
+    let after_construct = context.heap_stats();
+    ensure!(
+        after_construct.collections > before_construct.collections,
+        "native construction did not collect while the generated frame and constructor arguments were live"
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "native construction leaked frame roots after return"
+    );
+
+    let construct_primitive_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_native_construct_primitive,
+            &[native_construct_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 primitive constructor return: {error:?}")
+        })?;
+    ensure!(
+        matches!(construct_primitive_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(31.0)),
+        "primitive constructor return incorrectly replaced the allocated this object: {:?}",
+        construct_primitive_report.completion
+    );
+
+    let construct_object_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_native_construct_object,
+            &[native_construct_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute OGM-66 object constructor return: {error:?}"))?;
+    ensure!(
+        matches!(construct_object_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(44.0)),
+        "object constructor return did not replace the allocated this object: {:?}",
+        construct_object_report.completion
+    );
+
+    let construct_throw_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_native_construct_throw,
+            &[native_construct_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 constructor Throw completion: {error:?}")
+        })?;
+    ensure!(
+        matches!(construct_throw_report.completion, ExecutionCompletion::Throw(value) if value.as_number() == Some(97.0)),
+        "constructor Throw was not propagated through the native callback boundary: {:?}",
+        construct_throw_report.completion
+    );
+
+    let construct_non_constructor_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_native_construct_non_constructor,
+            &[native_construct_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 non-constructable function guard: {error:?}")
+        })?;
+    let non_constructor_error = match construct_non_constructor_report.completion {
+        ExecutionCompletion::Throw(value) => value,
+        completion => anyhow::bail!(
+            "non-Function constructor should produce a TypeError Throw completion, got {completion:?}"
+        ),
+    };
+    let non_constructor_message = String::from_utf16(
+        &context
+            .read_string_utf16(non_constructor_error)
+            .map_err(|error| {
+                anyhow::anyhow!("read non-Function constructor TypeError: {error:?}")
+            })?,
+    )
+    .context("non-Function constructor TypeError contains a valid JavaScript string")?;
+    ensure!(
+        non_constructor_message == "TypeError: value is not a constructor",
+        "unexpected non-Function constructor TypeError message: {non_constructor_message}"
+    );
+    let construct_roots = context.root_snapshot();
+    ensure!(
+        construct_roots.native_frames == 0
+            && construct_roots.native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "native construct Throw/guard paths leaked native frame roots: {construct_roots:?}"
+    );
+
+    println!(
+        "OGM66_NATIVE_CONSTRUCT_OK backend={backend} standard_new=true prototype=true primitive_return=true object_return=true throw=true non_constructor_type_error=true collection_during_constructor=true native_frames_after=0"
+    );
+
+    let primitive_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_primitive,
+            &[native_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 immediate boxed argument/result transition: {error:?}")
+        })?;
+    ensure!(
+        matches!(primitive_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)),
+        "generated native transition did not preserve immediate boxed arguments/results: {:?}",
+        primitive_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "generated native immediate-value path leaked native frame roots"
+    );
+
+    let managed_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_managed,
+            &[native_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-66 managed completion root across forced GC: {error:?}")
+        })?;
+    ensure!(
+        matches!(managed_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(81.0)),
+        "generated native transition did not preserve a managed completion value across post-call collection: {:?}",
+        managed_report.completion
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "generated native managed-result path leaked native frame roots"
     );
 
     let throw_report = context
@@ -1885,6 +3795,54 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         context.native_frame_snapshots().is_empty(),
         "generated native cancellation path leaked native frame snapshots"
     );
+    let native_reentry_calls_before_fuel = reentry_native_dispatches.load(Ordering::Relaxed);
+    let fuel_transition_report = context
+        .execute_in_module(
+            transition_module_id,
+            &run_transition_fuel,
+            &[native_bridge_value, Value::number(1_000_000.0)],
+            ExecutionRequest {
+                instruction_budget: Some(64),
+                ..ExecutionRequest::default()
+            },
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("execute OGM-67 nested interpreter fuel probe: {error:?}")
+        })?;
+    ensure!(
+        matches!(
+            fuel_transition_report.completion,
+            ExecutionCompletion::Interrupted(ExecutionInterruption::FuelExhausted)
+        ),
+        "generated OGM-66 native call boundary did not preserve nested interpreter fuel exhaustion: {:?}",
+        fuel_transition_report.completion
+    );
+    ensure!(
+        fuel_transition_report.instructions_executed == 64
+            && fuel_transition_report.fuel_remaining == 0,
+        "nested mixed-tier execution must consume the shared budget exactly without overshoot: executed={}, remaining={}",
+        fuel_transition_report.instructions_executed,
+        fuel_transition_report.fuel_remaining
+    );
+    let nested_native_dispatches = reentry_native_dispatches
+        .load(Ordering::Relaxed)
+        .saturating_sub(native_reentry_calls_before_fuel);
+    ensure!(
+        nested_native_dispatches > 0,
+        "mixed native/interpreter fuel probe did not cross back into the native F64 dispatcher"
+    );
+    let fuel_transition_roots = context.root_snapshot();
+    ensure!(
+        fuel_transition_roots.native_frames == 0
+            && fuel_transition_roots.native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "nested fuel exhaustion leaked generated native frames or GC roots: {fuel_transition_roots:?}"
+    );
+    println!(
+        "OGM67_MIXED_NATIVE_INTERPRETER_FUEL_OK backend={backend} budget=64 executed={} remaining={} overshoot=0 native_frames_after=0 nested_native_dispatches={nested_native_dispatches}",
+        fuel_transition_report.instructions_executed, fuel_transition_report.fuel_remaining
+    );
+
     context
         .collect()
         .map_err(|error| anyhow::anyhow!("collect after OGM-66 cancellation cleanup: {error:?}"))?;
@@ -1896,11 +3854,23 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .unregister_host_function(native_bridge_slot)
         .map_err(|error| anyhow::anyhow!("unregister generated native bridge: {error:?}"))?;
     context
+        .release(native_host_call_bridge)
+        .map_err(|error| anyhow::anyhow!("release native host-call bridge: {error:?}"))?;
+    context
+        .unregister_host_function(native_host_call_bridge_slot)
+        .map_err(|error| anyhow::anyhow!("unregister native host-call bridge: {error:?}"))?;
+    context
+        .unregister_host_function(native_host_call_echo_slot)
+        .map_err(|error| anyhow::anyhow!("unregister inner native host capability: {error:?}"))?;
+    context
         .release(inner_bridge)
         .map_err(|error| anyhow::anyhow!("release nested Rust service: {error:?}"))?;
     context
         .unregister_host_function(inner_slot)
         .map_err(|error| anyhow::anyhow!("unregister nested Rust service: {error:?}"))?;
+    context
+        .release(rust_reentry_handle)
+        .map_err(|error| anyhow::anyhow!("release reentrant native Function root: {error:?}"))?;
     context
         .release(cancel_bridge)
         .map_err(|error| anyhow::anyhow!("release nested cancellation service: {error:?}"))?;
@@ -1909,7 +3879,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("unregister nested cancellation service: {error:?}"))?;
 
     println!(
-        "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1",
+        "OGM66_NATIVE_INTERPRETER_OK backend={backend} return=56 immediate=42 managed=81 throw=73 cancellation=cancelled forced_collections={} nested_rust_calls=1 native_reentrant_dispatches={native_reentry_dispatches_after_main}",
         after_transition.collections - before_transition.collections
     );
 
@@ -1954,6 +3924,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
 
     // Mixed interpreter/native fairness: changing only native loop iterations
     // must charge exactly five additional Core IR units per completed iteration.
+    NATIVE_EXECUTION_LAST_POLL_COUNT.store(0, Ordering::Release);
     let short_report = context
         .execute_in_module(
             js_dispatch_module_id,
@@ -1967,6 +3938,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             ExecutionRequest::default(),
         )
         .map_err(|error| anyhow::anyhow!("execute empty OGM-67 loop: {error:?}"))?;
+    let short_native_polls = NATIVE_EXECUTION_LAST_POLL_COUNT.load(Ordering::Acquire);
     let mixed_report = context
         .execute_in_module(
             js_dispatch_module_id,
@@ -1980,6 +3952,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             ExecutionRequest::default(),
         )
         .map_err(|error| anyhow::anyhow!("execute mixed OGM-67 loop: {error:?}"))?;
+    let mixed_native_polls = NATIVE_EXECUTION_LAST_POLL_COUNT.load(Ordering::Acquire);
     ensure!(
         matches!(short_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(1.0))
             && matches!(mixed_report.completion, ExecutionCompletion::Return(value) if value.as_number() == Some(11.0)),
@@ -1993,6 +3966,13 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "mixed interpreter/native work was not charged to the shared fuel: short={}, mixed={}",
         short_report.instructions_executed,
         mixed_report.instructions_executed
+    );
+    let mixed_native_iterations = 10_u64;
+    let native_polls_per_iteration = 5_u64;
+    let mixed_native_poll_delta = mixed_native_polls.saturating_sub(short_native_polls);
+    ensure!(
+        mixed_native_poll_delta == mixed_native_iterations * native_polls_per_iteration,
+        "ten completed native loop iterations must publish five CFG poll sites each: short={short_native_polls}, mixed={mixed_native_polls}, delta={mixed_native_poll_delta}"
     );
     ensure!(
         context.root_snapshot().native_frames == 0
@@ -2143,7 +4123,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     );
 
     println!(
-        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta=50",
+        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta={mixed_native_poll_delta} mixed_native_iterations={mixed_native_iterations} native_polls_per_iteration={native_polls_per_iteration} short_native_polls={short_native_polls} mixed_native_polls={mixed_native_polls}",
         abi.minor,
         native_execution_metadata.function_id,
         native_execution_metadata.safepoints.len(),
@@ -2195,6 +4175,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .release(cfg_right_function)
         .map_err(|error| anyhow::anyhow!("release CFG-right callback handle: {error:?}"))?;
     context
+        .release(property_read_function)
+        .map_err(|error| anyhow::anyhow!("release property-read callback handle: {error:?}"))?;
+    context
+        .release(property_write_function)
+        .map_err(|error| anyhow::anyhow!("release property-write callback handle: {error:?}"))?;
+    context
         .unregister_host_function(normal_slot)
         .map_err(|error| anyhow::anyhow!("unregister normal callback: {error:?}"))?;
     context
@@ -2212,7 +4198,21 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     context
         .unregister_host_function(cfg_right_slot)
         .map_err(|error| anyhow::anyhow!("unregister CFG-right callback: {error:?}"))?;
+    context
+        .unregister_host_function(property_read_slot)
+        .map_err(|error| anyhow::anyhow!("unregister property-read callback: {error:?}"))?;
+    context
+        .unregister_host_function(property_write_slot)
+        .map_err(|error| anyhow::anyhow!("unregister property-write callback: {error:?}"))?;
 
+    println!(
+        "OGM66_NATIVE_PROPERTY_READ_OK backend={backend} key=score portable=42 native=42 forced_collections={} receiver_kind=object invalid_utf8_rejected=true oversized_key_rejected=true primitive_receiver_rejected=true receiver_handle_released_before_post_read_safepoint=true",
+        property_after.collections - property_baseline.collections
+    );
+    println!(
+        "OGM52_NATIVE_PROPERTY_WRITE_OK backend={backend} key=score portable=managed-object native=managed-object receiver_rooted=true assigned_value_rooted_across_forced_gc=true result_is_assigned_value=true invalid_utf8_rejected=true oversized_key_rejected=true primitive_receiver_rejected=true stale_value_rejected=true forced_collections={}",
+        property_write_after.collections - property_write_baseline.collections
+    );
     println!(
         "OGM65_NATIVE_GC_OK backend={backend} function_id={} safepoints={} roots={} cfg_function_id={} cfg_safepoints={} cfg_roots={} live_objects={} collections={} reclaimed={}",
         metadata.function_id,

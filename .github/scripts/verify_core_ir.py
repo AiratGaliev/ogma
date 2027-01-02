@@ -354,7 +354,12 @@ class Verifier:
                 if contract is None: self.err("operation.unsupported", ip+".op", f"unsupported backend-neutral operation {op!r}"); continue
                 lo,hi,result_kind,attrs,required=contract; n=len(ins["operands"])
                 if n<lo or (hi is not None and n>hi): self.err("operation.operand_count", ip+".operands", f"{op} has invalid operand count {n}")
-                if set(ins["attributes"]) != attrs: self.err("operation.attributes", ip+".attributes", f"expected attributes {sorted(attrs)}")
+                allowed_attributes = attrs
+                if op == "host.call" and "runtime_abi" in ins["attributes"]:
+                    allowed_attributes = attrs | {"runtime_abi"}
+                    if ins["attributes"].get("runtime_abi") != "ogma.runtime.native-host-capability-call.v1":
+                        self.err("host.runtime_abi", ip+".attributes.runtime_abi", "unsupported native host capability ABI identifier")
+                if set(ins["attributes"]) != allowed_attributes: self.err("operation.attributes", ip+".attributes", f"expected attributes {sorted(allowed_attributes)}")
                 ef=ins["effects"]
                 if set(ef)!=set(EFFECTS): self.err("effect.flags", ip+".effects", "effects must contain exactly seven defined boolean flags")
                 elif required-set(k for k,v in ef.items() if v is True):

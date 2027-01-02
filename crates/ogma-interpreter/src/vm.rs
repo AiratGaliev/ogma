@@ -8,12 +8,32 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 static NEXT_RUNTIME_FUNCTION_ID: AtomicU64 = AtomicU64::new(1);
+static NATIVE_DISPATCH_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn native_dispatch_trace_enabled() -> bool {
+    *NATIVE_DISPATCH_TRACE_ENABLED
+        .get_or_init(|| std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some())
+}
+
+/// Returns the stable non-zero FNV-1a identity for a static host capability name.
+///
+/// Registries reject collisions so generated native objects can resolve a
+/// capability without embedding a process pointer or a second runtime table.
+#[must_use]
+pub fn stable_host_capability_identity(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
 
 #[cfg(any(debug_assertions, feature = "debugger"))]
 static NEXT_VM_FRAME_ID: AtomicU64 = AtomicU64::new(1);
@@ -303,6 +323,27 @@ pub trait Host {
         Ok(None)
     }
 
+    /// Reports whether one native function has complete version-2 safepoint IDs
+    /// and can therefore execute under an attached native debugger.
+    ///
+    /// Version-1 polling entries remain portable while debugging is active.
+    fn native_f64_debug_polling_enabled(&self, _function_id: &str) -> bool {
+        false
+    }
+
+    /// Registers native source/safepoint metadata before a debugger session activates.
+    ///
+    /// Hosts that own native functions can add their verified OGM-69 mappings here.
+    /// The default has no native metadata; any v2 entry without a registered mapping
+    /// remains on the portable interpreter during debug execution.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    fn register_native_debug_functions(
+        &self,
+        _debugger: &mut DebuggerSession,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Creates a host dispatcher that shares the same callback registry for reentrant calls.
     ///
     /// The default denies reentry. Implementations must return an independent
@@ -339,6 +380,12 @@ pub trait Host {
     /// Reports whether a named host capability explicitly declares re-entry.
     fn capability_may_reenter(&self, _capability: &str) -> bool {
         false
+    }
+
+    /// Resolves the stable FNV-1a identity of a statically declared host capability.
+    /// Implementations must reject collisions when registering capability names.
+    fn capability_name_by_identity(&self, _identity: u64) -> Option<String> {
+        None
     }
 
     /// Queues a settled Promise reaction as a host-driven ECMAScript PromiseJob.
@@ -809,6 +856,12 @@ impl HostCallContext<'_> {
         }
     }
 
+    /// Returns whether this host callback is part of a debugged execution.
+    #[must_use]
+    pub fn debugger_attached(&self) -> bool {
+        self.debugger.is_some()
+    }
+
     /// Returns the JavaScript receiver supplied to this host function call.
     ///
     /// Calls emitted by static host-capability instructions use undefined;
@@ -887,6 +940,59 @@ impl HostCallContext<'_> {
                 .map_err(|error| InterpreterError::Debugger(error.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Resolves and services a native debugger poll using the registered OGM-69
+    /// final-address map for this OGM-65 safepoint ID.
+    ///
+    /// This lets generated native code keep the stable, backend-neutral safepoint
+    /// ID in its root/budget ABI. The final machine offset is looked up from the
+    /// matching debugger metadata after linking; no guessed instruction offsets
+    /// are accepted. This strict entry is used only after a v2 native function has
+    /// been admitted for debug execution because its complete metadata was registered.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn debug_native_safepoint_by_id(
+        &mut self,
+        function_id: u64,
+        safepoint_id: u32,
+    ) -> Result<(), InterpreterError> {
+        let debugger = self.debugger.as_deref_mut().ok_or_else(|| {
+            InterpreterError::Debugger(
+                "native debug-poll callback has no active DebuggerSession".to_owned(),
+            )
+        })?;
+        let native_offset = debugger
+            .native_offset_for_safepoint(function_id, safepoint_id)
+            .map_err(|error| InterpreterError::Debugger(error.to_string()))?
+            .ok_or_else(|| {
+                InterpreterError::Debugger(format!(
+                    "native debug-poll function {function_id} has no registered OGM-69 metadata"
+                ))
+            })?;
+        self.debug_native_safepoint(function_id, safepoint_id, native_offset)
+    }
+
+    /// Services an ordinary native ABI poll only when this native frame has a
+    /// registered OGM-69 source/safepoint map. Generic C callbacks are allowed to
+    /// run without debugger metadata; the dedicated v2 AOT entry uses the strict
+    /// resolver above after preflight admission.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn debug_native_safepoint_if_registered(
+        &mut self,
+        function_id: u64,
+        safepoint_id: u32,
+    ) -> Result<bool, InterpreterError> {
+        let native_offset = match self.debugger.as_deref() {
+            Some(debugger) => debugger
+                .native_offset_for_safepoint(function_id, safepoint_id)
+                .map_err(|error| InterpreterError::Debugger(error.to_string()))?,
+            None => None,
+        };
+        let Some(native_offset) = native_offset else {
+            return Ok(false);
+        };
+        self.debug_native_safepoint(function_id, safepoint_id, native_offset)?;
+        Ok(true)
     }
 
     /// Verifies that a native activation is the current mixed-stack top.
@@ -1073,6 +1179,94 @@ impl HostCallContext<'_> {
             entry_depth,
             self.debugger.as_deref_mut(),
         )
+    }
+
+    /// Constructs a JavaScript Function value in the active module and Runtime.
+    ///
+    /// This is the reentrant counterpart of the ordinary VM Construct operation.
+    /// It preserves constructor-owned module/closure state, uses the constructor's
+    /// prototype property, passes the new instance as this, applies the ECMAScript
+    /// object-return override rule, and shares fuel, cancellation, deadline and depth.
+    ///
+    /// Arrow functions are rejected because they are not constructable. The newly
+    /// allocated instance is held in a callback-local GC root until the nested
+    /// execution has completed, including error and unwind paths.
+    pub fn construct_function(
+        &mut self,
+        constructor: Value,
+        arguments: &[Value],
+    ) -> Result<ExecutionCompletion, InterpreterError> {
+        if !self.heap.is_constructable_function(constructor)? {
+            return Err(InterpreterError::Runtime(HeapError::NotCallable));
+        }
+
+        let prototype_key = self.heap.intern_property_key("prototype")?;
+        let prototype = self.heap.get_property(constructor, prototype_key)?;
+        let prototype = matches!(
+            prototype.value_type(),
+            ValueType::Object | ValueType::Function
+        )
+        .then_some(prototype);
+
+        let instance = self.heap.allocate_object()?;
+        let instance_root = self.retain_value(instance)?;
+        let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !self.heap.set_prototype_of(instance, prototype)? {
+                return Err(InterpreterError::Runtime(HeapError::PrototypeCycle));
+            }
+            self.call_function(constructor, instance, arguments)
+        }));
+        let cleanup = self.release_root(instance_root);
+
+        match execution {
+            Ok(Ok(ExecutionCompletion::Return(value))) => {
+                cleanup?;
+                if matches!(value.value_type(), ValueType::Object | ValueType::Function) {
+                    Ok(ExecutionCompletion::Return(value))
+                } else {
+                    Ok(ExecutionCompletion::Return(instance))
+                }
+            }
+            Ok(Ok(
+                completion @ (ExecutionCompletion::Throw(_) | ExecutionCompletion::Interrupted(_)),
+            )) => {
+                cleanup?;
+                Ok(completion)
+            }
+            Ok(Err(error)) => {
+                cleanup?;
+                Err(error)
+            }
+            Err(payload) => {
+                let _ = cleanup;
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    /// Invokes a statically linked host capability from the active callback.
+    ///
+    /// The identity is the FNV-1a hash of the exact registered capability name.
+    /// Resolution, capability masks, callback effects, exception-stack tracking,
+    /// cancellation, deadlines and instruction fuel remain in the shared Host
+    /// registry and ExecutionState. Unknown identities fail closed.
+    pub fn call_host_capability(
+        &mut self,
+        capability_identity: u64,
+        arguments: &[Value],
+    ) -> Result<HostCallCompletion, HostError> {
+        if !self.reentrant_allowed {
+            return Err(HostError::Denied);
+        }
+        let mut host = self
+            .reentrant_host
+            .as_deref()
+            .and_then(Host::clone_for_reentrant_execution)
+            .ok_or(HostError::Denied)?;
+        let capability = host
+            .capability_name_by_identity(capability_identity)
+            .ok_or(HostError::Denied)?;
+        invoke_host_capability(&mut *host, self, &capability, arguments)
     }
 
     /// Invokes a JavaScript Function value in the active module and Runtime.
@@ -1617,6 +1811,8 @@ impl ExecutableModule {
         debugger
             .validate_module(self)
             .map_err(|error| InterpreterError::Debugger(error.to_string()))?;
+        host.register_native_debug_functions(debugger)
+            .map_err(InterpreterError::Debugger)?;
         debugger
             .activate()
             .map_err(|error| InterpreterError::Debugger(error.to_string()))?;
@@ -2262,7 +2458,8 @@ impl ExecutableModule {
             heap.scope_root(scope, options.global_this)?;
             let outer = heap.create_environment(None, &[])?;
             heap.scope_root_environment(scope, outer)?;
-            let closure = heap.create_closure(&image.definition, outer, options.global_this)?;
+            let closure =
+                heap.create_execution_entry_closure(&image.definition, outer, options.global_this)?;
             heap.scope_root(scope, closure)?;
             let activation = heap.enter_function_call(
                 closure,
@@ -2999,7 +3196,13 @@ impl ExecutableModule {
             }
             CallKind::Construct => {
                 let constructor = read_value(frame, sources[0])?;
+                if !heap.is_constructable_function(constructor)? {
+                    return Err(InterpreterError::Runtime(HeapError::NotCallable));
+                }
                 let new_target = read_value(frame, sources[1])?;
+                if !heap.is_constructable_function(new_target)? {
+                    return Err(InterpreterError::Runtime(HeapError::NotCallable));
+                }
                 let arguments = sources[2..]
                     .iter()
                     .map(|register| read_value(frame, *register))
@@ -3438,16 +3641,31 @@ impl ExecutableModule {
         }
 
         // Only ordinary, receiver-free calls may use the first native profile.
-        // Constructors and debugger sessions stay on the portable interpreter.
-        if matches!(&pending_kind, PendingKind::Call)
-            && this_argument.is_undefined()
-            && debugger.is_none()
-        {
+        // Under a debugger, only version-2 entries with verified safepoint maps stay native.
+        let native_debug_allowed =
+            debugger.is_none() || host.native_f64_debug_polling_enabled(&image.id);
+        let ordinary_call = matches!(&pending_kind, PendingKind::Call);
+        let receiver_free = this_argument.is_undefined();
+        let native_dispatch_allowed = ordinary_call && receiver_free && native_debug_allowed;
+        let trace_native_dispatch = native_dispatch_trace_enabled();
+        if trace_native_dispatch {
+            println!(
+                "OGMA_NATIVE_DISPATCH_DETAIL function_id={} function_name={} ordinary_call={} receiver_undefined={} debugger_allowed={} argument_count={} eligible={}",
+                function_id,
+                image.name,
+                ordinary_call,
+                receiver_free,
+                native_debug_allowed,
+                arguments.len(),
+                native_dispatch_allowed,
+            );
+        }
+        if native_dispatch_allowed {
             let native_result = {
                 let mut call_context = HostCallContext {
                     heap,
                     state,
-                    debugger: None,
+                    debugger,
                     options,
                     parent_depth: caller.depth,
                     this_value: this_argument,
@@ -3460,6 +3678,22 @@ impl ExecutableModule {
                 };
                 host.call_native_f64_with_context(&mut call_context, function_id, arguments)
             };
+            if trace_native_dispatch {
+                match &native_result {
+                    Ok(Some(_)) => println!(
+                        "OGMA_NATIVE_DISPATCH_DETAIL function_id={} result=native_entered",
+                        function_id
+                    ),
+                    Ok(None) => println!(
+                        "OGMA_NATIVE_DISPATCH_DETAIL function_id={} result=portable_fallback",
+                        function_id
+                    ),
+                    Err(error) => println!(
+                        "OGMA_NATIVE_DISPATCH_DETAIL function_id={} result=error error={error:?}",
+                        function_id
+                    ),
+                }
+            }
             match native_result {
                 Ok(Some(HostCallCompletion::Normal(value))) => {
                     heap.scope_root(scope, value)?;

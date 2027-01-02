@@ -1,0 +1,50 @@
+name: OGM-52 Rustfmt snapshot
+
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustfmt-snapshot:
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feat/ogm-52-m3-production-aot-hybrid'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Install pinned Rust 1.100.0 with rustfmt
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt
+
+      - name: Format affected Rust packages
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path benchmarks/backend-codegen/Cargo.toml
+          cargo fmt --manifest-path benchmarks/ogma-cranelift-candidate/Cargo.toml
+
+      - name: Collect formatted sources
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/ogm52-rustfmt"
+          mkdir -p "$output/benchmarks/backend-codegen/src/bin" "$output/benchmarks/ogma-cranelift-candidate/src"
+          cp benchmarks/backend-codegen/src/core_ir_lowering.rs "$output/benchmarks/backend-codegen/src/core_ir_lowering.rs"
+          cp benchmarks/backend-codegen/src/bin/ogm62_selection_evidence.rs "$output/benchmarks/backend-codegen/src/bin/ogm62_selection_evidence.rs"
+          cp benchmarks/ogma-cranelift-candidate/src/core_ir_lowering.rs "$output/benchmarks/ogma-cranelift-candidate/src/core_ir_lowering.rs"
+          tar -czf "$RUNNER_TEMP/ogm52-rustfmt-snapshot.tar.gz" -C "$output" .
+
+      - name: Upload rustfmt snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: ogm52-rustfmt-snapshot
+          path: ${{ runner.temp }}/ogm52-rustfmt-snapshot.tar.gz
+          if-no-files-found: error
+          retention-days: 7

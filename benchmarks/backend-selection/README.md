@@ -2,17 +2,17 @@
 
 This directory records the production backend decision for M3. It is separate from the historical M0 prototype decision in ../backend-codegen/decision-record.md.
 
-## Outcome
+## Current decision — 2026-12-26
 
-**NO-GO confirmed on 2026-12-20.** OGM-66–71 have since been merged and close bounded transition, budget-polling, hybrid-manifest, debug/DAP and evidence-provenance work. They do not establish a production target matrix or representative native consumer execution. No production backend, dependency or codegen crate is selected.
+**NO-GO remains; no production backend is selected.** The exact PR #83 head is `380d6c2b468ac64731dba52c19e876dbb5d56944`. Exact-head Fast CI [#2073](https://github.com/AiratGaliev/ogma/actions/runs/51834198176) and Rustfmt snapshot [#8](https://github.com/AiratGaliev/ogma/actions/runs/51834198230) both passed. OGM-64 emitted, linked and executed both candidate objects in the Rust host on the approved Windows x64 MSVC, Linux x64 GNU and Intel macOS x64 targets. This validates bounded feasibility on the approved x86-64/SSE2 scope; it does not select a production backend or claim production target support.
 
-Cranelift is the provisional front-runner for the next comparison: the bounded 101-sample PIC Release corpus shows about 8.8× lower compile p50 and a 336-byte smaller object than LLVM. Link timings are statistically indistinguishable, the Runtime samples are not a paired whole-consumer comparison, and LLVM's auto-vectorization result comes from a separate C kernel. That evidence is not sufficient for GO. The task-scoped Brick Breaker pass has 0/16 functions accepted by the current OGM-63 lowerer; all 16 remain portable fallback. This is a limitation of the current lowerer, not proof that those functions are inherently unsuitable for future AOT. x86_64-unknown-linux-gnu remains an experimental proof host only.
+The OGM-62 artifact [17869857324](https://github.com/AiratGaliev/ogma/actions/runs/51834198176/artifacts/17869857324) closes the source-loop admission/comparison mismatch. The production frontend generated `sumFiveMapped` with a real CFG backedge, and both lowerers now share one verified guarded native plan. Cranelift and LLVM source-loop A/B each passed four bitwise interpreter-equivalence cases. On this runner LLVM O2 p50 was 2.2349 ns/call versus Cranelift 8.0930 ns/call, but LLVM compile time was 707 ms versus 0.262 ms for Cranelift. LLVM emitted packed 128-bit operations for this fixed loop; the independent-value microkernel still shows no meaningful Cranelift F64X2 speedup. The source-loop timings directly invoke unpolled F64 entries and exclude Runtime guard, dispatch, polling and fallback costs.
 
-The approved production native target matrix remains empty. This does not abandon the architecture's Windows/Linux/macOS/ARM64 direction; it records that no target has yet met the full product support bar.
+The Cranelift application-candidate proof separately linked/executed four polling-ABI cases (14 work units per poll against a 64-unit limit). Runtime Number guard misses still fall back to the original OGMB body. The packaged Brick Breaker host-slice test [17869602795](https://github.com/AiratGaliev/ogma/actions/runs/51834198176/artifacts/17869602795) passed with `host_calls=9`, `native_functions=2`, `native_dispatches=10`, and a portable wrapper; the original game's 16 functions remain 0/16 AOT-eligible and its full lifecycle was not executed.
 
-## Current reassessment (2026-12-20)
+Whole-consumer compile/runtime/memory/GC/helper/package costs, complete application lifecycle, Runtime guard/poll overhead, production memory/TypedArray SIMD, and deeper source-debug/unwind coverage remain open. Cranelift is only a provisional candidate; LLVM remains the reference. The production-supported target matrix stays empty until one backend is selected. See the [current reassessment](reassessment-2026-12-25.md) and [machine-readable gate matrix](gate-matrix.json).
 
-See the full [current decision and target matrix](reassessment-2026-12-20.md). OGM-66–71 are now merged and their exact-head Fast CI runs passed, but their proofs are bounded. The product target matrix is still empty; native support is not declared for the Linux x86-64 proof host. The current OGM-63 lowerer accepts 0/16 Brick Breaker functions for AOT and keeps all 16 on portable fallback; this does not establish inherent function ineligibility. General source-call lowering, JS/TypedArray SIMD, consumer-native lifecycle and whole-consumer cost remain unproven. Cranelift is a provisional front-runner, not a selected production backend.
+## Historical M0 benchmark snapshot
 
 ## Latest PIC-corrected evidence
 
@@ -191,4 +191,4 @@ The decision remains **NO-GO**: independent-lane loop-shaped canonical Core IR, 
 
 ### Latest PR validation after the evidence snapshot
 
-The PR later received only decision-document synchronization and a CI-validator correction; no Rust lowering or benchmark implementation changed after the evidence snapshot above. The final Fast CI run for the docs/validator follow-up is recorded separately in the PR/Linear delivery report.
+The 2026-12-20 text above is retained as historical evidence. The current code/evidence head and exact-head validation are recorded in [reassessment-2026-12-25.md](reassessment-2026-12-25.md); later code increments changed the native-call boundary and target-proof coverage.

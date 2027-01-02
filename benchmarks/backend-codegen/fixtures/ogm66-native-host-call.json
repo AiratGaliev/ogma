@@ -1,0 +1,127 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm66_native_host_call",
+    "name": "ogm66_native_host_call",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "dynamic",
+        "representation": "boxed",
+        "name": "arg",
+        "binding": "bind_ogm66_host_call_arg"
+      }
+    ],
+    "return": {
+      "semantic_type": "dynamic",
+      "representation": "boxed"
+    },
+    "source_files": [
+      {
+        "id": "src_ogm66_host_call",
+        "path": "benchmarks/backend-codegen/sources/ogm66-native-host-call.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm66_host_call",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_ogm66_host_call_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "dynamic",
+          "representation": "boxed"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "host_echo",
+            "op": "host.call",
+            "operands": [
+              "arg"
+            ],
+            "result": {
+              "id": "result",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {
+              "symbol": "native.host.echo",
+              "runtime_abi": "ogma.runtime.native-host-capability-call.v1"
+            },
+            "effects": {
+              "may_allocate": true,
+              "may_gc": true,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": true,
+              "may_reenter": true,
+              "may_mutate_shape": true
+            },
+            "source": {
+              "origin": "user",
+              "file": "src_ogm66_host_call",
+              "start": {
+                "line": 1,
+                "column": 0
+              },
+              "end": {
+                "line": 1,
+                "column": 18
+              },
+              "scope": null,
+              "bindings": [],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "e0",
+            "effect_out": "e1",
+            "exception": {
+              "kind": "propagate"
+            }
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "result",
+          "source": {
+            "origin": "user",
+            "file": "src_ogm66_host_call",
+            "start": {
+              "line": 1,
+              "column": 0
+            },
+            "end": {
+              "line": 1,
+              "column": 18
+            },
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

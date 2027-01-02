@@ -8,6 +8,10 @@ publish = false
 name = "ogma-test-application-host"
 path = "src/main.rs"
 
+[[bin]]
+name = "ogma-brick-breaker-test-host"
+path = "src/bin/brick-breaker.rs"
+
 [dependencies]
 ogma-embedding = { path = "../../../../ogma-embedding" }
 ogma-host = { path = "../../../../ogma-host" }

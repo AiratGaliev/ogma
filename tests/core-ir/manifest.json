@@ -187,6 +187,10 @@
       "expect": "accepted"
     },
     {
+      "path": "tests/core-ir/fixtures/ogm66-native-host-call.json",
+      "expect": "accepted"
+    },
+    {
       "path": "tests/core-ir/fixtures/negative-promise-arity.json",
       "expect": "rejected",
       "diagnostics": [

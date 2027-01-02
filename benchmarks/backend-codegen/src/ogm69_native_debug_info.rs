@@ -29,7 +29,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::{NativeCodeRange, NativeFunction};
+use super::{BindingKind, NativeCodeRange, NativeFunction};
 
 pub const NATIVE_DEBUG_FORMAT: &str = "ogma.native-debug";
 pub const NATIVE_DEBUG_VERSION: &str = "1.1.0";
@@ -1730,18 +1730,18 @@ use inkwell::{
     builder::Builder,
     context::{AsContextRef, Context},
     module::{FlagBehavior, Module},
-    values::{AsValueRef, FunctionValue},
+    values::{AsValueRef, FunctionValue, PointerValue},
 };
 use llvm_sys::{
     core::{LLVMGetFirstInstruction, LLVMSetCurrentDebugLocation2},
     debuginfo::{
-        LLVMCreateDIBuilder, LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateCompileUnit,
-        LLVMDIBuilderCreateDebugLocation, LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile,
-        LLVMDIBuilderCreateFunction, LLVMDIBuilderCreateLexicalBlockFile,
-        LLVMDIBuilderCreateParameterVariable, LLVMDIBuilderCreateSubroutineType,
-        LLVMDIBuilderFinalize, LLVMDIBuilderInsertDbgValueAtEnd, LLVMDIBuilderInsertDbgValueBefore,
-        LLVMDWARFEmissionKind, LLVMDWARFSourceLanguage, LLVMDebugMetadataVersion,
-        LLVMDisposeDIBuilder, LLVMSetSubprogram,
+        LLVMCreateDIBuilder, LLVMDIBuilderCreateAutoVariable, LLVMDIBuilderCreateBasicType,
+        LLVMDIBuilderCreateCompileUnit, LLVMDIBuilderCreateDebugLocation,
+        LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile, LLVMDIBuilderCreateFunction,
+        LLVMDIBuilderCreateLexicalBlockFile, LLVMDIBuilderCreateParameterVariable,
+        LLVMDIBuilderCreateSubroutineType, LLVMDIBuilderFinalize, LLVMDIBuilderInsertDbgValueAtEnd,
+        LLVMDIBuilderInsertDbgValueBefore, LLVMDIBuilderInsertDeclareAtEnd, LLVMDWARFEmissionKind,
+        LLVMDWARFSourceLanguage, LLVMDebugMetadataVersion, LLVMDisposeDIBuilder, LLVMSetSubprogram,
     },
     prelude::{LLVMContextRef, LLVMDIBuilderRef, LLVMMetadataRef},
 };
@@ -2024,6 +2024,108 @@ impl LlvmDebugInfo {
             }
         }
         Ok(())
+    }
+
+    pub fn emit_local_variable_locations(
+        &mut self,
+        entry_block: inkwell::basic_block::BasicBlock<'_>,
+        function: &NativeFunction,
+        document: &FunctionDocument,
+        binding_slots: &HashMap<String, PointerValue<'_>>,
+    ) -> Result<Vec<String>> {
+        let mut emitted = Vec::new();
+        for native_binding in function
+            .stack_bindings
+            .iter()
+            .filter(|binding| binding.kind == BindingKind::Let)
+        {
+            let source_binding = document
+                .function
+                .environment
+                .bindings
+                .iter()
+                .find(|binding| binding.id == native_binding.id)
+                .with_context(|| {
+                    format!(
+                        "Core IR environment is missing local binding {}",
+                        native_binding.id
+                    )
+                })?;
+            let source_entry = function
+                .source_map
+                .iter()
+                .find(|entry| {
+                    matches!(
+                        &entry.source,
+                        Source::User { bindings, .. }
+                            if bindings.iter().any(|binding| binding == &native_binding.id)
+                    )
+                })
+                .with_context(|| {
+                    format!(
+                        "native local {} has no user source provenance for DWARF",
+                        source_binding.name
+                    )
+                })?;
+            let Source::User { file, start, .. } = &source_entry.source else {
+                unreachable!("the selected local source entry must be user-authored");
+            };
+            let file_ref = *self
+                .file_by_id
+                .get(file)
+                .with_context(|| format!("local variable source file {file} is missing"))?;
+            let location = self.location(&source_entry.source)?;
+            let ty = create_llvm_debug_type(self.builder, native_binding.value_type)?;
+            let name = source_binding.name.as_bytes();
+            let variable = unsafe {
+                LLVMDIBuilderCreateAutoVariable(
+                    self.builder,
+                    self.subprogram,
+                    name.as_ptr().cast(),
+                    name.len(),
+                    file_ref,
+                    start.line,
+                    ty,
+                    1,
+                    0,
+                    64,
+                )
+            };
+            ensure!(
+                !variable.is_null(),
+                "LLVM failed to create local variable metadata for {}",
+                source_binding.name
+            );
+            let expression =
+                unsafe { LLVMDIBuilderCreateExpression(self.builder, std::ptr::null_mut(), 0) };
+            ensure!(
+                !expression.is_null(),
+                "LLVM failed to create a local variable DIExpression"
+            );
+            let slot = *binding_slots.get(&native_binding.id).with_context(|| {
+                format!(
+                    "LLVM stack slot is missing for local {}",
+                    source_binding.name
+                )
+            })?;
+            let inserted = unsafe {
+                LLVMDIBuilderInsertDeclareAtEnd(
+                    self.builder,
+                    slot.as_value_ref(),
+                    variable,
+                    expression,
+                    location,
+                    entry_block.as_mut_ptr(),
+                )
+            };
+            ensure!(
+                !inserted.is_null(),
+                "LLVM failed to insert dbg.declare for local {}",
+                source_binding.name
+            );
+            emitted.push(source_binding.name.clone());
+        }
+        Ok(emitted)
     }
 
     fn location(&mut self, source: &Source) -> Result<LLVMMetadataRef> {

@@ -17,3 +17,8 @@ mod core_ir_lowering;
 #[allow(dead_code, clippy::duplicate_mod)]
 #[path = "native_execution_codegen.rs"]
 mod native_execution_codegen;
+
+#[cfg(test)]
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "native_gc_codegen.rs"]
+mod native_gc_codegen;

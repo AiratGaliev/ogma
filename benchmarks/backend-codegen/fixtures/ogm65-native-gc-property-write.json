@@ -1,0 +1,130 @@
+{
+  "contract": "ogma.core-ir",
+  "version": "1.0.0",
+  "function": {
+    "id": "fn_ogm66_native_gc_property_write",
+    "name": "native_gc_static_property_write",
+    "parameters": [
+      {
+        "id": "arg",
+        "kind": "value",
+        "semantic_type": "object",
+        "representation": "object_ref",
+        "name": "arg",
+        "binding": "bind_arg"
+      },
+      {
+        "id": "assigned",
+        "kind": "value",
+        "semantic_type": "dynamic",
+        "representation": "boxed",
+        "name": "assigned",
+        "binding": "bind_assigned"
+      }
+    ],
+    "return": {
+      "semantic_type": "dynamic",
+      "representation": "boxed"
+    },
+    "source_files": [
+      {
+        "id": "ogm66propertywrite",
+        "path": "benchmarks/backend-codegen/fixtures/ogm66-native-gc-property-write.js",
+        "language": "javascript"
+      }
+    ],
+    "environment": {
+      "id": "env_ogm66property",
+      "parent": null,
+      "bindings": [
+        {
+          "id": "bind_arg",
+          "name": "arg",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "object",
+          "representation": "object_ref"
+        },
+        {
+          "id": "bind_assigned",
+          "name": "assigned",
+          "kind": "parameter",
+          "mutable": true,
+          "semantic_type": "dynamic",
+          "representation": "boxed"
+        }
+      ]
+    },
+    "captures": [],
+    "entry_block": "entry",
+    "effect_entry": "e0",
+    "blocks": [
+      {
+        "id": "entry",
+        "parameters": [
+          {
+            "id": "e0",
+            "kind": "effect"
+          }
+        ],
+        "exception_parameter": null,
+        "instructions": [
+          {
+            "id": "write_static_property",
+            "op": "js.set_property",
+            "operands": [
+              "arg",
+              "assigned"
+            ],
+            "result": {
+              "id": "assigned_result",
+              "kind": "value",
+              "semantic_type": "dynamic",
+              "representation": "boxed"
+            },
+            "attributes": {
+              "key": "score"
+            },
+            "effects": {
+              "may_allocate": true,
+              "may_gc": true,
+              "may_throw": true,
+              "may_suspend": false,
+              "may_call_host": true,
+              "may_reenter": true,
+              "may_mutate_shape": true
+            },
+            "source": {
+              "origin": "generated",
+              "reason": "OGM-52 native static named-property Runtime write proof",
+              "scope": null,
+              "bindings": [
+                "bind_arg",
+                "bind_assigned"
+              ],
+              "suspension": null,
+              "inline_chain": []
+            },
+            "effect_in": "e0",
+            "effect_out": "e1",
+            "exception": {
+              "kind": "propagate"
+            }
+          }
+        ],
+        "terminator": {
+          "kind": "return",
+          "value": "assigned_result",
+          "source": {
+            "origin": "generated",
+            "reason": "return assigned value through native property-write GC frame",
+            "scope": null,
+            "bindings": [],
+            "suspension": null,
+            "inline_chain": []
+          }
+        }
+      }
+    ]
+  }
+}

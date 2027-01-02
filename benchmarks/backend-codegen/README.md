@@ -1,4 +1,4 @@
-# OGM-30 — Cranelift ObjectModule vs LLVM
+# OGM-30 â€” Cranelift ObjectModule vs LLVM
 
 This benchmark crate retains the M0 exact-fixture comparison and now also hosts the OGM-62 bounded source/compiler/interpreter evidence extension. The five canonical fixture adapters remain the M0 corpus; the additional source-derived/consumer audit is explicitly reported separately and must not be interpreted as general Core IR lowering. It consumes the project's canonical
 `ogma.core-ir/1.0.0` positive fixtures rather than inventing a second IR schema.
@@ -79,16 +79,20 @@ only into the M0 proof harness.
 
 The benchmark-only dependency on ogma-embedding is confined to this standalone evidence crate; it is not added to ogma-interpreter or the production runtime dependency graph. Fast CI's interpreter-only dependency-tree check remains the guard for that separation.
 
-The OGM-62 extension adds two deliberately separate checks:
+The OGM-62 extension adds three deliberately separate checks:
 
 - `sources/ogm62-source-branch.js` is parsed by the production `ogma-frontend::parse` and compiled by `ogma-compiler::compile`. The resulting verified `FunctionDocument` must match a strict profile (no parameters or captures, Number/F64 return, numeric constants, strict equality, one branch and two numeric return blocks). Each native adapter emits that bounded profile and is checked against the result of compiling the same compilation unit to OGMB and executing it with the production `ogma-interpreter`. The expected and observed value is `11.0`. This is profile recognition and a shape-specific lowering, not general Core IR lowering.
-- The exact pinned OGM-100 TypeScript source is vendored at `sources/cge-experiments-brick-breaker-game.ts`. The audit records its upstream revision and SHA-256, parses TypeScript, runs production Core IR compilation, compiles all emitted function documents to portable OGMB and verifies that the production interpreter can load the complete module. On the measured revision: 16 function documents, 16 OGMB artifacts, 16 interpreter-loadable functions. The game lifecycle is not executed because its EngineApi host implementation is outside this benchmark. Native eligibility is `not_assessed`; all functions are retained on portable fallback.
+- sources/ogm62-independent-loop.ts is parsed by the production TypeScript frontend/compiler. Its current FunctionDocument remains portable because lexical-environment loads/stores, dynamic relational/arithmetic guards and boxed representations do not yet have a complete native Runtime lowering; the report preserves those exact fallback diagnostics and also runs the shared application-candidate admission API. Separately, a canonical typed Core IR loop is emitted by both experimental object candidates and compared against the portable interpreter. The same application candidate rejects that loop because it does not yet emit in-loop safepoint polls. Generic loop backend measurements are therefore not represented as application native eligibility.
+- The exact pinned OGM-100 TypeScript source is vendored at sources/cge-experiments-brick-breaker-game.ts. The audit records its upstream revision and SHA-256, parses TypeScript, runs production Core IR compilation, compiles all emitted function documents to portable OGMB and verifies that the production interpreter can load the complete module. Its per-function native eligibility is assessed by ogma-cranelift-candidate::assess_function, the same admission gate used by the hybrid application build. This gate accepts only bounded, pure F64 functions with no captures, managed roots, effects or CFG back-edges. The current pinned revision emits 16 FunctionDocuments and all 16 remain portable; the game lifecycle is not executed because its EngineApi host implementation is outside this benchmark.
+
+
+A separate source-derived application slice is now tracked at `sources/ogm62-brick-breaker-paddle-raw-velocity.ts`. It extracts only the pure `direction * 8.0` calculation from the pinned `BrickBreakerGame.updatePaddle` implementation (`rust-brick-breaker/scripts/game.ts`, line 290). The TypeScript frontend and `ogma-cranelift-candidate::assess_function` must accept this leaf as a bounded F64 function and Cranelift must emit its object. The Linux OGM-94 hybrid packaging smoke embeds the leaf alongside the original branch fixture, requires a `brickBreakerPaddleRawVelocity` `native_aot` manifest entry, calls it with six representative signed/fractional/zero inputs, relocates the bundle, and checks actual native-entry invocation by the Rust host. The gamepad/input resolution, boundary checks, entity lookup and `EngineApi.physics.setLinearVelocity` remain portable. This is one extracted numeric leaf, not whole-game native execution; the pinned 16-function inventory above remains 0/16 native-eligible and the production backend/target decision remains NO-GO.
 
 The consumer's operation histogram and function inventory are embedded in the OGM-30 machine-readable report. The benchmark now validates the audit result before writing its report: failure at TypeScript parsing, Core IR compilation, OGMB emission, or interpreter loading fails the OGM-30 run. The test also rejects any accidental native promotion or a changed/incomplete 16-function inventory.
 
 The SIMD experiment is an explicit `--simd-probe` opt-in. The OGM-30 benchmark CI job supplies that flag and uploads the generated object/shared-library/assembly files under its artifact directory. The OGM-31 differential proof intentionally omits the flag: a vector-kernel microbenchmark is not part of that semantic proof and must not make the OGM-31 path execute SIMD-specific Cranelift operations. Without the flag, the report records `simd_vectorization_probe.status = "not_requested"`.
 
-The OGM-62 report is separate from the OGM-30 M0 fixture metrics. It records the production source pipeline boundary, source hash and production interpreter oracle. It does not change the OGM-31 semantic observation map; that map remains byte-for-byte compatible with the portable interpreter baseline.
+The OGM-62 report is separate from the OGM-30 M0 fixture metrics. It records the production source pipeline boundary, source hash and production interpreter oracle. The loop-shaped source profile separately reports generic backend-lowerer feasibility and the shared application-candidate admission result: a loop may be measurable as experimental backend code while remaining ineligible for the current application compiler because that compiler does not emit in-loop safepoint polls. Brick Breaker eligibility uses that same application admission API, not the broader lowerer alone. It does not change the OGM-31 semantic observation map; that map remains byte-for-byte compatible with the portable interpreter baseline.
 
 The source workload also includes a thin JavaScript wrapper that calls the generated native branch through a real ogma-embedding host Function. A separate ogma-production-runtime-probe binary links the production ogma-embedding crate but not the M0 OGM-19 mock proof crate; it receives the same backend shared library and compiler-produced OGMB artifacts as the main benchmark. It runs as a child process because both libraries export canonical C ABI v1 symbol names. It loads them into a production Engine / Runtime / Context; the direct branch is executed by the production interpreter and the wrapper dispatches to the backend function through Context::register_c_host_function; the registered host Function is passed to the compiler-produced wrapper as an explicit argument, not resolved through an ambient global. The callback creates its return Number through ogma_context_create_number and forces a collection with ogma_context_collect_unrooted before returning the callback-scoped handle. The benchmark records 101 paired/interleaved timing samples for the whole Context::execute routes. The OGM-30 workflow builds the probe binary before the benchmark and stores its JSON under the per-backend production_runtime_integration report field; any failed module load, callback call, result equality, forced collection, or callback count makes the OGM-30 run fail.
 
@@ -133,7 +137,7 @@ Paired compile/link means, sample standard deviations and 95% confidence interva
 
 ### Isolated compiler and Runtime peak RSS
 
-The CI job wraps each compile-only backend process with GNU time -v, separately for Cranelift/LLVM × throughput/size. These values include the benchmark process image, startup and Core IR corpus loading; they are not incremental backend-only memory consumption.
+The CI job wraps each compile-only backend process with GNU time -v, separately for Cranelift/LLVM Ã— throughput/size. These values include the benchmark process image, startup and Core IR corpus loading; they are not incremental backend-only memory consumption.
 
 | Process peak RSS | Throughput CRL | Throughput LLVM | Size CRL | Size LLVM |
 |---|---:|---:|---:|---:|
@@ -148,9 +152,9 @@ The throughput job runs a separate C microkernel, dst[i] = a[i] * scale + b[i], 
 
 | Variant | Vector width | p50 ns/element | p95 | p99 | Bandwidth |
 |---|---:|---:|---:|---:|---:|
-| LLVM auto | 4 × f64 / 256 bit | 0.25486 | 0.25879 | 0.26118 | 94.17 GB/s |
+| LLVM auto | 4 Ã— f64 / 256 bit | 0.25486 | 0.25879 | 0.26118 | 94.17 GB/s |
 | LLVM scalar | Scalar | 0.38665 | 0.39003 | 0.39531 | 62.07 GB/s |
-| Cranelift explicit F64X2 | 2 × f64 / 128 bit | 0.29160 | 0.29474 | 0.29649 | 82.31 GB/s |
+| Cranelift explicit F64X2 | 2 Ã— f64 / 128 bit | 0.29160 | 0.29474 | 0.29649 | 82.31 GB/s |
 | Cranelift scalar CLIF | Scalar | 0.52930 | 0.53287 | 0.53325 | 45.34 GB/s |
 
 Exact f64-bit checks pass for all four variants over lengths 0, 1, 2, 3, 4, 5, 7, 15, 16, 17 and 257. Machine-code inspection confirms packed vmulpd/vaddpd in LLVM auto and Cranelift explicit F64X2 output; scalar variants contain no packed FP instructions. LLVM has scalar tails. Buffers are disjoint by contract and no runtime alias guards are emitted. Widths differ, Cranelift auto-vectorization is not assessed, and only x86-64 ran. This does not meet the production Core IR/JavaScript SIMD gate.
@@ -201,7 +205,7 @@ The M0 decision record records historical candidate-screening evidence. OGM-62 n
 
 ## OGM-62 latest decision snapshot
 
-The latest PIC-corrected measured source revision is 866bfb74fb2f112830a0b10b45ef00cc40402253, verified by workflow 48757105392. Both optimizer goals, paired compile/link measurements and per-process RSS probes passed. Compile p50 is approximately 8.6× lower for Cranelift on this bounded adapter corpus; link confidence intervals include zero. Runtime fixture results are mixed, and the size goal did not change object/shared-library sizes. The separate C SIMD microkernel uses different vector widths and is not production Core IR or TypedArray evidence.
+The latest PIC-corrected measured source revision is 866bfb74fb2f112830a0b10b45ef00cc40402253, verified by workflow 48757105392. Both optimizer goals, paired compile/link measurements and per-process RSS probes passed. Compile p50 is approximately 8.6Ã— lower for Cranelift on this bounded adapter corpus; link confidence intervals include zero. Runtime fixture results are mixed, and the size goal did not change object/shared-library sizes. The separate C SIMD microkernel uses different vector widths and is not production Core IR or TypedArray evidence.
 
 The outcome remains NO-GO. General source/Core IR lowering, direct native Runtime dispatch, native GC roots/stack maps, full consumer execution, production SIMD semantics and non-x86 target evidence remain open. No production backend crate or dependency has been added.
 
@@ -209,7 +213,7 @@ The outcome remains NO-GO. General source/Core IR lowering, direct native Runtim
 
 The OGM-63 general Core IR lowering implementation, both candidate adapters, interpreter-oracle verification and explicit fallback boundary are documented in [ogm63-native-lowering.md](ogm63-native-lowering.md).
 
-## OGM-64 — Native object manifest and direct Rust-host linking proof
+## OGM-64 â€” Native object manifest and direct Rust-host linking proof
 
 The OGM-64 proof extends the OGM-63 candidate adapters without choosing a production
 backend or adding either candidate to the production Cargo workspace. Both Cranelift
@@ -264,3 +268,24 @@ cross-target or ARM64 support is inferred by this host-native result. The OGM-64
 CI artifact retains both objects, manifests, linked Rust host executables and the
 machine-readable report. The production interpreter-only dependency graph remains
 unchanged; its existing Fast-CI dependency boundary checks continue to run.
+
+
+## OGM-52 ? Static named-property write proof
+
+The OGM-52 extension to the OGM-65/66/67/68 linked Runtime proof admits one
+verified Core IR js.set_property profile: a static UTF-8 key, a proven
+ObjectRef/ArrayRef/FunctionRef receiver and a boxed assigned value. The
+generated Cranelift and LLVM candidates call the additive ABI 1.6
+ogma_context_set_property helper; mutation remains owned by the shared
+Runtime and no managed object layout is exposed to native code.
+
+The five-safepoint OGMGC01 plan uses three frame slots: receiver, assigned
+value and assignment result. The entry and pre-operation maps keep both input
+values live; post-operation and return maps keep the assigned value live in
+its distinct result slot. The linked Rust host compares portable and native
+execution under forced collection and checks invalid UTF-8/oversized keys,
+primitive receivers, stale assigned-value handles and frame cleanup.
+Dynamic/computed writes and unsupported object semantics remain portable.
+The proof remains host-only on x86_64-unknown-linux-gnu; it does not change
+the OGM-62 NO-GO production-backend decision or establish product target
+support.
