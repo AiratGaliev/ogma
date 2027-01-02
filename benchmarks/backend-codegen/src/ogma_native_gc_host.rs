@@ -2092,6 +2092,40 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
             && transition_entry.signature == "ogma.runtime.native-interpreter-transition.v1",
         "OGM-66 native transition entry ABI metadata is incompatible"
     );
+    let construct_object = manifest
+        .native_objects
+        .iter()
+        .find(|item| item.id == "ogm66-native-construct")
+        .context("hybrid manifest omits the linked OGM-66 standard construct object")?;
+    ensure!(
+        construct_object.relative_path == "ogma-native-interpreter-construct.o",
+        "manifest OGM-66 construct object does not match the linked object path"
+    );
+    let construct_entry = manifest
+        .native_module_entries
+        .iter()
+        .find(|item| {
+            item.module_id == "ogma:runtime.native-interpreter-transition"
+                && item.export_name == "construct"
+                && item.object_id == "ogm66-native-construct"
+                && item.symbol == "ogma_ogm66_native_construct_probe"
+        })
+        .context("hybrid manifest does not bind OGM-66 standard construct export to its linked entry point")?;
+    ensure!(
+        construct_entry.calling_convention == "C"
+            && construct_entry.signature == "ogma.runtime.native-interpreter-construct.v1",
+        "OGM-66 native construct entry ABI metadata is incompatible"
+    );
+    let construct_module = manifest
+        .module_graph
+        .included_modules
+        .iter()
+        .find(|item| item.specifier == "ogma:runtime.native-interpreter-transition")
+        .context("hybrid manifest omits the native interpreter-transition host module")?;
+    ensure!(
+        construct_module.exports.contains("construct"),
+        "native interpreter-transition host module omits the construct export"
+    );
     let dynamic_fallback = manifest
         .functions
         .iter()

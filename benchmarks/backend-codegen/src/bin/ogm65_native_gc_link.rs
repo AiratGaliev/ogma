@@ -158,14 +158,19 @@ fn lower_native_gc_property_fixture() -> Result<NativeFunction> {
     }
 }
 
+struct HybridManifestObjects<'a> {
+    allocation: &'a Path,
+    property_read: &'a Path,
+    property_write: &'a Path,
+    transition: &'a Path,
+    construct: &'a Path,
+}
+
 fn build_hybrid_manifest(
     backend: &str,
     backend_dir: &Path,
     root: &Path,
-    allocation_object: &Path,
-    property_object: &Path,
-    property_write_object: &Path,
-    transition_object: &Path,
+    objects: HybridManifestObjects<'_>,
 ) -> Result<(PathBuf, String, usize)> {
     let backend_candidate = match backend {
         "cranelift" => BackendCandidate::Cranelift,
@@ -328,28 +333,34 @@ fn build_hybrid_manifest(
             source_sha256: sha256_hex(dynamic_source.as_bytes()),
         });
     }
-    let allocation_object_bytes = fs::read(allocation_object).with_context(|| {
+    let allocation_object_bytes = fs::read(objects.allocation).with_context(|| {
         format!(
             "read native allocation object {}",
-            allocation_object.display()
+            objects.allocation.display()
         )
     })?;
-    let property_object_bytes = fs::read(property_object).with_context(|| {
+    let property_object_bytes = fs::read(objects.property_read).with_context(|| {
         format!(
             "read native static property-read object {}",
-            property_object.display()
+            objects.property_read.display()
         )
     })?;
-    let property_write_object_bytes = fs::read(property_write_object).with_context(|| {
+    let property_write_object_bytes = fs::read(objects.property_write).with_context(|| {
         format!(
             "read native static property-write object {}",
-            property_write_object.display()
+            objects.property_write.display()
         )
     })?;
-    let transition_object_bytes = fs::read(transition_object).with_context(|| {
+    let transition_object_bytes = fs::read(objects.transition).with_context(|| {
         format!(
             "read native transition object {}",
-            transition_object.display()
+            objects.transition.display()
+        )
+    })?;
+    let construct_object_bytes = fs::read(objects.construct).with_context(|| {
+        format!(
+            "read native construct object {}",
+            objects.construct.display()
         )
     })?;
 
@@ -366,7 +377,7 @@ fn build_hybrid_manifest(
         "ogma:runtime.native-interpreter-transition",
         "1.0.0",
         BTreeSet::new(),
-        BTreeSet::from(["call".to_owned()]),
+        BTreeSet::from(["call".to_owned(), "construct".to_owned()]),
         BTreeSet::new(),
         BTreeSet::new(),
         BTreeSet::new(),
@@ -378,7 +389,7 @@ fn build_hybrid_manifest(
     module_graph.native_module_references.push(ModuleReference {
         from: "application".to_owned(),
         specifier: "ogma:runtime.native-interpreter-transition".to_owned(),
-        imported_names: BTreeSet::from(["call".to_owned()]),
+        imported_names: BTreeSet::from(["call".to_owned(), "construct".to_owned()]),
     });
 
     let abi = ogma_embedding::ogma_abi_version();
@@ -526,15 +537,30 @@ fn build_hybrid_manifest(
                 relative_path: "ogma-native-interpreter-transition.o".to_owned(),
                 bytes: transition_object_bytes,
             },
+            NativeObjectInput {
+                id: "ogm66-native-construct".to_owned(),
+                relative_path: "ogma-native-interpreter-construct.o".to_owned(),
+                bytes: construct_object_bytes,
+            },
         ],
-        native_module_entries: vec![NativeModuleEntryRecord {
-            module_id: "ogma:runtime.native-interpreter-transition".to_owned(),
-            object_id: "ogm66-native-transition".to_owned(),
-            export_name: "call".to_owned(),
-            symbol: native_gc_codegen::REENTRANT_CALL_ENTRY_SYMBOL.to_owned(),
-            calling_convention: "C".to_owned(),
-            signature: "ogma.runtime.native-interpreter-transition.v1".to_owned(),
-        }],
+        native_module_entries: vec![
+            NativeModuleEntryRecord {
+                module_id: "ogma:runtime.native-interpreter-transition".to_owned(),
+                object_id: "ogm66-native-transition".to_owned(),
+                export_name: "call".to_owned(),
+                symbol: native_gc_codegen::REENTRANT_CALL_ENTRY_SYMBOL.to_owned(),
+                calling_convention: "C".to_owned(),
+                signature: "ogma.runtime.native-interpreter-transition.v1".to_owned(),
+            },
+            NativeModuleEntryRecord {
+                module_id: "ogma:runtime.native-interpreter-transition".to_owned(),
+                object_id: "ogm66-native-construct".to_owned(),
+                export_name: "construct".to_owned(),
+                symbol: native_gc_codegen::REENTRANT_CONSTRUCT_ENTRY_SYMBOL.to_owned(),
+                calling_convention: "C".to_owned(),
+                signature: "ogma.runtime.native-interpreter-construct.v1".to_owned(),
+            },
+        ],
         portable_artifacts,
         functions,
     })?;
@@ -1104,10 +1130,13 @@ fn emit_candidate(
             backend,
             &backend_dir,
             root,
-            &object_path,
-            &property_object_path,
-            &property_write_object_path,
-            &transition_object_path,
+            HybridManifestObjects {
+                allocation: &object_path,
+                property_read: &property_object_path,
+                property_write: &property_write_object_path,
+                transition: &transition_object_path,
+                construct: &construct_object_path,
+            },
         )?;
     let (host, host_stdout) = link_and_run_host(
         backend,
