@@ -5022,9 +5022,7 @@ mod tests {
             assert_eq!(plan.root_slot_count as usize, argument_count + 2);
             assert_eq!(plan.entry.live_slots.len(), argument_count + 1);
             assert_eq!(
-                live_values_for_map(&function, &plan.entry)
-                    .unwrap()
-                    .len(),
+                live_values_for_map(&function, &plan.entry).unwrap().len(),
                 argument_count + 1
             );
             let metadata = reentrant_call_metadata_bytes(&plan).unwrap();
