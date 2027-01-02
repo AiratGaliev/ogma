@@ -984,6 +984,34 @@ impl DebuggerSession {
         Ok((session, handle))
     }
 
+    /// Resolves the final machine-code offset for an OGM-65 safepoint ID.
+    ///
+    /// Generated code carries stable function-local safepoint IDs in its native
+    /// root descriptor. The final backend offset belongs to debugger metadata,
+    /// because linker relaxation and instruction selection determine it only
+    /// after code emission. An unregistered function returns None; a registered
+    /// function with an unknown safepoint is rejected rather than guessed.
+    pub(crate) fn native_offset_for_safepoint(
+        &self,
+        function_id: u64,
+        safepoint_id: u32,
+    ) -> Result<Option<u32>, DebuggerError> {
+        self.ensure_owner()?;
+        let Some(function) = self.native_functions.get(&function_id) else {
+            return Ok(None);
+        };
+        let point = function
+            .safepoints
+            .iter()
+            .find(|point| point.safepoint_id == safepoint_id)
+            .ok_or_else(|| {
+                DebuggerError::new(format!(
+                    "native function {function_id} has no debugger mapping for safepoint {safepoint_id}"
+                ))
+            })?;
+        Ok(Some(point.native_offset))
+    }
+
     /// Registers one native function's verified line map before execution starts.
     ///
     /// The numeric function identity must match the OGM-65 native frame descriptor.
@@ -3676,6 +3704,32 @@ mod tests {
         session
             .register_native_debug_function(function.clone())
             .expect("native source map and root-slot metadata are valid");
+        assert_eq!(
+            session
+                .native_offset_for_safepoint(function.function_id, 7)
+                .expect("registered safepoint has a final offset"),
+            Some(16),
+            "the stable OGM-65 safepoint ID resolves to the final linked code offset"
+        );
+        assert_eq!(
+            session
+                .native_offset_for_safepoint(function.function_id, 8)
+                .expect("second registered safepoint has a final offset"),
+            Some(40)
+        );
+        assert_eq!(
+            session
+                .native_offset_for_safepoint(0x7fff, 7)
+                .expect("an unregistered function is not a debugger error"),
+            None,
+            "unknown native functions do not acquire guessed debugger offsets"
+        );
+        assert!(
+            session
+                .native_offset_for_safepoint(function.function_id, 99)
+                .is_err(),
+            "a registered function with an unmapped safepoint must fail closed"
+        );
         let capabilities = handle.native_capabilities();
         assert_eq!(capabilities.len(), 1);
         assert!(capabilities[0].native_pause);

@@ -2666,6 +2666,21 @@ impl Context<'_> {
         }
     }
 
+    /// Performs ordinary property assignment with the supplied object as receiver.
+    ///
+    /// Unlike define_own_data_property, this preserves existing non-configurable
+    /// property attributes and updates a writable data property as JavaScript
+    /// assignment does (for example, replacing an ordinary function's prototype).
+    pub fn set_property(
+        &mut self,
+        object: Value,
+        name: &str,
+        value: Value,
+    ) -> Result<(), HeapError> {
+        let key = self.runtime.heap.intern_property_key(name)?;
+        self.runtime.heap.set_property_or_throw(object, key, value)
+    }
+
     /// Reads an own or inherited data property by static name.
     pub fn get_property(&mut self, object: Value, name: &str) -> Result<Value, HeapError> {
         let key = self.runtime.heap.intern_property_key(name)?;
@@ -3839,6 +3854,12 @@ pub unsafe extern "C" fn ogma_native_frame_poll(
         };
         // SAFETY: caller supplied writable output storage.
         unsafe { out_interruption.write(interruption) };
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        if reason.is_none() {
+            host_context
+                .debug_native_safepoint_by_id(native_frame.function_id, safepoint)
+                .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
+        }
         Ok::<_, OgmaStatus>(())
     }));
     match result {
@@ -6533,6 +6554,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordinary_javascript_constructor_has_assignable_default_prototype_and_inherited_method() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        let module = context
+            .load_module_with_id(compile_source(
+                r#"
+                    function run() {
+                        function Target(value) {
+                            this.value = value;
+                        }
+                        Target.prototype.bump = function() {
+                            return this.value + 1;
+                        };
+                        return (new Target(73)).bump();
+                    }
+                "#,
+            ))
+            .expect("ordinary function declaration and prototype assignment compile");
+        let entry = context
+            .functions_in_module(module)
+            .expect("enumerate module functions")
+            .into_iter()
+            .find(|function| function.name == "run")
+            .expect("run entry")
+            .id;
+        let report = context
+            .execute_in_module(module, &entry, &[], ExecutionRequest::default())
+            .expect("new Target(73).bump() executes");
+        match report.completion {
+            ExecutionCompletion::Return(value) => assert_eq!(value.as_number(), Some(74.0)),
+            completion => panic!("expected constructor result 74, got {completion:?}"),
+        }
+    }
+
     fn compile_esm_failure(module_id: &str, source_text: &str) -> ogma_compiler::CompileFailure {
         let allocator = Allocator::default();
         let source = SourceFile::new(module_id, "memory:///module.mjs", None, source_text)
@@ -6676,6 +6733,9 @@ mod tests {
         let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
         let mut runtime = engine.create_runtime().expect("Runtime");
         let mut context = runtime.create_context().expect("Context");
+        context
+            .collect()
+            .expect("normalize Context initialization allocations before measuring the baseline");
         let initial_live_objects = context.heap_stats().live_objects;
 
         let error = context
@@ -8428,10 +8488,12 @@ mod tests {
         let mut interruption = u32::MAX;
         // SAFETY: this is the same active frame and exact root-slot set.
         let poll = if debug_poll {
-            // SAFETY: the debugger test registers the matching native function,
-            // safepoint and source map before execution and resumes from another thread.
+            // The ordinary ABI poll must route through the registered debugger
+            // safepoint map when execute_debugged has attached a DebuggerSession.
+            // The final native offset is resolved by function/safepoint identity;
+            // generated code does not guess or duplicate backend instruction offsets.
             unsafe {
-                ogma_native_frame_debug_poll(
+                ogma_native_frame_poll(
                     runtime,
                     &context,
                     &frame,
@@ -8440,7 +8502,6 @@ mod tests {
                     roots.len(),
                     0,
                     1,
-                    16,
                     &mut interruption,
                 )
             }
@@ -8865,8 +8926,8 @@ mod tests {
                 .resolve_function(constructors[constructor_index])
                 .expect("resolve constructor for prototype installation");
             context
-                .define_own_data_property(constructor, "prototype", prototype)
-                .expect("install constructor prototype property");
+                .set_property(constructor, "prototype", prototype)
+                .expect("assign constructor prototype property");
             prototype_roots.push(prototype_root);
         }
 

@@ -889,6 +889,31 @@ impl HostCallContext<'_> {
         Ok(())
     }
 
+    /// Resolves and services a native debugger poll using the registered OGM-69
+    /// final-address map for this OGM-65 safepoint ID.
+    ///
+    /// This lets generated native code keep the stable, backend-neutral safepoint
+    /// ID in its root/budget ABI. The final machine offset is looked up from the
+    /// matching debugger metadata after linking; no guessed instruction offsets
+    /// are accepted. Unregistered native functions simply remain non-debuggable.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn debug_native_safepoint_by_id(
+        &mut self,
+        function_id: u64,
+        safepoint_id: u32,
+    ) -> Result<(), InterpreterError> {
+        let native_offset = match self.debugger.as_deref() {
+            Some(debugger) => debugger
+                .native_offset_for_safepoint(function_id, safepoint_id)
+                .map_err(|error| InterpreterError::Debugger(error.to_string()))?,
+            None => None,
+        };
+        if let Some(native_offset) = native_offset {
+            self.debug_native_safepoint(function_id, safepoint_id, native_offset)?;
+        }
+        Ok(())
+    }
+
     /// Verifies that a native activation is the current mixed-stack top.
     ///
     /// The embedding boundary uses this preflight before releasing the
@@ -2325,7 +2350,8 @@ impl ExecutableModule {
             heap.scope_root(scope, options.global_this)?;
             let outer = heap.create_environment(None, &[])?;
             heap.scope_root_environment(scope, outer)?;
-            let closure = heap.create_closure(&image.definition, outer, options.global_this)?;
+            let closure =
+                heap.create_execution_entry_closure(&image.definition, outer, options.global_this)?;
             heap.scope_root(scope, closure)?;
             let activation = heap.enter_function_call(
                 closure,
