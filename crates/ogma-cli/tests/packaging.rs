@@ -1705,6 +1705,7 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
         ])
         .env("PATH", "")
         .env("OGMA_REPORT_NATIVE_DISPATCH", "1")
+        .env("OGMA_REPORT_NATIVE_DISPATCH_DETAILS", "1")
         .output()
         .expect("run relocated hybrid host without source inputs");
     assert!(
@@ -1721,7 +1722,8 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     let native_dispatches = native_dispatches.unwrap_or_default();
     assert!(
         native_dispatches >= 11,
-        "the VM must invoke the original native branch, nine wrapper leaf calls and the full BrickBreakerGame.updatePaddle native leaf; stdout: {stdout}"
+        "the VM must invoke the original native branch, nine wrapper leaf calls and the full BrickBreakerGame.updatePaddle native leaf; stdout: {stdout}; stderr: {}",
+        String::from_utf8_lossy(&host_run.stderr)
     );
     let host_summary = stdout
         .lines()

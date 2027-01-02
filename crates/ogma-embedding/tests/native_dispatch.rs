@@ -13,7 +13,9 @@ use ogma_embedding::{
     CodeGeneration, DebuggerEvent, NativeDebugFunction, NativeDebugRange, NativeDebugSafepoint,
     SourceLocation, SourcePosition, StoppedEvent,
 };
-use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
+use ogma_frontend::{
+    ParseGoal, ParseMode, ParseRequestOptions, SourceFile, parse, parse_typescript,
+};
 use oxc_allocator::Allocator;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -30,6 +32,33 @@ fn compile_module(source_text: &str) -> Vec<Vec<u8>> {
     let parsed = parse(&allocator, &source, ParseRequestOptions::default()).expect("source parses");
     compile_to_bytecode(&parsed)
         .expect("source compiles to verified OGMB")
+        .functions
+        .into_iter()
+        .map(|function| function.artifact.bytes)
+        .collect()
+}
+
+fn compile_typescript_module(source_text: &str) -> Vec<Vec<u8>> {
+    let allocator = Allocator::default();
+    let source = SourceFile::new(
+        "native-typescript-dispatch-integration",
+        "memory:///native-typescript-dispatch-integration.ts",
+        None,
+        source_text,
+    )
+    .expect("valid TypeScript source");
+    let parsed = parse_typescript(
+        &allocator,
+        &source,
+        ParseRequestOptions {
+            goal: ParseGoal::Module,
+            mode: ParseMode::Sloppy,
+        },
+        false,
+    )
+    .expect("TypeScript source parses");
+    compile_to_bytecode(&parsed)
+        .expect("TypeScript source compiles to verified OGMB")
         .functions
         .into_iter()
         .map(|function| function.artifact.bytes)
@@ -108,6 +137,146 @@ globalThis.nativeMethod = receiver.nativeBranch();
         context.native_frame_snapshots().is_empty(),
         "no native shadow-root snapshot may survive a completed call"
     );
+}
+
+#[test]
+fn free_identifier_native_dispatch_from_class_method_preserves_callable_identity() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_module(
+            r#"
+function brickBreakerPaddleRawVelocity(direction) {
+    return direction * 8.0;
+}
+class BrickBreakerGame {
+    updatePaddle(direction) {
+        return brickBreakerPaddleRawVelocity(direction);
+    }
+}
+function runGame() {
+    const game = new BrickBreakerGame();
+    return game.updatePaddle(-1.0);
+}
+globalThis.result = runGame();
+"#,
+        ))
+        .expect("verified Brick Breaker method module");
+
+    let native_id = function_id(&context, "brickBreakerPaddleRawVelocity");
+    let program_id = function_id(&context, "<program>");
+    let invocations = Rc::new(Cell::new(0_u32));
+    let callback_invocations = Rc::clone(&invocations);
+    context
+        .register_native_f64_function(
+            NativeF64FunctionDescriptor::new(native_id, "brickBreakerPaddleRawVelocity", 1, 2),
+            move |arguments| {
+                callback_invocations.set(callback_invocations.get() + 1);
+                // A deliberately different result proves that the VM actually entered
+                // the native dispatcher rather than taking the portable OGMB fallback.
+                arguments[0] * 80.0
+            },
+        )
+        .expect("register extracted Brick Breaker native leaf");
+
+    let report = context
+        .execute(&program_id, &[], ExecutionRequest::default())
+        .expect("class method calls the global native F64 leaf");
+    assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    assert_eq!(read_number_global(&mut context, "result"), -80.0);
+    assert_eq!(
+        invocations.get(),
+        1,
+        "a free identifier call inside a class method must use the registered native entry"
+    );
+    assert_eq!(context.root_snapshot().native_frames, 0);
+    assert!(context.native_frame_snapshots().is_empty());
+}
+
+#[test]
+fn typescript_free_identifier_native_dispatch_from_class_method_preserves_callable_identity() {
+    let engine = Engine::new(EngineConfig::default()).expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_typescript_module(
+            r#"
+function brickBreakerPaddleRawVelocity(direction: number): number {
+    return direction * 8.0;
+}
+class BrickBreakerGame {
+    private paddleId = 42;
+    private updatePaddle(runtime: any): number {
+        const gamepad = runtime.input.gamepad;
+        const left = runtime.input.isDown("A")
+            || runtime.input.isDown("ArrowLeft")
+            || gamepad.isDown("DPadLeft");
+        const right = runtime.input.isDown("D")
+            || runtime.input.isDown("ArrowRight")
+            || gamepad.isDown("DPadRight");
+        const digitalDirection = Number(right) - Number(left);
+        const direction = Math.max(-1, Math.min(1, digitalDirection + gamepad.leftStickX()));
+        const x = runtime.entities.getPositionX(this.paddleId) ?? 0;
+        let velocity = brickBreakerPaddleRawVelocity(direction);
+        if ((x <= -3.95 && velocity < 0) || (x >= 3.95 && velocity > 0)) {
+            velocity = 0;
+        }
+        runtime.physics.setLinearVelocity(this.paddleId, velocity, 0);
+        return velocity;
+    }
+    public update(runtime: any): number {
+        return this.updatePaddle(runtime);
+    }
+}
+function runGame(): number {
+    const runtime = {
+        input: {
+            isDown: function(key: string): boolean { return key === "A"; },
+            gamepad: {
+                isDown: function(_key: string): boolean { return false; },
+                leftStickX: function(): number { return 0; },
+            },
+        },
+        entities: {
+            getPositionX: function(_entityId: number): number { return 0; },
+        },
+        physics: {
+            setLinearVelocity: function(_id: number, velocity: number, _y: number): number {
+                return velocity;
+            },
+        },
+    };
+    const game = new BrickBreakerGame();
+    return game.update(runtime);
+}
+globalThis.result = runGame();
+"#,
+        ))
+        .expect("verified production-TypeScript module");
+
+    let native_id = function_id(&context, "brickBreakerPaddleRawVelocity");
+    let program_id = function_id(&context, "<program>");
+    let invocations = Rc::new(Cell::new(0_u32));
+    let callback_invocations = Rc::clone(&invocations);
+    context
+        .register_native_f64_function(
+            NativeF64FunctionDescriptor::new(native_id, "brickBreakerPaddleRawVelocity", 1, 2),
+            move |arguments| {
+                callback_invocations.set(callback_invocations.get() + 1);
+                arguments[0] * 80.0
+            },
+        )
+        .expect("register extracted Brick Breaker native leaf");
+
+    let report = context
+        .execute(&program_id, &[], ExecutionRequest::default())
+        .expect("TypeScript class method calls the global native F64 leaf");
+    assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    assert_eq!(read_number_global(&mut context, "result"), -80.0);
+    assert_eq!(invocations.get(), 1);
+    assert_eq!(context.root_snapshot().native_frames, 0);
+    assert!(context.native_frame_snapshots().is_empty());
 }
 
 #[test]

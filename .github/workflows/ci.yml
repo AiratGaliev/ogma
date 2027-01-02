@@ -4005,6 +4005,7 @@ jobs:
                   "ogm66-native-property-read",
                   "ogm52-native-property-write",
                   "ogm66-native-transition",
+                  "ogm66-native-construct",
               }
               for native_object in manifest["native_objects"]:
                   object_path = manifest_path.parent / native_object["relative_path"]
@@ -4012,6 +4013,44 @@ jobs:
                   object_bytes = object_path.read_bytes()
                   assert len(object_bytes) == native_object["size_bytes"]
                   assert hashlib.sha256(object_bytes).hexdigest() == native_object["sha256"]
+              construct_report = item
+              construct_object = objects["ogm66-native-construct"]
+              assert Path(construct_report["ogm66_construct_object_file"]).name == construct_object["relative_path"]
+              assert construct_report["ogm66_construct_object_size_bytes"] == construct_object["size_bytes"]
+              assert construct_report["ogm66_construct_object_size_bytes"] > 0
+              assert construct_report["ogm66_construct_object_sections"] > 0
+              assert construct_report["ogm66_construct_object_symbols"] > 0
+              assert construct_report["ogm66_construct_object_relocations"] >= 4
+              assert construct_report["ogm66_construct_deterministic_reemission"] is True
+              assert construct_report["ogm66_construct_metadata_bytes"] == 232
+              assert construct_report["ogm66_construct_function_id"] > 0
+              assert construct_report["ogm66_construct_operation_id"] == "construct_instance"
+              assert construct_report["ogm66_construct_constructor"] == "constructor"
+              assert construct_report["ogm66_construct_arguments"] == ["numeric", "extra"]
+              assert construct_report["ogm66_construct_result"] == "construct_result"
+              assert construct_report["ogm66_construct_root_slot_count"] == 4
+              assert construct_report["ogm66_construct_entry_root_count"] == 3
+              assert construct_report["ogm66_construct_live_root_slots"] == [1, 2, 3]
+              assert construct_report["ogm66_construct_result_slot"] == 0
+              assert construct_report["ogm66_construct_result_root_slots"] == [0]
+              assert [item["live_slots"] for item in construct_report["ogm66_construct_safepoints"]] == [
+                  [1, 2, 3], [1, 2, 3], [0], [0], []
+              ]
+              assert set(construct_report["ogm66_construct_required_runtime_symbols"]) == {
+                  "ogma_native_frame_enter",
+                  "ogma_native_frame_leave",
+                  "ogma_native_frame_safepoint",
+                  "ogma_ogm66_context_construct_adapter",
+                  "ogma_ogm66_publish_completion_root",
+              }
+              assert construct_report["ogm66_construct_runtime_execution"] == "passed"
+              assert "OGM66_NATIVE_CONSTRUCT_OK" in item["host_stdout"]
+              for evidence in (
+                  "standard_new=true", "prototype=true", "primitive_return=true",
+                  "object_return=true", "throw=true", "non_constructor_type_error=true",
+                  "collection_during_constructor=true", "native_frames_after=0",
+              ):
+                  assert evidence in item["host_stdout"]
               property_read_report = item["ogm66_property_read"]
               assert property_read_report["static_key"] == "score"
               assert property_read_report["receiver_kind"] == "object"
@@ -4056,16 +4095,25 @@ jobs:
               assert "assigned_value_rooted_across_forced_gc=true" in item["host_stdout"]
               assert "result_is_assigned_value=true" in item["host_stdout"]
               assert "stale_value_rejected=true" in item["host_stdout"]
-              transition_entries = manifest["native_module_entries"]
-              assert len(transition_entries) == 1
-              transition = transition_entries[0]
-              assert transition == {
+              transition_entries = {
+                  entry["export_name"]: entry for entry in manifest["native_module_entries"]
+              }
+              assert set(transition_entries) == {"call", "construct"}
+              assert transition_entries["call"] == {
                   "module_id": "ogma:runtime.native-interpreter-transition",
                   "object_id": "ogm66-native-transition",
                   "export_name": "call",
                   "symbol": "ogma_ogm66_native_call_probe",
                   "calling_convention": "C",
                   "signature": "ogma.runtime.native-interpreter-transition.v1",
+              }
+              assert transition_entries["construct"] == {
+                  "module_id": "ogma:runtime.native-interpreter-transition",
+                  "object_id": "ogm66-native-construct",
+                  "export_name": "construct",
+                  "symbol": "ogma_ogm66_native_construct_probe",
+                  "calling_convention": "C",
+                  "signature": "ogma.runtime.native-interpreter-construct.v1",
               }
               modules = {module["specifier"]: module for module in manifest["module_graph"]["included_modules"]}
               assert "node:module" in modules
@@ -4079,11 +4127,13 @@ jobs:
                   and "isBuiltin" in reference["imported_names"]
                   for reference in manifest["module_graph"]["runtime_imports"]
               )
-              assert "ogma:runtime.native-interpreter-transition" in modules
+              transition_module = modules["ogma:runtime.native-interpreter-transition"]
+              assert transition_module["kind"] == "host"
+              assert {"call", "construct"} <= set(transition_module["exports"])
               assert "ogma:runtime.native-interpreter-transition" in manifest["module_graph"]["roots"]
               assert any(
                   reference["specifier"] == "ogma:runtime.native-interpreter-transition"
-                  and "call" in reference["imported_names"]
+                  and {"call", "construct"} <= set(reference["imported_names"])
                   for reference in manifest["module_graph"]["native_module_references"]
               )
               assert not manifest["module_graph"]["required_capabilities"] or all(

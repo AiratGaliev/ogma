@@ -22,8 +22,8 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,13 @@ use ogma_runtime::{
     Heap, HeapConfig, HostFunctionToken, HostHandle, LexicalEnvironment, PropertyDescriptor,
     ScopeToken,
 };
+
+static NATIVE_DISPATCH_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn native_dispatch_trace_enabled() -> bool {
+    *NATIVE_DISPATCH_TRACE_ENABLED
+        .get_or_init(|| std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some())
+}
 
 /// ABI major version implemented by this crate.
 pub const ABI_VERSION: u16 = 1;
@@ -6128,10 +6135,33 @@ impl Host for HostFunctionRegistry {
         function_id: &str,
         arguments: &[Value],
     ) -> Result<Option<HostCallCompletion>, HostError> {
+        let trace_native_dispatch = native_dispatch_trace_enabled();
         if context.heap_identity() != self.heap_identity {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=wrong_runtime",
+                    function_id
+                );
+            }
             return Err(HostError::WrongRuntime);
         }
-        if !context.this_value().is_undefined() || arguments.len() > MAX_NATIVE_F64_ARGUMENTS {
+        if !context.this_value().is_undefined() {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=receiver_guard_miss",
+                    function_id
+                );
+            }
+            return Ok(None);
+        }
+        if arguments.len() > MAX_NATIVE_F64_ARGUMENTS {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=argument_limit_miss argument_count={}",
+                    function_id,
+                    arguments.len()
+                );
+            }
             return Ok(None);
         }
         let Some(entry) = self
@@ -6142,13 +6172,36 @@ impl Host for HostFunctionRegistry {
             .get(function_id)
             .cloned()
         else {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=unregistered_function",
+                    function_id
+                );
+            }
             return Ok(None);
         };
-        if arguments.len() != entry.descriptor.argument_count
-            || entry.descriptor.work_units > u64::from(context.options().interrupt_poll_interval)
-        {
+        if arguments.len() != entry.descriptor.argument_count {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=arity_miss expected={} actual={}",
+                    function_id,
+                    entry.descriptor.argument_count,
+                    arguments.len()
+                );
+            }
+            return Ok(None);
+        }
+        if entry.descriptor.work_units > u64::from(context.options().interrupt_poll_interval) {
             // Reject before entering native code when the Runtime configures a
             // stricter poll window than the object's proven static work bound.
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=poll_window_miss work_units={} poll_interval={}",
+                    function_id,
+                    entry.descriptor.work_units,
+                    context.options().interrupt_poll_interval
+                );
+            }
             return Ok(None);
         }
         let Some(numeric_arguments) = arguments
@@ -6157,9 +6210,28 @@ impl Host for HostFunctionRegistry {
             .map(Value::as_number)
             .collect::<Option<Vec<_>>>()
         else {
+            if trace_native_dispatch {
+                println!(
+                    "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=non_numeric_argument argument_types={:?}",
+                    function_id,
+                    arguments
+                        .iter()
+                        .map(|value| (*value).value_type())
+                        .collect::<Vec<_>>()
+                );
+            }
             return Ok(None);
         };
 
+        if trace_native_dispatch {
+            println!(
+                "OGMA_NATIVE_DISPATCH_DETAIL function_id={} registry_result=admitted function_name={} argument_count={} work_units={}",
+                function_id,
+                entry.descriptor.function_name,
+                arguments.len(),
+                entry.descriptor.work_units
+            );
+        }
         let _active = self.enter_dispatch().map_err(|_| HostError::Denied)?;
         let function_identity = stable_native_function_identity(function_id);
         let descriptor = NativeFrameDescriptor {

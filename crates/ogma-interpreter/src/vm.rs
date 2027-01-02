@@ -8,12 +8,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
 static NEXT_RUNTIME_FUNCTION_ID: AtomicU64 = AtomicU64::new(1);
+static NATIVE_DISPATCH_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn native_dispatch_trace_enabled() -> bool {
+    *NATIVE_DISPATCH_TRACE_ENABLED
+        .get_or_init(|| std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some())
+}
 
 #[cfg(any(debug_assertions, feature = "debugger"))]
 static NEXT_VM_FRAME_ID: AtomicU64 = AtomicU64::new(1);
@@ -3593,10 +3599,23 @@ impl ExecutableModule {
         // Under a debugger, only version-2 entries with verified safepoint maps stay native.
         let native_debug_allowed =
             debugger.is_none() || host.native_f64_debug_polling_enabled(&image.id);
-        if matches!(&pending_kind, PendingKind::Call)
-            && this_argument.is_undefined()
-            && native_debug_allowed
-        {
+        let ordinary_call = matches!(&pending_kind, PendingKind::Call);
+        let receiver_free = this_argument.is_undefined();
+        let native_dispatch_allowed = ordinary_call && receiver_free && native_debug_allowed;
+        let trace_native_dispatch = native_dispatch_trace_enabled();
+        if trace_native_dispatch {
+            println!(
+                "OGMA_NATIVE_DISPATCH_DETAIL function_id={} function_name={} ordinary_call={} receiver_undefined={} debugger_allowed={} argument_count={} eligible={}",
+                function_id,
+                image.name,
+                ordinary_call,
+                receiver_free,
+                native_debug_allowed,
+                arguments.len(),
+                native_dispatch_allowed,
+            );
+        }
+        if native_dispatch_allowed {
             let native_result = {
                 let mut call_context = HostCallContext {
                     heap,
@@ -3614,6 +3633,22 @@ impl ExecutableModule {
                 };
                 host.call_native_f64_with_context(&mut call_context, function_id, arguments)
             };
+            if trace_native_dispatch {
+                match &native_result {
+                    Ok(Some(_)) => println!(
+                        "OGMA_NATIVE_DISPATCH_DETAIL function_id={} result=native_entered",
+                        function_id
+                    ),
+                    Ok(None) => println!(
+                        "OGMA_NATIVE_DISPATCH_DETAIL function_id={} result=portable_fallback",
+                        function_id
+                    ),
+                    Err(error) => println!(
+                        "OGMA_NATIVE_DISPATCH_DETAIL function_id={} result=error error={error:?}",
+                        function_id
+                    ),
+                }
+            }
             match native_result {
                 Ok(Some(HostCallCompletion::Normal(value))) => {
                     heap.scope_root(scope, value)?;
