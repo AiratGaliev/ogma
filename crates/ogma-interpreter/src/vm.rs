@@ -303,6 +303,27 @@ pub trait Host {
         Ok(None)
     }
 
+    /// Reports whether one native function has complete version-2 safepoint IDs
+    /// and can therefore execute under an attached native debugger.
+    ///
+    /// Version-1 polling entries remain portable while debugging is active.
+    fn native_f64_debug_polling_enabled(&self, _function_id: &str) -> bool {
+        false
+    }
+
+    /// Registers native source/safepoint metadata before a debugger session activates.
+    ///
+    /// Hosts that own native functions can add their verified OGM-69 mappings here.
+    /// The default has no native metadata; any v2 entry without a registered mapping
+    /// remains on the portable interpreter during debug execution.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    fn register_native_debug_functions(
+        &self,
+        _debugger: &mut DebuggerSession,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Creates a host dispatcher that shares the same callback registry for reentrant calls.
     ///
     /// The default denies reentry. Implementations must return an independent
@@ -809,6 +830,12 @@ impl HostCallContext<'_> {
         }
     }
 
+    /// Returns whether this host callback is part of a debugged execution.
+    #[must_use]
+    pub fn debugger_attached(&self) -> bool {
+        self.debugger.is_some()
+    }
+
     /// Returns the JavaScript receiver supplied to this host function call.
     ///
     /// Calls emitted by static host-capability instructions use undefined;
@@ -895,23 +922,51 @@ impl HostCallContext<'_> {
     /// This lets generated native code keep the stable, backend-neutral safepoint
     /// ID in its root/budget ABI. The final machine offset is looked up from the
     /// matching debugger metadata after linking; no guessed instruction offsets
-    /// are accepted. Unregistered native functions simply remain non-debuggable.
+    /// are accepted. This strict entry is used only after a v2 native function has
+    /// been admitted for debug execution because its complete metadata was registered.
     #[cfg(any(debug_assertions, feature = "debugger"))]
     pub fn debug_native_safepoint_by_id(
         &mut self,
         function_id: u64,
         safepoint_id: u32,
     ) -> Result<(), InterpreterError> {
+        let debugger = self.debugger.as_deref_mut().ok_or_else(|| {
+            InterpreterError::Debugger(
+                "native debug-poll callback has no active DebuggerSession".to_owned(),
+            )
+        })?;
+        let native_offset = debugger
+            .native_offset_for_safepoint(function_id, safepoint_id)
+            .map_err(|error| InterpreterError::Debugger(error.to_string()))?
+            .ok_or_else(|| {
+                InterpreterError::Debugger(format!(
+                    "native debug-poll function {function_id} has no registered OGM-69 metadata"
+                ))
+            })?;
+        self.debug_native_safepoint(function_id, safepoint_id, native_offset)
+    }
+
+    /// Services an ordinary native ABI poll only when this native frame has a
+    /// registered OGM-69 source/safepoint map. Generic C callbacks are allowed to
+    /// run without debugger metadata; the dedicated v2 AOT entry uses the strict
+    /// resolver above after preflight admission.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub fn debug_native_safepoint_if_registered(
+        &mut self,
+        function_id: u64,
+        safepoint_id: u32,
+    ) -> Result<bool, InterpreterError> {
         let native_offset = match self.debugger.as_deref() {
             Some(debugger) => debugger
                 .native_offset_for_safepoint(function_id, safepoint_id)
                 .map_err(|error| InterpreterError::Debugger(error.to_string()))?,
             None => None,
         };
-        if let Some(native_offset) = native_offset {
-            self.debug_native_safepoint(function_id, safepoint_id, native_offset)?;
-        }
-        Ok(())
+        let Some(native_offset) = native_offset else {
+            return Ok(false);
+        };
+        self.debug_native_safepoint(function_id, safepoint_id, native_offset)?;
+        Ok(true)
     }
 
     /// Verifies that a native activation is the current mixed-stack top.
@@ -1705,6 +1760,8 @@ impl ExecutableModule {
         debugger
             .validate_module(self)
             .map_err(|error| InterpreterError::Debugger(error.to_string()))?;
+        host.register_native_debug_functions(debugger)
+            .map_err(InterpreterError::Debugger)?;
         debugger
             .activate()
             .map_err(|error| InterpreterError::Debugger(error.to_string()))?;
@@ -3533,16 +3590,18 @@ impl ExecutableModule {
         }
 
         // Only ordinary, receiver-free calls may use the first native profile.
-        // Constructors and debugger sessions stay on the portable interpreter.
+        // Under a debugger, only version-2 entries with verified safepoint maps stay native.
+        let native_debug_allowed =
+            debugger.is_none() || host.native_f64_debug_polling_enabled(&image.id);
         if matches!(&pending_kind, PendingKind::Call)
             && this_argument.is_undefined()
-            && debugger.is_none()
+            && native_debug_allowed
         {
             let native_result = {
                 let mut call_context = HostCallContext {
                     heap,
                     state,
-                    debugger: None,
+                    debugger,
                     options,
                     parent_depth: caller.depth,
                     this_value: this_argument,

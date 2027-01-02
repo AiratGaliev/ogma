@@ -19,9 +19,9 @@ pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 64;
 pub const NATIVE_CALLING_CONVENTION: &str = "C";
 
 /// Versioned native entry signature for this initial profile.
-pub const NATIVE_F64_SIGNATURE_PREFIX: &str = "ogma.native-f64-poll";
-/// Version of the native F64 entry ABI.
-pub const NATIVE_F64_SIGNATURE_VERSION: u32 = 1;
+pub const NATIVE_F64_SIGNATURE_PREFIX: &str = "ogma.native-f64-debug-poll";
+/// Version of the native F64 entry ABI with OGM-65 safepoint identities.
+pub const NATIVE_F64_SIGNATURE_VERSION: u32 = 2;
 
 /// Native object emitted for one verified function, with its matching portable OGMB fallback retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +42,10 @@ pub struct NativeObject {
     pub argument_count: usize,
     /// Maximum compiler-accounted logical work units between two shared Runtime polls.
     pub work_units: u32,
+    /// Stable OGM-65 safepoint ID used at native function entry.
+    pub entry_safepoint_id: u32,
+    /// Complete sorted OGM-65 entry/CFG-edge/return safepoint ID set.
+    pub safepoint_ids: Vec<u32>,
     /// Versioned C ABI signature.
     pub signature: String,
     /// Exact native object file byte count.
@@ -66,6 +70,7 @@ enum CandidateFunctionPlan {
     Native {
         function: Box<core_ir_lowering::NativeFunction>,
         work_units: u32,
+        polling_safepoints: core_ir_lowering::NativePollingSafepointPlan,
     },
     PortableFallback {
         reasons: Vec<String>,
@@ -165,11 +170,21 @@ fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunct
         return Ok(CandidateFunctionPlan::PortableFallback { reasons });
     }
 
+    let polling_safepoints = match core_ir_lowering::native_polling_safepoint_plan(&function) {
+        Ok(plan) => plan,
+        Err(error) => {
+            reasons.push("native.production_invalid_ogm65_polling_maps".to_owned());
+            let _ = error;
+            return Ok(CandidateFunctionPlan::PortableFallback { reasons });
+        }
+    };
+
     core_ir_lowering::verify_native_function(&function)
         .context("experimental Cranelift candidate plan verification failed")?;
     Ok(CandidateFunctionPlan::Native {
         function: Box::new(function),
         work_units,
+        polling_safepoints,
     })
 }
 
@@ -201,11 +216,12 @@ pub fn compile_function(
     document: &FunctionDocument,
     output_directory: &Path,
 ) -> Result<NativeCompilationDecision> {
-    let (function, work_units) = match candidate_function_plan(document)? {
+    let (function, work_units, polling_safepoints) = match candidate_function_plan(document)? {
         CandidateFunctionPlan::Native {
             function,
             work_units,
-        } => (*function, work_units),
+            polling_safepoints,
+        } => (*function, work_units, polling_safepoints),
         CandidateFunctionPlan::PortableFallback { reasons } => {
             return Ok(NativeCompilationDecision::PortableFallback { reasons });
         }
@@ -221,8 +237,11 @@ pub fn compile_function(
     let object_id = stable_id(&document.function.id);
     let file_name = format!("{object_id}.o");
     let path = output_directory.join(&file_name);
-    let compile_time_ns = core_ir_lowering::compile_cranelift_polling(&function, &path)
-        .context("compile verified Core IR function with Runtime-polled Cranelift ABI")?;
+    let compile_time_ns =
+        core_ir_lowering::compile_cranelift_polling(&function, &polling_safepoints, &path)
+            .context(
+                "compile verified Core IR function with OGM-65 safepoint-aware Runtime polling ABI",
+            )?;
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read emitted Cranelift object {}", path.display()))?;
     ensure!(
@@ -231,7 +250,12 @@ pub fn compile_function(
     );
     let object_size_bytes = u64::try_from(bytes.len()).context("native object size exceeds u64")?;
     let relative_path = format!("native/{file_name}");
-    let signature = native_f64_signature(function.parameters.len(), work_units);
+    let signature = native_f64_signature(
+        function.parameters.len(),
+        work_units,
+        polling_safepoints.entry_safepoint_id,
+        &polling_safepoints.safepoint_ids,
+    );
 
     Ok(NativeCompilationDecision::Native(NativeObject {
         function_id: document.function.id.clone(),
@@ -242,14 +266,26 @@ pub fn compile_function(
         bytes,
         argument_count: function.parameters.len(),
         work_units,
+        entry_safepoint_id: polling_safepoints.entry_safepoint_id,
+        safepoint_ids: polling_safepoints.safepoint_ids,
         signature,
         object_size_bytes,
         compile_time_ns,
     }))
 }
-fn native_f64_signature(argument_count: usize, work_units: u32) -> String {
+fn native_f64_signature(
+    argument_count: usize,
+    work_units: u32,
+    entry_safepoint_id: u32,
+    safepoint_ids: &[u32],
+) -> String {
+    let safepoints = safepoint_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "{NATIVE_F64_SIGNATURE_PREFIX}:args={argument_count}:return=f64:max_poll={work_units}.v{NATIVE_F64_SIGNATURE_VERSION}"
+        "{NATIVE_F64_SIGNATURE_PREFIX}:args={argument_count}:return=f64:max_poll={work_units}:entry_poll={entry_safepoint_id}:safepoints={safepoints}.v{NATIVE_F64_SIGNATURE_VERSION}"
     )
 }
 
@@ -269,12 +305,12 @@ mod signature_tests {
 
     #[test]
     fn native_f64_entry_signature_uses_the_versioned_ogm68_suffix() {
-        let signature = native_f64_signature(3, 17);
+        let signature = native_f64_signature(3, 17, 2, &[2, 5, 9]);
         assert_eq!(
             signature,
-            "ogma.native-f64-poll:args=3:return=f64:max_poll=17.v1"
+            "ogma.native-f64-debug-poll:args=3:return=f64:max_poll=17:entry_poll=2:safepoints=2,5,9.v2"
         );
-        assert!(signature.ends_with(".v1"));
+        assert!(signature.ends_with(".v2"));
     }
 }
 // These tests protect the source semantics and bounded-work contract of the
@@ -428,8 +464,20 @@ mod bounded_work_tests {
         assert!(
             object
                 .signature
-                .starts_with("ogma.native-f64-poll:args=3:return=f64:")
+                .starts_with("ogma.native-f64-debug-poll:args=3:return=f64:")
         );
+        assert!(object.safepoint_ids.contains(&object.entry_safepoint_id));
+        assert!(object.safepoint_ids.len() >= 3);
+        assert!(
+            object
+                .safepoint_ids
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert!(object.signature.contains(&format!(
+            "entry_poll={}:safepoints=",
+            object.entry_safepoint_id
+        )));
         assert!(!object.bytes.is_empty());
         assert!(
             output_directory

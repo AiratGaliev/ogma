@@ -1594,8 +1594,11 @@ impl DebuggerSession {
             });
         }
 
-        let generation =
-            requested_generation.or_else(|| matching.map(|item| item.code_generation.clone()));
+        // An omitted code-generation filter is a source-level breakpoint and
+        // must remain portable across interpreter/native generations. Inferring
+        // the first matching record here would silently pin it to whichever
+        // backend happened to register its source map first.
+        let generation = requested_generation;
         let id = format!("bp-{}", self.next_breakpoint_id);
         self.next_breakpoint_id = self
             .next_breakpoint_id

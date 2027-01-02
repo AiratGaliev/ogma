@@ -3348,6 +3348,9 @@ mod tests {
         assert!(is_versioned_signature(
             "ogma.native-f64-poll:args=3:return=f64:max_poll=4.v1"
         ));
+        assert!(is_versioned_signature(
+            "ogma.native-f64-debug-poll:args=3:return=f64:max_poll=4:entry_poll=0:safepoints=0,3,7.v2"
+        ));
         assert!(!is_versioned_signature(
             "ogma.native-f64/v1:args=2:return=f64:work=16"
         ));

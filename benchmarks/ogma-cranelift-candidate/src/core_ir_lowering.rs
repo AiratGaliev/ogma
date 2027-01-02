@@ -42,7 +42,7 @@ use std::{
 
 #[path = "native_gc_liveness.rs"]
 pub mod native_gc_liveness;
-use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
+use native_gc_liveness::{NativeGcFramePlan, NativeGcSafepointKind, analyze_native_gc_liveness};
 
 /// Physical type emitted by this deliberately narrow first native profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -390,6 +390,143 @@ pub struct NativeFunction {
     pub entry_guard: Option<NativeEntryGuard>,
     /// Human-readable call-site contract for the specialized native entry.
     pub entry_contract: String,
+}
+
+/// Exact OGM-65 safepoint identities consumed by the polling-aware F64 ABI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativePollingSafepointPlan {
+    /// Stable function-entry map published before the first native operation.
+    pub entry_safepoint_id: u32,
+    /// Normal CFG edge maps in the same order as each Core IR block terminator's edges.
+    pub edge_safepoints: BTreeMap<String, Vec<u32>>,
+    /// Function-return maps keyed by their source block.
+    pub return_safepoints: BTreeMap<String, u32>,
+    /// Sorted unique entry, edge and return map IDs accepted by Runtime.
+    pub safepoint_ids: Vec<u32>,
+}
+
+/// Derive the exact native polling sites from the verified OGM-65 GC frame plan.
+///
+/// The F64-only profile has no managed root slots, but it still uses the same stable
+/// function-local map identities and publication protocol as managed native code.
+pub fn native_polling_safepoint_plan(
+    function: &NativeFunction,
+) -> Result<NativePollingSafepointPlan> {
+    let entry_maps = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|map| {
+            map.kind == NativeGcSafepointKind::FunctionEntry
+                && map.block_id.as_deref() == Some(function.entry_block.as_str())
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        entry_maps.len() == 1,
+        "native function {} must have exactly one function-entry GC map",
+        function.id
+    );
+    let entry_safepoint_id = entry_maps[0].id;
+    let mut edge_safepoints = BTreeMap::new();
+    let mut return_safepoints = BTreeMap::new();
+    let mut safepoint_ids = vec![entry_safepoint_id];
+
+    for block in &function.blocks {
+        let mut edge_maps = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .filter(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some(block.id.as_str())
+            })
+            .collect::<Vec<_>>();
+        edge_maps.sort_by_key(|map| map.id);
+        match &block.terminator {
+            NativeTerminator::Jump { target, .. } => {
+                let matching = edge_maps
+                    .iter()
+                    .filter(|map| map.edge_target.as_deref() == Some(target.as_str()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    matching.len() == 1 && edge_maps.len() == 1,
+                    "native block {} must have exactly one verified OGM-65 edge map for jump to {}",
+                    block.id,
+                    target
+                );
+                let id = matching[0].id;
+                edge_safepoints.insert(block.id.clone(), vec![id]);
+                safepoint_ids.push(id);
+            }
+            NativeTerminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                ensure!(
+                    edge_maps.len() == 2,
+                    "native branch {} must have exactly two OGM-65 edge maps",
+                    block.id
+                );
+                let then_map = edge_maps
+                    .iter()
+                    .find(|map| map.edge_target.as_deref() == Some(then_target.as_str()))
+                    .context("native branch is missing its OGM-65 then-edge map")?;
+                let else_map = edge_maps
+                    .iter()
+                    .find(|map| map.edge_target.as_deref() == Some(else_target.as_str()))
+                    .context("native branch is missing its OGM-65 else-edge map")?;
+                let ids = vec![then_map.id, else_map.id];
+                safepoint_ids.extend(ids.iter().copied());
+                edge_safepoints.insert(block.id.clone(), ids);
+            }
+            NativeTerminator::Return { .. } => {
+                ensure!(
+                    edge_maps.is_empty(),
+                    "native return block {} unexpectedly has normal CFG edge maps",
+                    block.id
+                );
+                let returns = function
+                    .gc_frame
+                    .safepoints
+                    .iter()
+                    .filter(|map| {
+                        map.kind == NativeGcSafepointKind::FunctionReturn
+                            && map.block_id.as_deref() == Some(block.id.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                ensure!(
+                    returns.len() == 1,
+                    "native return block {} must have exactly one OGM-65 return map",
+                    block.id
+                );
+                let id = returns[0].id;
+                safepoint_ids.push(id);
+                return_safepoints.insert(block.id.clone(), id);
+            }
+            NativeTerminator::Unreachable { .. } => {
+                ensure!(
+                    edge_maps.is_empty(),
+                    "unreachable native block {} unexpectedly has normal CFG edge maps",
+                    block.id
+                );
+            }
+        }
+    }
+
+    safepoint_ids.sort_unstable();
+    safepoint_ids.dedup();
+    ensure!(
+        safepoint_ids.len() <= ogma_runtime::MAX_NATIVE_SAFEPOINTS,
+        "native function {} exceeds the Runtime safepoint-map limit",
+        function.id
+    );
+    Ok(NativePollingSafepointPlan {
+        entry_safepoint_id,
+        edge_safepoints,
+        return_safepoints,
+        safepoint_ids,
+    })
 }
 
 /// Outcome of the native lowering eligibility decision.
@@ -3736,7 +3873,7 @@ fn verify_native_edge(
 
 /// Compile one shared native plan into a Cranelift PIC object.
 pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_cranelift_inner(function, path, false, false).map(|(elapsed, _, _)| elapsed)
+    compile_cranelift_inner(function, path, false, None).map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile one scalar Core IR function with a callback-aware C ABI and bounded Runtime polls.
@@ -3745,8 +3882,12 @@ pub fn compile_cranelift(function: &NativeFunction, path: &Path) -> Result<u64> 
 /// an output slot, then the original F64 parameters. It polls once at entry and once
 /// after every basic block (including loop back-edges and normal returns). A non-zero
 /// poll status is returned unchanged before any further Core IR work is executed.
-pub fn compile_cranelift_polling(function: &NativeFunction, path: &Path) -> Result<u64> {
-    compile_cranelift_inner(function, path, false, true).map(|(elapsed, _, _)| elapsed)
+pub fn compile_cranelift_polling(
+    function: &NativeFunction,
+    safepoints: &NativePollingSafepointPlan,
+    path: &Path,
+) -> Result<u64> {
+    compile_cranelift_inner(function, path, false, Some(safepoints)).map(|(elapsed, _, _)| elapsed)
 }
 
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
@@ -3754,15 +3895,16 @@ pub fn compile_cranelift_with_source_locations(
     function: &NativeFunction,
     path: &Path,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
-    compile_cranelift_inner(function, path, true, false)
+    compile_cranelift_inner(function, path, true, None)
 }
 
 fn compile_cranelift_inner(
     function: &NativeFunction,
     path: &Path,
     collect_source_locations: bool,
-    polling_entry: bool,
+    polling_safepoints: Option<&NativePollingSafepointPlan>,
 ) -> Result<(u64, u32, Vec<NativeCodeRange>)> {
+    let polling_entry = polling_safepoints.is_some();
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
         bail!("GC-bearing functions must be emitted through the native-root-aware object linker");
@@ -3860,6 +4002,7 @@ fn compile_cranelift_inner(
         let poll_signature = if polling_entry {
             let mut signature = module.make_signature();
             signature.params.push(AbiParam::new(pointer_type));
+            signature.params.push(AbiParam::new(types::I32));
             signature.params.push(AbiParam::new(types::I64));
             signature.params.push(AbiParam::new(types::I32));
             signature.returns.push(AbiParam::new(types::I32));
@@ -3922,16 +4065,17 @@ fn compile_cranelift_inner(
         }
 
         macro_rules! emit_runtime_poll {
-            ($completed_work:expr, $will_continue:expr) => {{
+            ($safepoint_id:expr, $completed_work:expr, $will_continue:expr) => {{
                 let poll_signature = poll_signature.expect("poll signature for polling entry");
                 let user_data = poll_user_data.expect("opaque Runtime context for polling entry");
                 let poll_function = poll_function.expect("poll callback for polling entry");
+                let safepoint_id = builder.ins().iconst(types::I32, i64::from($safepoint_id));
                 let work = builder.ins().iconst(types::I64, i64::from($completed_work));
                 let will_continue = builder.ins().iconst(types::I32, i64::from($will_continue));
                 let call = builder.ins().call_indirect(
                     poll_signature,
                     poll_function,
-                    &[user_data, work, will_continue],
+                    &[user_data, safepoint_id, work, will_continue],
                 );
                 let status = builder.inst_results(call)[0];
                 let zero = builder.ins().iconst(types::I32, 0);
@@ -3994,7 +4138,11 @@ fn compile_cranelift_inner(
                 }
             }
             if polling_entry && block.id == function.entry_block {
-                emit_runtime_poll!(0_u32, 1_i64);
+                let entry_safepoint_id = polling_safepoints
+                    .as_ref()
+                    .expect("safepoint plan for polling entry")
+                    .entry_safepoint_id;
+                emit_runtime_poll!(entry_safepoint_id, 0_u32, 1_i64);
             }
             for instruction in &block.instructions {
                 if collect_source_locations {
@@ -4147,21 +4295,6 @@ fn compile_cranelift_inner(
                         })?;
                 builder.set_srcloc(source_loc);
             }
-            if polling_entry {
-                let completed_work = u32::try_from(block.instructions.len())
-                    .context("native block work count exceeds u32")?
-                    .checked_add(1)
-                    .context("native block work count overflow")?;
-                ensure!(
-                    completed_work <= 64,
-                    "native block requires {completed_work} work units between polls; maximum is 64"
-                );
-                let will_continue = match &block.terminator {
-                    NativeTerminator::Return { .. } | NativeTerminator::Unreachable { .. } => 0_i64,
-                    NativeTerminator::Jump { .. } | NativeTerminator::Branch { .. } => 1_i64,
-                };
-                emit_runtime_poll!(completed_work, will_continue);
-            }
             match &block.terminator {
                 NativeTerminator::Jump {
                     target, arguments, ..
@@ -4181,6 +4314,25 @@ fn compile_cranelift_inner(
                                 })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    if polling_entry {
+                        let plan = polling_safepoints
+                            .as_ref()
+                            .expect("safepoint plan for polling entry");
+                        let edge_safepoint_id = *plan
+                            .edge_safepoints
+                            .get(&block.id)
+                            .and_then(|ids| ids.first())
+                            .context("Cranelift jump has no OGM-65 edge map")?;
+                        let completed_work = u32::try_from(block.instructions.len())
+                            .context("native block work count exceeds u32")?
+                            .checked_add(1)
+                            .context("native block work count overflow")?;
+                        ensure!(
+                            completed_work <= 64,
+                            "native block requires {completed_work} work units between polls; maximum is 64"
+                        );
+                        emit_runtime_poll!(edge_safepoint_id, completed_work, 1_i64);
+                    }
                     builder.ins().jump(target_block, &args);
                 }
                 NativeTerminator::Branch {
@@ -4195,12 +4347,16 @@ fn compile_cranelift_inner(
                         .get(condition)
                         .context("Cranelift branch condition missing")?;
                     let condition = builder.ins().icmp_imm_u(IntCC::NotEqual, condition, 0);
-                    let then_block = *clif_blocks
-                        .get(then_target)
-                        .context("Cranelift then block missing")?;
-                    let else_block = *clif_blocks
-                        .get(else_target)
-                        .context("Cranelift else block missing")?;
+                    let then_native_block = function
+                        .blocks
+                        .iter()
+                        .find(|candidate| candidate.id == *then_target)
+                        .context("Cranelift then Native block missing")?;
+                    let else_native_block = function
+                        .blocks
+                        .iter()
+                        .find(|candidate| candidate.id == *else_target)
+                        .context("Cranelift else Native block missing")?;
                     let then_args = then_arguments
                         .iter()
                         .map(|argument| {
@@ -4225,15 +4381,106 @@ fn compile_cranelift_inner(
                                 })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    builder
-                        .ins()
-                        .brif(condition, then_block, &then_args, else_block, &else_args);
+
+                    if polling_entry {
+                        ensure!(
+                            then_args.len() == then_native_block.parameters.len()
+                                && else_args.len() == else_native_block.parameters.len(),
+                            "native branch {} does not match its destination parameter arity",
+                            block.id
+                        );
+                        let plan = polling_safepoints
+                            .as_ref()
+                            .expect("safepoint plan for polling entry");
+                        let edge_ids = plan
+                            .edge_safepoints
+                            .get(&block.id)
+                            .context("Cranelift branch has no OGM-65 edge maps")?;
+                        ensure!(
+                            edge_ids.len() == 2,
+                            "Cranelift branch {} requires two OGM-65 edge maps",
+                            block.id
+                        );
+                        let completed_work = u32::try_from(block.instructions.len())
+                            .context("native block work count exceeds u32")?
+                            .checked_add(1)
+                            .context("native block work count overflow")?;
+                        ensure!(
+                            completed_work <= 64,
+                            "native block requires {completed_work} work units between polls; maximum is 64"
+                        );
+
+                        // Each branch edge has a different exact OGM-65 map. Route both
+                        // successors through tiny edge blocks so only the selected map is
+                        // published before transferring its block parameters.
+                        let then_edge = builder.create_block();
+                        let else_edge = builder.create_block();
+                        for parameter in &then_native_block.parameters {
+                            builder.append_block_param(then_edge, parameter.value_type.clif());
+                        }
+                        for parameter in &else_native_block.parameters {
+                            builder.append_block_param(else_edge, parameter.value_type.clif());
+                        }
+                        builder
+                            .ins()
+                            .brif(condition, then_edge, &then_args, else_edge, &else_args);
+
+                        builder.switch_to_block(then_edge);
+                        let then_values = builder.block_params(then_edge).to_vec();
+                        emit_runtime_poll!(edge_ids[0], completed_work, 1_i64);
+                        let then_block = *clif_blocks
+                            .get(then_target)
+                            .context("Cranelift then block missing")?;
+                        let then_values = then_values
+                            .into_iter()
+                            .map(BlockArg::Value)
+                            .collect::<Vec<_>>();
+                        builder.ins().jump(then_block, &then_values);
+
+                        builder.switch_to_block(else_edge);
+                        let else_values = builder.block_params(else_edge).to_vec();
+                        emit_runtime_poll!(edge_ids[1], completed_work, 1_i64);
+                        let else_block = *clif_blocks
+                            .get(else_target)
+                            .context("Cranelift else block missing")?;
+                        let else_values = else_values
+                            .into_iter()
+                            .map(BlockArg::Value)
+                            .collect::<Vec<_>>();
+                        builder.ins().jump(else_block, &else_values);
+                    } else {
+                        let then_block = *clif_blocks
+                            .get(then_target)
+                            .context("Cranelift then block missing")?;
+                        let else_block = *clif_blocks
+                            .get(else_target)
+                            .context("Cranelift else block missing")?;
+                        builder
+                            .ins()
+                            .brif(condition, then_block, &then_args, else_block, &else_args);
+                    }
                 }
                 NativeTerminator::Return { value, .. } => {
                     let value = *values
                         .get(value)
                         .context("Cranelift return value missing")?;
                     if polling_entry {
+                        let plan = polling_safepoints
+                            .as_ref()
+                            .expect("safepoint plan for polling entry");
+                        let return_safepoint_id = *plan
+                            .return_safepoints
+                            .get(&block.id)
+                            .context("Cranelift return has no OGM-65 function-return map")?;
+                        let completed_work = u32::try_from(block.instructions.len())
+                            .context("native return work count exceeds u32")?
+                            .checked_add(1)
+                            .context("native return work count overflow")?;
+                        ensure!(
+                            completed_work <= 64,
+                            "native return block requires {completed_work} work units before return; maximum is 64"
+                        );
+                        emit_runtime_poll!(return_safepoint_id, completed_work, 0_i64);
                         let result_pointer = result_pointer.expect("result slot for polling entry");
                         builder
                             .ins()
@@ -4245,6 +4492,10 @@ fn compile_cranelift_inner(
                     }
                 }
                 NativeTerminator::Unreachable { .. } => {
+                    ensure!(
+                        !polling_entry,
+                        "polling-aware native F64 entries cannot contain unreachable CFG blocks"
+                    );
                     builder
                         .ins()
                         .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));

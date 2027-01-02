@@ -3897,7 +3897,12 @@ jobs:
           assert report["ogm66_property_read_proof_scope"].startswith("one static named js.get_property")
           assert report["ogm52_property_write_proof_scope"].startswith("one static named js.set_property")
           assert "both native input roots remain live across forced GC" in report["ogm52_property_write_proof_scope"]
-          assert "all other js.call forms, js.construct and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
+          assert "all other js.call forms and host.call remain portable fallback" in report["ogm66_transition_proof_scope"]
+          assert report["ogm66_construct_proof_scope"].startswith(
+              "standard synchronous Core IR js.construct with constructor == newTarget"
+          )
+          assert "ogma_context_construct" in report["ogm66_construct_proof_scope"]
+          assert "distinct newTarget, captured closures and other unsupported profiles remain portable" in report["ogm66_construct_proof_scope"]
           assert report["proof_scope"].startswith("generated host-native OGM-65/66/67/68 objects linked into the real Engine")
           assert report["ogm68_hybrid_proof_scope"].startswith("per-function manifest selection")
           candidates = {item["backend"]: item for item in report["native_candidates"]}

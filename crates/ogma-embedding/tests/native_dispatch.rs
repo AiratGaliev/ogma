@@ -5,8 +5,13 @@
 use ogma_compiler::compile_to_bytecode;
 use ogma_embedding::{
     CancellationToken, Engine, EngineConfig, ExecutionCompletion, ExecutionInterruption,
-    ExecutionRequest, NATIVE_F64_ENTRY_CANCELLED, NATIVE_F64_ENTRY_RETURNED,
-    NativeF64ExecutionContext, NativeF64FunctionDescriptor,
+    ExecutionRequest, NATIVE_F64_ENTRY_CANCELLED, NATIVE_F64_ENTRY_POLL_FAILED,
+    NATIVE_F64_ENTRY_RETURNED, NativeF64ExecutionContext, NativeF64FunctionDescriptor,
+};
+#[cfg(any(debug_assertions, feature = "debugger"))]
+use ogma_embedding::{
+    CodeGeneration, DebuggerEvent, NativeDebugFunction, NativeDebugRange, NativeDebugSafepoint,
+    SourceLocation, SourcePosition, StoppedEvent,
 };
 use ogma_frontend::{ParseRequestOptions, SourceFile, parse};
 use oxc_allocator::Allocator;
@@ -193,6 +198,394 @@ fn polling_native_f64_dispatch_charges_each_block_and_requires_a_final_poll() {
 }
 
 #[test]
+fn debug_polling_native_f64_dispatch_publishes_verified_safepoint_ids() {
+    let engine = Engine::new(EngineConfig {
+        instruction_budget: 100,
+        interrupt_poll_interval: 4,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_module(
+            "function nativeAdd(left, right) { return left + right; } globalThis.result = nativeAdd(20, 22);",
+        ))
+        .expect("verified OGMB module");
+
+    let native_id = function_id(&context, "nativeAdd");
+    let program_id = function_id(&context, "<program>");
+    let seen = Rc::new(Cell::new(0_u32));
+    let observed = Rc::clone(&seen);
+    context
+        .register_native_f64_debug_polling_function(
+            NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 2, 4)
+                .with_safepoint_ids(0, vec![0, 3, 7]),
+            move |native, arguments| {
+                observed.set(observed.get() + 1);
+                let user_data = unsafe { native.as_opaque_ptr() };
+                let poll = NativeF64ExecutionContext::debug_poll_callback();
+                assert_eq!(
+                    unsafe { poll(user_data, 0, 0, 1) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                assert_eq!(
+                    unsafe { poll(user_data, 3, 2, 1) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                assert_eq!(
+                    unsafe { poll(user_data, 7, 1, 0) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                native.finish_entry(NATIVE_F64_ENTRY_RETURNED, arguments[0] + arguments[1])
+            },
+        )
+        .expect("register native F64 v2 debug poll entry");
+
+    let report = context
+        .execute(&program_id, &[], ExecutionRequest::default())
+        .expect("v2 debug-polling native entry completes");
+    assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    assert_eq!(read_number_global(&mut context, "result"), 42.0);
+    assert_eq!(seen.get(), 1);
+    assert_eq!(context.root_snapshot().native_frames, 0);
+    assert!(context.native_frame_snapshots().is_empty());
+}
+
+#[cfg(any(debug_assertions, feature = "debugger"))]
+#[test]
+fn debug_polling_native_f64_dispatch_stops_at_registered_native_source_offset() {
+    use std::thread;
+    use std::time::Duration;
+
+    let engine = Engine::new(EngineConfig {
+        instruction_budget: 100,
+        interrupt_poll_interval: 4,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_module(
+            r#"
+function nativeAdd(left, right) {
+    return left + right;
+}
+globalThis.result = nativeAdd(20, 22);
+"#,
+        ))
+        .expect("verified OGMB module");
+
+    let native_id = function_id(&context, "nativeAdd");
+    let program_id = function_id(&context, "<program>");
+    let descriptor = NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 2, 4)
+        .with_safepoint_ids(0, vec![0, 3, 7]);
+    let debug_function_id = descriptor.native_function_identity();
+    let native_invocations = Rc::new(Cell::new(0_u32));
+    let callback_invocations = Rc::clone(&native_invocations);
+
+    let (mut debugger, handle) = context
+        .create_debugger_session()
+        .expect("create DebuggerSession for native F64 entry");
+    let source_file = debugger
+        .source_files()
+        .expect("verified OGMB source files")
+        .into_iter()
+        .find(|source| source.path.ends_with("native-dispatch-integration.js"))
+        .expect("native F64 entry source file");
+
+    let code_generation = CodeGeneration {
+        id: "native_f64_v2_codegen".to_owned(),
+        version: "2.0.0".to_owned(),
+    };
+    let native_debug_function = NativeDebugFunction {
+        function_id: debug_function_id,
+        function_name: "nativeAdd".to_owned(),
+        code_generation: code_generation.clone(),
+        backend: "test-native-f64-poll".to_owned(),
+        target_triple: "test-host".to_owned(),
+        source_files: vec![source_file.clone()],
+        source_ranges: vec![
+            NativeDebugRange {
+                start_offset: 0,
+                end_offset: 8,
+                location: SourceLocation {
+                    origin: "user".to_owned(),
+                    source_id: Some(source_file.source_id.clone()),
+                    source_path: Some(source_file.path.clone()),
+                    source_language: Some(source_file.language.clone()),
+                    source_sha256: source_file.sha256.clone(),
+                    start: Some(SourcePosition { line: 2, column: 1 }),
+                    end: Some(SourcePosition {
+                        line: 2,
+                        column: 28,
+                    }),
+                    reason: None,
+                    scope_id: Some("native_f64_entry".to_owned()),
+                    binding_ids: Vec::new(),
+                    inline_chain: Vec::new(),
+                },
+            },
+            NativeDebugRange {
+                start_offset: 8,
+                end_offset: 20,
+                location: SourceLocation {
+                    origin: "user".to_owned(),
+                    source_id: Some(source_file.source_id.clone()),
+                    source_path: Some(source_file.path.clone()),
+                    source_language: Some(source_file.language.clone()),
+                    source_sha256: source_file.sha256.clone(),
+                    start: Some(SourcePosition { line: 3, column: 1 }),
+                    end: Some(SourcePosition {
+                        line: 3,
+                        column: 24,
+                    }),
+                    reason: None,
+                    scope_id: Some("native_f64_block".to_owned()),
+                    binding_ids: Vec::new(),
+                    inline_chain: Vec::new(),
+                },
+            },
+            NativeDebugRange {
+                start_offset: 20,
+                end_offset: 32,
+                location: SourceLocation {
+                    origin: "user".to_owned(),
+                    source_id: Some(source_file.source_id.clone()),
+                    source_path: Some(source_file.path.clone()),
+                    source_language: Some(source_file.language.clone()),
+                    source_sha256: source_file.sha256.clone(),
+                    start: Some(SourcePosition { line: 5, column: 1 }),
+                    end: Some(SourcePosition {
+                        line: 5,
+                        column: 42,
+                    }),
+                    reason: None,
+                    scope_id: Some("native_f64_return".to_owned()),
+                    binding_ids: Vec::new(),
+                    inline_chain: Vec::new(),
+                },
+            },
+        ],
+        safepoints: vec![
+            NativeDebugSafepoint {
+                safepoint_id: 0,
+                native_offset: 4,
+                expected_live_slots: Vec::new(),
+            },
+            NativeDebugSafepoint {
+                safepoint_id: 3,
+                native_offset: 12,
+                expected_live_slots: Vec::new(),
+            },
+            NativeDebugSafepoint {
+                safepoint_id: 7,
+                native_offset: 28,
+                expected_live_slots: Vec::new(),
+            },
+        ],
+        bindings: Vec::new(),
+        separate_postmortem_symbols: false,
+    };
+    let descriptor = descriptor.with_native_debug_function(native_debug_function);
+    context
+        .register_native_f64_debug_polling_function(descriptor, move |native, arguments| {
+            callback_invocations.set(callback_invocations.get() + 1);
+            assert!(
+                native.debugger_attached(),
+                "VM must retain DebuggerSession in HostCallContext"
+            );
+            let user_data = unsafe { native.as_opaque_ptr() };
+            let poll = NativeF64ExecutionContext::debug_poll_callback();
+            assert_eq!(
+                unsafe { poll(user_data, 0, 0, 1) },
+                NATIVE_F64_ENTRY_RETURNED
+            );
+            assert_eq!(
+                unsafe { poll(user_data, 3, 2, 1) },
+                NATIVE_F64_ENTRY_RETURNED
+            );
+            assert_eq!(
+                unsafe { poll(user_data, 7, 1, 0) },
+                NATIVE_F64_ENTRY_RETURNED
+            );
+            native.finish_entry(NATIVE_F64_ENTRY_RETURNED, arguments[0] + arguments[1])
+        })
+        .expect("register native F64 v2 entry with automatic OGM-69 pre-activation metadata");
+    let breakpoint = debugger
+        .set_breakpoint(
+            source_file.source_id.clone(),
+            3,
+            None,
+            source_file.sha256.clone(),
+            None,
+        )
+        .expect("register native source breakpoint across portable/native generations");
+    assert!(breakpoint.verified, "{breakpoint:?}");
+    assert!(
+        breakpoint.code_generation.is_none(),
+        "a source breakpoint without an explicit generation remains a wildcard across interpreter/native code"
+    );
+
+    let controller = handle.clone();
+    let control = thread::spawn(move || {
+        let event = controller
+            .recv_event_timeout(Duration::from_secs(5))
+            .expect("native F64 breakpoint event channel")
+            .unwrap_or_else(|| {
+                panic!(
+                    "safepoint ID 3 did not stop; registered native capabilities: {:?}",
+                    controller.native_capabilities()
+                )
+            });
+        assert!(matches!(
+            event,
+            DebuggerEvent::Stopped(StoppedEvent {
+                reason,
+                frame_id,
+                location: Some(_),
+                ..
+            }) if reason == "breakpoint" && frame_id.starts_with("native-frame-")
+        ));
+        let stack = controller
+            .get_stack()
+            .expect("native F64 pause exposes its mixed stack");
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[0].backend, "test-native-f64-poll");
+        assert_eq!(stack[1].backend, "interpreter");
+        controller.resume().expect("resume native F64 execution");
+    });
+
+    let report = context
+        .execute_debugged(&program_id, &[], ExecutionRequest::default(), &mut debugger)
+        .expect("debugger resumes the native F64 entry");
+    assert_eq!(
+        native_invocations.get(),
+        1,
+        "debug execution must select the verified native v2 entry"
+    );
+    control.join().expect("native F64 debug controller joins");
+    assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    assert_eq!(read_number_global(&mut context, "result"), 42.0);
+    assert_eq!(context.root_snapshot().native_frames, 0);
+    assert!(context.native_frame_snapshots().is_empty());
+}
+
+#[cfg(any(debug_assertions, feature = "debugger"))]
+#[test]
+fn debug_polling_native_f64_without_ogm69_metadata_falls_back_to_portable_execution() {
+    let engine = Engine::new(EngineConfig {
+        instruction_budget: 100,
+        interrupt_poll_interval: 4,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_module(
+            "function nativeAdd(left, right) { return left + right; } globalThis.result = nativeAdd(20, 22);",
+        ))
+        .expect("verified OGMB module");
+
+    let native_id = function_id(&context, "nativeAdd");
+    let program_id = function_id(&context, "<program>");
+    let native_invocations = Rc::new(Cell::new(0_u32));
+    let callback_invocations = Rc::clone(&native_invocations);
+    context
+        .register_native_f64_debug_polling_function(
+            NativeF64FunctionDescriptor::new(native_id, "nativeAdd", 2, 4)
+                .with_safepoint_ids(0, vec![0, 3, 7]),
+            move |native, arguments| {
+                callback_invocations.set(callback_invocations.get() + 1);
+                let user_data = unsafe { native.as_opaque_ptr() };
+                let poll = NativeF64ExecutionContext::debug_poll_callback();
+                assert_eq!(
+                    unsafe { poll(user_data, 0, 0, 1) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                assert_eq!(
+                    unsafe { poll(user_data, 3, 2, 1) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                assert_eq!(
+                    unsafe { poll(user_data, 7, 1, 0) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                native.finish_entry(NATIVE_F64_ENTRY_RETURNED, arguments[0] + arguments[1])
+            },
+        )
+        .expect("register v2 entry without native source metadata");
+
+    let (mut debugger, handle) = context
+        .create_debugger_session()
+        .expect("create DebuggerSession");
+    let report = context
+        .execute_debugged(&program_id, &[], ExecutionRequest::default(), &mut debugger)
+        .expect("unmapped native debug metadata keeps the call portable");
+    assert!(matches!(report.completion, ExecutionCompletion::Return(_)));
+    assert_eq!(
+        native_invocations.get(),
+        0,
+        "native entry must not execute without OGM-69 maps"
+    );
+    assert_eq!(read_number_global(&mut context, "result"), 42.0);
+    assert!(handle.native_capabilities().is_empty());
+    assert_eq!(context.root_snapshot().native_frames, 0);
+    assert!(context.native_frame_snapshots().is_empty());
+}
+
+#[test]
+fn debug_polling_native_f64_dispatch_rejects_unmapped_safepoint_and_unwinds_frame() {
+    let engine = Engine::new(EngineConfig {
+        instruction_budget: 100,
+        interrupt_poll_interval: 4,
+        ..EngineConfig::default()
+    })
+    .expect("Engine");
+    let mut runtime = engine.create_runtime().expect("Runtime");
+    let mut context = runtime.create_context().expect("Context");
+    context
+        .load_module(compile_module(
+            "function nativeBroken() { return 11; } globalThis.result = nativeBroken();",
+        ))
+        .expect("verified OGMB module");
+
+    let native_id = function_id(&context, "nativeBroken");
+    let program_id = function_id(&context, "<program>");
+    context
+        .register_native_f64_debug_polling_function(
+            NativeF64FunctionDescriptor::new(native_id, "nativeBroken", 0, 4)
+                .with_safepoint_ids(0, vec![0, 3]),
+            move |native, _arguments| {
+                let user_data = unsafe { native.as_opaque_ptr() };
+                let poll = NativeF64ExecutionContext::debug_poll_callback();
+                assert_eq!(
+                    unsafe { poll(user_data, 0, 0, 1) },
+                    NATIVE_F64_ENTRY_RETURNED
+                );
+                assert_eq!(
+                    unsafe { poll(user_data, 7, 1, 1) },
+                    NATIVE_F64_ENTRY_POLL_FAILED,
+                    "the generated entry cannot publish a map absent from its descriptor"
+                );
+                native.finish_entry(NATIVE_F64_ENTRY_POLL_FAILED, 0.0)
+            },
+        )
+        .expect("register native F64 v2 debug poll entry");
+
+    assert!(
+        context
+            .execute(&program_id, &[], ExecutionRequest::default())
+            .is_err(),
+        "a native object with an unmapped safepoint must fail closed"
+    );
+    assert_eq!(context.root_snapshot().native_frames, 0);
+    assert!(context.native_frame_snapshots().is_empty());
+}
+
+#[test]
 fn polling_native_f64_dispatch_rejects_success_without_a_final_poll_and_unwinds_frame() {
     let engine = Engine::new(EngineConfig {
         instruction_budget: 100,
@@ -323,7 +716,7 @@ mod linked_polling_codegen_tests {
 
     type PollingEntry = unsafe extern "C" fn(
         *mut c_void,
-        ogma_embedding::NativeF64PollCallback,
+        ogma_embedding::NativeF64DebugPollCallback,
         *mut f64,
         f64,
         f64,
@@ -339,6 +732,7 @@ mod linked_polling_codegen_tests {
 
     unsafe extern "C" fn forward_runtime_poll(
         user_data: *mut c_void,
+        safepoint_id: u32,
         completed_work_units: u64,
         will_continue: u32,
     ) -> u32 {
@@ -349,8 +743,9 @@ mod linked_polling_codegen_tests {
         // invokes the callback synchronously before the host callback returns.
         let forwarder = unsafe { &mut *user_data.cast::<PollForwarder>() };
         let status = unsafe {
-            NativeF64ExecutionContext::poll_callback()(
+            NativeF64ExecutionContext::debug_poll_callback()(
                 forwarder.inner,
+                safepoint_id,
                 completed_work_units,
                 will_continue,
             )
@@ -373,6 +768,8 @@ mod linked_polling_codegen_tests {
         _directory: TestDirectory,
         entry: PollingEntry,
         work_units: u32,
+        entry_safepoint_id: u32,
+        safepoint_ids: Vec<u32>,
         portable_artifacts: Vec<Vec<u8>>,
         function_id: String,
         program_id: String,
@@ -427,7 +824,7 @@ mod linked_polling_codegen_tests {
         else {
             panic!("bounded loop must be native eligible after per-block poll emission");
         };
-        assert!(object.signature.starts_with("ogma.native-f64-poll:"));
+        assert!(object.signature.starts_with("ogma.native-f64-debug-poll:"));
         let object_path = native_directory.join(format!("{}.o", object.object_id));
         let library_path = directory.path().join("libogma-native-loop.so");
         let link = Command::new("cc")
@@ -457,6 +854,8 @@ mod linked_polling_codegen_tests {
             _directory: directory,
             entry,
             work_units: object.work_units,
+            entry_safepoint_id: object.entry_safepoint_id,
+            safepoint_ids: object.safepoint_ids,
             portable_artifacts,
             function_id,
             program_id,
@@ -484,13 +883,14 @@ mod linked_polling_codegen_tests {
         let callback_invocations = Rc::clone(&native_invocations);
         let entry = compiled.entry;
         context
-            .register_native_f64_polling_function(
+            .register_native_f64_debug_polling_function(
                 NativeF64FunctionDescriptor::new(
                     compiled.function_id.clone(),
                     "sumFiveMapped",
                     3,
                     u64::from(compiled.work_units),
-                ),
+                )
+                .with_safepoint_ids(compiled.entry_safepoint_id, compiled.safepoint_ids.clone()),
                 move |native, arguments| {
                     callback_invocations.set(callback_invocations.get() + 1);
                     let mut result = 0.0_f64;
@@ -553,13 +953,14 @@ mod linked_polling_codegen_tests {
         let callback_polls = Rc::clone(&polls);
         let entry = compiled.entry;
         context
-            .register_native_f64_polling_function(
+            .register_native_f64_debug_polling_function(
                 NativeF64FunctionDescriptor::new(
                     compiled.function_id.clone(),
                     "sumFiveMapped",
                     3,
                     u64::from(compiled.work_units),
-                ),
+                )
+                .with_safepoint_ids(compiled.entry_safepoint_id, compiled.safepoint_ids.clone()),
                 move |native, arguments| {
                     let mut result = 0.0_f64;
                     let mut forwarder = PollForwarder {
@@ -619,13 +1020,14 @@ mod linked_polling_codegen_tests {
         let callback_cancellation = cancellation.clone();
         let entry = compiled.entry;
         context
-            .register_native_f64_polling_function(
+            .register_native_f64_debug_polling_function(
                 NativeF64FunctionDescriptor::new(
                     compiled.function_id.clone(),
                     "sumFiveMapped",
                     3,
                     u64::from(compiled.work_units),
-                ),
+                )
+                .with_safepoint_ids(compiled.entry_safepoint_id, compiled.safepoint_ids.clone()),
                 move |native, arguments| {
                     let mut result = 0.0_f64;
                     let mut forwarder = PollForwarder {

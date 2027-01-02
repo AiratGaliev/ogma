@@ -59,7 +59,9 @@ use std::{
 pub mod native_gc_liveness;
 #[path = "ogm69_native_debug_info.rs"]
 pub mod ogm69_native_debug_info;
-use native_gc_liveness::{NativeGcFramePlan, analyze_native_gc_liveness};
+use native_gc_liveness::{
+    NativeGcFramePlan, NativeGcSafepointKind, analyze_native_gc_liveness,
+};
 
 /// Physical type emitted by this deliberately narrow first native profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -463,6 +465,156 @@ pub struct NativeFunction {
     pub entry_guard: Option<NativeEntryGuard>,
     /// Human-readable call-site contract for the specialized native entry.
     pub entry_contract: String,
+}
+
+/// Exact OGM-65 safepoint identities consumed by the version-2 polling-aware F64 ABI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativePollingSafepointPlan {
+    /// Stable function-entry map published before the first native operation.
+    pub entry_safepoint_id: u32,
+    /// Normal CFG edge maps in the same order as each Core IR block terminator's edges.
+    pub edge_safepoints: BTreeMap<String, Vec<u32>>,
+    /// Function-return maps keyed by their source block.
+    pub return_safepoints: BTreeMap<String, u32>,
+    /// Sorted unique entry, edge and return map IDs accepted by Runtime.
+    pub safepoint_ids: Vec<u32>,
+}
+
+/// Derive the exact native polling sites from the verified OGM-65 GC frame plan.
+///
+/// F64-only native functions have no managed root slots, but their Runtime polls
+/// still publish stable function-local safepoint IDs shared with OGM-69 metadata.
+pub fn native_polling_safepoint_plan(
+    function: &NativeFunction,
+) -> Result<NativePollingSafepointPlan> {
+    function.gc_frame.validate()?;
+    let entry_maps = function
+        .gc_frame
+        .safepoints
+        .iter()
+        .filter(|map| {
+            map.kind == NativeGcSafepointKind::FunctionEntry
+                && map.block_id.as_deref() == Some(function.entry_block.as_str())
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        entry_maps.len() == 1,
+        "native function {} must have exactly one function-entry GC map",
+        function.id
+    );
+    let entry_safepoint_id = entry_maps[0].id;
+    let mut edge_safepoints = BTreeMap::new();
+    let mut return_safepoints = BTreeMap::new();
+    let mut safepoint_ids = vec![entry_safepoint_id];
+
+    for block in &function.blocks {
+        let mut edge_maps = function
+            .gc_frame
+            .safepoints
+            .iter()
+            .filter(|map| {
+                map.kind == NativeGcSafepointKind::ControlFlowEdge
+                    && map.block_id.as_deref() == Some(block.id.as_str())
+            })
+            .collect::<Vec<_>>();
+        edge_maps.sort_by_key(|map| map.id);
+        match &block.terminator {
+            NativeTerminator::Jump { target, .. } => {
+                let matching = edge_maps
+                    .iter()
+                    .filter(|map| map.edge_target.as_deref() == Some(target.as_str()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    matching.len() == 1 && edge_maps.len() == 1,
+                    "native block {} must have exactly one verified OGM-65 edge map for jump to {}",
+                    block.id,
+                    target
+                );
+                let id = matching[0].id;
+                edge_safepoints.insert(block.id.clone(), vec![id]);
+                safepoint_ids.push(id);
+            }
+            NativeTerminator::Branch {
+                then_target,
+                else_target,
+                ..
+            } => {
+                ensure!(
+                    edge_maps.len() == 2,
+                    "native branch {} must have exactly two OGM-65 edge maps",
+                    block.id
+                );
+                let then_map = edge_maps
+                    .iter()
+                    .find(|map| map.edge_target.as_deref() == Some(then_target.as_str()))
+                    .context("native branch is missing its OGM-65 then-edge map")?;
+                let else_map = edge_maps
+                    .iter()
+                    .find(|map| map.edge_target.as_deref() == Some(else_target.as_str()))
+                    .context("native branch is missing its OGM-65 else-edge map")?;
+                let ids = vec![then_map.id, else_map.id];
+                safepoint_ids.extend(ids.iter().copied());
+                edge_safepoints.insert(block.id.clone(), ids);
+            }
+            NativeTerminator::Return { .. } => {
+                ensure!(
+                    edge_maps.is_empty(),
+                    "native return block {} unexpectedly has normal CFG edge maps",
+                    block.id
+                );
+                let returns = function
+                    .gc_frame
+                    .safepoints
+                    .iter()
+                    .filter(|map| {
+                        map.kind == NativeGcSafepointKind::FunctionReturn
+                            && map.block_id.as_deref() == Some(block.id.as_str())
+                    })
+                    .collect::<Vec<_>>();
+                ensure!(
+                    returns.len() == 1,
+                    "native return block {} must have exactly one OGM-65 function-return map",
+                    block.id
+                );
+                let id = returns[0].id;
+                safepoint_ids.push(id);
+                return_safepoints.insert(block.id.clone(), id);
+            }
+            NativeTerminator::Unreachable { .. } => {
+                ensure!(
+                    edge_maps.is_empty(),
+                    "unreachable native block {} unexpectedly has normal CFG edge maps",
+                    block.id
+                );
+            }
+        }
+    }
+
+    safepoint_ids.sort_unstable();
+    safepoint_ids.dedup();
+    ensure!(
+        safepoint_ids.len() <= ogma_runtime::MAX_NATIVE_SAFEPOINTS,
+        "native function {} exceeds the Runtime safepoint-map limit",
+        function.id
+    );
+    ensure!(
+        safepoint_ids.len() == function.gc_frame.safepoints.iter().filter(|map| {
+            matches!(
+                map.kind,
+                NativeGcSafepointKind::FunctionEntry
+                    | NativeGcSafepointKind::ControlFlowEdge
+                    | NativeGcSafepointKind::FunctionReturn
+            )
+        }).count(),
+        "native function {} has unconsumed OGM-65 polling maps",
+        function.id
+    );
+    Ok(NativePollingSafepointPlan {
+        entry_safepoint_id,
+        edge_safepoints,
+        return_safepoints,
+        safepoint_ids,
+    })
 }
 
 /// Outcome of the native lowering eligibility decision.
@@ -5311,12 +5463,17 @@ pub fn compile_llvm_with_x86_64_baseline_and_passes(
 /// poll boundaries as the experimental Cranelift application candidate.
 pub fn compile_llvm_polling(
     function: &NativeFunction,
+    safepoints: &NativePollingSafepointPlan,
     path: &Path,
     max_work_units_per_poll: u32,
 ) -> Result<u64> {
     ensure!(
         max_work_units_per_poll > 0,
         "LLVM polling entry requires a non-zero bounded-work limit"
+    );
+    ensure!(
+        safepoints.safepoint_ids.contains(&safepoints.entry_safepoint_id),
+        "LLVM polling entry map is absent from the OGM-65 safepoint set"
     );
     compile_llvm_inner(
         function,
@@ -5325,7 +5482,7 @@ pub fn compile_llvm_polling(
         None,
         Some(("x86-64", "")),
         OptimizationLevel::Default,
-        Some(max_work_units_per_poll),
+        Some((safepoints, max_work_units_per_poll)),
     )
 }
 
@@ -5334,6 +5491,7 @@ fn emit_llvm_runtime_poll<'ctx>(
     context: &'ctx Context,
     runtime_context: inkwell::values::PointerValue<'ctx>,
     poll_callback: inkwell::values::PointerValue<'ctx>,
+    safepoint_id: u32,
     completed_work_units: u32,
     will_continue: bool,
     label: &str,
@@ -5343,6 +5501,7 @@ fn emit_llvm_runtime_poll<'ctx>(
     let callback_type = i32_type.fn_type(
         &[
             pointer_type.into(),
+            i32_type.into(),
             context.i64_type().into(),
             i32_type.into(),
         ],
@@ -5353,6 +5512,7 @@ fn emit_llvm_runtime_poll<'ctx>(
         poll_callback,
         &[
             runtime_context.into(),
+            i32_type.const_int(u64::from(safepoint_id), false).into(),
             context
                 .i64_type()
                 .const_int(u64::from(completed_work_units), false)
@@ -5392,7 +5552,7 @@ fn compile_llvm_inner(
     debug_document: Option<(&FunctionDocument, &Path)>,
     target_cpu_profile: Option<(&str, &str)>,
     optimization_level: OptimizationLevel,
-    polling_work_limit: Option<u32>,
+    polling_safepoints: Option<(&NativePollingSafepointPlan, u32)>,
 ) -> Result<u64> {
     verify_native_function(function)?;
     if function.gc_frame.root_slot_count != 0 {
@@ -5437,7 +5597,7 @@ fn compile_llvm_inner(
     module.set_triple(&triple);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
     let pointer_type = context.ptr_type(inkwell::AddressSpace::default());
-    let polling_entry = polling_work_limit.is_some();
+    let polling_entry = polling_safepoints.is_some();
     if polling_entry {
         ensure!(
             function.return_type == NativeType::F64,
@@ -5580,11 +5740,17 @@ fn compile_llvm_inner(
         if block.id == function.entry_block
             && let (Some(runtime_context), Some(poll_callback)) = (runtime_context, poll_callback)
         {
+            let entry_safepoint_id = polling_safepoints
+                .as_ref()
+                .expect("safepoint plan for LLVM polling entry")
+                .0
+                .entry_safepoint_id;
             emit_llvm_runtime_poll(
                 &builder,
                 &context,
                 runtime_context,
                 poll_callback,
+                entry_safepoint_id,
                 0,
                 true,
                 "entry",
@@ -5782,29 +5948,6 @@ fn compile_llvm_inner(
             debug_info.set_location(&builder, &source.source)?;
         }
 
-        if let Some(max_work_units) = polling_work_limit {
-            let completed_work = u32::try_from(block.instructions.len())
-                .context("LLVM native block work count exceeds u32")?
-                .checked_add(1)
-                .context("LLVM native block work count overflow")?;
-            ensure!(
-                completed_work <= max_work_units,
-                "LLVM native block requires {completed_work} work units between polls; maximum is {max_work_units}"
-            );
-            let will_continue = matches!(
-                &block.terminator,
-                NativeTerminator::Jump { .. } | NativeTerminator::Branch { .. }
-            );
-            emit_llvm_runtime_poll(
-                &builder,
-                &context,
-                runtime_context.context("LLVM Runtime context missing for poll")?,
-                poll_callback.context("LLVM Runtime callback missing for poll")?,
-                completed_work,
-                will_continue,
-                &format!("{}_exit", block.id),
-            )?;
-        }
         match &block.terminator {
             NativeTerminator::Jump {
                 target, arguments, ..
@@ -5814,7 +5957,35 @@ fn compile_llvm_inner(
                     .iter()
                     .find(|candidate| candidate.id == *target)
                     .context("LLVM jump target plan missing")?;
-                add_llvm_phi_inputs(target_plan, arguments, current, &values, &phis)?;
+                if let Some((polling_plan, max_work_units)) = polling_safepoints {
+                    let safepoint_id = *polling_plan
+                        .edge_safepoints
+                        .get(&block.id)
+                        .and_then(|ids| ids.first())
+                        .context("LLVM jump has no OGM-65 edge map")?;
+                    let completed_work = u32::try_from(block.instructions.len())
+                        .context("LLVM native block work count exceeds u32")?
+                        .checked_add(1)
+                        .context("LLVM native block work count overflow")?;
+                    ensure!(
+                        completed_work <= max_work_units,
+                        "LLVM native block requires {completed_work} work units between polls; maximum is {max_work_units}"
+                    );
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        runtime_context.context("LLVM Runtime context missing for poll")?,
+                        poll_callback.context("LLVM Runtime callback missing for poll")?,
+                        safepoint_id,
+                        completed_work,
+                        true,
+                        &format!("{}_edge", block.id),
+                    )?;
+                }
+                let predecessor = builder
+                    .get_insert_block()
+                    .context("LLVM jump predecessor missing after Runtime poll")?;
+                add_llvm_phi_inputs(target_plan, arguments, predecessor, &values, &phis)?;
                 builder.build_unconditional_branch(
                     *llvm_blocks.get(target).context("LLVM jump block missing")?,
                 )?;
@@ -5842,24 +6013,114 @@ fn compile_llvm_inner(
                     .iter()
                     .find(|candidate| candidate.id == *else_target)
                     .context("LLVM else target plan missing")?;
-                add_llvm_phi_inputs(then_plan, then_arguments, current, &values, &phis)?;
-                add_llvm_phi_inputs(else_plan, else_arguments, current, &values, &phis)?;
-                builder.build_conditional_branch(
-                    condition,
-                    *llvm_blocks
-                        .get(then_target)
-                        .context("LLVM then block missing")?,
-                    *llvm_blocks
-                        .get(else_target)
-                        .context("LLVM else block missing")?,
-                )?;
+                if let Some((polling_plan, max_work_units)) = polling_safepoints {
+                    let edge_ids = polling_plan
+                        .edge_safepoints
+                        .get(&block.id)
+                        .context("LLVM branch has no OGM-65 edge maps")?;
+                    ensure!(
+                        edge_ids.len() == 2,
+                        "LLVM branch {} requires two OGM-65 edge maps",
+                        block.id
+                    );
+                    let completed_work = u32::try_from(block.instructions.len())
+                        .context("LLVM native block work count exceeds u32")?
+                        .checked_add(1)
+                        .context("LLVM native block work count overflow")?;
+                    ensure!(
+                        completed_work <= max_work_units,
+                        "LLVM native branch requires {completed_work} work units between polls; maximum is {max_work_units}"
+                    );
+                    let parent = current
+                        .get_parent()
+                        .context("LLVM branch has no containing function")?;
+                    let then_edge = context.append_basic_block(parent, &format!("{}_then_poll_edge", block.id));
+                    let else_edge = context.append_basic_block(parent, &format!("{}_else_poll_edge", block.id));
+                    builder.build_conditional_branch(condition, then_edge, else_edge)?;
+
+                    builder.position_at_end(then_edge);
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        runtime_context.context("LLVM Runtime context missing for poll")?,
+                        poll_callback.context("LLVM Runtime callback missing for poll")?,
+                        edge_ids[0],
+                        completed_work,
+                        true,
+                        &format!("{}_then", block.id),
+                    )?;
+                    let then_predecessor = builder
+                        .get_insert_block()
+                        .context("LLVM then-edge predecessor missing after Runtime poll")?;
+                    add_llvm_phi_inputs(then_plan, then_arguments, then_predecessor, &values, &phis)?;
+                    builder.build_unconditional_branch(
+                        *llvm_blocks
+                            .get(then_target)
+                            .context("LLVM then block missing")?,
+                    )?;
+
+                    builder.position_at_end(else_edge);
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        runtime_context.context("LLVM Runtime context missing for poll")?,
+                        poll_callback.context("LLVM Runtime callback missing for poll")?,
+                        edge_ids[1],
+                        completed_work,
+                        true,
+                        &format!("{}_else", block.id),
+                    )?;
+                    let else_predecessor = builder
+                        .get_insert_block()
+                        .context("LLVM else-edge predecessor missing after Runtime poll")?;
+                    add_llvm_phi_inputs(else_plan, else_arguments, else_predecessor, &values, &phis)?;
+                    builder.build_unconditional_branch(
+                        *llvm_blocks
+                            .get(else_target)
+                            .context("LLVM else block missing")?,
+                    )?;
+                } else {
+                    add_llvm_phi_inputs(then_plan, then_arguments, current, &values, &phis)?;
+                    add_llvm_phi_inputs(else_plan, else_arguments, current, &values, &phis)?;
+                    builder.build_conditional_branch(
+                        condition,
+                        *llvm_blocks
+                            .get(then_target)
+                            .context("LLVM then block missing")?,
+                        *llvm_blocks
+                            .get(else_target)
+                            .context("LLVM else block missing")?,
+                    )?;
+                }
             }
             NativeTerminator::Return { value, .. } => {
                 let value = values
                     .get(value)
                     .copied()
                     .context("LLVM return value missing")?;
-                if polling_entry {
+                if let Some((polling_plan, max_work_units)) = polling_safepoints {
+                    let safepoint_id = *polling_plan
+                        .return_safepoints
+                        .get(&block.id)
+                        .context("LLVM return has no OGM-65 function-return map")?;
+                    let completed_work = u32::try_from(block.instructions.len())
+                        .context("LLVM return work count exceeds u32")?
+                        .checked_add(1)
+                        .context("LLVM return work count overflow")?;
+                    ensure!(
+                        completed_work <= max_work_units,
+                        "LLVM native return requires {completed_work} work units before return; maximum is {max_work_units}"
+                    );
+                    emit_llvm_runtime_poll(
+                        &builder,
+                        &context,
+                        runtime_context.context("LLVM Runtime context missing for poll")?,
+                        poll_callback.context("LLVM Runtime callback missing for poll")?,
+                        safepoint_id,
+                        completed_work,
+                        false,
+                        &format!("{}_return", block.id),
+                    )?;
                     let output = result_pointer.context("LLVM native result slot missing")?;
                     builder.build_store(output, value)?;
                     builder.build_return(Some(&context.i32_type().const_zero()))?;
@@ -5868,6 +6129,10 @@ fn compile_llvm_inner(
                 }
             }
             NativeTerminator::Unreachable { .. } => {
+                ensure!(
+                    !polling_entry,
+                    "LLVM polling-aware native F64 entries cannot contain unreachable CFG blocks"
+                );
                 builder.build_unreachable()?;
             }
         }

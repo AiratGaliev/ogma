@@ -49,24 +49,33 @@ use std::{
 
 type NativeFn3 = unsafe extern "C" fn(f64, f64, f64) -> f64;
 
-type NativePollCallback = unsafe extern "C" fn(*mut c_void, u64, u32) -> i32;
-type NativePolledFn3 =
-    unsafe extern "C" fn(*mut c_void, NativePollCallback, *mut f64, f64, f64, f64) -> i32;
+type NativePollCallback = unsafe extern "C" fn(*mut c_void, u32, u64, u32) -> i32;
+type NativePolledFn3 = unsafe extern "C" fn(
+    *mut c_void,
+    NativePollCallback,
+    *mut f64,
+    f64,
+    f64,
+    f64,
+) -> i32;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct NativePollObservation {
     calls: u32,
     maximum_work_units: u32,
     terminal_polls: u32,
+    safepoint_ids: Vec<u32>,
 }
 
 unsafe extern "C" fn cancel_native_poll(
     user_data: *mut c_void,
+    safepoint_id: u32,
     work_units: u64,
     will_continue: u32,
 ) -> i32 {
     if let Some(observation) = unsafe { user_data.cast::<NativePollObservation>().as_mut() } {
         observation.calls = observation.calls.saturating_add(1);
+        observation.safepoint_ids.push(safepoint_id);
         if let Ok(work_units) = u32::try_from(work_units) {
             observation.maximum_work_units = observation.maximum_work_units.max(work_units);
         }
@@ -79,6 +88,7 @@ unsafe extern "C" fn cancel_native_poll(
 
 unsafe extern "C" fn continue_native_poll(
     user_data: *mut c_void,
+    safepoint_id: u32,
     work_units: u64,
     will_continue: u32,
 ) -> i32 {
@@ -89,6 +99,7 @@ unsafe extern "C" fn continue_native_poll(
         return 1;
     };
     observation.calls = observation.calls.saturating_add(1);
+    observation.safepoint_ids.push(safepoint_id);
     observation.maximum_work_units = observation.maximum_work_units.max(work_units);
     if will_continue == 0 {
         observation.terminal_polls = observation.terminal_polls.saturating_add(1);
@@ -1590,7 +1601,7 @@ fn source_loop_application_eligibility(
             anyhow::ensure!(
                 object
                     .signature
-                    .starts_with("ogma.native-f64-poll:args=3:return=f64:"),
+                    .starts_with("ogma.native-f64-debug-poll:args=3:return=f64:"),
                 "guarded source-loop object has an unexpected Runtime-polled ABI signature"
             );
             let llvm_shared_plan = match core_ir_lowering::lower_function_with_number_guard(
@@ -1608,6 +1619,13 @@ fn source_loop_application_eligibility(
                     && llvm_shared_plan.parameters.len() == 3
                     && llvm_shared_plan.return_type == core_ir_lowering::NativeType::F64,
                 "Cranelift and LLVM polling candidates must use the same guarded native symbol and F64 ABI"
+            );
+            let llvm_polling_safepoints =
+                core_ir_lowering::native_polling_safepoint_plan(&llvm_shared_plan)?;
+            anyhow::ensure!(
+                llvm_polling_safepoints.entry_safepoint_id == object.entry_safepoint_id
+                    && llvm_polling_safepoints.safepoint_ids == object.safepoint_ids,
+                "Cranelift and LLVM candidates must consume the exact same OGM-65 safepoint identities"
             );
 
             let shared_path = output_directory.join(format!("{}.so", object.object_id));
@@ -1630,7 +1648,7 @@ fn source_loop_application_eligibility(
                     "Runtime observed {} work units per poll, admission proof declared {work_units}",
                     observation.maximum_work_units
                 );
-                cranelift_poll_observations.push(observation);
+                cranelift_poll_observations.push(observation.clone());
                 native_execution_cases.push(json!({
                     "case": case,
                     "arguments_bits": arguments.iter().map(|value| format!("0x{:016x}", value.to_bits())).collect::<Vec<_>>(),
@@ -1638,6 +1656,7 @@ fn source_loop_application_eligibility(
                     "native_result_bits": format!("0x{:016x}", actual.to_bits()),
                     "poll_callback_calls": observation.calls,
                     "terminal_poll_calls": observation.terminal_polls,
+                    "ogm65_safepoint_ids": observation.safepoint_ids,
                     "observed_maximum_work_units_per_poll": observation.maximum_work_units,
                     "matches_interpreter_js_number_semantics": true
                 }));
@@ -1647,8 +1666,12 @@ fn source_loop_application_eligibility(
             const POLL_ITERATIONS_PER_SAMPLE: usize = 10_000;
             let llvm_object_path = output_directory.join("source-loop-llvm-polling.o");
             let llvm_shared_path = output_directory.join("source-loop-llvm-polling.so");
-            let llvm_compile_time_ns =
-                compile_llvm_polling(&llvm_shared_plan, &llvm_object_path, work_units)?;
+            let llvm_compile_time_ns = compile_llvm_polling(
+                &llvm_shared_plan,
+                &llvm_polling_safepoints,
+                &llvm_object_path,
+                work_units,
+            )?;
             let llvm_object_bytes = fs::metadata(&llvm_object_path)?.len();
             anyhow::ensure!(
                 llvm_object_bytes > 0 && llvm_compile_time_ns > 0,
@@ -1662,7 +1685,7 @@ fn source_loop_application_eligibility(
             for (case, arguments) in cases.iter().enumerate() {
                 let expected = loop_interpreter_result(documents, "sumFiveMapped", arguments)?;
                 let (actual, observation) = llvm_native.invoke(arguments)?;
-                let cranelift_observation = cranelift_poll_observations[case];
+                let cranelift_observation = cranelift_poll_observations[case].clone();
                 anyhow::ensure!(
                     js_number_equivalent(expected, actual),
                     "Runtime-polled LLVM source loop diverged from OGMB interpreter on case {case}: expected 0x{:016x}, got 0x{:016x}",
@@ -1676,12 +1699,15 @@ fn source_loop_application_eligibility(
                 );
                 anyhow::ensure!(
                     observation.calls == cranelift_observation.calls
-                        && observation.terminal_polls == cranelift_observation.terminal_polls,
-                    "LLVM and Cranelift did not poll at equivalent source-loop boundaries on case {case}: LLVM calls/terminal={}/{}, Cranelift={}/{}",
+                        && observation.terminal_polls == cranelift_observation.terminal_polls
+                        && observation.safepoint_ids == cranelift_observation.safepoint_ids,
+                    "LLVM and Cranelift did not publish identical OGM-65 safepoint sequences on case {case}: LLVM calls/terminal/IDs={}/{}/{:?}, Cranelift={}/{}/{:?}",
                     observation.calls,
                     observation.terminal_polls,
+                    observation.safepoint_ids,
                     cranelift_observation.calls,
-                    cranelift_observation.terminal_polls
+                    cranelift_observation.terminal_polls,
+                    cranelift_observation.safepoint_ids
                 );
                 llvm_native_execution_cases.push(json!({
                     "case": case,
@@ -1690,6 +1716,7 @@ fn source_loop_application_eligibility(
                     "native_result_bits": format!("0x{:016x}", actual.to_bits()),
                     "poll_callback_calls": observation.calls,
                     "terminal_poll_calls": observation.terminal_polls,
+                    "ogm65_safepoint_ids": observation.safepoint_ids,
                     "observed_maximum_work_units_per_poll": observation.maximum_work_units,
                     "matches_interpreter_js_number_semantics": true
                 }));
@@ -3849,7 +3876,7 @@ mod tests {
             object.work_units == work_units
                 && object
                     .signature
-                    .starts_with("ogma.native-f64-poll:args=3:return=f64:")
+                    .starts_with("ogma.native-f64-debug-poll:args=3:return=f64:")
                 && !object.bytes.is_empty()
                 && output_directory
                     .join(format!("{}.o", object.object_id))
@@ -3939,15 +3966,27 @@ mod tests {
                 "{backend} size-oriented object must define the shared Core IR function symbol"
             );
         }
+        let shared_polling_safepoints =
+            core_ir_lowering::native_polling_safepoint_plan(&shared_plan)?;
         let llvm_zero_budget_object = size_profile_directory.join("source-loop-llvm-zero-budget.o");
         anyhow::ensure!(
-            compile_llvm_polling(&shared_plan, &llvm_zero_budget_object, 0).is_err()
+            compile_llvm_polling(
+                &shared_plan,
+                &shared_polling_safepoints,
+                &llvm_zero_budget_object,
+                0,
+            )
+            .is_err()
                 && !llvm_zero_budget_object.exists(),
             "LLVM Runtime-polled emitter must reject a zero work budget before emitting an object"
         );
         let llvm_polling_object = size_profile_directory.join("source-loop-llvm-polling.o");
-        let llvm_polling_compile_ns =
-            compile_llvm_polling(&shared_plan, &llvm_polling_object, work_units)?;
+        let llvm_polling_compile_ns = compile_llvm_polling(
+            &shared_plan,
+            &shared_polling_safepoints,
+            &llvm_polling_object,
+            work_units,
+        )?;
         anyhow::ensure!(
             llvm_polling_compile_ns > 0,
             "LLVM Runtime-polled source-loop object must report non-zero compile time"

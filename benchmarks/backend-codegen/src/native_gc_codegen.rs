@@ -5140,6 +5140,13 @@ mod tests {
                 .symbols()
                 .filter(|symbol| !symbol.is_undefined())
                 .filter_map(|symbol| symbol.name().ok())
+                .map(|name| {
+                    if object.format() == object::BinaryFormat::MachO {
+                        name.strip_prefix('_').unwrap_or(name).to_owned()
+                    } else {
+                        name.to_owned()
+                    }
+                })
                 .collect::<BTreeSet<_>>();
             assert!(defined.contains(REENTRANT_CONSTRUCT_ENTRY_SYMBOL));
             assert!(defined.contains(REENTRANT_CONSTRUCT_METADATA_SYMBOL));

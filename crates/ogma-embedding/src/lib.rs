@@ -2097,6 +2097,20 @@ impl Context<'_> {
             .register_native_f64_polling_function(descriptor, callback)
     }
 
+    /// Registers a version-2 native F64 entry with explicit OGM-65 safepoint identities.
+    pub fn register_native_f64_debug_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.host_functions
+            .register_native_f64_debug_polling_function(descriptor, callback)
+    }
+
     /// Registers an asynchronous Rust host function that returns a Promise.
     pub fn register_async_host_function<F>(
         &self,
@@ -3857,7 +3871,7 @@ pub unsafe extern "C" fn ogma_native_frame_poll(
         #[cfg(any(debug_assertions, feature = "debugger"))]
         if reason.is_none() {
             host_context
-                .debug_native_safepoint_by_id(native_frame.function_id, safepoint)
+                .debug_native_safepoint_if_registered(native_frame.function_id, safepoint)
                 .map_err(|_| OgmaStatus::INTERNAL_ERROR)?;
         }
         Ok::<_, OgmaStatus>(())
@@ -4909,6 +4923,17 @@ pub struct NativeF64FunctionDescriptor {
     /// Maximum logical work units between Runtime polls for the polling ABI; total
     /// compiler-accounted work for the legacy one-shot ABI.
     pub work_units: u64,
+    /// Stable function-local OGM-65 entry safepoint ID.
+    pub entry_safepoint_id: u32,
+    /// Stable function-local OGM-65 safepoint IDs emitted by the polling-aware object.
+    ///
+    /// Version-1 polling entries use only the entry ID. Debug-capable version-2
+    /// entries provide every entry, CFG-edge and return poll ID from the verified
+    /// Core IR native frame plan.
+    pub safepoint_ids: Vec<u32>,
+    /// Optional OGM-69 metadata registered into DebuggerSession before debug execution.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    pub native_debug_function: Option<NativeDebugFunction>,
 }
 
 impl NativeF64FunctionDescriptor {
@@ -4925,7 +4950,44 @@ impl NativeF64FunctionDescriptor {
             function_name: function_name.into(),
             argument_count,
             work_units,
+            entry_safepoint_id: 0,
+            safepoint_ids: vec![0],
+            #[cfg(any(debug_assertions, feature = "debugger"))]
+            native_debug_function: None,
         }
+    }
+
+    /// Attaches the verified OGM-69 source ranges and exact OGM-65 poll offsets to this entry.
+    ///
+    /// The embedding Host registers this metadata into each DebuggerSession before
+    /// activation. A v2 native entry without this metadata is kept portable while debugging.
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    #[must_use]
+    pub fn with_native_debug_function(mut self, function: NativeDebugFunction) -> Self {
+        self.native_debug_function = Some(function);
+        self
+    }
+
+    /// Adds the exact verified OGM-65 entry and poll IDs used by a version-2 polling entry.
+    ///
+    /// IDs must be strictly increasing. The entry ID must occur in the list and is
+    /// polled first; Runtime registration revalidates the complete map.
+    #[must_use]
+    pub fn with_safepoint_ids(
+        mut self,
+        entry_safepoint_id: u32,
+        mut safepoint_ids: Vec<u32>,
+    ) -> Self {
+        safepoint_ids.sort_unstable();
+        self.entry_safepoint_id = entry_safepoint_id;
+        self.safepoint_ids = safepoint_ids;
+        self
+    }
+
+    /// Returns the stable numeric identity shared with NativeDebugFunction metadata.
+    #[must_use]
+    pub fn native_function_identity(&self) -> u64 {
+        stable_native_function_identity(&self.function_id)
     }
 }
 
@@ -4940,8 +5002,11 @@ pub const NATIVE_F64_ENTRY_DEADLINE_EXCEEDED: u32 = 3;
 /// The generated entry violated the polling contract or the poll callback failed.
 pub const NATIVE_F64_ENTRY_POLL_FAILED: u32 = 4;
 
-/// C-compatible callback type passed to a polling-aware generated native F64 entry.
+/// Version-1 C callback type for generated polling-aware native F64 entries.
 pub type NativeF64PollCallback = unsafe extern "C" fn(*mut c_void, u64, u32) -> u32;
+
+/// Version-2 C callback type that also publishes the exact OGM-65 safepoint ID.
+pub type NativeF64DebugPollCallback = unsafe extern "C" fn(*mut c_void, u32, u64, u32) -> u32;
 
 type NativeF64Callback = dyn Fn(&[f64]) -> f64 + 'static;
 type NativeF64PollingCallback = dyn Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
@@ -4951,8 +5016,10 @@ type NativeF64PollingCallback = dyn Fn(&mut NativeF64ExecutionContext, &[f64]) -
 enum RegisteredNativeF64Callback {
     /// Legacy one-shot entry; its fixed work bound is charged when it returns.
     Complete(Rc<NativeF64Callback>),
-    /// Entry that calls the supplied poll callback from inside generated code.
+    /// Version-1 generated entry with budget/cancellation polls but no source debug IDs.
     Polling(Rc<NativeF64PollingCallback>),
+    /// Version-2 generated entry with exact OGM-65 safepoint IDs for native debugging.
+    DebugPolling(Rc<NativeF64PollingCallback>),
 }
 
 #[derive(Clone)]
@@ -4971,6 +5038,10 @@ pub struct NativeF64ExecutionContext {
     host_context: *mut c_void,
     native_frame: NativeFrameToken,
     maximum_work_units: u64,
+    function_identity: u64,
+    debugger_attached: bool,
+    entry_safepoint_id: u32,
+    allowed_safepoints: Vec<u32>,
     entry_poll_seen: bool,
     final_poll_seen: bool,
     last_poll_status: u32,
@@ -4982,11 +5053,19 @@ impl NativeF64ExecutionContext {
         context: &mut HostCallContext<'_>,
         native_frame: NativeFrameToken,
         maximum_work_units: u64,
+        function_identity: u64,
+        debugger_attached: bool,
+        entry_safepoint_id: u32,
+        allowed_safepoints: Vec<u32>,
     ) -> Self {
         Self {
             host_context: (context as *mut HostCallContext<'_>).cast(),
             native_frame,
             maximum_work_units,
+            function_identity,
+            debugger_attached,
+            entry_safepoint_id,
+            allowed_safepoints,
             entry_poll_seen: false,
             final_poll_seen: false,
             last_poll_status: NATIVE_F64_ENTRY_POLL_FAILED,
@@ -4999,6 +5078,18 @@ impl NativeF64ExecutionContext {
     #[must_use]
     pub const fn poll_callback() -> NativeF64PollCallback {
         native_f64_poll_callback
+    }
+
+    /// Returns the version-2 poll callback that carries exact OGM-65 safepoint IDs.
+    #[must_use]
+    pub const fn debug_poll_callback() -> NativeF64DebugPollCallback {
+        native_f64_debug_poll_callback
+    }
+
+    /// Indicates whether this entry is executing inside an active DebuggerSession.
+    #[must_use]
+    pub const fn debugger_attached(&self) -> bool {
+        self.debugger_attached
     }
 
     /// Returns this callback-scoped context as opaque C user data.
@@ -5045,11 +5136,40 @@ impl NativeF64ExecutionContext {
     }
 
     fn poll(&mut self, completed_work_units: u64, will_continue: u32) -> u32 {
-        if self.host_context.is_null() || will_continue > 1 || self.final_poll_seen {
+        self.poll_internal(0, completed_work_units, will_continue, false)
+    }
+
+    fn poll_with_safepoint(
+        &mut self,
+        safepoint_id: u32,
+        completed_work_units: u64,
+        will_continue: u32,
+    ) -> u32 {
+        self.poll_internal(safepoint_id, completed_work_units, will_continue, true)
+    }
+
+    fn poll_internal(
+        &mut self,
+        safepoint_id: u32,
+        completed_work_units: u64,
+        will_continue: u32,
+        service_debugger: bool,
+    ) -> u32 {
+        if self.host_context.is_null()
+            || will_continue > 1
+            || self.final_poll_seen
+            || self
+                .allowed_safepoints
+                .binary_search(&safepoint_id)
+                .is_err()
+        {
             return NATIVE_F64_ENTRY_POLL_FAILED;
         }
         if !self.entry_poll_seen {
-            if completed_work_units != 0 || will_continue != 1 {
+            if safepoint_id != self.entry_safepoint_id
+                || completed_work_units != 0
+                || will_continue != 1
+            {
                 return NATIVE_F64_ENTRY_POLL_FAILED;
             }
             self.entry_poll_seen = true;
@@ -5061,7 +5181,7 @@ impl NativeF64ExecutionContext {
         // synchronous native entry; the opaque pointer cannot outlive that call.
         let context = unsafe { &mut *self.host_context.cast::<HostCallContext<'_>>() };
         if context
-            .publish_native_safepoint(self.native_frame, 0, &[])
+            .publish_native_safepoint(self.native_frame, safepoint_id, &[])
             .is_err()
         {
             self.last_poll_status = NATIVE_F64_ENTRY_POLL_FAILED;
@@ -5075,6 +5195,17 @@ impl NativeF64ExecutionContext {
             Ok(Some(ExecutionInterruption::DeadlineExceeded)) => NATIVE_F64_ENTRY_DEADLINE_EXCEEDED,
             Err(_) => NATIVE_F64_ENTRY_POLL_FAILED,
         };
+        #[cfg(any(debug_assertions, feature = "debugger"))]
+        if service_debugger
+            && self.debugger_attached
+            && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED
+            && context
+                .debug_native_safepoint_by_id(self.function_identity, safepoint_id)
+                .is_err()
+        {
+            self.last_poll_status = NATIVE_F64_ENTRY_POLL_FAILED;
+            return self.last_poll_status;
+        }
         if will_continue == 0 && self.last_poll_status == NATIVE_F64_ENTRY_RETURNED {
             self.final_poll_seen = true;
         }
@@ -5095,6 +5226,29 @@ unsafe extern "C" fn native_f64_poll_callback(
     catch_unwind(AssertUnwindSafe(|| unsafe {
         (&mut *user_data.cast::<NativeF64ExecutionContext>())
             .poll(completed_work_units, will_continue)
+    }))
+    .unwrap_or(NATIVE_F64_ENTRY_POLL_FAILED)
+}
+
+/// Version-2 counterpart to the version-1 polling callback. The native object supplies
+/// the exact function-local OGM-65 map ID at each entry/CFG/return polling site.
+unsafe extern "C" fn native_f64_debug_poll_callback(
+    user_data: *mut c_void,
+    safepoint_id: u32,
+    completed_work_units: u64,
+    will_continue: u32,
+) -> u32 {
+    if user_data.is_null() {
+        return NATIVE_F64_ENTRY_POLL_FAILED;
+    }
+    // SAFETY: the generated entry receives this exact stack-scoped context through
+    // NativeF64ExecutionContext::as_opaque_ptr and calls the function synchronously.
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        (&mut *user_data.cast::<NativeF64ExecutionContext>()).poll_with_safepoint(
+            safepoint_id,
+            completed_work_units,
+            will_continue,
+        )
     }))
     .unwrap_or(NATIVE_F64_ENTRY_POLL_FAILED)
 }
@@ -5433,6 +5587,17 @@ impl HostFunctionRegistry {
             || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
             || descriptor.work_units == 0
             || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+            || descriptor.safepoint_ids != [descriptor.entry_safepoint_id]
+            || {
+                #[cfg(any(debug_assertions, feature = "debugger"))]
+                {
+                    descriptor.native_debug_function.is_some()
+                }
+                #[cfg(not(any(debug_assertions, feature = "debugger")))]
+                {
+                    false
+                }
+            }
         {
             return Err(HostRegistrationError::InvalidDescriptor);
         }
@@ -5448,6 +5613,85 @@ impl HostFunctionRegistry {
             RegisteredNativeF64Function {
                 descriptor,
                 callback: RegisteredNativeF64Callback::Polling(Rc::new(callback)),
+            },
+        );
+        state.table_version = state.table_version.saturating_add(1);
+        Ok(())
+    }
+
+    /// Registers a version-2 native F64 entry whose polls carry exact OGM-65 safepoint IDs.
+    ///
+    /// The descriptor must contain a sorted, unique safepoint list starting at ID 0.
+    /// The active DebuggerSession resolves each ID to a final linked native offset;
+    /// unknown IDs fail closed and no machine offsets are inferred by the Runtime.
+    pub fn register_native_f64_debug_polling_function<F>(
+        &self,
+        descriptor: NativeF64FunctionDescriptor,
+        callback: F,
+    ) -> Result<(), HostRegistrationError>
+    where
+        F: Fn(&mut NativeF64ExecutionContext, &[f64]) -> Result<HostCallCompletion, HostError>
+            + 'static,
+    {
+        self.ensure_owner_thread()?;
+        if descriptor.function_id.is_empty()
+            || descriptor.function_id.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_name.is_empty()
+            || descriptor.function_name.len() > MAX_HOST_NAME_BYTES
+            || descriptor.function_id.as_bytes().contains(&0)
+            || descriptor.function_name.as_bytes().contains(&0)
+            || descriptor.argument_count > MAX_NATIVE_F64_ARGUMENTS
+            || descriptor.work_units == 0
+            || descriptor.work_units > MAX_NATIVE_F64_WORK_UNITS
+            || descriptor.safepoint_ids.is_empty()
+            || descriptor.safepoint_ids.len() > MAX_NATIVE_SAFEPOINTS
+            || !descriptor
+                .safepoint_ids
+                .contains(&descriptor.entry_safepoint_id)
+            || descriptor
+                .safepoint_ids
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+            || {
+                #[cfg(any(debug_assertions, feature = "debugger"))]
+                {
+                    descriptor
+                        .native_debug_function
+                        .as_ref()
+                        .is_some_and(|function| {
+                            let function_safepoints = function
+                                .safepoints
+                                .iter()
+                                .map(|point| point.safepoint_id)
+                                .collect::<Vec<_>>();
+                            function.function_id != descriptor.native_function_identity()
+                                || function_safepoints != descriptor.safepoint_ids
+                                || function
+                                    .safepoints
+                                    .iter()
+                                    .any(|point| !point.expected_live_slots.is_empty())
+                        })
+                }
+                #[cfg(not(any(debug_assertions, feature = "debugger")))]
+                {
+                    false
+                }
+            }
+        {
+            return Err(HostRegistrationError::InvalidDescriptor);
+        }
+        let mut state = self.inner.state.borrow_mut();
+        if state
+            .native_f64_by_function
+            .contains_key(&descriptor.function_id)
+        {
+            return Err(HostRegistrationError::DuplicateFunctionId);
+        }
+        state.native_f64_by_function.insert(
+            descriptor.function_id.clone(),
+            RegisteredNativeF64Function {
+                descriptor,
+                callback: RegisteredNativeF64Callback::DebugPolling(Rc::new(callback)),
             },
         );
         state.table_version = state.table_version.saturating_add(1);
@@ -5837,6 +6081,47 @@ impl Drop for DispatchGuard {
 }
 
 impl Host for HostFunctionRegistry {
+    fn native_f64_debug_polling_enabled(&self, function_id: &str) -> bool {
+        self.inner
+            .state
+            .borrow()
+            .native_f64_by_function
+            .get(function_id)
+            .is_some_and(|entry| {
+                matches!(entry.callback, RegisteredNativeF64Callback::DebugPolling(_)) && {
+                    #[cfg(any(debug_assertions, feature = "debugger"))]
+                    {
+                        entry.descriptor.native_debug_function.is_some()
+                    }
+                    #[cfg(not(any(debug_assertions, feature = "debugger")))]
+                    {
+                        false
+                    }
+                }
+            })
+    }
+
+    #[cfg(any(debug_assertions, feature = "debugger"))]
+    fn register_native_debug_functions(
+        &self,
+        debugger: &mut DebuggerSession,
+    ) -> Result<(), String> {
+        let functions = self
+            .inner
+            .state
+            .borrow()
+            .native_f64_by_function
+            .values()
+            .filter_map(|entry| entry.descriptor.native_debug_function.clone())
+            .collect::<Vec<_>>();
+        for function in functions {
+            debugger
+                .register_native_debug_function(function)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn call_native_f64_with_context(
         &mut self,
         context: &mut HostCallContext<'_>,
@@ -5880,10 +6165,16 @@ impl Host for HostFunctionRegistry {
         let descriptor = NativeFrameDescriptor {
             function_id: function_identity,
             root_slot_count: 0,
-            safepoints: vec![NativeSafepointMap {
-                id: 0,
-                live_slots: Vec::new(),
-            }],
+            safepoints: entry
+                .descriptor
+                .safepoint_ids
+                .iter()
+                .copied()
+                .map(|id| NativeSafepointMap {
+                    id,
+                    live_slots: Vec::new(),
+                })
+                .collect(),
         };
         let native_frame = context
             .enter_native_frame(descriptor, 0, &[])
@@ -5912,11 +6203,16 @@ impl Host for HostFunctionRegistry {
                     })
                     .map_err(|_| HostError::CallbackFailed)
             }
-            RegisteredNativeF64Callback::Polling(callback) => {
+            RegisteredNativeF64Callback::Polling(callback)
+            | RegisteredNativeF64Callback::DebugPolling(callback) => {
                 let mut native_context = NativeF64ExecutionContext::new(
                     context,
                     native_frame,
                     entry.descriptor.work_units,
+                    function_identity,
+                    context.debugger_attached(),
+                    entry.descriptor.entry_safepoint_id,
+                    entry.descriptor.safepoint_ids.clone(),
                 );
                 callback(&mut native_context, &numeric_arguments)
             }
