@@ -511,7 +511,8 @@ fn build_hybrid_manifest(
             feature_bits: ogma_embedding::FEATURE_NATIVE_ROOT_FRAMES
                 | ogma_embedding::FEATURE_NATIVE_EXECUTION_POLLS
                 | ogma_embedding::FEATURE_PROPERTY_READS
-                | ogma_embedding::FEATURE_PROPERTY_WRITES,
+                | ogma_embedding::FEATURE_PROPERTY_WRITES
+                | ogma_embedding::FEATURE_EXECUTION_CONSTRUCTS,
         },
         feature_flags: BTreeSet::new(),
         runtime_component_profile: None,

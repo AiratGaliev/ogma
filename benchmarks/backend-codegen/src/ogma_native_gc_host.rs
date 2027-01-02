@@ -20,8 +20,9 @@ use ogma_embedding::{
     ABI_MINOR, ABI_VERSION, COMPLETION_NORMAL, COMPLETION_THROW, EFFECT_MAY_ALLOCATE,
     EFFECT_MAY_GC, EFFECT_MAY_REENTER, EFFECT_MAY_THROW, EXECUTION_COMPLETION_INTERRUPTED,
     EXECUTION_COMPLETION_RETURN, EXECUTION_COMPLETION_THROW, Engine, EngineConfig,
-    ExecutionCompletion, ExecutionInterruption, ExecutionRequest, FEATURE_NATIVE_EXECUTION_POLLS,
-    FEATURE_PROPERTY_READS, FEATURE_PROPERTY_WRITES, HostCallCompletion, HostFunctionDescriptor,
+    ExecutionCompletion, ExecutionInterruption, ExecutionRequest,
+    FEATURE_EXECUTION_CONSTRUCTS, FEATURE_NATIVE_EXECUTION_POLLS, FEATURE_PROPERTY_READS,
+    FEATURE_PROPERTY_WRITES, HostCallCompletion, HostFunctionDescriptor,
     LoadedModuleId, MAX_C_PROPERTY_KEY_BYTES, NATIVE_ROOT_PROTOCOL_VERSION,
     NATIVE_SAFEPOINT_COLLECT, NativeF64FunctionDescriptor, OgmaCompletion, OgmaContextHandle,
     OgmaExecutionCompletionV1, OgmaHandle, OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1,
@@ -2168,8 +2169,8 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "Runtime does not advertise callback-scoped static named-property writes"
     );
     ensure!(
-        abi.features & FEATURE_PROPERTY_WRITES != 0,
-        "Runtime does not advertise callback-scoped static named-property writes"
+        abi.features & FEATURE_EXECUTION_CONSTRUCTS != 0,
+        "Runtime does not advertise native-to-interpreter JavaScript construction"
     );
     let native_execution_function = lower_native_execution_loop_function()?;
     let native_execution_metadata = validate_linked_execution_metadata(&native_execution_function)?;
