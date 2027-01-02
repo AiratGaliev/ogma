@@ -6506,6 +6506,33 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn ogm66_native_transition_consumer_fixture_compiles_and_loads_without_tdz_errors() {
+        let engine = Engine::new(EngineConfig::default()).expect("valid Engine");
+        let mut runtime = engine.create_runtime().expect("Runtime");
+        let mut context = runtime.create_context().expect("Context");
+        let module = context
+            .load_module_with_id(compile_source(include_str!(
+                "../../../benchmarks/backend-codegen/sources/ogm66-native-transition-consumer.js"
+            )))
+            .expect("the exact native transition/construct consumer fixture verifies");
+        let functions = context
+            .functions_in_module(module)
+            .expect("enumerate verified transition functions");
+        for expected in [
+            "runOgm66NativeConstruct",
+            "runOgm66NativeConstructPrimitive",
+            "runOgm66NativeConstructObject",
+            "runOgm66NativeConstructThrow",
+            "runOgm66NativeConstructNonConstructor",
+        ] {
+            assert!(
+                functions.iter().any(|function| function.name == expected),
+                "verified transition fixture must retain {expected}"
+            );
+        }
+    }
+
     fn compile_esm_failure(module_id: &str, source_text: &str) -> ogma_compiler::CompileFailure {
         let allocator = Allocator::default();
         let source = SourceFile::new(module_id, "memory:///module.mjs", None, source_text)

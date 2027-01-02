@@ -57,6 +57,8 @@ use std::{
 
 const OGM65_NATIVE_GC_ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
 
+const OGM66_TRANSITION_SOURCE: &str = include_str!("../sources/ogm66-native-transition-consumer.js");
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct InlineSafepointV1 {
@@ -2954,7 +2956,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     ensure!(size_of::<OgmaExecutionCompletionV1>() == 56);
 
     // OGM-66 owns a separate function-ID namespace as well.
-    let transition_source = "function runOgm66NativeBridge(bridge) { const makeTarget = function(extra) { return function(left, right) { return this.base + left.offset + right.offset + extra + globalThis.innerBridge(); }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(11), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66PrimitiveBridge(bridge) { const receiver = { base: 35 }; receiver.bridge = bridge; const target = function(left, right) { return this.base + left + right; }; return receiver.bridge(target, receiver, 7, 0); } function runOgm66ManagedBridge(bridge) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(value, extra) { return { marker: value.marker + extra }; }; return receiver.bridge(target, receiver, { marker: 81 }, 0).marker; } function runOgm66ThrowBridge(bridge) { const makeTarget = function() { return function(value, unused) { throw value.marker; }; }; const receiver = { base: 0 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { marker: 73 }, 0); } function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { let current = 0; const reentry = globalThis.rustReentryLeaf; while (current < limit) { current = current + reentry(0); } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function runOgm66CancelBridge(bridge) { const makeTarget = function() { return function(left, right) { globalThis.cancelInner(); return this.base + left.offset + right.offset; }; }; const receiver = { base: 35 }; receiver.bridge = bridge; return receiver.bridge(makeTarget(), receiver, { offset: 7 }, { offset: 0 }); } function runOgm66NativeConstruct(bridge) { function Target(value, unused) { globalThis.collectDuringConstruct(); this.value = value; } Target.prototype.bump = function() { return this.value + 1; }; const instance = bridge(Target, 73, 0); return instance.bump(); } function runOgm66NativeConstructPrimitive(bridge) { function Target(value, unused) { this.value = value; return 5; } return bridge(Target, 31, 0).value; } function runOgm66NativeConstructObject(bridge) { const replacement = { marker: 44 }; function Target(value, unused) { this.value = value; return replacement; } return bridge(Target, 1, 0).marker; } function runOgm66NativeConstructThrow(bridge) { function Target(value, unused) { throw value; } return bridge(Target, 97, 0); } function runOgm66NativeConstructNonConstructor(bridge) { return bridge(4, 0, 0); } function rustReentryFactory() { globalThis.rustReentryLeaf = function(value) { return value + 2; }; globalThis.rustReentryWrapper = function(value) { const reentry = globalThis.rustReentryLeaf; return reentry(value); }; return globalThis.rustReentryWrapper; }";
+    let transition_source = OGM66_TRANSITION_SOURCE;
     let rust_reentry_function_offset = transition_source
         .find("function(value) { return value + 2; }")
         .context("nested native Rust re-entry leaf source span is missing")?;

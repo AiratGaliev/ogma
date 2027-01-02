@@ -5124,7 +5124,13 @@ mod tests {
                 .filter(|symbol| symbol.is_undefined())
                 .filter_map(|symbol| symbol.name().ok())
                 .filter(|name| !name.is_empty())
-                .map(str::to_owned)
+                .map(|name| {
+                    if object.format() == object::BinaryFormat::MachO {
+                        name.strip_prefix('_').unwrap_or(name).to_owned()
+                    } else {
+                        name.to_owned()
+                    }
+                })
                 .collect::<BTreeSet<_>>();
             assert_eq!(
                 undefined, expected_imports,
