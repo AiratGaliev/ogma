@@ -173,8 +173,13 @@ fn candidate_function_plan(document: &FunctionDocument) -> Result<CandidateFunct
     let polling_safepoints = match core_ir_lowering::native_polling_safepoint_plan(&function) {
         Ok(plan) => plan,
         Err(error) => {
+            if std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some() {
+                eprintln!(
+                    "OGMA_NATIVE_POLLING_PLAN_REJECT function_id={} function_name={} error={error:#}",
+                    document.function.id, document.function.name,
+                );
+            }
             reasons.push("native.production_invalid_ogm65_polling_maps".to_owned());
-            let _ = error;
             return Ok(CandidateFunctionPlan::PortableFallback { reasons });
         }
     };

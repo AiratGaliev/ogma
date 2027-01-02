@@ -430,6 +430,11 @@ pub fn native_polling_safepoint_plan(
     let mut edge_safepoints = BTreeMap::new();
     let mut return_safepoints = BTreeMap::new();
     let mut safepoint_ids = vec![entry_safepoint_id];
+    let native_block_ids = function
+        .blocks
+        .iter()
+        .map(|block| block.id.as_str())
+        .collect::<HashSet<_>>();
 
     for block in &function.blocks {
         let mut edge_maps = function
@@ -442,6 +447,28 @@ pub fn native_polling_safepoint_plan(
             })
             .collect::<Vec<_>>();
         edge_maps.sort_by_key(|map| map.id);
+        // OGM-65 liveness maps describe the verified source Core IR CFG. Native
+        // lowering may constant-fold a branch into a Jump/Return, so validate all
+        // source edge maps here, but only schedule polls for reachable native edges.
+        let mut source_edge_targets = HashSet::new();
+        for map in &edge_maps {
+            let target = map
+                .edge_target
+                .as_deref()
+                .context("OGM-65 control-flow map is missing its source edge target")?;
+            ensure!(
+                native_block_ids.contains(target),
+                "OGM-65 source edge map {} targets unknown block {}",
+                map.id,
+                target
+            );
+            ensure!(
+                source_edge_targets.insert(target),
+                "OGM-65 source block {} has duplicate edge maps for target {}",
+                block.id,
+                target
+            );
+        }
         match &block.terminator {
             NativeTerminator::Jump { target, .. } => {
                 let matching = edge_maps
@@ -449,8 +476,8 @@ pub fn native_polling_safepoint_plan(
                     .filter(|map| map.edge_target.as_deref() == Some(target.as_str()))
                     .collect::<Vec<_>>();
                 ensure!(
-                    matching.len() == 1 && edge_maps.len() == 1,
-                    "native block {} must have exactly one verified OGM-65 edge map for jump to {}",
+                    matching.len() == 1,
+                    "native block {} must have exactly one verified OGM-65 edge map for its lowered jump to {}",
                     block.id,
                     target
                 );
@@ -481,11 +508,8 @@ pub fn native_polling_safepoint_plan(
                 edge_safepoints.insert(block.id.clone(), ids);
             }
             NativeTerminator::Return { .. } => {
-                ensure!(
-                    edge_maps.is_empty(),
-                    "native return block {} unexpectedly has normal CFG edge maps",
-                    block.id
-                );
+                // Source successors folded into this native Return were validated
+                // above; their edge polls are not reachable in the optimized CFG.
                 let returns = function
                     .gc_frame
                     .safepoints
@@ -505,11 +529,8 @@ pub fn native_polling_safepoint_plan(
                 return_safepoints.insert(block.id.clone(), id);
             }
             NativeTerminator::Unreachable { .. } => {
-                ensure!(
-                    edge_maps.is_empty(),
-                    "unreachable native block {} unexpectedly has normal CFG edge maps",
-                    block.id
-                );
+                // Source edge maps are retained as validated metadata, but no
+                // normal successor exists in the emitted native CFG.
             }
         }
     }

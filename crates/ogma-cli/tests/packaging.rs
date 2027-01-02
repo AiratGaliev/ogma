@@ -1623,12 +1623,18 @@ fn hybrid_candidate_bundle_runs_native_f64_and_portable_ogmb_in_one_runtime() {
     let functions = hybrid["functions"]
         .as_array()
         .expect("hybrid function records");
+    let selected_native_functions = functions
+        .iter()
+        .filter(|function| function["primary_path"]["kind"] == "native_aot")
+        .filter_map(|function| function["function_name"].as_str())
+        .collect::<Vec<_>>();
     assert!(
-        functions.iter().any(|function| {
-            function["function_name"] == "brickBreakerPaddleRawVelocity"
-                && function["primary_path"]["kind"] == "native_aot"
-        }),
-        "the extracted Brick Breaker paddle velocity leaf must be selected as native AOT"
+        selected_native_functions.contains(&"ogm63_source_branch"),
+        "the source-branch function used by ogm63_native_dispatch must be selected as native AOT; selected={selected_native_functions:?}"
+    );
+    assert!(
+        selected_native_functions.contains(&"brickBreakerPaddleRawVelocity"),
+        "the extracted Brick Breaker paddle velocity leaf must be selected as native AOT; selected={selected_native_functions:?}"
     );
     assert!(
         functions

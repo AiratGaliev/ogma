@@ -8,8 +8,9 @@
 //! no root map is authored independently by this backend module.
 
 use crate::core_ir_lowering::{
-    MAX_NATIVE_JS_CALL_ARGUMENTS, MAX_NATIVE_PROPERTY_KEY_BYTES, NativeComparison, NativeFunction,
-    NativeObjectKind, NativeOperation, NativeTerminator, NativeType, verify_native_function,
+    MAX_NATIVE_HOST_CALL_ARGUMENTS, MAX_NATIVE_JS_CALL_ARGUMENTS, MAX_NATIVE_PROPERTY_KEY_BYTES,
+    NativeComparison, NativeFunction, NativeObjectKind, NativeOperation, NativeTerminator,
+    NativeType, verify_native_function,
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cranelift_codegen::{
@@ -95,6 +96,12 @@ pub struct NativeReentrantCallPlan {
     pub operation_id: String,
     /// True when this plan uses the standard Runtime construction ABI.
     pub is_construct: bool,
+    /// True when this plan invokes one statically linked Host capability (ABI 1.8).
+    pub is_host_call: bool,
+    /// Stable capability name embedded in the native object.
+    pub capability: Option<String>,
+    /// Collision-checked identity resolved through the active HostFunctionRegistry.
+    pub capability_identity: Option<u64>,
     /// Function SSA identity used as the callee.
     pub callee: String,
     /// Function SSA identity used as explicit `thisArg`.
@@ -283,6 +290,9 @@ pub fn build_reentrant_call_codegen_plan(
         root_slot_count: function.gc_frame.root_slot_count,
         operation_id: instruction.id.clone(),
         is_construct: false,
+        is_host_call: false,
+        capability: None,
+        capability_identity: None,
         callee: callee.clone(),
         this_value: this_value.clone(),
         arguments: arguments.clone(),
@@ -406,6 +416,9 @@ pub fn build_reentrant_construct_codegen_plan(
         root_slot_count: function.gc_frame.root_slot_count,
         operation_id: instruction.id.clone(),
         is_construct: true,
+        is_host_call: false,
+        capability: None,
+        capability_identity: None,
         callee: constructor.clone(),
         // Keep the call-shaped machine ABI; this register aliases the same
         // rooted constructor and never creates an additional live root slot.
@@ -420,6 +433,100 @@ pub fn build_reentrant_construct_codegen_plan(
         function_return,
         cleanup,
         ordered_safepoints,
+    })
+}
+
+/// Build the bounded static host-capability call plan from verified Core IR.
+pub fn build_reentrant_host_call_codegen_plan(
+    function: &NativeFunction,
+) -> Result<NativeReentrantCallPlan> {
+    verify_native_function(function).context("verify Core IR-derived host call plan")?;
+    ensure!(function.return_type == NativeType::GcRef);
+    ensure!(function.blocks.len() == 1);
+    let block = &function.blocks[0];
+    ensure!(block.instructions.len() == 1);
+    let instruction = &block.instructions[0];
+    let NativeOperation::HostCall {
+        capability,
+        capability_identity,
+        arguments,
+    } = &instruction.operation
+    else {
+        anyhow::bail!("OGM-66 proof requires NativeOperation::HostCall");
+    };
+    ensure!(
+        arguments.len() <= crate::core_ir_lowering::MAX_NATIVE_HOST_CALL_ARGUMENTS
+            && function.parameters.len() == arguments.len()
+            && function
+                .parameters
+                .iter()
+                .all(|parameter| parameter.value_type == NativeType::GcRef)
+            && function
+                .parameters
+                .iter()
+                .zip(arguments)
+                .all(|(parameter, argument)| parameter.id == *argument),
+        "OGM-66 native host call parameters must exactly match the boxed static arguments"
+    );
+    ensure!(
+        instruction.core_ir_operation == "host.call"
+            && instruction.operands == *arguments
+            && instruction.result_type == NativeType::GcRef
+            && *capability_identity == ogma_embedding::stable_host_capability_identity(capability)
+            && matches!(&block.terminator, NativeTerminator::Return { value, .. } if value == &instruction.result),
+        "OGM-66 static host-call ABI or return contract is inconsistent"
+    );
+    let entry = map_by_kind(function, "FunctionEntry", None)?;
+    let before_call = map_by_kind(function, "InstructionBefore", Some(&instruction.id))?;
+    let after_call = map_by_kind(function, "InstructionAfter", Some(&instruction.id))?;
+    let function_return = map_by_kind(function, "FunctionReturn", None)?;
+    let cleanup = map_by_kind(function, "FrameCleanup", None)?;
+    let mut expected_inputs = arguments.clone();
+    expected_inputs.sort();
+    ensure!(live_values_for_map(function, &entry)? == expected_inputs);
+    ensure!(live_values_for_map(function, &before_call)? == expected_inputs);
+    ensure!(
+        entry.live_slots == before_call.live_slots
+            && entry.live_slots.len() == expected_inputs.len()
+            && function.gc_frame.root_slot_count == expected_inputs.len() as u32 + 1
+    );
+    let expected_result = std::slice::from_ref(&instruction.result);
+    ensure!(
+        live_values_for_map(function, &after_call)? == expected_result
+            && after_call.live_slots.len() == 1
+    );
+    ensure!(live_values_for_map(function, &function_return)? == expected_result);
+    ensure!(function_return.live_slots == after_call.live_slots);
+    ensure!(live_values_for_map(function, &cleanup)?.is_empty() && cleanup.live_slots.is_empty());
+    ensure!(function.gc_frame.safepoints.len() == 5);
+    let result_slot = function
+        .gc_frame
+        .roots
+        .iter()
+        .find(|root| root.value_id == instruction.result)
+        .map(|root| root.slot)
+        .context("Core IR liveness omitted the returned host-call result root slot")?;
+    ensure!(after_call.live_slots == [result_slot]);
+    Ok(NativeReentrantCallPlan {
+        function_id: function.gc_frame.function_id,
+        root_slot_count: function.gc_frame.root_slot_count,
+        operation_id: instruction.id.clone(),
+        is_construct: false,
+        is_host_call: true,
+        capability: Some(capability.clone()),
+        capability_identity: Some(*capability_identity),
+        callee: String::new(),
+        this_value: String::new(),
+        arguments: arguments.clone(),
+        result: instruction.result.clone(),
+        result_slot,
+        root_slots: function.gc_frame.roots.clone(),
+        entry: entry.clone(),
+        before_call: before_call.clone(),
+        after_call: after_call.clone(),
+        function_return: function_return.clone(),
+        cleanup: cleanup.clone(),
+        ordered_safepoints: vec![entry, before_call, after_call, function_return, cleanup],
     })
 }
 
@@ -2747,16 +2854,21 @@ pub const REENTRANT_CALL_PUBLISH_SYMBOL: &str = "ogma_ogm66_publish_completion_r
 pub const REENTRANT_CONSTRUCT_ENTRY_SYMBOL: &str = "ogma_ogm66_native_construct_probe";
 /// Embedded, independently checked Core IR-derived construction metadata.
 pub const REENTRANT_CONSTRUCT_METADATA_SYMBOL: &str = "ogma_ogm66_native_construct_metadata";
+pub const REENTRANT_HOST_CALL_ENTRY_SYMBOL: &str = "ogma_ogm66_native_host_call_probe";
+pub const REENTRANT_HOST_CALL_METADATA_SYMBOL: &str = "ogma_ogm66_native_host_call_metadata";
 
 /// Serialize the exact ABI, function identity and ordered GC maps consumed by the host.
 pub fn reentrant_call_metadata_bytes(plan: &NativeReentrantCallPlan) -> Result<Vec<u8>> {
     const MAP_BYTES: u32 = 40;
     const MAP_CAPACITY: usize = 8;
     ensure!(plan.ordered_safepoints.len() == 5);
-    let total_size = 32_u32 + MAP_BYTES * plan.ordered_safepoints.len() as u32;
-    ensure!(plan.root_slot_count <= (MAX_NATIVE_JS_CALL_ARGUMENTS + 3) as u32);
+    let base_size = 32_u32 + MAP_BYTES * plan.ordered_safepoints.len() as u32;
+    let total_size = base_size + if plan.is_host_call { 8 } else { 0 };
+    ensure!(plan.root_slot_count <= (MAX_NATIVE_HOST_CALL_ARGUMENTS + 1) as u32);
     let mut bytes = Vec::with_capacity(total_size as usize);
-    bytes.extend_from_slice(if plan.is_construct {
+    bytes.extend_from_slice(if plan.is_host_call {
+        b"OGM66H01"
+    } else if plan.is_construct {
         b"OGM66C01"
     } else {
         b"OGM66R03"
@@ -2774,6 +2886,14 @@ pub fn reentrant_call_metadata_bytes(plan: &NativeReentrantCallPlan) -> Result<V
             let slot = map.live_slots.get(index).copied().unwrap_or(u32::MAX);
             bytes.extend_from_slice(&slot.to_le_bytes());
         }
+    }
+    if plan.is_host_call {
+        bytes.extend_from_slice(
+            &plan
+                .capability_identity
+                .context("native host-call plan is missing its capability identity")?
+                .to_le_bytes(),
+        );
     }
     ensure!(bytes.len() == total_size as usize);
     Ok(bytes)
@@ -3031,6 +3151,265 @@ pub fn emit_reentrant_call_cranelift(function: &NativeFunction, path: &Path) -> 
             path.display()
         )
     })?;
+    Ok(())
+}
+
+/// Emit a static host-capability call using the ABI 1.8 Runtime registry entry.
+pub fn emit_reentrant_host_call_cranelift(function: &NativeFunction, path: &Path) -> Result<()> {
+    let plan = build_reentrant_host_call_codegen_plan(function)?;
+    let metadata_bytes = reentrant_call_metadata_bytes(&plan)?;
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed")?;
+    flag_builder.set("is_pic", "true")?;
+    let isa = cranelift_native::builder()
+        .map_err(|error| anyhow!(error))?
+        .finish(settings::Flags::new(flag_builder))?;
+    let frontend_config = isa.frontend_config();
+    let mut module = ObjectModule::new(ObjectBuilder::new(
+        isa,
+        "ogma-66-native-host-capability-call",
+        default_libcall_names(),
+    )?);
+
+    let mut signature = module.make_signature();
+    for _ in 0..9 {
+        signature.params.push(AbiParam::new(types::I64));
+    }
+    signature.returns.push(AbiParam::new(types::I32));
+    let function_id = module.declare_function(
+        REENTRANT_HOST_CALL_ENTRY_SYMBOL,
+        Linkage::Export,
+        &signature,
+    )?;
+
+    let enter = imported_signature(
+        &mut module,
+        "ogma_native_frame_enter",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let safepoint = imported_signature(
+        &mut module,
+        "ogma_native_frame_safepoint",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let context_call = imported_signature(
+        &mut module,
+        "ogma_ogm66_context_host_call_adapter",
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+        ],
+    )?;
+    let publish_completion = imported_signature(
+        &mut module,
+        REENTRANT_CALL_PUBLISH_SYMBOL,
+        &[
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I32,
+        ],
+    )?;
+    let leave = imported_signature(
+        &mut module,
+        "ogma_native_frame_leave",
+        &[types::I64, types::I64, types::I64],
+    )?;
+
+    let mut context = module.make_context();
+    context.func.name = UserFuncName::user(0, function_id.as_u32());
+    context.func.signature = signature;
+    let mut builder_context = FunctionBuilderContext::new();
+    {
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let args = builder.block_params(entry).to_vec();
+        let runtime = args[0];
+        let context_handle = args[1];
+        let descriptor = args[2];
+        let roots = args[3];
+        let frame_out = args[4];
+        let call_arguments = args[5];
+        let arguments_len = args[6];
+        let completion = args[7];
+        let result_root = args[8];
+
+        let argument_count_matches = builder.ins().icmp_imm_u(
+            cranelift_codegen::ir::condcodes::IntCC::Equal,
+            arguments_len,
+            plan.arguments.len() as i64,
+        );
+        let valid_argument_count = builder.create_block();
+        let invalid_argument_count = builder.create_block();
+        builder.ins().brif(
+            argument_count_matches,
+            valid_argument_count,
+            &[],
+            invalid_argument_count,
+            &[],
+        );
+        builder.switch_to_block(invalid_argument_count);
+        let invalid_argument_status = builder
+            .ins()
+            .iconst(types::I32, i64::from(OgmaStatus::INVALID_ARGUMENT.0));
+        builder.ins().return_(&[invalid_argument_status]);
+        builder.switch_to_block(valid_argument_count);
+
+        let entry_safepoint = builder.ins().iconst(types::I32, i64::from(plan.entry.id));
+        let before_safepoint = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.before_call.id));
+        let collect = builder.ins().iconst(types::I32, i64::from(COLLECT_FLAG));
+        // The descriptor reserves every SSA slot, including the future result.
+        // Entry and pre-call publication contain only the currently live inputs.
+        let input_root_count = builder
+            .ins()
+            .iconst(types::I64, plan.entry.live_slots.len() as i64);
+        let result_slot = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.result_slot));
+        let after_safepoint = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.after_call.id));
+        let return_safepoint = builder
+            .ins()
+            .iconst(types::I32, i64::from(plan.function_return.id));
+        let cleanup_safepoint = builder.ins().iconst(types::I32, i64::from(plan.cleanup.id));
+
+        let call_status = |builder: &mut FunctionBuilder<'_>,
+                           module: &mut ObjectModule,
+                           helper: cranelift_module::FuncId,
+                           arguments: &[cranelift_codegen::ir::Value]| {
+            let reference = module.declare_func_in_func(helper, builder.func);
+            let call = builder.ins().call(reference, arguments);
+            let status = builder.inst_results(call)[0];
+            let succeeded =
+                builder
+                    .ins()
+                    .icmp_imm_u(cranelift_codegen::ir::condcodes::IntCC::Equal, status, 0);
+            let success = builder.create_block();
+            let failure = builder.create_block();
+            builder.ins().brif(succeeded, success, &[], failure, &[]);
+            builder.switch_to_block(failure);
+            builder.ins().return_(&[status]);
+            builder.switch_to_block(success);
+        };
+
+        call_status(
+            &mut builder,
+            &mut module,
+            enter,
+            &[
+                runtime,
+                context_handle,
+                descriptor,
+                entry_safepoint,
+                roots,
+                input_root_count,
+                frame_out,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            safepoint,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                before_safepoint,
+                collect,
+                roots,
+                input_root_count,
+            ],
+        );
+        let capability_identity = builder.ins().iconst(
+            types::I64,
+            plan.capability_identity
+                .context("host-call capability identity missing")? as i64,
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            context_call,
+            &[
+                runtime,
+                context_handle,
+                capability_identity,
+                call_arguments,
+                arguments_len,
+                completion,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            publish_completion,
+            &[
+                runtime,
+                context_handle,
+                frame_out,
+                completion,
+                result_root,
+                result_slot,
+                after_safepoint,
+                return_safepoint,
+                cleanup_safepoint,
+            ],
+        );
+        call_status(
+            &mut builder,
+            &mut module,
+            leave,
+            &[runtime, context_handle, frame_out],
+        );
+        let success_status = builder.ins().iconst(types::I32, 0);
+        builder.ins().return_(&[success_status]);
+        builder.seal_all_blocks();
+        builder.finalize(frontend_config);
+    }
+
+    module.define_function(function_id, &mut context)?;
+    module.clear_context(&mut context);
+    let metadata = module.declare_data(
+        REENTRANT_HOST_CALL_METADATA_SYMBOL,
+        Linkage::Export,
+        true,
+        false,
+    )?;
+    let mut description = DataDescription::new();
+    description.define(metadata_bytes.into_boxed_slice());
+    description.set_align(8);
+    module.define_data(metadata, &description)?;
+    fs::write(path, module.finish().emit()?)
+        .with_context(|| format!("write Cranelift OGM-66 host-call object {}", path.display()))?;
     Ok(())
 }
 
@@ -3552,6 +3931,269 @@ pub fn emit_reentrant_call_llvm(function: &NativeFunction, path: &Path) -> Resul
         .map_err(|error| {
             anyhow!(
                 "write LLVM OGM-66 transition object {}: {error}",
+                path.display()
+            )
+        })?;
+    Ok(())
+}
+
+/// Emit an LLVM object for a static ABI 1.8 host capability call.
+pub fn emit_reentrant_host_call_llvm(function: &NativeFunction, path: &Path) -> Result<()> {
+    let plan = build_reentrant_host_call_codegen_plan(function)?;
+    let metadata_bytes = reentrant_call_metadata_bytes(&plan)?;
+    Target::initialize_all(&InitializationConfig::default());
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).map_err(|error| anyhow!(error.to_string()))?;
+    let cpu = TargetMachine::get_host_cpu_name();
+    let features = TargetMachine::get_host_cpu_features();
+    let machine = target
+        .create_target_machine(
+            &triple,
+            cpu.to_str().context("LLVM CPU name is not UTF-8")?,
+            features
+                .to_str()
+                .context("LLVM CPU features are not UTF-8")?,
+            OptimizationLevel::Default,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .context("create LLVM OGM-66 target machine")?;
+
+    let context = Context::create();
+    let module = context.create_module("ogma_66_native_host_capability_call");
+    module.set_triple(&triple);
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    let pointer = context.ptr_type(AddressSpace::default());
+    let pointer_type: inkwell::types::BasicTypeEnum<'_> = pointer.into();
+    let i32_type = context.i32_type();
+    let i64_type = context.i64_type();
+    let mut parameters = vec![pointer.into(); 6];
+    parameters.push(i64_type.into());
+    parameters.push(pointer.into());
+    parameters.push(pointer.into());
+    let native = module.add_function(
+        REENTRANT_HOST_CALL_ENTRY_SYMBOL,
+        i32_type.fn_type(&parameters, false),
+        None,
+    );
+    let enter = module.add_function(
+        "ogma_native_frame_enter",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let safepoint = module.add_function(
+        "ogma_native_frame_safepoint",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                i32_type.into(),
+                pointer_type,
+                i64_type.into(),
+            ],
+        ),
+        None,
+    );
+    let context_call = module.add_function(
+        "ogma_ogm66_context_host_call_adapter",
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+                i64_type.into(),
+                pointer_type,
+            ],
+        ),
+        None,
+    );
+    let publish_completion = module.add_function(
+        REENTRANT_CALL_PUBLISH_SYMBOL,
+        llvm_helper_type(
+            &context,
+            &[
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                pointer_type,
+                i32_type.into(),
+                i32_type.into(),
+                i32_type.into(),
+                i32_type.into(),
+            ],
+        ),
+        None,
+    );
+    let leave = module.add_function(
+        "ogma_native_frame_leave",
+        llvm_helper_type(&context, &[pointer_type, pointer_type, pointer_type]),
+        None,
+    );
+
+    let builder = context.create_builder();
+    let entry = context.append_basic_block(native, "entry");
+    builder.position_at_end(entry);
+    let args = (0..9)
+        .map(|index| native.get_nth_param(index).expect("native call argument"))
+        .collect::<Vec<_>>();
+    let runtime: BasicMetadataValueEnum<'_> = args[0].into();
+    let context_handle: BasicMetadataValueEnum<'_> = args[1].into();
+    let descriptor: BasicMetadataValueEnum<'_> = args[2].into();
+    let roots: BasicMetadataValueEnum<'_> = args[3].into();
+    let frame_out: BasicMetadataValueEnum<'_> = args[4].into();
+    let call_arguments: BasicMetadataValueEnum<'_> = args[5].into();
+    let arguments_len_value = args[6].into_int_value();
+    let arguments_len: BasicMetadataValueEnum<'_> = arguments_len_value.into();
+    let completion: BasicMetadataValueEnum<'_> = args[7].into();
+    let result_root: BasicMetadataValueEnum<'_> = args[8].into();
+
+    let expected_argument_count = i64_type.const_int(plan.arguments.len() as u64, false);
+    let argument_count_matches = builder.build_int_compare(
+        IntPredicate::EQ,
+        arguments_len_value,
+        expected_argument_count,
+        "argument_count_matches",
+    )?;
+    let valid_argument_count = context.append_basic_block(native, "valid_argument_count");
+    let invalid_argument_count = context.append_basic_block(native, "invalid_argument_count");
+    builder.build_conditional_branch(
+        argument_count_matches,
+        valid_argument_count,
+        invalid_argument_count,
+    )?;
+    builder.position_at_end(invalid_argument_count);
+    let invalid_argument_status =
+        i32_type.const_int(u64::from(OgmaStatus::INVALID_ARGUMENT.0), false);
+    builder.build_return(Some(&invalid_argument_status))?;
+    builder.position_at_end(valid_argument_count);
+
+    // The frame has capacity for every SSA root, but entry publication submits
+    // only the live call inputs, not the reserved result slot.
+    let input_root_count = i64_type.const_int(plan.entry.live_slots.len() as u64, false);
+    let entry_safepoint = i32_type.const_int(u64::from(plan.entry.id), false);
+    let before_safepoint = i32_type.const_int(u64::from(plan.before_call.id), false);
+    let after_safepoint = i32_type.const_int(u64::from(plan.after_call.id), false);
+    let return_safepoint = i32_type.const_int(u64::from(plan.function_return.id), false);
+    let cleanup_safepoint = i32_type.const_int(u64::from(plan.cleanup.id), false);
+    let result_slot = i32_type.const_int(u64::from(plan.result_slot), false);
+    let collect = i32_type.const_int(u64::from(COLLECT_FLAG), false);
+    let mut aggregate = i32_type.const_zero();
+
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        enter,
+        &[
+            runtime,
+            context_handle,
+            descriptor,
+            entry_safepoint.into(),
+            roots,
+            input_root_count.into(),
+            frame_out,
+        ],
+        aggregate,
+        "ogm66_native_frame_enter",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        safepoint,
+        &[
+            runtime,
+            context_handle,
+            frame_out,
+            before_safepoint.into(),
+            collect.into(),
+            roots,
+            input_root_count.into(),
+        ],
+        aggregate,
+        "ogm66_native_frame_safepoint_before_call",
+    )?;
+    let capability_identity = i64_type.const_int(
+        plan.capability_identity
+            .context("host-call capability identity missing")?,
+        false,
+    );
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        context_call,
+        &[
+            runtime,
+            context_handle,
+            capability_identity.into(),
+            call_arguments,
+            arguments_len,
+            completion,
+        ],
+        aggregate,
+        "ogm66_context_host_call",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        publish_completion,
+        &[
+            runtime,
+            context_handle,
+            frame_out,
+            completion,
+            result_root,
+            result_slot.into(),
+            after_safepoint.into(),
+            return_safepoint.into(),
+            cleanup_safepoint.into(),
+        ],
+        aggregate,
+        "ogm66_publish_completion_and_return_root",
+    )?;
+    aggregate = call_llvm_helper(
+        &builder,
+        &context,
+        leave,
+        &[runtime, context_handle, frame_out],
+        aggregate,
+        "ogm66_native_frame_leave",
+    )?;
+    builder.build_return(Some(&aggregate))?;
+    module
+        .verify()
+        .map_err(|error| anyhow!("LLVM OGM-66 module verification failed: {error}"))?;
+
+    let array_type = context.i8_type().array_type(metadata_bytes.len() as u32);
+    let metadata = module.add_global(array_type, None, REENTRANT_HOST_CALL_METADATA_SYMBOL);
+    let constants = metadata_bytes
+        .iter()
+        .map(|byte| context.i8_type().const_int(u64::from(*byte), false))
+        .collect::<Vec<_>>();
+    metadata.set_initializer(&context.i8_type().const_array(&constants));
+    metadata.set_constant(true);
+    metadata.set_linkage(LlvmLinkage::External);
+    metadata.set_alignment(8);
+    machine
+        .write_to_file(&module, FileType::Object, path)
+        .map_err(|error| {
+            anyhow!(
+                "write LLVM OGM-66 host-call object {}: {error}",
                 path.display()
             )
         })?;
@@ -4883,6 +5525,37 @@ mod tests {
     }
 
     #[test]
+    fn static_host_call_plan_serializes_abi_18_capability_identity_and_gc_maps() {
+        let function = lower_fixture(include_str!("../fixtures/ogm66-native-host-call.json"));
+        let plan = build_reentrant_host_call_codegen_plan(&function).unwrap();
+        assert!(plan.is_host_call);
+        assert!(!plan.is_construct);
+        assert_eq!(plan.capability.as_deref(), Some("native.host.echo"));
+        assert_eq!(
+            plan.capability_identity,
+            Some(ogma_embedding::stable_host_capability_identity(
+                "native.host.echo"
+            ))
+        );
+        assert_eq!(plan.arguments, vec!["arg"]);
+        assert_eq!(plan.root_slot_count, 2);
+        assert_eq!(plan.entry.live_slots.len(), 1);
+        assert_eq!(plan.after_call.live_slots.len(), 1);
+        assert_eq!(plan.cleanup.live_slots, Vec::<u32>::new());
+        assert_eq!(plan.ordered_safepoints.len(), 5);
+
+        let bytes = reentrant_call_metadata_bytes(&plan).unwrap();
+        assert_eq!(bytes.len(), 240);
+        assert_eq!(&bytes[..8], b"OGM66H01");
+        assert_eq!(read_u32(&bytes, 8), 240);
+        assert_eq!(read_u32(&bytes, 12), NATIVE_ROOT_PROTOCOL_VERSION);
+        assert_eq!(
+            u64::from_le_bytes(bytes[232..240].try_into().unwrap()),
+            plan.capability_identity.unwrap()
+        );
+    }
+
+    #[test]
     fn reentrant_call_metadata_serializes_the_verified_core_ir_maps_and_slots() {
         let function = lower_fixture(include_str!("../fixtures/ogm66-native-js-call.json"));
         let plan = build_reentrant_call_codegen_plan(&function).unwrap();
@@ -5158,6 +5831,101 @@ mod tests {
                     .sum::<usize>()
                     >= expected_imports.len()
             );
+        }
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn host_call_emitters_export_the_abi_18_registry_adapter_and_are_deterministic() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+        use std::collections::BTreeSet;
+
+        let function = lower_fixture(include_str!("../fixtures/ogm66-native-host-call.json"));
+        let directory =
+            std::env::temp_dir().join(format!("ogma-ogm66-host-call-emit-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let cases = [
+            (
+                "cranelift",
+                directory.join("host-call-cranelift.o"),
+                directory.join("host-call-cranelift-repeat.o"),
+                emit_reentrant_host_call_cranelift as fn(&NativeFunction, &Path) -> Result<()>,
+            ),
+            (
+                "llvm",
+                directory.join("host-call-llvm.o"),
+                directory.join("host-call-llvm-repeat.o"),
+                emit_reentrant_host_call_llvm as fn(&NativeFunction, &Path) -> Result<()>,
+            ),
+        ];
+        let expected_imports = BTreeSet::from([
+            "ogma_native_frame_enter".to_owned(),
+            "ogma_native_frame_leave".to_owned(),
+            "ogma_native_frame_safepoint".to_owned(),
+            "ogma_ogm66_context_host_call_adapter".to_owned(),
+            REENTRANT_CALL_PUBLISH_SYMBOL.to_owned(),
+        ]);
+        for (backend, path, repeated, emit) in cases {
+            emit(&function, &path)
+                .unwrap_or_else(|error| panic!("{backend} host-call emission: {error:#}"));
+            emit(&function, &repeated)
+                .unwrap_or_else(|error| panic!("{backend} repeated host-call emission: {error:#}"));
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(
+                bytes,
+                std::fs::read(&repeated).unwrap(),
+                "{backend} ABI 1.8 host-call object must be deterministic"
+            );
+            let object = object::File::parse(bytes.as_slice()).unwrap();
+            let expected_format = if cfg!(target_os = "windows") {
+                object::BinaryFormat::Coff
+            } else if cfg!(target_os = "macos") {
+                object::BinaryFormat::MachO
+            } else {
+                object::BinaryFormat::Elf
+            };
+            assert_eq!(object.format(), expected_format);
+            let normalize = |name: &str| {
+                if object.format() == object::BinaryFormat::MachO {
+                    name.strip_prefix('_').unwrap_or(name).to_owned()
+                } else {
+                    name.to_owned()
+                }
+            };
+            let undefined = object
+                .symbols()
+                .filter(|symbol| symbol.is_undefined())
+                .filter_map(|symbol| symbol.name().ok())
+                .filter(|name| !name.is_empty())
+                .map(normalize)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                undefined, expected_imports,
+                "{backend} host-call ABI imports"
+            );
+            let defined = object
+                .symbols()
+                .filter(|symbol| !symbol.is_undefined())
+                .filter_map(|symbol| symbol.name().ok())
+                .map(normalize)
+                .collect::<BTreeSet<_>>();
+            assert!(defined.contains(REENTRANT_HOST_CALL_ENTRY_SYMBOL));
+            assert!(defined.contains(REENTRANT_HOST_CALL_METADATA_SYMBOL));
+            assert!(!object.sections().collect::<Vec<_>>().is_empty());
+            assert!(
+                object
+                    .sections()
+                    .map(|section| section.relocations().count())
+                    .sum::<usize>()
+                    >= expected_imports.len(),
+                "{backend} host-call object must retain all Runtime adapter relocations"
+            );
+            let metadata = reentrant_call_metadata_bytes(
+                &build_reentrant_host_call_codegen_plan(&function).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(metadata.len(), 240);
+            assert_eq!(&metadata[..8], b"OGM66H01");
         }
         let _ = std::fs::remove_dir_all(directory);
     }

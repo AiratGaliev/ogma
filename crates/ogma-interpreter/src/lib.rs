@@ -21,6 +21,7 @@ pub use vm::{
     ExecutionOptions, ExecutionPollError, ExecutionReport, Host, HostCallCompletion,
     HostCallContext, HostCallRoot, HostError, InstructionLocation, InterpreterError,
     ModuleBindingLink, NativeExecutionPollError, NoHost, ScopedHostValue,
+    stable_host_capability_identity,
 };
 
 #[cfg(any(debug_assertions, feature = "debugger"))]

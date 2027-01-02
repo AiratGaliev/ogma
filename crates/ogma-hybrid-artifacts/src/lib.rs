@@ -3491,7 +3491,7 @@ mod tests {
                 "1.0.0",
                 1,
                 3,
-                7,
+                8,
                 BTreeSet::from([target.clone()]),
                 requirements.clone(),
                 BTreeSet::new(),
@@ -3645,7 +3645,7 @@ mod tests {
                 "1.0.0",
                 1,
                 3,
-                7,
+                8,
                 BTreeSet::from([target_lexicon::HOST.to_string()]),
                 BTreeSet::from(["native.crypto.digest".to_owned()]),
                 BTreeSet::new(),
@@ -3676,7 +3676,7 @@ mod tests {
                 "1.0.0",
                 1,
                 3,
-                7,
+                8,
                 BTreeSet::from([target_lexicon::HOST.to_string()]),
                 BTreeSet::from(["native.crypto.dev-only".to_owned()]),
                 BTreeSet::new(),
@@ -4808,9 +4808,9 @@ mod tests {
                 .contains("does not match application target")
         );
         let mut wrong_abi = input.clone();
-        // Runtime ABI 1.7 is current; a manifest requiring 1.8 must remain
-        // fail-closed even when all providers advertise support through 1.7.
-        wrong_abi.runtime_abi.minimum_minor = 8;
+        // Runtime ABI 1.8 is current; requiring 1.9 must remain fail-closed
+        // even when all providers advertise support through 1.8.
+        wrong_abi.runtime_abi.minimum_minor = 9;
         assert!(
             build_manifest(wrong_abi)
                 .unwrap_err()

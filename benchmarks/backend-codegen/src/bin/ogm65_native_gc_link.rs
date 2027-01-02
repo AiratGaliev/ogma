@@ -67,6 +67,19 @@ fn lower_native_reentrant_call_fixture() -> Result<NativeFunction> {
     }
 }
 
+fn lower_native_reentrant_host_call_fixture() -> Result<NativeFunction> {
+    let document = parse_and_verify(include_str!("../../fixtures/ogm66-native-host-call.json"))
+        .map_err(|diagnostics| {
+            anyhow::anyhow!("verify OGM-66 native host-call Core IR fixture: {diagnostics:?}")
+        })?;
+    match lower_function(&document)? {
+        LoweringDecision::Native { function } => Ok(*function),
+        LoweringDecision::PortableFallback { reasons } => {
+            anyhow::bail!("OGM-66 static host-call fixture did not lower natively: {reasons:?}")
+        }
+    }
+}
+
 fn lower_native_reentrant_construct_fixture() -> Result<NativeFunction> {
     let document = parse_and_verify(include_str!(
         "../../fixtures/ogm66-native-js-construct.json"
@@ -164,6 +177,7 @@ struct HybridManifestObjects<'a> {
     property_write: &'a Path,
     transition: &'a Path,
     construct: &'a Path,
+    host_call: &'a Path,
 }
 
 fn build_hybrid_manifest(
@@ -363,6 +377,12 @@ fn build_hybrid_manifest(
             objects.construct.display()
         )
     })?;
+    let host_call_object_bytes = fs::read(objects.host_call).with_context(|| {
+        format!(
+            "read native host-call object {}",
+            objects.host_call.display()
+        )
+    })?;
 
     let mut module_graph = ModuleGraphInput::default();
     let node_module = initial_node_module_definition("module", &["isBuiltin".to_owned()])?;
@@ -390,6 +410,24 @@ fn build_hybrid_manifest(
         from: "application".to_owned(),
         specifier: "ogma:runtime.native-interpreter-transition".to_owned(),
         imported_names: BTreeSet::from(["call".to_owned(), "construct".to_owned()]),
+    });
+    let native_host_call_module = HostModuleDefinition::host(
+        "ogma:runtime.native-host-capability-call",
+        "1.0.0",
+        BTreeSet::new(),
+        BTreeSet::from(["call".to_owned()]),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    module_graph
+        .roots
+        .insert(native_host_call_module.specifier.clone());
+    module_graph.modules.push(native_host_call_module);
+    module_graph.native_module_references.push(ModuleReference {
+        from: "application".to_owned(),
+        specifier: "ogma:runtime.native-host-capability-call".to_owned(),
+        imported_names: BTreeSet::from(["call".to_owned()]),
     });
 
     let abi = ogma_embedding::ogma_abi_version();
@@ -512,7 +550,8 @@ fn build_hybrid_manifest(
                 | ogma_embedding::FEATURE_NATIVE_EXECUTION_POLLS
                 | ogma_embedding::FEATURE_PROPERTY_READS
                 | ogma_embedding::FEATURE_PROPERTY_WRITES
-                | ogma_embedding::FEATURE_EXECUTION_CONSTRUCTS,
+                | ogma_embedding::FEATURE_EXECUTION_CONSTRUCTS
+                | ogma_embedding::FEATURE_HOST_CAPABILITY_CALLS,
         },
         feature_flags: BTreeSet::new(),
         runtime_component_profile: None,
@@ -543,6 +582,11 @@ fn build_hybrid_manifest(
                 relative_path: "ogma-native-interpreter-construct.o".to_owned(),
                 bytes: construct_object_bytes,
             },
+            NativeObjectInput {
+                id: "ogm66-native-host-call".to_owned(),
+                relative_path: "ogma-native-host-call.o".to_owned(),
+                bytes: host_call_object_bytes,
+            },
         ],
         native_module_entries: vec![
             NativeModuleEntryRecord {
@@ -560,6 +604,14 @@ fn build_hybrid_manifest(
                 symbol: native_gc_codegen::REENTRANT_CONSTRUCT_ENTRY_SYMBOL.to_owned(),
                 calling_convention: "C".to_owned(),
                 signature: "ogma.runtime.native-interpreter-construct.v1".to_owned(),
+            },
+            NativeModuleEntryRecord {
+                module_id: "ogma:runtime.native-host-capability-call".to_owned(),
+                object_id: "ogm66-native-host-call".to_owned(),
+                export_name: "call".to_owned(),
+                symbol: native_gc_codegen::REENTRANT_HOST_CALL_ENTRY_SYMBOL.to_owned(),
+                calling_convention: "C".to_owned(),
+                signature: "ogma.runtime.native-host-capability-call.v1".to_owned(),
             },
         ],
         portable_artifacts,
@@ -756,6 +808,7 @@ struct NativeCandidateObjects<'a> {
     property_write: &'a Path,
     transition: &'a Path,
     construct: &'a Path,
+    host_call: &'a Path,
     execution: &'a Path,
 }
 
@@ -794,6 +847,8 @@ fn link_and_run_host(
         .arg(format!("link-arg={}", objects.transition.display()))
         .arg("-C")
         .arg(format!("link-arg={}", objects.construct.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", objects.host_call.display()))
         .arg("-C")
         .arg(format!("link-arg={}", objects.execution.display()));
     let build = command
@@ -859,6 +914,7 @@ fn link_and_run_host(
     ensure!(
         stdout.contains("OGM65_NATIVE_GC_OK")
             && stdout.contains("OGM66_NATIVE_CONSTRUCT_OK")
+            && stdout.contains("OGM66_NATIVE_HOST_CALL_OK")
             && stdout.contains("OGM66_NATIVE_INTERPRETER_OK")
             && stdout.contains("OGM67_NATIVE_EXECUTION_OK")
             && stdout.contains("OGM68_HYBRID_RUNTIME_OK"),
@@ -888,6 +944,8 @@ fn emit_candidate(
     let transition_repeated_path = backend_dir.join("ogma-native-interpreter-transition-repeat.o");
     let construct_object_path = backend_dir.join("ogma-native-interpreter-construct.o");
     let construct_repeated_path = backend_dir.join("ogma-native-interpreter-construct-repeat.o");
+    let host_call_object_path = backend_dir.join("ogma-native-host-call.o");
+    let host_call_repeated_path = backend_dir.join("ogma-native-host-call-repeat.o");
     let cfg_function = lower_native_gc_join_fixture()?;
     let property_function = lower_native_gc_property_fixture()?;
     let property_plan = native_gc_codegen::build_codegen_plan(&property_function)?;
@@ -899,6 +957,9 @@ fn emit_candidate(
     let construct_function = lower_native_reentrant_construct_fixture()?;
     let construct_plan =
         native_gc_codegen::build_reentrant_construct_codegen_plan(&construct_function)?;
+    let host_call_function = lower_native_reentrant_host_call_fixture()?;
+    let host_call_plan =
+        native_gc_codegen::build_reentrant_host_call_codegen_plan(&host_call_function)?;
     let execution_function = lower_native_execution_loop_fixture()?;
 
     let execution_object_path = backend_dir.join("ogma-native-execution-polls.o");
@@ -948,6 +1009,16 @@ fn emit_candidate(
                 &construct_repeated_path,
             )
             .context("repeat Cranelift OGM-66 standard construction object emission")?;
+            native_gc_codegen::emit_reentrant_host_call_cranelift(
+                &host_call_function,
+                &host_call_object_path,
+            )
+            .context("emit Cranelift OGM-66 ABI 1.8 static host-call object")?;
+            native_gc_codegen::emit_reentrant_host_call_cranelift(
+                &host_call_function,
+                &host_call_repeated_path,
+            )
+            .context("repeat Cranelift OGM-66 static host-call object emission")?;
             native_execution_codegen::emit_cranelift(&execution_function, &execution_object_path)
                 .context("emit Cranelift OGM-67 native execution polling object")?;
             native_execution_codegen::emit_cranelift(&execution_function, &execution_repeated_path)
@@ -990,6 +1061,16 @@ fn emit_candidate(
                 &construct_repeated_path,
             )
             .context("repeat LLVM OGM-66 standard construction object emission")?;
+            native_gc_codegen::emit_reentrant_host_call_llvm(
+                &host_call_function,
+                &host_call_object_path,
+            )
+            .context("emit LLVM OGM-66 ABI 1.8 static host-call object")?;
+            native_gc_codegen::emit_reentrant_host_call_llvm(
+                &host_call_function,
+                &host_call_repeated_path,
+            )
+            .context("repeat LLVM OGM-66 static host-call object emission")?;
             native_execution_codegen::emit_llvm(&execution_function, &execution_object_path)
                 .context("emit LLVM OGM-67 native execution polling object")?;
             native_execution_codegen::emit_llvm(&execution_function, &execution_repeated_path)
@@ -1034,6 +1115,12 @@ fn emit_candidate(
         construct_object_bytes == construct_repeated_bytes,
         "{backend} OGM-66 standard construction object emission is not deterministic"
     );
+    let host_call_object_bytes = fs::read(&host_call_object_path)?;
+    let host_call_repeated_bytes = fs::read(&host_call_repeated_path)?;
+    ensure!(
+        host_call_object_bytes == host_call_repeated_bytes,
+        "{backend} OGM-66 static host-call object emission is not deterministic"
+    );
     let execution_object_bytes = fs::read(&execution_object_path)?;
     let execution_repeated_bytes = fs::read(&execution_repeated_path)?;
     ensure!(
@@ -1071,11 +1158,56 @@ fn emit_candidate(
     let construct_object_crc32 = format!("{:08x}", crc32fast::hash(&construct_object_bytes));
     let (construct_sections, construct_symbols, construct_relocations, construct_required_symbols) =
         reentrant_construct_object_inventory(&construct_object_path)?;
+    let host_call_object_crc32 = format!("{:08x}", crc32fast::hash(&host_call_object_bytes));
+    let (host_call_sections, host_call_symbols, host_call_relocations, host_call_required_symbols) =
+        object_inventory_with_symbols(
+            &host_call_object_path,
+            BTreeSet::from([
+                "ogma_native_frame_enter".to_owned(),
+                "ogma_native_frame_leave".to_owned(),
+                "ogma_native_frame_safepoint".to_owned(),
+                "ogma_ogm66_context_host_call_adapter".to_owned(),
+                "ogma_ogm66_publish_completion_root".to_owned(),
+            ]),
+            native_gc_codegen::REENTRANT_HOST_CALL_ENTRY_SYMBOL,
+            native_gc_codegen::REENTRANT_HOST_CALL_METADATA_SYMBOL,
+        )?;
     let execution_object_crc32 = format!("{:08x}", crc32fast::hash(&execution_object_bytes));
     let (execution_sections, execution_symbols, execution_relocations, execution_required_symbols) =
         execution_object_inventory(&execution_object_path)?;
     let execution_plan = native_execution_codegen::build_codegen_plan(&execution_function)?;
     let execution_metadata_size = native_execution_codegen::metadata_bytes(&execution_plan).len();
+    let host_call_metadata_size =
+        native_gc_codegen::reentrant_call_metadata_bytes(&host_call_plan)?.len();
+    let host_call_safepoints = host_call_plan
+        .ordered_safepoints
+        .iter()
+        .map(|map| json!({"id": map.id, "live_slots": map.live_slots}))
+        .collect::<Vec<_>>();
+    let host_call_evidence = json!({
+        "object_file": host_call_object_path.display().to_string(),
+        "object_size_bytes": host_call_object_bytes.len(),
+        "object_crc32": host_call_object_crc32,
+        "object_sections": host_call_sections,
+        "object_symbols": host_call_symbols,
+        "object_relocations": host_call_relocations,
+        "required_runtime_symbols": host_call_required_symbols,
+        "deterministic_reemission": true,
+        "metadata_bytes": host_call_metadata_size,
+        "function_id": host_call_plan.function_id,
+        "operation_id": host_call_plan.operation_id,
+        "capability": host_call_plan.capability,
+        "capability_identity": host_call_plan.capability_identity,
+        "arguments": host_call_plan.arguments,
+        "result": host_call_plan.result,
+        "result_slot": host_call_plan.result_slot,
+        "root_slot_count": host_call_plan.root_slot_count,
+        "entry_root_count": host_call_plan.entry.live_slots.len(),
+        "live_root_slots": host_call_plan.entry.live_slots,
+        "result_root_slots": host_call_plan.after_call.live_slots,
+        "safepoints": host_call_safepoints,
+        "runtime_execution": "passed"
+    });
 
     let codegen_plan = native_gc_codegen::build_codegen_plan(function)?;
     let metadata_size = native_gc_codegen::metadata_bytes(&codegen_plan)?.len();
@@ -1137,6 +1269,7 @@ fn emit_candidate(
                 property_write: &property_write_object_path,
                 transition: &transition_object_path,
                 construct: &construct_object_path,
+                host_call: &host_call_object_path,
             },
         )?;
     let (host, host_stdout) = link_and_run_host(
@@ -1148,6 +1281,7 @@ fn emit_candidate(
             property_write: &property_write_object_path,
             transition: &transition_object_path,
             construct: &construct_object_path,
+            host_call: &host_call_object_path,
             execution: &execution_object_path,
         },
         &hybrid_manifest_path,
@@ -1159,6 +1293,7 @@ fn emit_candidate(
     fs::remove_file(&property_write_repeated_path).ok();
     fs::remove_file(&transition_repeated_path).ok();
     fs::remove_file(&construct_repeated_path).ok();
+    fs::remove_file(&host_call_repeated_path).ok();
     fs::remove_file(&execution_repeated_path).ok();
     let property_write_evidence = json!({
         "object_file": property_write_object_path.display().to_string(),
@@ -1304,6 +1439,7 @@ fn emit_candidate(
         "ogm66_construct_result_root_slots": construct_plan.after_call.live_slots,
         "ogm66_construct_safepoints": construct_plan.ordered_safepoints.iter().map(|map| json!({"id":map.id,"live_slots":map.live_slots})).collect::<Vec<_>>(),
         "ogm66_construct_runtime_execution": "passed",
+        "ogm66_native_host_call": host_call_evidence,
         "ogm67_execution_object_file": execution_object_path.display().to_string(),
         "ogm67_execution_object_size_bytes": execution_object_bytes.len(),
         "ogm67_execution_object_crc32": execution_object_crc32,

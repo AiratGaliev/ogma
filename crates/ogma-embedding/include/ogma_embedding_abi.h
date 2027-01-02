@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define OGMA_ABI_MAJOR 1u
-#define OGMA_ABI_MINOR 7u
+#define OGMA_ABI_MINOR 8u
 #define OGMA_ABI_PATCH 0u
 #define OGMA_HOST_DESCRIPTOR_VERSION 1u
 
@@ -26,6 +26,7 @@ extern "C" {
 #define OGMA_FEATURE_PROPERTY_READS          (UINT64_C(1) << 9)
 #define OGMA_FEATURE_PROPERTY_WRITES         (UINT64_C(1) << 10)
 #define OGMA_FEATURE_EXECUTION_CONSTRUCTS    (UINT64_C(1) << 11)
+#define OGMA_FEATURE_HOST_CAPABILITY_CALLS   (UINT64_C(1) << 12)
 #define OGMA_MAX_PROPERTY_KEY_BYTES          4096u
 #define OGMA_NATIVE_ROOT_PROTOCOL_VERSION 1u
 #define OGMA_NATIVE_SAFEPOINT_COLLECT      (1u << 0)
@@ -204,6 +205,14 @@ OgmaStatus ogma_context_call(
     OgmaContextHandle context,
     OgmaHandle callee,
     OgmaHandle this_value,
+    const OgmaHandle *arguments,
+    size_t arguments_len,
+    OgmaExecutionCompletionV1 *out_completion);
+/* ABI 1.8: invoke a static host capability through the active Runtime registry. */
+OgmaStatus ogma_context_host_call(
+    const OgmaRuntime *runtime,
+    OgmaContextHandle context,
+    uint64_t capability_identity,
     const OgmaHandle *arguments,
     size_t arguments_len,
     OgmaExecutionCompletionV1 *out_completion);

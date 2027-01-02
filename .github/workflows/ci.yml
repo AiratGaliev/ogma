@@ -4006,6 +4006,7 @@ jobs:
                   "ogm52-native-property-write",
                   "ogm66-native-transition",
                   "ogm66-native-construct",
+                  "ogm66-native-host-call",
               }
               for native_object in manifest["native_objects"]:
                   object_path = manifest_path.parent / native_object["relative_path"]
@@ -4049,6 +4050,46 @@ jobs:
                   "standard_new=true", "prototype=true", "primitive_return=true",
                   "object_return=true", "throw=true", "non_constructor_type_error=true",
                   "collection_during_constructor=true", "native_frames_after=0",
+              ):
+                  assert evidence in item["host_stdout"]
+              host_call_report = item["ogm66_native_host_call"]
+              host_call_object = objects["ogm66-native-host-call"]
+              assert Path(host_call_report["object_file"]).name == host_call_object["relative_path"]
+              assert host_call_report["object_size_bytes"] == host_call_object["size_bytes"]
+              assert host_call_report["object_size_bytes"] > 0
+              assert host_call_report["object_sections"] > 0
+              assert host_call_report["object_symbols"] > 0
+              assert host_call_report["object_relocations"] >= 5
+              assert host_call_report["deterministic_reemission"] is True
+              assert host_call_report["metadata_bytes"] == 240
+              assert host_call_report["function_id"] > 0
+              assert host_call_report["operation_id"] == "host_echo"
+              assert host_call_report["capability"] == "native.host.echo"
+              assert host_call_report["capability_identity"] > 0
+              assert host_call_report["arguments"] == ["arg"]
+              assert host_call_report["result"] == "result"
+              assert host_call_report["root_slot_count"] == 2
+              assert host_call_report["entry_root_count"] == 1
+              assert len(host_call_report["live_root_slots"]) == 1
+              assert len(host_call_report["result_root_slots"]) == 1
+              assert len(host_call_report["safepoints"]) == 5
+              assert host_call_report["safepoints"][0]["live_slots"] == host_call_report["live_root_slots"]
+              assert host_call_report["safepoints"][1]["live_slots"] == host_call_report["live_root_slots"]
+              assert host_call_report["safepoints"][2]["live_slots"] == host_call_report["result_root_slots"]
+              assert host_call_report["safepoints"][3]["live_slots"] == host_call_report["result_root_slots"]
+              assert host_call_report["safepoints"][4]["live_slots"] == []
+              assert set(host_call_report["required_runtime_symbols"]) == {
+                  "ogma_native_frame_enter",
+                  "ogma_native_frame_leave",
+                  "ogma_native_frame_safepoint",
+                  "ogma_ogm66_context_host_call_adapter",
+                  "ogma_ogm66_publish_completion_root",
+              }
+              assert host_call_report["runtime_execution"] == "passed"
+              assert "OGM66_NATIVE_HOST_CALL_OK" in item["host_stdout"]
+              for evidence in (
+                  "capability=native.host.echo", "result=42", "forced_collection=true",
+                  "argument_rooted_across_gc=true", "completion=return", "native_frames_after=0",
               ):
                   assert evidence in item["host_stdout"]
               property_read_report = item["ogm66_property_read"]
@@ -4115,6 +4156,19 @@ jobs:
                   "calling_convention": "C",
                   "signature": "ogma.runtime.native-interpreter-construct.v1",
               }
+              host_call_entries = [
+                  entry for entry in manifest["native_module_entries"]
+                  if entry["module_id"] == "ogma:runtime.native-host-capability-call"
+              ]
+              assert len(host_call_entries) == 1
+              assert host_call_entries[0] == {
+                  "module_id": "ogma:runtime.native-host-capability-call",
+                  "object_id": "ogm66-native-host-call",
+                  "export_name": "call",
+                  "symbol": "ogma_ogm66_native_host_call_probe",
+                  "calling_convention": "C",
+                  "signature": "ogma.runtime.native-host-capability-call.v1",
+              }
               modules = {module["specifier"]: module for module in manifest["module_graph"]["included_modules"]}
               assert "node:module" in modules
               assert "node:module" in manifest["module_graph"]["roots"]
@@ -4126,6 +4180,15 @@ jobs:
                   and reference["specifier"] == "node:module"
                   and "isBuiltin" in reference["imported_names"]
                   for reference in manifest["module_graph"]["runtime_imports"]
+              )
+              host_call_module = modules["ogma:runtime.native-host-capability-call"]
+              assert host_call_module["kind"] == "host"
+              assert "call" in host_call_module["exports"]
+              assert "ogma:runtime.native-host-capability-call" in manifest["module_graph"]["roots"]
+              assert any(
+                  reference["specifier"] == "ogma:runtime.native-host-capability-call"
+                  and "call" in reference["imported_names"]
+                  for reference in manifest["module_graph"]["native_module_references"]
               )
               transition_module = modules["ogma:runtime.native-interpreter-transition"]
               assert transition_module["kind"] == "host"

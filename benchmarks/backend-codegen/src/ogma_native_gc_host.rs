@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result, ensure};
 use core_ir_lowering::{LoweringDecision, NativeFunction, lower_function};
 use native_gc_codegen::{
     NativeReentrantCallPlan, build_reentrant_call_codegen_plan,
-    build_reentrant_construct_codegen_plan,
+    build_reentrant_construct_codegen_plan, build_reentrant_host_call_codegen_plan,
 };
 use ogma_compiler::compile_to_bytecode;
 use ogma_core_ir::parse_and_verify;
@@ -27,7 +27,7 @@ use ogma_embedding::{
     OgmaCompletion, OgmaContextHandle, OgmaExecutionCompletionV1, OgmaHandle,
     OgmaHostFunctionDescriptor, OgmaNativeFrameDescriptorV1, OgmaNativeFrameHandle,
     OgmaNativeRootSlotV1, OgmaNativeSafepointMapV1, OgmaRuntime, OgmaStatus, SIGNATURE_GENERIC,
-    SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call,
+    SIGNATURE_ID_GENERIC, Value, ogma_abi_version, ogma_context_call, ogma_context_host_call,
     ogma_context_collect_unrooted, ogma_context_construct, ogma_context_create_number,
     ogma_context_create_object, ogma_context_get_number, ogma_context_get_property,
     ogma_context_release_value, ogma_context_set_property, ogma_native_frame_enter,
@@ -58,6 +58,9 @@ const OGM65_NATIVE_GC_ENTRY_SYMBOL: &str = "ogma_ogm65_gc_probe";
 
 const OGM66_TRANSITION_SOURCE: &str =
     include_str!("../sources/ogm66-native-transition-consumer.js");
+
+const OGM66_HOST_CALL_SOURCE: &str =
+    "function runOgm66NativeHostCall(bridge) { return bridge(31); }";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1458,6 +1461,7 @@ impl NativeTransitionCallbackState {
 unsafe extern "C" {
     static ogma_ogm66_native_call_metadata: [u8; 232];
     static ogma_ogm66_native_construct_metadata: [u8; 232];
+    static ogma_ogm66_native_host_call_metadata: [u8; 240];
 
     fn ogma_ogm66_native_construct_probe(
         runtime: *const c_void,
@@ -1481,6 +1485,18 @@ unsafe extern "C" {
         frame_out: *mut OgmaNativeFrameHandle,
         callee: *const OgmaHandle,
         this_value: *const OgmaHandle,
+        arguments: *const OgmaHandle,
+        arguments_len: u64,
+        completion: *mut OgmaExecutionCompletionV1,
+        result_root: *mut OgmaNativeRootSlotV1,
+    ) -> OgmaStatus;
+
+    fn ogma_ogm66_native_host_call_probe(
+        runtime: *const c_void,
+        context: *const OgmaContextHandle,
+        descriptor: *const OgmaNativeFrameDescriptorV1,
+        roots: *mut OgmaNativeRootSlotV1,
+        frame_out: *mut OgmaNativeFrameHandle,
         arguments: *const OgmaHandle,
         arguments_len: u64,
         completion: *mut OgmaExecutionCompletionV1,
@@ -1600,6 +1616,43 @@ unsafe extern "C" fn ogma_ogm66_context_construct_adapter(
     status
 }
 
+/// Invoke a static HostFunctionRegistry capability from a generated native frame.
+///
+/// The stable identity is embedded in verified Core IR and resolved through the
+/// active Context's canonical registry by ABI 1.8. Arguments are borrowed from
+/// the exact native frame roots published before this call.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ogma_ogm66_context_host_call_adapter(
+    runtime: *const OgmaRuntime,
+    context: *const OgmaContextHandle,
+    capability_identity: u64,
+    arguments: *const OgmaHandle,
+    arguments_len: u64,
+    completion: *mut OgmaExecutionCompletionV1,
+) -> OgmaStatus {
+    if runtime.is_null() || context.is_null() || completion.is_null() || capability_identity == 0 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    let Ok(arguments_len) = usize::try_from(arguments_len) else {
+        return OgmaStatus::INVALID_ARGUMENT;
+    };
+    if arguments_len > 8 || (arguments_len != 0 && arguments.is_null()) {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // SAFETY: the generated entry forwards callback-scoped arguments and the
+    // active Context that owns the current C host callback.
+    unsafe {
+        ogma_context_host_call(
+            runtime,
+            *context,
+            capability_identity,
+            arguments,
+            arguments_len,
+            completion,
+        )
+    }
+}
+
 /// Publish a callback-scoped Runtime completion handle into its exact native result slot.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ogma_ogm66_publish_completion_root(
@@ -1707,6 +1760,49 @@ unsafe extern "C-unwind" fn native_construct_collect_callback(
     OgmaStatus::OK
 }
 
+unsafe extern "C-unwind" fn native_host_call_echo_callback(
+    runtime: *const OgmaRuntime,
+    context: OgmaContextHandle,
+    arguments: *const OgmaHandle,
+    arguments_len: usize,
+    out_completion: *mut OgmaCompletion,
+    _user_data: *mut c_void,
+) -> OgmaStatus {
+    if runtime.is_null() || arguments.is_null() || out_completion.is_null() || arguments_len != 1 {
+        return OgmaStatus::INVALID_ARGUMENT;
+    }
+    // The caller's native root map keeps the boxed input live across this
+    // collection, even though the reentrant C callback owns no persistent root.
+    let mut input = 0.0;
+    // SAFETY: the single argument is callback-scoped and the native shadow frame
+    // published its exact slot before entering ABI 1.8.
+    let status = unsafe { ogma_context_get_number(runtime, context, *arguments, &mut input) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: collection runs inside the active host callback while native input
+    // roots are published by the generated frame.
+    let status = unsafe { ogma_context_collect_unrooted(runtime, context) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    let mut value = OgmaHandle::default();
+    // SAFETY: allocate the callback result after collection.
+    let status = unsafe { ogma_context_create_number(runtime, context, input + 11.0, &mut value) };
+    if status != OgmaStatus::OK {
+        return status;
+    }
+    // SAFETY: caller provided writable completion storage.
+    unsafe {
+        out_completion.write(OgmaCompletion {
+            kind: COMPLETION_NORMAL,
+            reserved: 0,
+            value,
+        })
+    };
+    OgmaStatus::OK
+}
+
 unsafe extern "C-unwind" fn native_transition_callback(
     runtime: *const OgmaRuntime,
     context: OgmaContextHandle,
@@ -1722,22 +1818,29 @@ unsafe extern "C-unwind" fn native_transition_callback(
     // provides callback-scoped handles for the exact Core IR call-boundary signature.
     let state = unsafe { &*user_data.cast::<NativeTransitionCallbackState>() };
     let plan = &state.plan;
-    let expected_arguments = plan.arguments.len() + if plan.is_construct { 1 } else { 2 };
+    let argument_offset = if plan.is_host_call {
+        0
+    } else if plan.is_construct {
+        1
+    } else {
+        2
+    };
+    let expected_arguments = plan.arguments.len() + argument_offset;
     if arguments_len != expected_arguments {
         return OgmaStatus::INVALID_ARGUMENT;
     }
     // SAFETY: the dispatcher supplies callback-scoped readable argument handles.
     let arguments = unsafe { std::slice::from_raw_parts(arguments, arguments_len) };
-    let callee = arguments[0];
-    // The native construction adapter uses a call-shaped machine ABI, but the
-    // semantic input is [constructor, ...args]; constructor also occupies the
-    // internal newTarget register without adding a second GC root.
-    let this_value = if plan.is_construct {
+    let callee = if plan.is_host_call { OgmaHandle::default() } else { arguments[0] };
+    // Native host.call has no callee/receiver inputs; construct uses its
+    // constructor as newTarget; call carries an explicit receiver.
+    let this_value = if plan.is_host_call {
+        OgmaHandle::default()
+    } else if plan.is_construct {
         callee
     } else {
         arguments[1]
     };
-    let argument_offset = if plan.is_construct { 1 } else { 2 };
     let call_arguments = &arguments[argument_offset..];
 
     let mut roots = Vec::with_capacity(plan.entry.live_slots.len());
@@ -1745,9 +1848,9 @@ unsafe extern "C-unwind" fn native_transition_callback(
         let Some(root) = plan.root_slots.iter().find(|root| root.slot == *slot) else {
             return OgmaStatus::INVALID_COMPLETION;
         };
-        let value = if root.value_id == plan.callee {
+        let value = if !plan.is_host_call && root.value_id == plan.callee {
             callee
-        } else if root.value_id == plan.this_value {
+        } else if !plan.is_host_call && root.value_id == plan.this_value {
             this_value
         } else if let Some(index) = plan.arguments.iter().position(|id| id == &root.value_id) {
             call_arguments[index]
@@ -1789,32 +1892,24 @@ unsafe extern "C-unwind" fn native_transition_callback(
         native_gc_codegen::invalid_probe_argument_count(plan.arguments.len());
     debug_assert_ne!(rejected_arguments_len as usize, plan.arguments.len());
     let rejected_status = unsafe {
-        if plan.is_construct {
+        if plan.is_host_call {
+            ogma_ogm66_native_host_call_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut rejected_frame, rejected_arguments,
+                rejected_arguments_len, &mut rejected_completion, &mut rejected_result_root,
+            )
+        } else if plan.is_construct {
             ogma_ogm66_native_construct_probe(
-                runtime.cast::<c_void>(),
-                &context,
-                &state.descriptor.descriptor,
-                roots.as_mut_ptr(),
-                &mut rejected_frame,
-                &callee,
-                &this_value,
-                rejected_arguments,
-                rejected_arguments_len,
-                &mut rejected_completion,
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut rejected_frame, &callee, &this_value,
+                rejected_arguments, rejected_arguments_len, &mut rejected_completion,
                 &mut rejected_result_root,
             )
         } else {
             ogma_ogm66_native_call_probe(
-                runtime.cast::<c_void>(),
-                &context,
-                &state.descriptor.descriptor,
-                roots.as_mut_ptr(),
-                &mut rejected_frame,
-                &callee,
-                &this_value,
-                rejected_arguments,
-                rejected_arguments_len,
-                &mut rejected_completion,
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut rejected_frame, &callee, &this_value,
+                rejected_arguments, rejected_arguments_len, &mut rejected_completion,
                 &mut rejected_result_root,
             )
         }
@@ -1829,32 +1924,24 @@ unsafe extern "C-unwind" fn native_transition_callback(
     // SAFETY: the plan-derived descriptor, exact entry roots, result-root record,
     // borrowed handles and completion storage outlive this synchronous native call.
     let status = unsafe {
-        if plan.is_construct {
+        if plan.is_host_call {
+            ogma_ogm66_native_host_call_probe(
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut frame, call_arguments.as_ptr(),
+                plan.arguments.len() as u64, &mut nested, &mut result_root,
+            )
+        } else if plan.is_construct {
             ogma_ogm66_native_construct_probe(
-                runtime.cast::<c_void>(),
-                &context,
-                &state.descriptor.descriptor,
-                roots.as_mut_ptr(),
-                &mut frame,
-                &callee,
-                &this_value,
-                call_arguments.as_ptr(),
-                plan.arguments.len() as u64,
-                &mut nested,
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut frame, &callee, &this_value,
+                call_arguments.as_ptr(), plan.arguments.len() as u64, &mut nested,
                 &mut result_root,
             )
         } else {
             ogma_ogm66_native_call_probe(
-                runtime.cast::<c_void>(),
-                &context,
-                &state.descriptor.descriptor,
-                roots.as_mut_ptr(),
-                &mut frame,
-                &callee,
-                &this_value,
-                call_arguments.as_ptr(),
-                plan.arguments.len() as u64,
-                &mut nested,
+                runtime.cast::<c_void>(), &context, &state.descriptor.descriptor,
+                roots.as_mut_ptr(), &mut frame, &callee, &this_value,
+                call_arguments.as_ptr(), plan.arguments.len() as u64, &mut nested,
                 &mut result_root,
             )
         }
@@ -1878,7 +1965,11 @@ unsafe extern "C-unwind" fn native_transition_callback(
                 out_completion.write(OgmaCompletion {
                     kind: COMPLETION_NORMAL,
                     reserved: 0,
-                    value: this_value,
+                    value: if plan.is_host_call {
+                        call_arguments.first().copied().unwrap_or_default()
+                    } else {
+                        this_value
+                    },
                 })
             };
             return OgmaStatus::OK;
@@ -1904,12 +1995,14 @@ fn validate_native_transition_metadata(
     // Both backend objects export distinct immutable metadata records for
     // the call and construction ABI; their safepoint layout is versioned equally.
     // SAFETY: the matching generated entry is linked with its exact metadata symbol.
-    let metadata = if plan.is_construct {
-        std::ptr::addr_of!(ogma_ogm66_native_construct_metadata)
+    let (metadata, metadata_len, expected_magic) = if plan.is_host_call {
+        (std::ptr::addr_of!(ogma_ogm66_native_host_call_metadata).cast::<u8>(), 240, b"OGM66H01".as_slice())
+    } else if plan.is_construct {
+        (std::ptr::addr_of!(ogma_ogm66_native_construct_metadata).cast::<u8>(), 232, b"OGM66C01".as_slice())
     } else {
-        std::ptr::addr_of!(ogma_ogm66_native_call_metadata)
+        (std::ptr::addr_of!(ogma_ogm66_native_call_metadata).cast::<u8>(), 232, b"OGM66R03".as_slice())
     };
-    let bytes = unsafe { std::slice::from_raw_parts(metadata.cast::<u8>(), 232) };
+    let bytes = unsafe { std::slice::from_raw_parts(metadata, metadata_len) };
     let read_u32 = |offset: usize| {
         u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("metadata u32"))
     };
@@ -1917,17 +2010,16 @@ fn validate_native_transition_metadata(
         u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("metadata u64"))
     };
     ensure!(
-        &bytes[..8]
-            == if plan.is_construct {
-                b"OGM66C01"
-            } else {
-                b"OGM66R03"
-            }
+        &bytes[..8] == expected_magic
     );
-    ensure!(read_u32(8) == 232 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
+    ensure!(read_u32(8) == metadata_len as u32 && read_u32(12) == NATIVE_ROOT_PROTOCOL_VERSION);
     ensure!(read_u64(16) == plan.function_id);
     ensure!(read_u32(24) == plan.root_slot_count);
     ensure!(read_u32(28) == 5);
+    if plan.is_host_call {
+        let identity = u64::from_le_bytes(bytes[232..240].try_into().expect("host capability identity"));
+        ensure!(Some(identity) == plan.capability_identity);
+    }
     ensure!(descriptor.descriptor.struct_size as usize == size_of::<OgmaNativeFrameDescriptorV1>());
     ensure!(descriptor.descriptor.protocol_version == NATIVE_ROOT_PROTOCOL_VERSION);
     ensure!(descriptor.descriptor.function_id == plan.function_id);
@@ -1955,6 +2047,18 @@ fn validate_native_transition_metadata(
         }
     }
     Ok(())
+}
+
+fn lower_ogm66_host_call_plan() -> Result<NativeReentrantCallPlan> {
+    let document = parse_and_verify(include_str!("../fixtures/ogm66-native-host-call.json"))
+        .map_err(|diagnostics| anyhow::anyhow!("verify OGM-66 Core IR host.call fixture: {diagnostics:?}"))?;
+    let function = match lower_function(&document)? {
+        LoweringDecision::Native { function } => *function,
+        LoweringDecision::PortableFallback { reasons } => anyhow::bail!(
+            "OGM-66 host.call fixture did not lower to a native plan: {reasons:?}"
+        ),
+    };
+    build_reentrant_host_call_codegen_plan(&function)
 }
 
 fn lower_ogm66_call_plan() -> Result<NativeReentrantCallPlan> {
@@ -2147,6 +2251,48 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         construct_module.exports.contains("construct"),
         "native interpreter-transition host module omits the construct export"
     );
+    let host_call_object = manifest
+        .native_objects
+        .iter()
+        .find(|item| item.id == "ogm66-native-host-call")
+        .context("hybrid manifest omits the ABI 1.8 host-capability-call object")?;
+    ensure!(
+        host_call_object.relative_path == "ogma-native-host-call.o",
+        "manifest OGM-66 host-call object does not match the linked object path"
+    );
+    let host_call_entry = manifest
+        .native_module_entries
+        .iter()
+        .find(|item| {
+            item.module_id == "ogma:runtime.native-host-capability-call"
+                && item.export_name == "call"
+                && item.object_id == "ogm66-native-host-call"
+                && item.symbol == "ogma_ogm66_native_host_call_probe"
+        })
+        .context("manifest does not bind ABI 1.8 host-call export to its linked entry point")?;
+    ensure!(
+        host_call_entry.calling_convention == "C"
+            && host_call_entry.signature == "ogma.runtime.native-host-capability-call.v1",
+        "ABI 1.8 native host-call entry metadata is incompatible"
+    );
+    let host_call_module = manifest
+        .module_graph
+        .included_modules
+        .iter()
+        .find(|item| item.specifier == "ogma:runtime.native-host-capability-call")
+        .context("hybrid manifest omits the ABI 1.8 native host-capability-call module")?;
+    ensure!(
+        host_call_module.exports.contains("call")
+            && manifest
+                .module_graph
+                .roots
+                .contains("ogma:runtime.native-host-capability-call")
+            && manifest.module_graph.native_module_references.iter().any(|reference| {
+                reference.specifier == "ogma:runtime.native-host-capability-call"
+                    && reference.imported_names.contains("call")
+            }),
+        "ABI 1.8 native host-call module is not rooted and referenced by its call export"
+    );
     let dynamic_fallback = manifest
         .functions
         .iter()
@@ -2191,6 +2337,14 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     ensure!(
         abi.features & FEATURE_EXECUTION_CONSTRUCTS != 0,
         "Runtime does not advertise native-to-interpreter JavaScript construction"
+    );
+    ensure!(
+        abi.features & ogma_embedding::FEATURE_HOST_CAPABILITY_CALLS != 0,
+        "Runtime does not advertise ABI 1.8 native host-capability calls"
+    );
+    ensure!(
+        abi.features & ogma_embedding::FEATURE_HOST_CAPABILITY_CALLS != 0,
+        "Runtime does not advertise ABI 1.8 native host-capability calls"
     );
     let native_execution_function = lower_native_execution_loop_function()?;
     let native_execution_metadata = validate_linked_execution_metadata(&native_execution_function)?;
@@ -2956,9 +3110,16 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let construct_plan = lower_ogm66_construct_plan()?;
     let construct_state = Box::new(NativeTransitionCallbackState::new(construct_plan));
     validate_native_transition_metadata(&construct_state.descriptor, &construct_state.plan)?;
+    let host_call_plan = lower_ogm66_host_call_plan()?;
+    let host_call_state = Box::new(NativeTransitionCallbackState::new(host_call_plan));
+    validate_native_transition_metadata(&host_call_state.descriptor, &host_call_state.plan)?;
     let transition_abi = ogma_abi_version();
-    ensure!(transition_abi.major == ABI_VERSION && transition_abi.minor >= ABI_MINOR);
+    ensure!(transition_abi.major == ABI_VERSION && transition_abi.minor >= 8);
     ensure!(size_of::<OgmaExecutionCompletionV1>() == 56);
+    ensure!(
+        host_call_state.plan.capability_identity
+            == Some(ogma_embedding::stable_host_capability_identity("native.host.echo"))
+    );
 
     // OGM-66 owns a separate function-ID namespace as well.
     let transition_source = OGM66_TRANSITION_SOURCE;
@@ -2972,6 +3133,18 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     let transition_functions = context
         .functions_in_module(transition_module_id)
         .map_err(|error| anyhow::anyhow!("enumerate OGM-66 functions: {error:?}"))?;
+    let host_call_module_id = context
+        .load_module_with_id(compile_module(OGM66_HOST_CALL_SOURCE))
+        .map_err(|error| anyhow::anyhow!("load OGM-66 native host-call consumer: {error:?}"))?;
+    let host_call_functions = context
+        .functions_in_module(host_call_module_id)
+        .map_err(|error| anyhow::anyhow!("enumerate OGM-66 host-call consumer: {error:?}"))?;
+    let run_native_host_call = host_call_functions
+        .iter()
+        .find(|function| function.name == "runOgm66NativeHostCall")
+        .ok_or_else(|| anyhow::anyhow!("missing runOgm66NativeHostCall consumer"))?
+        .id
+        .clone();
     ensure!(
         transition_functions
             .iter()
@@ -3203,6 +3376,20 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .define_own_data_property(global, "collectDuringConstruct", construct_collect_value)
         .map_err(|error| anyhow::anyhow!("install construct GC callback: {error:?}"))?;
 
+    let mut native_host_call_echo_descriptor = host_descriptor(
+        0x6610,
+        b"native.host.echo",
+        ptr::null_mut(),
+    );
+    native_host_call_echo_descriptor.effects |=
+        EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+    native_host_call_echo_descriptor.generic_callback = Some(native_host_call_echo_callback);
+    // SAFETY: the echo callback is static and retains no user_data.
+    let native_host_call_echo_slot = unsafe {
+        context.register_c_host_function(&native_host_call_echo_descriptor)
+    }
+    .map_err(|error| anyhow::anyhow!("register ABI 1.8 inner capability: {error:?}"))?;
+
     let transition_state_ptr = (&*transition_state as *const NativeTransitionCallbackState)
         .cast_mut()
         .cast::<c_void>();
@@ -3242,6 +3429,29 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         .resolve(native_construct_bridge)
         .map_err(|error| anyhow::anyhow!("resolve generated native construct bridge: {error:?}"))?;
 
+    let host_call_state_ptr = (&*host_call_state as *const NativeTransitionCallbackState)
+        .cast_mut()
+        .cast::<c_void>();
+    let mut native_host_call_bridge_descriptor = host_descriptor(
+        0x6611,
+        b"native.aot.host-capability-bridge",
+        host_call_state_ptr,
+    );
+    native_host_call_bridge_descriptor.effects |=
+        EFFECT_MAY_ALLOCATE | EFFECT_MAY_GC | EFFECT_MAY_THROW | EFFECT_MAY_REENTER;
+    native_host_call_bridge_descriptor.generic_callback = Some(native_transition_callback);
+    // SAFETY: host_call_state is boxed and remains alive until after this slot is unregistered.
+    let native_host_call_bridge_slot = unsafe {
+        context.register_c_host_function(&native_host_call_bridge_descriptor)
+    }
+    .map_err(|error| anyhow::anyhow!("register native host-call bridge: {error:?}"))?;
+    let native_host_call_bridge = context
+        .create_host_function(native_host_call_bridge_slot)
+        .map_err(|error| anyhow::anyhow!("create native host-call bridge: {error:?}"))?;
+    let native_host_call_bridge_value = context
+        .resolve(native_host_call_bridge)
+        .map_err(|error| anyhow::anyhow!("resolve native host-call bridge: {error:?}"))?;
+
     let before_transition = context.heap_stats();
     let transition_report = context
         .execute_in_module(
@@ -3265,6 +3475,39 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         "Rust host re-entry must return through the shared native F64 dispatcher exactly once; observed={native_reentry_dispatches_after_main}"
     );
     let after_transition = context.heap_stats();
+
+    let before_native_host_call = context.heap_stats();
+    let host_call_report = context
+        .execute_in_module(
+            host_call_module_id,
+            &run_native_host_call,
+            &[native_host_call_bridge_value],
+            ExecutionRequest::default(),
+        )
+        .map_err(|error| anyhow::anyhow!("execute ABI 1.8 native host-capability call: {error:?}"))?;
+    ensure!(
+        matches!(
+            host_call_report.completion,
+            ExecutionCompletion::Return(value) if value.as_number() == Some(42.0)
+        ),
+        "ABI 1.8 native host.call did not preserve the registered capability result: {:?}",
+        host_call_report.completion
+    );
+    let after_native_host_call = context.heap_stats();
+    ensure!(
+        after_native_host_call.collections > before_native_host_call.collections,
+        "ABI 1.8 inner Host capability did not force GC while the native argument root was live"
+    );
+    ensure!(
+        context.root_snapshot().native_frames == 0
+            && context.root_snapshot().native_frame_roots == 0
+            && context.native_frame_snapshots().is_empty(),
+        "ABI 1.8 host.call left native frames or root slots after the nested completion"
+    );
+    println!(
+        "OGM66_NATIVE_HOST_CALL_OK backend={backend} abi_minor={} capability=native.host.echo arguments=1 result=42 forced_collection=true argument_rooted_across_gc=true completion=return native_frames_after=0",
+        abi.minor
+    );
     ensure!(
         after_transition.collections > before_transition.collections,
         "generated native transition did not force collection while its native frame was active"
@@ -3554,6 +3797,15 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     context
         .unregister_host_function(native_bridge_slot)
         .map_err(|error| anyhow::anyhow!("unregister generated native bridge: {error:?}"))?;
+    context
+        .release(native_host_call_bridge)
+        .map_err(|error| anyhow::anyhow!("release native host-call bridge: {error:?}"))?;
+    context
+        .unregister_host_function(native_host_call_bridge_slot)
+        .map_err(|error| anyhow::anyhow!("unregister native host-call bridge: {error:?}"))?;
+    context
+        .unregister_host_function(native_host_call_echo_slot)
+        .map_err(|error| anyhow::anyhow!("unregister inner native host capability: {error:?}"))?;
     context
         .release(inner_bridge)
         .map_err(|error| anyhow::anyhow!("release nested Rust service: {error:?}"))?;

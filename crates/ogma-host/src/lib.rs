@@ -222,6 +222,18 @@ impl NativeApplicationLibrary {
         if selected.is_empty() {
             return Err("hybrid-candidate manifest has no selected native functions".to_owned());
         }
+        if std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some() {
+            for (function, symbol, calling_convention, signature) in &selected {
+                println!(
+                    "OGMA_NATIVE_SELECTION function_id={} function_name={} symbol={} calling_convention={} signature={}",
+                    function.function_id,
+                    function.function_name,
+                    symbol,
+                    calling_convention,
+                    signature,
+                );
+            }
+        }
 
         let library_path = bundle_root.join("app.ogmb.d/native/libogma-app.so");
         // SAFETY: the bundle was validated against the application manifest before this
@@ -292,6 +304,12 @@ impl NativeApplicationLibrary {
                 entry.polling_abi.clone(),
                 Arc::clone(&self.invocations),
             )?;
+            if std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some() {
+                println!(
+                    "OGMA_NATIVE_REGISTERED function_id={} function_name={} symbol={} argument_count={}",
+                    entry.function_id, entry.function_name, entry.symbol, entry.argument_count
+                );
+            }
         }
         Ok(())
     }

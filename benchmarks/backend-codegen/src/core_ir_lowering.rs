@@ -16,6 +16,9 @@ pub const MAX_NATIVE_WORK_UNITS_PER_POLL: u32 = 1;
 /// Maximum explicit arguments in the bounded native-to-interpreter call profile.
 pub const MAX_NATIVE_JS_CALL_ARGUMENTS: usize = 6;
 
+/// Maximum explicit arguments in the bounded static host-capability call profile.
+pub const MAX_NATIVE_HOST_CALL_ARGUMENTS: usize = 8;
+
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cranelift_codegen::{
     ir::{
@@ -40,9 +43,10 @@ use inkwell::{
 };
 use ogma_core_ir::{
     BasicBlock, BindingKind, BlockParameter, Effects, ExceptionFlow, FunctionDocument,
-    Representation, SemanticType, Source, Terminator, UnreachableReason, verify_document,
+    NATIVE_HOST_CAPABILITY_CALL_ABI_V1, Representation, SemanticType, Source, Terminator,
+    UnreachableReason, verify_document,
 };
-use ogma_embedding::MAX_C_PROPERTY_KEY_BYTES;
+use ogma_embedding::{MAX_C_PROPERTY_KEY_BYTES, stable_host_capability_identity};
 
 /// Shared upper bound for a static UTF-8 key embedded in native property-read objects.
 pub const MAX_NATIVE_PROPERTY_KEY_BYTES: usize = MAX_C_PROPERTY_KEY_BYTES;
@@ -253,6 +257,15 @@ pub enum NativeOperation {
         /// Constructor Function handle (also the standard newTarget).
         constructor: String,
         /// Constructor arguments in source evaluation order.
+        arguments: Vec<String>,
+    },
+    /// Static host capability invoked through the active Runtime registry.
+    HostCall {
+        /// Exact UTF-8 capability name declared by Core IR.
+        capability: String,
+        /// Stable FNV-1a identity resolved by the existing HostFunctionRegistry.
+        capability_identity: u64,
+        /// Boxed arguments in source evaluation order.
         arguments: Vec<String>,
     },
 }
@@ -1052,6 +1065,22 @@ fn result_fact(
                 }) =>
         {
             Some(ValueFact {
+                value_type: NativeType::GcRef,
+                constant: None,
+            })
+        }
+        "host.call"
+            if result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+                && instruction.operands.iter().all(|operand| {
+                    facts
+                        .get(operand)
+                        .is_some_and(|fact| fact.value_type == NativeType::GcRef)
+                }) =>
+        {
+            Some(ValueFact {
+                // Host capabilities return arbitrary tagged Runtime Values. Keep
+                // the callback-scoped managed handle, never assume a raw F64.
                 value_type: NativeType::GcRef,
                 constant: None,
             })
@@ -2166,6 +2195,75 @@ fn is_supported_reentrant_call_profile(
         )
 }
 
+fn is_supported_static_host_call_profile(
+    document: &FunctionDocument,
+    instruction: &ogma_core_ir::Instruction,
+) -> bool {
+    let function = &document.function;
+    let Some(capability) = instruction
+        .attributes
+        .get("symbol")
+        .and_then(JsonValue::as_str)
+    else {
+        return false;
+    };
+    // Generic host.call remains portable by default. Native dispatch requires
+    // an explicit compiler/linker ABI binding carried in verified Core IR.
+    if instruction
+        .attributes
+        .get("runtime_abi")
+        .and_then(JsonValue::as_str)
+        != Some(NATIVE_HOST_CAPABILITY_CALL_ABI_V1)
+    {
+        return false;
+    }
+    !capability.is_empty()
+        && capability.len() <= 255
+        && !capability.bytes().any(|byte| byte == 0)
+        && instruction.op == "host.call"
+        && function.captures.is_empty()
+        && function.blocks.len() == 1
+        && function.parameters.len() <= MAX_NATIVE_HOST_CALL_ARGUMENTS
+        && function.parameters.iter().all(|parameter| {
+            parameter.semantic_type == SemanticType::Dynamic
+                && parameter.representation == Representation::Boxed
+        })
+        && function.return_signature.as_ref().is_some_and(|signature| {
+            signature.semantic_type == SemanticType::Dynamic
+                && signature.representation == Representation::Boxed
+        })
+        && instruction.operands.len() == function.parameters.len()
+        && instruction
+            .operands
+            .iter()
+            .zip(&function.parameters)
+            .all(|(operand, parameter)| operand == &parameter.id)
+        && instruction.result.as_ref().is_some_and(|result| {
+            result.semantic_type == SemanticType::Dynamic
+                && result.representation == Representation::Boxed
+        })
+        && instruction.effects.may_allocate
+        && instruction.effects.may_gc
+        && instruction.effects.may_throw
+        && !instruction.effects.may_suspend
+        && instruction.effects.may_call_host
+        && instruction.effects.may_reenter
+        && instruction.effects.may_mutate_shape
+        && matches!(instruction.exception, Some(ExceptionFlow::Propagate))
+        && function.blocks[0].exception_parameter.is_none()
+        && function.blocks[0].instructions.len() == 1
+        && function.blocks[0].instructions[0].id == instruction.id
+        && function.blocks[0]
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter, BlockParameter::Effect(_)))
+        && matches!(
+            &function.blocks[0].terminator,
+            Terminator::Return { value: Some(value), .. }
+                if instruction.result.as_ref().is_some_and(|result| result.id == *value)
+        )
+}
+
 /// Lower one verified function into the common native SSA form or return an
 /// explicit portable fallback decision. Entry values are specialized to proven
 /// scalar values or opaque callback-scoped Runtime handles; unsupported callers
@@ -2321,10 +2419,11 @@ fn lower_function_internal(
             }
             "js.construct" => None,
             "js.call" => None,
-            "host.call" => Some((
+            "host.call" if !is_supported_static_host_call_profile(document, instruction) => Some((
                 "native.host_call_fallback",
-                "Host calls require the versioned host ABI, capability validation, callback lifetime and reentrant completion path.",
+                "Only a single synchronous static capability call with boxed arguments/result, MAY_REENTER and propagated completion uses the versioned Host registry ABI; dynamic, suspending, captured or incomplete effect contracts remain portable.",
             )),
+            "host.call" => None,
             "closure.create" => Some((
                 "native.closure_create_fallback",
                 "Closure allocation requires the Runtime function table, captured environment materialization and GC root lifecycle.",
@@ -2870,6 +2969,22 @@ fn lower_function_internal(
                         arguments: instruction.operands[2..].to_vec(),
                     });
                 }
+                "host.call"
+                    if is_supported_static_host_call_profile(document, instruction)
+                        && operand_facts
+                            .iter()
+                            .all(|fact| fact.value_type == NativeType::GcRef)
+                        && result_fact.value_type == NativeType::GcRef =>
+                {
+                    let capability = instruction.attributes["symbol"]
+                        .as_str()
+                        .expect("static host-call profile checked the capability symbol");
+                    operation = Some(NativeOperation::HostCall {
+                        capability: capability.to_owned(),
+                        capability_identity: stable_host_capability_identity(capability),
+                        arguments: instruction.operands.clone(),
+                    });
+                }
                 "js.copy"
                     if operand_facts.len() == 1
                         && operand_facts[0].value_type == result_fact.value_type =>
@@ -2914,6 +3029,7 @@ fn lower_function_internal(
                             | "js.set_property"
                             | "js.call"
                             | "js.construct"
+                            | "host.call"
                             | "env.load"
                             | "env.store"
                     ) =>
@@ -2958,6 +3074,12 @@ fn lower_function_internal(
                 && operand_facts
                     .iter()
                     .all(|fact| fact.value_type == NativeType::GcRef);
+            let native_runtime_host_call = instruction.op == "host.call"
+                && matches!(&operation, NativeOperation::HostCall { .. })
+                && result_fact.value_type == NativeType::GcRef
+                && operand_facts
+                    .iter()
+                    .all(|fact| fact.value_type == NativeType::GcRef);
             let native_gc_reference_copy = instruction.op == "js.copy"
                 && instruction.effects.may_gc
                 && !instruction.effects.may_allocate
@@ -2980,6 +3102,7 @@ fn lower_function_internal(
                 || native_runtime_property_write
                 || native_runtime_js_call
                 || native_runtime_js_construct
+                || native_runtime_host_call
             {
                 // Runtime helpers preserve allocation, GC, callback and completion effects.
                 Vec::new()
@@ -3318,6 +3441,9 @@ fn native_operands(operation: &NativeOperation) -> Vec<&str> {
             operands.push(constructor.as_str());
             operands.extend(arguments.iter().map(String::as_str));
             operands
+        }
+        NativeOperation::HostCall { arguments, .. } => {
+            arguments.iter().map(String::as_str).collect()
         }
     }
 }
@@ -4128,6 +4254,46 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                         );
                     }
                 }
+                NativeOperation::HostCall {
+                    capability,
+                    capability_identity,
+                    arguments,
+                } => {
+                    if instruction.core_ir_operation != "host.call"
+                        || instruction.result_type != NativeType::GcRef
+                        || instruction.operands != *arguments
+                        || arguments.len() > MAX_NATIVE_HOST_CALL_ARGUMENTS
+                        || arguments
+                            .iter()
+                            .any(|argument| definitions.get(argument) != Some(&NativeType::GcRef))
+                        || instruction
+                            .attributes
+                            .get("symbol")
+                            .and_then(JsonValue::as_str)
+                            != Some(capability.as_str())
+                        || instruction
+                            .attributes
+                            .get("runtime_abi")
+                            .and_then(JsonValue::as_str)
+                            != Some(NATIVE_HOST_CAPABILITY_CALL_ABI_V1)
+                        || capability.is_empty()
+                        || capability.len() > 255
+                        || capability.bytes().any(|byte| byte == 0)
+                        || *capability_identity != stable_host_capability_identity(capability)
+                        || !instruction.effects.may_allocate
+                        || !instruction.effects.may_gc
+                        || !instruction.effects.may_throw
+                        || instruction.effects.may_suspend
+                        || !instruction.effects.may_call_host
+                        || !instruction.effects.may_reenter
+                        || !instruction.effects.may_mutate_shape
+                    {
+                        bail!(
+                            "native verifier: Runtime host call {} has an invalid static capability, boxed arguments or effect contract",
+                            instruction.id
+                        );
+                    }
+                }
             }
             if instruction.effects.is_effectful() {
                 let expected_effect = current_effect.ok_or_else(|| {
@@ -4196,6 +4362,7 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     | ("js.set_property", NativeOperation::SetProperty { .. })
                     | ("js.call", NativeOperation::JsCall { .. })
                     | ("js.construct", NativeOperation::JsConstruct { .. })
+                    | ("host.call", NativeOperation::HostCall { .. })
             );
             let expected_elided_effects = if runtime_effects_preserved {
                 Vec::new()
@@ -4327,6 +4494,31 @@ pub fn verify_native_function(function: &NativeFunction) -> Result<()> {
                     instruction.id
                 );
             }
+            if matches!(&instruction.operation, NativeOperation::HostCall { .. })
+                && runtime_effects_preserved
+                && (instruction.result_type != NativeType::GcRef
+                    || instruction.operands.len() > MAX_NATIVE_HOST_CALL_ARGUMENTS
+                    || instruction
+                        .operands
+                        .iter()
+                        .any(|operand| definitions.get(operand) != Some(&NativeType::GcRef))
+                    || !instruction.effects.may_allocate
+                    || !instruction.effects.may_gc
+                    || !instruction.effects.may_throw
+                    || instruction.effects.may_suspend
+                    || !instruction.effects.may_call_host
+                    || !instruction.effects.may_reenter
+                    || !instruction.effects.may_mutate_shape
+                    || instruction.effect_in.is_none()
+                    || instruction.effect_out.is_none()
+                    || !matches!(instruction.exception, Some(ExceptionFlow::Propagate)))
+            {
+                bail!(
+                    "native verifier: Runtime host call {} lost its capability, completion, GC-root or re-entry contract",
+                    instruction.id
+                );
+            }
+
             if has_observable_effect_metadata {
                 let proof_allowed = runtime_effects_preserved
                     || matches!(
@@ -4984,6 +5176,12 @@ fn compile_cranelift_inner(
                     NativeOperation::JsConstruct { .. } => {
                         bail!(
                             "Runtime JavaScript construction {} requires the native-root-aware construct-boundary linker",
+                            instruction.id
+                        )
+                    }
+                    NativeOperation::HostCall { .. } => {
+                        bail!(
+                            "Runtime host call {} requires the native-root-aware host-capability linker",
                             instruction.id
                         )
                     }
@@ -5948,6 +6146,12 @@ fn compile_llvm_inner(
                 NativeOperation::JsConstruct { .. } => {
                     bail!(
                         "Runtime JavaScript construction {} requires the native-root-aware construct-boundary linker",
+                        instruction.id
+                    )
+                }
+                NativeOperation::HostCall { .. } => {
+                    bail!(
+                        "Runtime host call {} requires the native-root-aware host-capability linker",
                         instruction.id
                     )
                 }
@@ -7993,6 +8197,49 @@ mod tests {
                 "{path} must remain on portable OGMB"
             );
         }
+    }
+
+    #[test]
+    fn static_reentrant_host_call_lowers_to_collision_checked_native_capability_plan() {
+        let document =
+            load_fixture("benchmarks/backend-codegen/fixtures/ogm66-native-host-call.json");
+        let function = match lower_function(&document).unwrap() {
+            LoweringDecision::Native { function } => *function,
+            LoweringDecision::PortableFallback { reasons } => {
+                panic!("bounded static host.call profile unexpectedly fell back: {reasons:?}")
+            }
+        };
+        assert_eq!(function.blocks.len(), 1);
+        assert_eq!(function.blocks[0].instructions.len(), 1);
+        let instruction = &function.blocks[0].instructions[0];
+        assert_eq!(instruction.core_ir_operation, "host.call");
+        let NativeOperation::HostCall {
+            capability,
+            capability_identity,
+            arguments,
+        } = &instruction.operation
+        else {
+            panic!("static host.call did not lower to NativeOperation::HostCall")
+        };
+        assert_eq!(capability, "native.host.echo");
+        assert_eq!(
+            *capability_identity,
+            ogma_embedding::stable_host_capability_identity("native.host.echo")
+        );
+        assert_eq!(arguments, &["arg".to_owned()]);
+        assert_eq!(instruction.result_type, NativeType::GcRef);
+        assert!(instruction.effects.may_call_host);
+        assert!(instruction.effects.may_reenter);
+        assert!(instruction.effects.may_allocate);
+        assert!(instruction.effects.may_gc);
+        assert!(instruction.effects.may_throw);
+        assert!(!instruction.effects.may_suspend);
+        assert!(matches!(
+            instruction.exception,
+            Some(ExceptionFlow::Propagate)
+        ));
+        verify_native_function(&function)
+            .expect("host-call native plan passes structural verification");
     }
 
     #[test]

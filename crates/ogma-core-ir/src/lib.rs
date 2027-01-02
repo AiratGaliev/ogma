@@ -13,6 +13,8 @@ pub const CONTRACT_ID: &str = "ogma.core-ir/1.0.0";
 pub const CONTRACT_NAME: &str = "ogma.core-ir";
 /// Contract version in serialized documents.
 pub const CONTRACT_VERSION: &str = "1.0.0";
+/// Explicit opt-in ABI identifier for statically linked native host capabilities.
+pub const NATIVE_HOST_CAPABILITY_CALL_ABI_V1: &str = "ogma.runtime.native-host-capability-call.v1";
 
 fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -1575,6 +1577,9 @@ pub fn verify_document(document: &FunctionDocument) -> Vec<Diagnostic> {
                 "js.get_property" | "js.set_property" => &["key"],
                 "env.load" | "env.store" => &["binding"],
                 "closure.create" => &["function", "captures"],
+                "host.call" if instruction.attributes.contains_key("runtime_abi") => {
+                    &["symbol", "runtime_abi"]
+                }
                 "host.call" => &["symbol"],
                 _ => &[],
             };
@@ -1861,6 +1866,20 @@ pub fn verify_document(document: &FunctionDocument) -> Vec<Diagnostic> {
                     "host.symbol_id",
                     format!("{instruction_path}.attributes.symbol"),
                     "invalid host capability symbol identity",
+                ));
+            }
+            if instruction.op == "host.call"
+                && instruction.attributes.contains_key("runtime_abi")
+                && instruction
+                    .attributes
+                    .get("runtime_abi")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(NATIVE_HOST_CAPABILITY_CALL_ABI_V1)
+            {
+                errors.push(Diagnostic::new(
+                    "host.runtime_abi",
+                    format!("{instruction_path}.attributes.runtime_abi"),
+                    "unsupported native host capability ABI identifier",
                 ));
             }
             for (operand_index, operand) in instruction.operands.iter().enumerate() {
@@ -2439,6 +2458,31 @@ mod tests {
         assert!(diagnostics.iter().any(|item| {
             item.code == "schema.decode" && item.message.contains("duplicate JSON object key")
         }));
+    }
+
+    #[test]
+    fn host_call_runtime_abi_opt_in_is_explicit_and_versioned() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/core-ir/fixtures/positive-host-call.json");
+        let input = fs::read_to_string(path).expect("generic host.call fixture exists");
+        let mut value: serde_json::Value = serde_json::from_str(&input).unwrap();
+        value["function"]["blocks"][0]["instructions"][0]["attributes"]["runtime_abi"] =
+            serde_json::Value::String(NATIVE_HOST_CAPABILITY_CALL_ABI_V1.to_owned());
+        let native = serde_json::to_string(&value).unwrap();
+        assert!(
+            parse_and_verify(&native).is_ok(),
+            "explicit ABI 1.8 marker must verify"
+        );
+        value["function"]["blocks"][0]["instructions"][0]["attributes"]["runtime_abi"] =
+            serde_json::Value::String("ogma.runtime.unknown.v1".to_owned());
+        let unsupported = serde_json::to_string(&value).unwrap();
+        let diagnostics =
+            parse_and_verify(&unsupported).expect_err("unknown host ABI must fail closed");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.code == "host.runtime_abi")
+        );
     }
 
     #[test]

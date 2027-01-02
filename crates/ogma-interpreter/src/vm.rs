@@ -21,6 +21,20 @@ fn native_dispatch_trace_enabled() -> bool {
         .get_or_init(|| std::env::var_os("OGMA_REPORT_NATIVE_DISPATCH_DETAILS").is_some())
 }
 
+/// Returns the stable non-zero FNV-1a identity for a static host capability name.
+///
+/// Registries reject collisions so generated native objects can resolve a
+/// capability without embedding a process pointer or a second runtime table.
+#[must_use]
+pub fn stable_host_capability_identity(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
 #[cfg(any(debug_assertions, feature = "debugger"))]
 static NEXT_VM_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -366,6 +380,12 @@ pub trait Host {
     /// Reports whether a named host capability explicitly declares re-entry.
     fn capability_may_reenter(&self, _capability: &str) -> bool {
         false
+    }
+
+    /// Resolves the stable FNV-1a identity of a statically declared host capability.
+    /// Implementations must reject collisions when registering capability names.
+    fn capability_name_by_identity(&self, _identity: u64) -> Option<String> {
+        None
     }
 
     /// Queues a settled Promise reaction as a host-driven ECMAScript PromiseJob.
@@ -1222,6 +1242,31 @@ impl HostCallContext<'_> {
                 std::panic::resume_unwind(payload)
             }
         }
+    }
+
+    /// Invokes a statically linked host capability from the active callback.
+    ///
+    /// The identity is the FNV-1a hash of the exact registered capability name.
+    /// Resolution, capability masks, callback effects, exception-stack tracking,
+    /// cancellation, deadlines and instruction fuel remain in the shared Host
+    /// registry and ExecutionState. Unknown identities fail closed.
+    pub fn call_host_capability(
+        &mut self,
+        capability_identity: u64,
+        arguments: &[Value],
+    ) -> Result<HostCallCompletion, HostError> {
+        if !self.reentrant_allowed {
+            return Err(HostError::Denied);
+        }
+        let mut host = self
+            .reentrant_host
+            .as_deref()
+            .and_then(Host::clone_for_reentrant_execution)
+            .ok_or(HostError::Denied)?;
+        let capability = host
+            .capability_name_by_identity(capability_identity)
+            .ok_or(HostError::Denied)?;
+        invoke_host_capability(&mut *host, self, &capability, arguments)
     }
 
     /// Invokes a JavaScript Function value in the active module and Runtime.

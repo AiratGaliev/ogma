@@ -540,7 +540,50 @@ mod native_codegen_tests {
                 .native_objects
                 .iter()
                 .any(|native| native.function_name == "ogm63_source_branch"),
-            "the verified pure Number/F64 source branch should be accepted by experimental Cranelift candidate"
+            "the verified pure Number/F64 source branch should be accepted by experimental Cranelift candidate; emitted={:?}; fallback={:?}",
+            summary
+                .native_objects
+                .iter()
+                .map(|native| (&native.function_id, &native.function_name))
+                .collect::<Vec<_>>(),
+            summary.native_fallback_reasons
+        );
+        let source_branch = summary
+            .native_objects
+            .iter()
+            .find(|native| native.function_name == "ogm63_source_branch")
+            .expect("source branch native object was selected");
+        assert_eq!(
+            source_branch.safepoint_ids,
+            vec![1, 3, 4, 5],
+            "constant-folded branch polls only its active entry edge; the removed else edge remains in validated source GC metadata but is not an executable native safepoint"
+        );
+        assert!(
+            source_branch
+                .safepoint_ids
+                .contains(&source_branch.entry_safepoint_id)
+        );
+        assert!(
+            source_branch
+                .safepoint_ids
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+
+        let artifact_bytes =
+            crate::artifact::read_artifact(&summary.output).expect("read portable branch OGMB");
+        let unit = crate::artifact::read_unit(&summary.output, &artifact_bytes)
+            .expect("read portable branch compilation unit")
+            .expect("compiler emitted a compilation-unit sidecar");
+        let portable_branch = unit
+            .manifest
+            .functions
+            .iter()
+            .find(|function| function.name == "ogm63_source_branch")
+            .expect("portable OGMB manifest contains the source-derived native branch");
+        assert_eq!(
+            source_branch.function_id, portable_branch.id,
+            "native entry registration must use the exact module-local OGMB Function ID"
         );
         assert!(
             summary.native_fallback_reasons.contains_key(
