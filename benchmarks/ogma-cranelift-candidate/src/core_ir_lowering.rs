@@ -290,6 +290,25 @@ pub struct NativeCodeRange {
     pub source: Source,
 }
 
+/// Exact machine-code location of one emitted OGM-65 Runtime poll.
+///
+/// The offset is taken from Cranelift's compiled machine-code source locations,
+/// not estimated from Core IR instruction counts or a DWARF line-table row.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NativeSafepointCodeRange {
+    /// Stable function-local OGM-65 safepoint identity.
+    pub safepoint_id: u32,
+    /// Function-relative offset at the beginning of this poll's emitted code.
+    pub native_offset: u32,
+    /// Exclusive end of the first machine-code range, starting at the poll call.
+    pub code_end: u32,
+    /// Original Core IR source provenance associated with the poll edge.
+    pub source: Source,
+}
+
+const NATIVE_SAFEPOINT_SOURCE_PREFIX: &str = "ogma-native-safepoint-poll:";
+const NATIVE_DEBUG_ENTRY_ANCHOR_SOURCE_ID: &str = "ogma-native-debug-entry-anchor";
+
 /// A verified optimization and the proof that permits it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OptimizationRecord {
@@ -3911,6 +3930,95 @@ pub fn compile_cranelift_polling(
     compile_cranelift_inner(function, path, false, Some(safepoints)).map(|(elapsed, _, _)| elapsed)
 }
 
+/// Compile a polling-aware object and retain the exact machine-code range of
+/// every entry/edge/return Runtime poll for native debugger metadata.
+///
+/// Each poll is tagged with its own synthetic Cranelift SourceLoc. The backend
+/// reports the final function-relative ranges only after machine-code layout;
+/// the stable OGM-65 ID is then joined to that emitted range. No byte offsets
+/// are inferred from IR instruction counts, source line numbers, or block order.
+pub fn compile_cranelift_polling_with_source_locations(
+    function: &NativeFunction,
+    safepoints: &NativePollingSafepointPlan,
+    path: &Path,
+) -> Result<(
+    u64,
+    u32,
+    Vec<NativeCodeRange>,
+    Vec<NativeSafepointCodeRange>,
+)> {
+    let (elapsed, code_size, code_ranges) =
+        compile_cranelift_inner(function, path, true, Some(safepoints))?;
+    ensure!(
+        code_ranges
+            .windows(2)
+            .all(|pair| pair[0].start <= pair[1].start),
+        "Cranelift native source ranges are not ordered by machine-code offset"
+    );
+    let mut ranges_by_id = BTreeMap::<u32, (u32, u32, Source)>::new();
+    for range in &code_ranges {
+        let Some(raw_id) = range.source_id.strip_prefix(NATIVE_SAFEPOINT_SOURCE_PREFIX) else {
+            continue;
+        };
+        let safepoint_id = raw_id
+            .parse::<u32>()
+            .context("Cranelift emitted an invalid synthetic safepoint source identity")?;
+        ensure!(
+            safepoints
+                .safepoint_ids
+                .binary_search(&safepoint_id)
+                .is_ok(),
+            "Cranelift emitted a source range for unknown OGM-65 safepoint {safepoint_id}"
+        );
+        // The SourceLoc is set immediately before call_indirect. Cranelift may
+        // propagate that location through later status/resume blocks, producing
+        // additional discontiguous ranges. The first range is the actual poll
+        // call PC; never widen it to include those later control-flow fragments.
+        let entry = ranges_by_id
+            .entry(safepoint_id)
+            .or_insert_with(|| (range.start, range.end, range.source.clone()));
+        ensure!(
+            entry.2 == range.source,
+            "one native safepoint was attributed to conflicting source locations"
+        );
+    }
+
+    let mut native_safepoints = Vec::with_capacity(safepoints.safepoint_ids.len());
+    for safepoint_id in &safepoints.safepoint_ids {
+        let (native_offset, code_end, source) = ranges_by_id
+            .remove(safepoint_id)
+            .with_context(|| {
+                format!(
+                    "Cranelift did not emit a machine-code source range for OGM-65 safepoint {safepoint_id}"
+                )
+            })?;
+        ensure!(
+            native_offset < code_end && code_end <= code_size,
+            "Cranelift emitted an out-of-bounds native range for OGM-65 safepoint {safepoint_id}"
+        );
+        native_safepoints.push(NativeSafepointCodeRange {
+            safepoint_id: *safepoint_id,
+            native_offset,
+            code_end,
+            source,
+        });
+    }
+    ensure!(
+        ranges_by_id.is_empty(),
+        "Cranelift emitted unexpected native safepoint source ranges"
+    );
+    let mut offsets = native_safepoints
+        .iter()
+        .map(|range| range.native_offset)
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    ensure!(
+        offsets.windows(2).all(|pair| pair[0] < pair[1]),
+        "Cranelift assigned duplicate machine-code offsets to OGM-65 safepoints"
+    );
+    Ok((elapsed, code_size, code_ranges, native_safepoints))
+}
+
 /// Compile Cranelift code while retaining the backend's real machine-code source ranges.
 pub fn compile_cranelift_with_source_locations(
     function: &NativeFunction,
@@ -3975,9 +4083,12 @@ fn compile_cranelift_inner(
     let mut builder_context = FunctionBuilderContext::new();
     let mut source_loc_by_id = HashMap::<String, SourceLoc>::new();
     let mut source_by_loc = HashMap::<u32, SourceMapEntry>::new();
+    let mut poll_source_loc_by_id = HashMap::<u32, SourceLoc>::new();
+    let mut debug_entry_anchor_source_loc = None;
     if collect_source_locations {
+        let source_loc_start = if polling_entry { 2 } else { 1 };
         for entry in &function.source_map {
-            let next = u32::try_from(source_loc_by_id.len() + 1)
+            let next = u32::try_from(source_loc_by_id.len() + source_loc_start)
                 .context("Cranelift source-location index overflow")?;
             ensure!(
                 next < 0x7fff_ffff,
@@ -3992,6 +4103,126 @@ fn compile_cranelift_inner(
                 entry.id
             );
             source_by_loc.insert(next, entry.clone());
+        }
+        if let Some(plan) = polling_safepoints {
+            // Cranelift stores source locations relative to the first location
+            // it sees in machine code. A debug-only generated anchor on the
+            // forwarding trampoline ensures every later poll location is above
+            // the base, including the function-entry poll before user code.
+            let anchor_source_loc = SourceLoc::new(1);
+            ensure!(
+                source_loc_by_id
+                    .insert(
+                        NATIVE_DEBUG_ENTRY_ANCHOR_SOURCE_ID.to_owned(),
+                        anchor_source_loc,
+                    )
+                    .is_none(),
+                "duplicate Cranelift native-debug entry anchor"
+            );
+            ensure!(
+                source_by_loc
+                    .insert(
+                        1,
+                        SourceMapEntry {
+                            id: NATIVE_DEBUG_ENTRY_ANCHOR_SOURCE_ID.to_owned(),
+                            source: Source::Generated {
+                                reason: "debug-only native entry trampoline before the first Runtime poll".to_owned(),
+                                scope: None,
+                                bindings: Vec::new(),
+                                suspension: None,
+                                inline_chain: Vec::new(),
+                            },
+                        },
+                    )
+                    .is_none(),
+                "duplicate Cranelift native-debug entry source location"
+            );
+            debug_entry_anchor_source_loc = Some(anchor_source_loc);
+            let entry_block = function
+                .blocks
+                .iter()
+                .find(|block| block.id == function.entry_block)
+                .context("Cranelift polling entry block is missing")?;
+            let entry_source_id = entry_block
+                .instructions
+                .first()
+                .map(|instruction| instruction.id.clone())
+                .unwrap_or_else(|| format!("{}:terminator", entry_block.id));
+            let mut source_id_by_safepoint = BTreeMap::<u32, String>::new();
+            ensure!(
+                source_id_by_safepoint
+                    .insert(plan.entry_safepoint_id, entry_source_id)
+                    .is_none(),
+                "duplicate OGM-65 entry safepoint identity"
+            );
+            for (block_id, safepoint_ids) in &plan.edge_safepoints {
+                let source_id = format!("{block_id}:terminator");
+                for safepoint_id in safepoint_ids {
+                    ensure!(
+                        source_id_by_safepoint
+                            .insert(*safepoint_id, source_id.clone())
+                            .is_none(),
+                        "duplicate OGM-65 edge safepoint identity {safepoint_id}"
+                    );
+                }
+            }
+            for (block_id, safepoint_id) in &plan.return_safepoints {
+                ensure!(
+                    source_id_by_safepoint
+                        .insert(*safepoint_id, format!("{block_id}:terminator"))
+                        .is_none(),
+                    "duplicate OGM-65 return safepoint identity {safepoint_id}"
+                );
+            }
+            ensure!(
+                source_id_by_safepoint.len() == plan.safepoint_ids.len()
+                    && plan
+                        .safepoint_ids
+                        .iter()
+                        .all(|id| source_id_by_safepoint.contains_key(id)),
+                "Cranelift source map does not cover every OGM-65 polling safepoint"
+            );
+            for safepoint_id in &plan.safepoint_ids {
+                let source_id = source_id_by_safepoint
+                    .get(safepoint_id)
+                    .context("OGM-65 safepoint source identity is missing")?;
+                let source_entry = function
+                    .source_map
+                    .iter()
+                    .find(|entry| entry.id == *source_id)
+                    .with_context(|| {
+                        format!(
+                            "Cranelift source map is missing OGM-65 safepoint source {source_id}"
+                        )
+                    })?;
+                let next = u32::try_from(source_loc_by_id.len() + 1)
+                    .context("Cranelift safepoint source-location index overflow")?;
+                ensure!(
+                    next < 0x7fff_ffff,
+                    "Cranelift safepoint source-location index exhausted"
+                );
+                let source_loc = SourceLoc::new(next);
+                let synthetic_id = format!("{NATIVE_SAFEPOINT_SOURCE_PREFIX}{safepoint_id}");
+                ensure!(
+                    source_loc_by_id
+                        .insert(synthetic_id.clone(), source_loc)
+                        .is_none(),
+                    "duplicate synthetic OGM-65 source identity {synthetic_id}"
+                );
+                ensure!(
+                    source_by_loc
+                        .insert(
+                            next,
+                            SourceMapEntry {
+                                id: synthetic_id,
+                                source: source_entry.source.clone(),
+                            },
+                        )
+                        .is_none(),
+                    "duplicate Cranelift source-location index {next}"
+                );
+                poll_source_loc_by_id.insert(*safepoint_id, source_loc);
+            }
         }
         ensure!(
             !source_loc_by_id.is_empty(),
@@ -4031,6 +4262,14 @@ fn compile_cranelift_inner(
         } else {
             None
         };
+        // A Cranelift function's first machine block is emitted as its prologue.
+        // Source locations attached to the first indirect poll call in that block
+        // are discarded by the backend. In debug builds only, put a parameter-
+        // forwarding trampoline first and place the entry poll in a distinct block.
+        let debug_entry_trampoline =
+            (collect_source_locations && polling_entry).then(|| builder.create_block());
+        let debug_entry_poll_block =
+            (collect_source_locations && polling_entry).then(|| builder.create_block());
         let mut clif_blocks = HashMap::<String, Block>::new();
         for block in &function.blocks {
             clif_blocks.insert(block.id.clone(), builder.create_block());
@@ -4038,7 +4277,20 @@ fn compile_cranelift_inner(
         let entry = *clif_blocks
             .get(&function.entry_block)
             .context("Cranelift entry block missing")?;
-        builder.append_block_params_for_function_params(entry);
+        if let (Some(trampoline), Some(poll_block)) =
+            (debug_entry_trampoline, debug_entry_poll_block)
+        {
+            builder.append_block_params_for_function_params(trampoline);
+            for _ in 0..3 {
+                builder.append_block_param(poll_block, pointer_type);
+            }
+            for parameter in &function.parameters {
+                builder.append_block_param(poll_block, parameter.value_type.clif());
+                builder.append_block_param(entry, parameter.value_type.clif());
+            }
+        } else {
+            builder.append_block_params_for_function_params(entry);
+        }
         for block in &function.blocks {
             if block.id == function.entry_block {
                 continue;
@@ -4050,21 +4302,27 @@ fn compile_cranelift_inner(
                 builder.append_block_param(target, parameter.value_type.clif());
             }
         }
-        let entry_parameters = builder.block_params(entry).to_vec();
+
+        let body_entry_parameters = builder.block_params(entry).to_vec();
+        let poll_entry_parameters = debug_entry_poll_block
+            .map(|poll_block| builder.block_params(poll_block).to_vec())
+            .unwrap_or_else(|| body_entry_parameters.clone());
         let (poll_user_data, poll_function, result_pointer) = if polling_entry {
-            ensure!(entry_parameters.len() == function.parameters.len() + 3);
+            ensure!(poll_entry_parameters.len() == function.parameters.len() + 3);
             (
-                Some(entry_parameters[0]),
-                Some(entry_parameters[1]),
-                Some(entry_parameters[2]),
+                Some(poll_entry_parameters[0]),
+                Some(poll_entry_parameters[1]),
+                Some(poll_entry_parameters[2]),
             )
         } else {
             (None, None, None)
         };
-        let visible_parameters = if polling_entry {
-            &entry_parameters[3..]
+        let visible_parameters = if debug_entry_poll_block.is_some() {
+            &body_entry_parameters[..]
+        } else if polling_entry {
+            &body_entry_parameters[3..]
         } else {
-            &entry_parameters[..]
+            &body_entry_parameters[..]
         };
         let mut values = HashMap::<String, ClifValue>::new();
         for (parameter, value) in function
@@ -4087,12 +4345,24 @@ fn compile_cranelift_inner(
 
         macro_rules! emit_runtime_poll {
             ($safepoint_id:expr, $completed_work:expr, $will_continue:expr) => {{
+                let safepoint_identity = $safepoint_id;
                 let poll_signature = poll_signature.expect("poll signature for polling entry");
                 let user_data = poll_user_data.expect("opaque Runtime context for polling entry");
                 let poll_function = poll_function.expect("poll callback for polling entry");
-                let safepoint_id = builder.ins().iconst(types::I32, i64::from($safepoint_id));
+                let safepoint_id = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(safepoint_identity));
                 let work = builder.ins().iconst(types::I64, i64::from($completed_work));
                 let will_continue = builder.ins().iconst(types::I32, i64::from($will_continue));
+                if collect_source_locations {
+                    let source_loc = poll_source_loc_by_id
+                        .get(&safepoint_identity)
+                        .copied()
+                        .context("Cranelift OGM-65 poll source location is missing")?;
+                    // Attribute the actual indirect Runtime call, not the immediate
+                    // constants used to prepare its ABI arguments, to this poll PC.
+                    builder.set_srcloc(source_loc);
+                }
                 let call = builder.ins().call_indirect(
                     poll_signature,
                     poll_function,
@@ -4113,6 +4383,37 @@ fn compile_cranelift_inner(
                 builder.ins().return_(&[returned_status]);
                 builder.switch_to_block(resume);
             }};
+        }
+
+        if let (Some(trampoline), Some(poll_block)) =
+            (debug_entry_trampoline, debug_entry_poll_block)
+        {
+            let trampoline_arguments = builder
+                .block_params(trampoline)
+                .iter()
+                .copied()
+                .map(BlockArg::Value)
+                .collect::<Vec<_>>();
+            builder.switch_to_block(trampoline);
+            builder.set_srcloc(
+                debug_entry_anchor_source_loc
+                    .context("Cranelift native-debug entry source anchor is missing")?,
+            );
+            builder.ins().jump(poll_block, &trampoline_arguments);
+
+            builder.switch_to_block(poll_block);
+            let entry_safepoint_id = polling_safepoints
+                .as_ref()
+                .expect("safepoint plan for debug polling entry")
+                .entry_safepoint_id;
+            emit_runtime_poll!(entry_safepoint_id, 0_u32, 1_i64);
+            let poll_parameters = builder.block_params(poll_block).to_vec();
+            let body_arguments = poll_parameters[3..]
+                .iter()
+                .copied()
+                .map(BlockArg::Value)
+                .collect::<Vec<_>>();
+            builder.ins().jump(entry, &body_arguments);
         }
 
         for block in &function.blocks {
@@ -4158,7 +4459,8 @@ fn compile_cranelift_inner(
                     builder.ins().stack_store(pointer_type, value, slot, 0);
                 }
             }
-            if polling_entry && block.id == function.entry_block {
+            if polling_entry && block.id == function.entry_block && debug_entry_poll_block.is_none()
+            {
                 let entry_safepoint_id = polling_safepoints
                     .as_ref()
                     .expect("safepoint plan for polling entry")

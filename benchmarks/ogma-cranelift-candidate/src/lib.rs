@@ -489,6 +489,73 @@ mod bounded_work_tests {
                 .join(format!("{}.o", object.object_id))
                 .is_file()
         );
+
+        let CandidateFunctionPlan::Native {
+            function: debug_function,
+            polling_safepoints: debug_safepoints,
+            ..
+        } = candidate_function_plan(&document)
+            .expect("the same verified source should produce the debug polling plan")
+        else {
+            panic!("the source-level loop must remain eligible for debug polling");
+        };
+        let debug_object_path = output_directory.join("debug-polling.o");
+        let (_debug_compile_ns, debug_code_size, debug_code_ranges, debug_safepoint_ranges) =
+            core_ir_lowering::compile_cranelift_polling_with_source_locations(
+                &debug_function,
+                &debug_safepoints,
+                &debug_object_path,
+            )
+            .expect("Cranelift should retain exact machine locations for every poll site");
+        assert!(debug_code_size > 0);
+        assert!(!debug_code_ranges.is_empty());
+        assert_eq!(
+            debug_safepoint_ranges
+                .iter()
+                .map(|range| range.safepoint_id)
+                .collect::<Vec<_>>(),
+            debug_safepoints.safepoint_ids,
+            "every stable OGM-65 poll identity must resolve to exactly one native location"
+        );
+        assert!(
+            debug_safepoint_ranges.iter().all(|range| {
+                range.native_offset < range.code_end && range.code_end <= debug_code_size
+            }),
+            "native poll ranges must be in bounds"
+        );
+        assert!(
+            debug_safepoint_ranges
+                .iter()
+                .any(|range| matches!(range.source, ogma_core_ir::Source::User { .. })),
+            "native poll ranges must retain exact user-source locations"
+        );
+        let generated_entry_poll = debug_safepoint_ranges
+            .iter()
+            .find(|range| range.safepoint_id == 29)
+            .expect("the generated parameter-environment poll must have native metadata");
+        assert!(
+            matches!(
+                &generated_entry_poll.source,
+                ogma_core_ir::Source::Generated { reason, bindings, .. }
+                    if reason == "initialize function parameter environment binding"
+                        && bindings == &["binding_1"]
+            ),
+            "generated Runtime work must retain its original generated-code provenance"
+        );
+        let mut poll_offsets = debug_safepoint_ranges
+            .iter()
+            .map(|range| range.native_offset)
+            .collect::<Vec<_>>();
+        poll_offsets.sort_unstable();
+        assert!(
+            poll_offsets.windows(2).all(|pair| pair[0] < pair[1]),
+            "each static poll site must have a distinct emitted machine-code offset"
+        );
+        assert!(
+            debug_object_path.is_file(),
+            "the offset map must be produced from the exact object that was emitted"
+        );
+
         std::fs::remove_dir_all(&output_directory)
             .expect("remove temporary native source-loop output");
     }

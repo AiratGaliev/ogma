@@ -4388,10 +4388,18 @@ jobs:
               assert "OGM67_NATIVE_EXECUTION_OK" in item["host_stdout"]
               budget_match = re.search(r"budget_overshoot=(\d+)", item["host_stdout"])
               assert budget_match and int(budget_match.group(1)) == 0
-              assert "mixed_native_delta=50" in item["host_stdout"]
+              poll_contract = re.search(
+                  r"mixed_native_delta=(\d+) mixed_native_iterations=(\d+) native_polls_per_iteration=(\d+)",
+                  item["host_stdout"],
+              )
+              assert poll_contract, "missing OGM-67 per-iteration CFG poll contract"
+              poll_delta, iterations, polls_per_iteration = map(int, poll_contract.groups())
+              assert iterations == 10
+              assert polls_per_iteration == 5
+              assert poll_delta == iterations * polls_per_iteration
               native_polls = re.search(r"short_native_polls=(\d+) mixed_native_polls=(\d+)", item["host_stdout"])
               assert native_polls, "missing mixed native safepoint polling evidence"
-              assert int(native_polls.group(2)) - int(native_polls.group(1)) == 10
+              assert int(native_polls.group(2)) - int(native_polls.group(1)) == poll_delta
               assert Path(item["ogm67_execution_object_file"]).is_file()
               assert Path(item["host_executable"]).is_file()
           print("Validated OGM-68 hybrid manifests and fallbacks plus Cranelift/LLVM OGM-65 root maps/CFG transfers, OGM-66 interpreter-call objects and OGM-67 shared execution-budget/cancellation objects, relocations, deterministic re-emission, poll overhead and linked Runtime-host execution.")

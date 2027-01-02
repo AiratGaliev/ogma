@@ -3967,9 +3967,12 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
         short_report.instructions_executed,
         mixed_report.instructions_executed
     );
+    let mixed_native_iterations = 10_u64;
+    let native_polls_per_iteration = 5_u64;
+    let mixed_native_poll_delta = mixed_native_polls.saturating_sub(short_native_polls);
     ensure!(
-        mixed_native_polls.saturating_sub(short_native_polls) == 10,
-        "ten completed native loop iterations must publish exactly ten additional CFG-edge polls: short={short_native_polls}, mixed={mixed_native_polls}"
+        mixed_native_poll_delta == mixed_native_iterations * native_polls_per_iteration,
+        "ten completed native loop iterations must publish five CFG poll sites each: short={short_native_polls}, mixed={mixed_native_polls}, delta={mixed_native_poll_delta}"
     );
     ensure!(
         context.root_snapshot().native_frames == 0
@@ -4120,7 +4123,7 @@ pub fn run(backend: &str, manifest_path: &Path) -> Result<()> {
     );
 
     println!(
-        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta=50 short_native_polls={short_native_polls} mixed_native_polls={mixed_native_polls}",
+        "OGM67_NATIVE_EXECUTION_OK backend={backend} abi_minor={} function_id={} safepoints={} root_slots={} budget_executed={} budget_overshoot={} cancellation_units={} deadline_units={} mixed_native_delta={mixed_native_poll_delta} mixed_native_iterations={mixed_native_iterations} native_polls_per_iteration={native_polls_per_iteration} short_native_polls={short_native_polls} mixed_native_polls={mixed_native_polls}",
         abi.minor,
         native_execution_metadata.function_id,
         native_execution_metadata.safepoints.len(),
