@@ -1304,7 +1304,7 @@ fn pinned_cge_brick_breaker_game_parses_and_compiles_with_the_production_fronten
 #[test]
 fn ogm66_global_reentry_leaf_and_factory_have_no_lexical_captures() {
     let allocator = Allocator::default();
-    let source_text = "function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { const reentry = globalThis.rustReentryLeaf; let current = 0; while (current < limit) { current = current + reentry(0); } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function rustReentryFactory() { globalThis.rustReentryLeaf = function(value) { return value + 2; }; return globalThis.rustReentryLeaf; }";
+    let source_text = "function runOgm66FuelBridge(bridge, iterations) { const receiver = { base: 0 }; receiver.bridge = bridge; const target = function(limit, unused) { const reentry = globalThis.rustReentryLeaf; let current = 0; while (current < limit) { current = current + reentry(0); } return current; }; return receiver.bridge(target, receiver, iterations, 0); } function rustReentryFactory() { globalThis.rustReentryLeaf = function(value) { return value + 2; }; globalThis.rustReentryWrapper = function(value) { const reentry = globalThis.rustReentryLeaf; return reentry(value); }; return globalThis.rustReentryWrapper; }";
     let source = SourceFile::new(
         "ogm66-global-reentry",
         "memory:///ogm66-global-reentry.js",
@@ -1337,6 +1337,15 @@ fn ogm66_global_reentry_leaf_and_factory_have_no_lexical_captures() {
         .iter()
         .find(|document| document.function.name == "runOgm66FuelBridge")
         .expect("missing OGM-66 fuel bridge function");
+    let wrapper_offset = source_text
+        .find("function(value) { const reentry = globalThis.rustReentryLeaf; return reentry(value); }")
+        .expect("anonymous re-entry wrapper source offset");
+    let wrapper_name = format!("<function@{wrapper_offset}>");
+    let wrapper = module
+        .functions
+        .iter()
+        .find(|document| document.function.name == wrapper_name)
+        .unwrap_or_else(|| panic!("missing OGM-66 anonymous re-entry wrapper {wrapper_name}"));
     let factory = module
         .functions
         .iter()
@@ -1344,7 +1353,9 @@ fn ogm66_global_reentry_leaf_and_factory_have_no_lexical_captures() {
         .expect("missing OGM-66 re-entry factory");
     assert!(source_text.contains("const reentry = globalThis.rustReentryLeaf;"));
     assert!(source_text.contains("current = current + reentry(0)"));
-    for function in [leaf, factory, fuel_bridge] {
+    assert!(source_text.contains("return reentry(value)"));
+    assert!(source_text.contains("return globalThis.rustReentryWrapper"));
+    for function in [leaf, wrapper, factory, fuel_bridge] {
         assert!(
             function.function.captures.is_empty(),
             "OGM-66 entry function {} must not require lexical captures: {:?}",
